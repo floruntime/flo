@@ -687,8 +687,90 @@ pub const ServerMetrics = struct {
 /// my_metrics.recordCommand();
 /// my_metrics.recordBytesReceived(1024);
 /// ```
+/// The most namespaces a shard's log-bytes series names; the rest sum as
+/// `other`, so the series stay bounded however many namespaces write.
+pub const LOG_TOP = 64;
+
+/// A shard's log bytes by namespace, as its last reclaim pass published
+/// them: the top `LOG_TOP` and the rest. The shard picks them off its hot
+/// path; a scrape only copies them out.
+pub const LogTop = struct {
+    pub const NAME_MAX = @import("../protocol/limits.zig").MAX_NAMESPACE_NAME;
+    pub const Row = struct { name: [NAME_MAX]u8 = undefined, name_len: u8 = 0, bytes: u64 = 0 };
+
+    mutex: @import("stdx").Mutex = .{},
+    rows: [LOG_TOP]Row = @splat(.{}),
+    len: usize = 0,
+    other: u64 = 0,
+    published: bool = false,
+
+    /// Replaces what's shown with `rows` (most first) and `other`.
+    pub fn publish(self: *LogTop, rows: []const Row, other: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const n = @min(rows.len, LOG_TOP);
+        @memcpy(self.rows[0..n], rows[0..n]);
+        self.len = n;
+        self.other = other;
+        self.published = true;
+    }
+
+    fn write(self: *LogTop, writer: anytype, shard_id: u16) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.published) return;
+        for (self.rows[0..self.len]) |r| try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"{s}\"}} {d}\n", .{ shard_id, r.name[0..r.name_len], r.bytes });
+        try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"other\"}} {d}\n", .{ shard_id, self.other });
+    }
+};
+
+/// How far a shard's log could be reclaimed, as its last reclaim pass
+/// worked it out: shared by its metrics and /status. Nothing is shown
+/// before the first pass.
+pub const Reclaim = struct {
+    pub const TERMS = [_][]const u8{ "snapshot", "applied", "peers", "streams" };
+    pub const ROLES = [_][]const u8{ "leader", "follower" };
+
+    /// When the pass finished, monotonic ms; 0 before the first.
+    finished_ms: Atomic(u64) = .init(0),
+    through: Atomic(u64) = .init(0),
+    binding: Atomic(u8) = .init(0),
+    role: Atomic(u8) = .init(0),
+    /// The least log index a live stream record points into; 0 for none.
+    stream_pin: Atomic(u64) = .init(0),
+    pinned_bytes: Atomic(u64) = .init(0),
+    skipped: Atomic(u64) = .init(0),
+
+    pub const Value = struct { finished_ms: u64, through: u64, binding: u8, role: u8, stream_pin: u64, pinned_bytes: u64, skipped: u64 };
+
+    pub fn set(self: *Reclaim, v: Value) void {
+        self.through.store(v.through, .monotonic);
+        self.binding.store(v.binding, .monotonic);
+        self.role.store(v.role, .monotonic);
+        self.stream_pin.store(v.stream_pin, .monotonic);
+        self.pinned_bytes.store(v.pinned_bytes, .monotonic);
+        self.skipped.store(v.skipped, .monotonic);
+        self.finished_ms.store(v.finished_ms, .release);
+    }
+
+    pub fn get(self: *const Reclaim) Value {
+        return .{ .finished_ms = self.finished_ms.load(.acquire), .through = self.through.load(.monotonic), .binding = self.binding.load(.monotonic), .role = self.role.load(.monotonic), .stream_pin = self.stream_pin.load(.monotonic), .pinned_bytes = self.pinned_bytes.load(.monotonic), .skipped = self.skipped.load(.monotonic) };
+    }
+
+    pub fn termName(v: Value) []const u8 {
+        return if (v.binding < TERMS.len) TERMS[v.binding] else "unknown";
+    }
+
+    pub fn roleName(v: Value) []const u8 {
+        return if (v.role < ROLES.len) ROLES[v.role] else "unknown";
+    }
+};
+
 pub const ShardMetrics = struct {
     shard_id: u16,
+    /// Log bytes by namespace (`LogTop`).
+    log_top: LogTop = .{},
+    reclaim: Reclaim = .{},
 
     /// Current active connections owned by this shard
     connections: Atomic(u64) = Atomic(u64).init(0),
@@ -1107,6 +1189,7 @@ pub const ShardMetrics = struct {
         channel_parked_oldest_ms: u64,
         bar_last: u64,
         bar_bytes: u64,
+        reclaim: Reclaim.Value,
         hardstate_failures: u64,
         hardstate_failing_for_ms: u64,
         buffer_failures: u64,
@@ -1197,6 +1280,7 @@ pub const ShardMetrics = struct {
             .channel_parked_oldest_ms = self.channel_parked_oldest_ms.load(.monotonic),
             .bar_last = self.bar_last.load(.monotonic),
             .bar_bytes = self.bar_bytes.load(.monotonic),
+            .reclaim = self.reclaim.get(),
             .hardstate_failures = self.hardstate_failures.load(.monotonic),
             .hardstate_failing_for_ms = self.hardstate_failing_for_ms.load(.monotonic),
             .buffer_failures = self.buffer_failures.load(.monotonic),
@@ -1615,6 +1699,9 @@ pub const MetricsRegistry = struct {
             for (counters) |*shard| {
                 try writeShardMetrics(writer, shard.snapshot());
             }
+            try writer.print("\n# HELP flo_namespace_log_bytes Log bytes each namespace's entries took on a shard, refused ones too, as its last reclaim pass counted them: appended, not reclaimed; not disk usage of live data. The top 64 by bytes, the rest as other\n", .{});
+            try writer.print("# TYPE flo_namespace_log_bytes gauge\n", .{});
+            for (counters) |*shard| try shard.log_top.write(writer, shard.shard_id);
         }
 
         // Export stream metrics
@@ -2021,6 +2108,20 @@ fn writeMemoryBudgetMetrics(writer: anytype, snapshot: MemoryBudgetMetrics.Snaps
 }
 
 /// Write per-shard metrics in Prometheus format
+/// A shard's reclaim view: how far its log could go, which term holds it
+/// and whose view it is (a follower's isn't the group's), what it keeps,
+/// and how old the pass is.
+fn writeReclaim(writer: anytype, shard_id: u16, r: Reclaim.Value) !void {
+    if (r.finished_ms == 0) return;
+    try writer.print("flo_shard_reclaim_through{{shard_id=\"{d}\"}} {d}\n", .{ shard_id, r.through });
+    try writer.print("flo_shard_reclaim_binding{{shard_id=\"{d}\",term=\"{s}\",view=\"{s}\"}} 1\n", .{ shard_id, Reclaim.termName(r), Reclaim.roleName(r) });
+    try writer.print("flo_shard_reclaim_pinned_bytes{{shard_id=\"{d}\"}} {d}\n", .{ shard_id, r.pinned_bytes });
+    if (r.stream_pin > 0) try writer.print("flo_shard_reclaim_stream_pin{{shard_id=\"{d}\"}} {d}\n", .{ shard_id, r.stream_pin });
+    const age = @import("stdx").time.monotonicMs() -| r.finished_ms;
+    try writer.print("flo_shard_reclaim_pass_age_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ shard_id, age / 1000, age % 1000 });
+    try writer.print("flo_shard_reclaim_scan_skipped_total{{shard_id=\"{d}\"}} {d}\n", .{ shard_id, r.skipped });
+}
+
 fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_connections{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.connections });
     try writer.print("flo_shard_commands_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.commands_total });
@@ -2100,6 +2201,7 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_channel_parked_oldest_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ snap.shard_id, snap.channel_parked_oldest_ms / 1000, snap.channel_parked_oldest_ms % 1000 });
     try writer.print("flo_shard_snapshot_bar_last{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.bar_last });
     try writer.print("flo_shard_snapshot_bar_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.bar_bytes });
+    try writeReclaim(writer, snap.shard_id, snap.reclaim);
     try writer.print("flo_shard_hardstate_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.hardstate_failures });
     try writer.print("flo_shard_hardstate_failing_for_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ snap.shard_id, snap.hardstate_failing_for_ms / 1000, snap.hardstate_failing_for_ms % 1000 });
     try writer.print("flo_shard_buffer_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.buffer_failures });
@@ -2474,4 +2576,29 @@ test "MemoryBudgetMetrics: provisional_ms is computed at scrape, so it grows wit
     // A clock reading before the stamp (skew) never goes negative.
     try std.testing.expectEqual(@as(u64, 0), m.snapshot().provisionalMs(500));
     try std.testing.expectEqual(@as(u64, 9), m.snapshot().provisional_node);
+}
+
+test "metrics: a shard's reclaim view and its log bytes by namespace show once a pass published them" {
+    const allocator = testing.allocator;
+    var registry = MetricsRegistry.init(allocator);
+    defer registry.deinit();
+    try registry.initShards(1);
+    const s = registry.shardMetrics(0).?;
+    const none = try registry.exportPrometheus(allocator);
+    defer allocator.free(none);
+    try testing.expect(std.mem.indexOf(u8, none, "flo_shard_reclaim_through") == null);
+    try testing.expect(std.mem.indexOf(u8, none, "flo_namespace_log_bytes{") == null);
+    s.reclaim.set(.{ .finished_ms = 1, .through = 0, .binding = 0, .role = 1, .stream_pin = 7, .pinned_bytes = 900, .skipped = 0 });
+    var row: LogTop.Row = .{ .bytes = 600 };
+    @memcpy(row.name[0..4], "orgs");
+    row.name_len = 4;
+    s.log_top.publish(&.{row}, 300);
+    const text = try registry.exportPrometheus(allocator);
+    defer allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_through{shard_id=\"0\"} 0") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_binding{shard_id=\"0\",term=\"snapshot\",view=\"follower\"} 1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_pinned_bytes{shard_id=\"0\"} 900") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_stream_pin{shard_id=\"0\"} 7") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"orgs\"} 600") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"other\"} 300") != null);
 }

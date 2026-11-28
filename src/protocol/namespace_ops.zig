@@ -46,6 +46,7 @@ pub const ShardQuota = Record(&.{
     .{ .name = "reserved_action_bytes", .T = Int(u64), .doc = "The same for its live action runs" },
     .{ .name = "in_flight_bytes", .T = Int(u64), .doc = "Its usage and the history on its way to it, bytes: the namespace's workflow steps here are held once this reaches the part" },
     .{ .name = "held_runs", .T = Optional(Int(u32)), .doc = "Workflow runs whose steps its leader holds at the quota; none when the node answering doesn't lead the shard" },
+    .{ .name = "log_bytes", .T = Int(u64), .doc = "The log bytes its entries took on this shard, refused ones too, the uncommitted tail not yet: appended, not reclaimed; not disk usage of live data" },
 });
 pub const ShardQuotas = schema.List(ShardQuota, MAX_SHARDS);
 

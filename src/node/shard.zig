@@ -168,6 +168,8 @@ pub const run_id_mod = @import("run_id.zig");
 const source_page_mod = @import("../processing/source_page.zig");
 const MetricsRegistry = @import("../metrics/registry.zig").MetricsRegistry;
 const ShardMetrics = @import("../metrics/registry.zig").ShardMetrics;
+const reclaim_view = @import("reclaim_view.zig");
+const log_bytes_mod = @import("../storage/log_bytes.zig");
 const memory_budget = @import("memory_budget.zig");
 const pool = @import("../budget/pool.zig");
 const host_memory = @import("host_memory.zig");
@@ -650,6 +652,8 @@ pub const Shard = struct {
     /// and never reset: a node that leads again goes on from where it last
     /// stopped, which shares the budget just as well.
     drain_after: ?stream_mod.StreamKey = null,
+    /// The reclaim view's pass over the streams (`reclaimViewTask`).
+    reclaim_scan: reclaim_view.Scan = .{},
     /// The last KV key the reap duty looked at, so the next pass goes on
     /// from it; null to start from the first.
     reap_after: [kv_machine.MAX_KEY]u8 = undefined,
@@ -1062,6 +1066,8 @@ pub const Shard = struct {
         partition.* = try Partition.init(allocator, @as(u32, shard_id), ual_capacity, max_hot_entries);
         errdefer partition.deinit();
         partition.wireProjections();
+        // Before the replay, which counts what it applies as live apply does.
+        partition.log_ns_of = entryNamespaceId;
         partitions[0] = partition;
         // A send's receiver is the shard owning its slot, fixed for the data
         // directory: every replica derives the same one.
@@ -7979,6 +7985,17 @@ pub const Shard = struct {
         }
 
         // Stream retention enforcement — runs every 10 seconds
+        // How far the log could be reclaimed, and its bytes by namespace,
+        // for metrics and /status. A task gives the loop no deadline, so it
+        // never wakes an idle shard: it runs on the ticks the loop makes
+        // anyway, a short run each, then rests between passes.
+        self.task_scheduler.register(
+            "reclaim_view",
+            RECLAIM_VIEW_INTERVAL_MS,
+            reclaimViewTask,
+            @ptrCast(self),
+        ) catch {};
+
         self.task_scheduler.register(
             "stream_retention",
             10_000, // check every 10 seconds
@@ -8156,6 +8173,67 @@ pub const Shard = struct {
     /// written meanwhile stays. A pass waits for the last pass's reaps to
     /// apply, so it names none of their keys again and at most one pass's
     /// reaps are ever in flight.
+    /// How often a reclaim view run may go on with a pass.
+    const RECLAIM_VIEW_INTERVAL_MS: u64 = 1_000;
+
+    /// One run of the reclaim view: at most `reclaim_view.VISITS` streams
+    /// of a pass, and at a pass's end, what it found published; a pass
+    /// starts no sooner than `reclaim_view.REST_MS` after the last ended.
+    /// It reads committed state only, so every replica runs it, a
+    /// follower's showing its own view, and a halted shard's too, its
+    /// state standing still. An offline shard's state is missing entries:
+    /// it runs none, and its last pass shows, ageing.
+    fn reclaimViewTask(ctx: *anyopaque) u64 {
+        const self: *Shard = @ptrCast(@alignCast(ctx));
+        if (self.offline != null) return 0;
+        const now = stdx.time.monotonicMs();
+        if (!self.reclaim_scan.due(now)) return 0;
+        if (self.reclaim_scan.step(&self.defaultPartition().store, now, reclaim_view.VISITS)) self.publishReclaim(now);
+        return 1;
+    }
+
+    /// The reclaim view's terms as they stand, the last pass's stream pin
+    /// among them, to metrics and /status; and the log bytes' top
+    /// namespaces to metrics.
+    fn publishReclaim(self: *Shard, now: u64) void {
+        const raft = self.raft_node;
+        const leads = raft.role == .leader;
+        var peers: ?u64 = null;
+        if (leads) for (raft.peers[0..raft.peer_count]) |p| {
+            if (p.voter) peers = @min(peers orelse p.match_index, p.match_index);
+        };
+        // No snapshot is written yet: none to start from below the log.
+        const f = reclaim_view.floor(0, raft.last_applied, peers, self.reclaim_scan.pin);
+        const part = self.defaultPartition();
+        const v: @import("../metrics/registry.zig").Reclaim.Value = .{
+            .finished_ms = @max(now, 1),
+            .through = f.through,
+            .binding = @backingInt(f.binding),
+            .role = @backingInt(if (leads) reclaim_view.Role.leader else .follower),
+            .stream_pin = self.reclaim_scan.pin orelse 0,
+            // While the snapshot term is 0, so is `through`: every entry
+            // applied is held, and these are their bytes.
+            .pinned_bytes = part.log_bytes.total,
+            .skipped = self.reclaim_scan.skipped,
+        };
+        if (self.health) |slot| slot.reclaim.set(v);
+        const sm = self.shard_metrics orelse return;
+        sm.reclaim.set(v);
+        const LogTop = @import("../metrics/registry.zig").LogTop;
+        const LOG_TOP = @import("../metrics/registry.zig").LOG_TOP;
+        var top: log_bytes_mod.Top(LOG_TOP) = undefined;
+        part.log_bytes.top(LOG_TOP, &top);
+        var rows: [LOG_TOP]LogTop.Row = undefined;
+        for (top.rows[0..top.len], rows[0..top.len]) |t, *r| {
+            r.* = .{ .bytes = t.bytes };
+            const name = self.metricsNamespace(.of(t.ns)) orelse (if (t.ns == ns_table.SYSTEM.int()) "system" else std.fmt.bufPrint(&r.name, "id {d}", .{t.ns}) catch "");
+            const len = @min(name.len, LogTop.NAME_MAX);
+            if (name.ptr != &r.name) @memcpy(r.name[0..len], name[0..len]);
+            r.name_len = @intCast(len);
+        }
+        sm.log_top.publish(rows[0..top.len], top.other);
+    }
+
     fn kvReapTask(ctx: *anyopaque) u64 {
         const self: *Shard = @ptrCast(@alignCast(ctx));
         if (self.raft_node.role != .leader) return 0;
@@ -11159,6 +11237,65 @@ test "settings: a bind of a 0 share is refused at apply, binding nothing" {
     _ = shard.applyEntry(&e, &out);
     try std.testing.expect(out.refused() != null);
     try std.testing.expect(settings_machine.boundShare(.{ .store = &shard.defaultPartition().store }) == null);
+}
+
+test "Shard: an entry refused at apply still counts its bytes in its namespace's log bytes" {
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    _ = shard.applyCommitted();
+    const r = shard.raft_node;
+    const ns: ns_table.Id = .of(17);
+    const lb = &shard.defaultPartition().log_bytes;
+    const before = lb.total;
+    // An invoke of an action never registered: refused, and in the log all the same.
+    var buf: [512]u8 = undefined;
+    const bytes = try action_entries.Invoke.encodeInto(&buf, .{ .ns = ns.int(), .action = "never", .run = "r1", .input = "in", .labels = null, .source = .direct, .caller_run = null, .caller_workflow = null });
+    const e = entry_mod.buildEntry(.action_invoke, entry_mod.Flags.NONE, r.current_term, r.last_applied + 1, r.applied_stamp + 1, bytes);
+    var out = persistence_mod.Result.start(&e);
+    _ = shard.applyEntry(&e, &out);
+    try std.testing.expect(out.refused() != null);
+    try std.testing.expectEqual(@as(u64, e.totalSize()), lb.of(ns));
+    try std.testing.expectEqual(before + e.totalSize(), lb.total);
+}
+
+test "Shard: the reclaim view publishes a pass, rests before the next, runs none offline, and says when it is a follower's" {
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    _ = shard.applyCommitted();
+    var sm: @import("../metrics/registry.zig").ShardMetrics = .{ .shard_id = 0 };
+    shard.shard_metrics = &sm;
+    defer shard.shard_metrics = null;
+    // Offline: nothing runs, nothing shows.
+    shard.offline = silent_loss.Damage.init(.unreadable_committed, "test", .{});
+    try std.testing.expectEqual(@as(u64, 0), Shard.reclaimViewTask(@ptrCast(&shard)));
+    try std.testing.expectEqual(@as(u64, 0), sm.reclaim.get().finished_ms);
+    shard.offline = null;
+    // No streams: one run is the whole pass. The snapshot term binds.
+    try std.testing.expectEqual(@as(u64, 1), Shard.reclaimViewTask(@ptrCast(&shard)));
+    const v = sm.reclaim.get();
+    try std.testing.expect(v.finished_ms > 0);
+    try std.testing.expectEqual(@as(u64, 0), v.through);
+    try std.testing.expectEqualStrings("snapshot", @import("../metrics/registry.zig").Reclaim.termName(v));
+    try std.testing.expectEqual(@as(u64, 0), v.stream_pin);
+    try std.testing.expectEqual(shard.defaultPartition().log_bytes.total, v.pinned_bytes);
+    try std.testing.expect(sm.log_top.len > 0);
+    // Resting: the next run does nothing.
+    try std.testing.expectEqual(@as(u64, 0), Shard.reclaimViewTask(@ptrCast(&shard)));
+    // A follower's pass says so.
+    shard.reclaim_scan.finished_ms = null;
+    const role = shard.raft_node.role;
+    shard.raft_node.role = .follower;
+    defer shard.raft_node.role = role;
+    _ = Shard.reclaimViewTask(@ptrCast(&shard));
+    try std.testing.expectEqualStrings("follower", @import("../metrics/registry.zig").Reclaim.roleName(sm.reclaim.get()));
 }
 
 /// A settings entry of `etype` applied on `shard`, `at` past its last
