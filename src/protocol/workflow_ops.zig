@@ -38,6 +38,6 @@ pub const table = [_]ops.Op{
         .request = action_ops.RunsDeleteRequest,
         .response = action_ops.RunsDeleteResponse,
         .cli = .{ .expose = .hand, .key = .{ .name = "workflow", .doc = "The workflow's name" }, .examples = &.{"flo workflow runs-delete order-flow --ended-before 1793491200000"} },
-        .doc = "Delete a workflow's runs that ended before a time, oldest first, a batch per call, with their histories; ask again while more is true. The workflow needn't be defined still.",
+        .doc = "Delete a workflow's runs that ended before a time, oldest first, a batch per call, with their histories; ask again while more is true, sending back orphans_cursor and keeping ended_before_ms the same; while in_progress, wait (about 20 ms, backing off to 500 ms) and ask again. The workflow needn't be defined still.",
     },
 };

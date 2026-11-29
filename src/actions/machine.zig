@@ -983,7 +983,7 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     const under = try idKey(view, ns, endedAtPrefix(&ab, p.owner));
     var rest = try view.range(EndedAt, under);
     const more = if (try rest.next()) |r| bulk.endedMsOf(r.key, under.len) < p.before_ms else false;
-    const left = try hm.orphansOf(.{ .store = view.store }, view.arena, .action, ns, p.owner, &.{}, bulk.Skip{ .before_ms = p.before_ms, .taken = p.orphans });
+    const left = try hm.orphansOf(.{ .store = view.store }, view.arena, .action, ns, p.owner, "", &.{}, bulk.Skip{ .before_ms = p.before_ms, .taken = p.orphans });
     out.putInt(u32, deleted);
     out.putInt(u8, @intFromBool(more));
     out.putInt(u32, left.left);

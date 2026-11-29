@@ -289,7 +289,7 @@ pub const table = [_]ops.Op{
         .request = RunsDeleteRequest,
         .response = RunsDeleteResponse,
         .cli = .{ .expose = .hand, .key = .{ .name = "action", .doc = "The action's name" }, .examples = &.{"flo action runs-delete send-email --older-than 30d"} },
-        .doc = "Delete an action's runs that ended before a time, oldest first, a batch per call, with their histories; ask again while more is true. The action needn't be registered still.",
+        .doc = "Delete an action's runs that ended before a time, oldest first, a batch per call, with their histories; ask again while more is true, sending back orphans_cursor and keeping ended_before_ms the same; while in_progress, wait (about 20 ms, backing off to 500 ms) and ask again. The action needn't be registered still.",
     },
 };
 
@@ -297,17 +297,24 @@ pub const table = [_]ops.Op{
 /// drops, is one message its entry sends.
 pub const MAX_RUNS_DELETE: u32 = @import("action_entries.zig").MAX_RUNS_DELETE;
 
+/// The longest cursor a bulk delete's answer gives back: a version, a
+/// flag, a bound and a position among an owner's orphans.
+pub const MAX_ORPHANS_CURSOR: u32 = 1 + 1 + 8 + 2 + @import("history_entries.zig").MAX_RUN + 8;
+
 /// A bulk delete's request, an action's or a workflow's.
 pub const RunsDeleteRequest = Record(&.{
-    .{ .name = "ended_before_ms", .T = Int(i64), .doc = "Delete runs that ended before this, in Unix milliseconds" },
+    .{ .name = "ended_before_ms", .T = Int(i64), .doc = "Delete runs that ended before this, in Unix milliseconds. Keep it the same for every call of one delete: a cursor from another bound is ignored and the pass restarts" },
     .{ .name = "limit", .T = Defaulted(schema.Range(u32, 1, MAX_RUNS_DELETE), MAX_RUNS_DELETE), .doc = "The most runs this call deletes" },
+    .{ .name = "orphans_cursor", .T = Defaulted(Bytes(MAX_ORPHANS_CURSOR), ""), .doc = "The last answer's orphans_cursor, sent back unchanged; empty for a delete's first call" },
 });
 
 /// What one call of a bulk delete did.
 pub const RunsDeleteResponse = Record(&.{
     .{ .name = "deleted", .T = Int(u32), .doc = "Runs deleted by this call" },
-    .{ .name = "more", .T = schema.Bool, .doc = "More runs ended before the bound: ask again" },
-    .{ .name = "orphans_left", .T = Int(u32), .doc = "Histories left orphaned by an earlier delete that this call didn't drop; a later call drops them" },
+    .{ .name = "more", .T = schema.Bool, .doc = "More runs ended before the bound, or orphaned histories not yet walked: ask again, with this answer's orphans_cursor" },
+    .{ .name = "orphans_left", .T = Int(u32), .doc = "Histories left orphaned by an earlier delete that this call didn't drop; held-back ones go as their drops land. While more is true it is a floor, and some may be left" },
+    .{ .name = "in_progress", .T = schema.Bool, .doc = "A batch of this owner's is in flight on the leader: this call deleted nothing. Ask again after a short wait (start near 20 ms, back off to about 500 ms); don't count this answer toward giving up" },
+    .{ .name = "orphans_cursor", .T = Bytes(MAX_ORPHANS_CURSOR), .doc = "Where this delete's walk over orphaned histories goes on from: send it back with the next call. Empty when a pass ended" },
 });
 
 /// The most runs `action.info` reads for its latency sample, its newest,

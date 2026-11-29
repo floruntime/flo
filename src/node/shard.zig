@@ -176,6 +176,7 @@ const host_memory = @import("host_memory.zig");
 const quota_walk = @import("../settings/quota_walk.zig");
 const settings_machine = @import("../settings/machine.zig");
 const contract_view = @import("../contract/view.zig");
+const bulk_mod = @import("../stream/runs_delete.zig");
 
 /// The largest request a connection takes; `parse_buf` holds one whole.
 pub const MAX_REQUEST_SIZE = proto.MAX_REQUEST_BYTES;
@@ -6354,6 +6355,9 @@ pub const Shard = struct {
         self.queue_handler.stoppedLeading(self);
         group_handler.stoppedLeading(self);
         self.dropHandBacks("this node stopped leading");
+        // Before the parked writes' releases: they find nothing then.
+        self.workflow_handler.bulk_inflight.clear(self.workflow_handler.allocator);
+        self.actions_handler.bulk_inflight.clear(self.actions_handler.allocator);
         self.resolvePending(message);
         // Blocking reads that hand out work belong to the leader: a parked
         // dequeue woken here would take a message from this node's copy
@@ -24355,12 +24359,12 @@ test "actions: an action's bulk delete takes its runs that ended before the boun
         .{ .before = std.math.maxInt(i64), .limit = 2, .deleted = 2, .more = true },
         .{ .before = std.math.maxInt(i64), .limit = 2, .deleted = 1, .more = false },
     }) |q| {
-        const r = try Op.response.decodeAll((try t.ok(.action_runs_delete, "act", try Op.request.encodeInto(&rb, .{ .ended_before_ms = q.before, .limit = q.limit }))).data, &diag);
+        const r = try Op.response.decodeAll((try t.ok(.action_runs_delete, "act", try Op.request.encodeInto(&rb, .{ .ended_before_ms = q.before, .limit = q.limit, .orphans_cursor = "" }))).data, &diag);
         try std.testing.expectEqual(q.deleted, r.deleted);
         try std.testing.expectEqual(q.more, r.more);
     }
     // A name no action can have is refused, as a register naming it is.
-    const bad = try t.call(.action_runs_delete, "a\x01ct", try Op.request.encodeInto(&rb, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 63 }));
+    const bad = try t.call(.action_runs_delete, "a\x01ct", try Op.request.encodeInto(&rb, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 63, .orphans_cursor = "" }));
     try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), bad.header.status);
 }
 
@@ -36171,7 +36175,7 @@ test "Shard: a workflow's bulk delete takes its runs that ended before the bound
         .{ .before = std.math.maxInt(i64), .limit = 2, .deleted = 1, .more = false },
     }) |q| {
         const last = shard.raft_node.log.lastIndex();
-        shard.runRequest(conn, try ParkTest.request(.workflow_runs_delete, id, "a", "gate", try Op.request.encodeInto(&rb, .{ .ended_before_ms = q.before, .limit = q.limit }), ""), .client);
+        shard.runRequest(conn, try ParkTest.request(.workflow_runs_delete, id, "a", "gate", try Op.request.encodeInto(&rb, .{ .ended_before_ms = q.before, .limit = q.limit, .orphans_cursor = "" }), ""), .client);
         if (q.deleted > 0) try ParkTest.ack(&shard) else try std.testing.expectEqual(last, shard.raft_node.log.lastIndex());
         try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
         try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
@@ -36181,7 +36185,7 @@ test "Shard: a workflow's bulk delete takes its runs that ended before the bound
         id += 1;
     }
     // A name no workflow can have is refused, as a create naming it is.
-    shard.runRequest(conn, try ParkTest.request(.workflow_runs_delete, id, "a", "ga\x01te", try Op.request.encodeInto(&rb, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 63 }), ""), .client);
+    shard.runRequest(conn, try ParkTest.request(.workflow_runs_delete, id, "a", "ga\x01te", try Op.request.encodeInto(&rb, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 63, .orphans_cursor = "" }), ""), .client);
     try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), one[0].header.status);
 }
@@ -36208,8 +36212,8 @@ test "Shard: a workflow's bulk delete refuses a limit outside 1..63, and at its 
     // A limit of 0 or 64, which the encoder won't write: patched into one of 1.
     var rb1: [Op.request.max_size]u8 = undefined;
     var rb2: [Op.request.max_size]u8 = undefined;
-    const lo = try Op.request.encodeInto(&rb1, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 1 });
-    const hi = try Op.request.encodeInto(&rb2, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 2 });
+    const lo = try Op.request.encodeInto(&rb1, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 1, .orphans_cursor = "" });
+    const hi = try Op.request.encodeInto(&rb2, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 2, .orphans_cursor = "" });
     const at = for (lo, hi, 0..) |x, y, i| {
         if (x != y) break i;
     } else unreachable;
@@ -36252,15 +36256,19 @@ test "Shard: a workflow's bulk delete refuses a limit outside 1..63, and at its 
     while (!wh.orphans_sent.full()) : (i += 1) try wh.orphans_sent.note(wh.allocator, .default, "gate", .{ .run = "o", .created_ns = i + 1, .completed_ms = 10 });
     var rb: [Op.request.max_size]u8 = undefined;
     const last = shard.raft_node.log.lastIndex();
-    try ParkTest.send(&shard, conn, .workflow_runs_delete, id, "gate", try Op.request.encodeInto(&rb, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 63 }));
+    try ParkTest.send(&shard, conn, .workflow_runs_delete, id, "gate", try Op.request.encodeInto(&rb, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 63, .orphans_cursor = "" }));
     try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
     try std.testing.expectEqual(last, shard.raft_node.log.lastIndex());
     const r = try Op.response.decodeAll(one[0].data, &diag);
     try std.testing.expectEqual(@as(u32, 0), r.deleted);
     // Counted as an apply counts them, the held ones too (not only the one
-    // it doesn't hold), up to the most it counts.
-    try std.testing.expectEqual(hm.MAX_ORPHANS_COUNTED, r.orphans_left);
+    // it doesn't hold), as far as one walk visits: a floor, so more, and
+    // the cursor the caller goes on from.
+    try std.testing.expectEqual(hm.MAX_ORPHANS_VISITED, r.orphans_left);
+    try std.testing.expect(r.more);
+    try std.testing.expect(r.orphans_cursor.len > 0);
+    try std.testing.expect(!r.in_progress);
 }
 
 test "Shard: a workflow run's history read waits while its chunks are on the history lane, and is answered once they land" {
@@ -36482,4 +36490,493 @@ test "Shard: a workflow named longer than its runs' history may name is refused 
         try std.testing.expect(std.mem.startsWith(u8, (try r.refused()).message, "a workflow name is at most 256 bytes"));
     }
     try std.testing.expectEqual(before, shard.raft_node.log.lastIndex());
+}
+
+/// A two-voter shard whose writes wait for `ParkTest.ack`: a bulk delete's
+/// batch stays in flight until then.
+const BulkHoldTest = struct {
+    t: ActionsTest,
+    rn: RaftNetwork,
+    arena: std.heap.ArenaAllocator,
+
+    const Op = table_run.op("action.runs_delete");
+
+    fn init(h: *BulkHoldTest) !void {
+        try h.t.initAs(.bootstrap);
+        h.rn = try RaftNetwork.init(std.testing.allocator, 1, 0, 9000, .{ 127, 0, 0, 1 }, "s");
+        h.t.shard.raft_network = &h.rn;
+        try ParkTest.joinPeer(&h.t.shard);
+        h.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    }
+
+    fn deinit(h: *BulkHoldTest) void {
+        h.arena.deinit();
+        h.t.deinit();
+        h.rn.deinit();
+    }
+
+    /// An orphan mark for `owner`'s run `run`, ended at `ended_ms`.
+    fn plant(shard: *Shard, a: std.mem.Allocator, owner: []const u8, run: []const u8, ended_ms: u64) !void {
+        const hmm = @import("../stream/history_machine.zig");
+        const k = try hmm.orphanRowKey(a, .default, owner, run, 7);
+        var ks = contract_view.KeySet.init(a);
+        try ks.add(hmm.Actions.ID, "", k);
+        var view = contract_view.View.init(&shard.defaultPartition().store, a, &ks);
+        view.strict = false;
+        var row = std.mem.zeroes(hmm.Row.Value);
+        row.owner = owner;
+        row.completed_ms = ended_ms;
+        row.retries = hmm.MAX_DROP_RETRIES;
+        try view.put(hmm.Actions, k, .{ .v = row });
+        try view.commit();
+    }
+
+    fn body(h: *BulkHoldTest, before: i64, cursor: []const u8) ![]const u8 {
+        const buf = try h.arena.allocator().alloc(u8, Op.request.max_size);
+        return Op.request.encodeInto(buf, .{ .ended_before_ms = before, .limit = 63, .orphans_cursor = cursor });
+    }
+
+    /// Sent; its answer read now (one that doesn't wait on a commit).
+    fn now(h: *BulkHoldTest, owner: []const u8, before: i64, cursor: []const u8) !Op.response.Value {
+        const resp = try h.t.ok(.action_runs_delete, owner, try h.body(before, cursor));
+        var diag: schema.Diagnostic = .{};
+        return Op.response.decodeAll(try h.arena.allocator().dupe(u8, resp.data), &diag);
+    }
+
+    /// Sent and left waiting on its commit; its proposed index.
+    fn inFlight(h: *BulkHoldTest, owner: []const u8, before: i64) !u64 {
+        const last = h.t.shard.raft_node.log.lastIndex();
+        try h.t.feed(.action_runs_delete, owner, try h.body(before, ""));
+        try std.testing.expectEqual(last + 1, h.t.shard.raft_node.log.lastIndex());
+        return last + 1;
+    }
+
+    /// The waiting answer, once member 2 acks.
+    fn acked(h: *BulkHoldTest) !Op.response.Value {
+        try ParkTest.ack(&h.t.shard);
+        const resp = try nextAnswer(h.t.c, &h.t.shard, &h.t.out);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), resp.header.status);
+        var diag: schema.Diagnostic = .{};
+        return Op.response.decodeAll(try h.arena.allocator().dupe(u8, resp.data), &diag);
+    }
+
+    fn marks(h: *BulkHoldTest) usize {
+        return h.t.shard.actions_handler.bulk_inflight.marks.count();
+    }
+};
+
+test "actions: a bulk delete while its owner's batch is in flight proposes nothing and answers in progress, with more for its own bound and orphans as apply counts" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o1", 10);
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o2", 10);
+    _ = try h.inFlight("act", std.math.maxInt(i64));
+    const last = h.t.shard.raft_node.log.lastIndex();
+    const r = try h.now("act", std.math.maxInt(i64), "");
+    try std.testing.expect(r.in_progress);
+    try std.testing.expectEqual(@as(u32, 0), r.deleted);
+    try std.testing.expect(r.more);
+    // Both still marked: counted as an apply counts them, held or not.
+    try std.testing.expectEqual(@as(u32, 2), r.orphans_left);
+    try std.testing.expectEqual(last, h.t.shard.raft_node.log.lastIndex());
+    _ = try h.acked();
+}
+
+test "actions: a bulk delete in progress says more for the caller's own bound, not the batch's, and a caller mid-pass keeps more" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o1", 10);
+    // A run in the ended index, ended at 1000: before the batch's bound,
+    // not the second caller's.
+    {
+        var ab: action_machine.RunAtBuf = undefined;
+        const k = try std.mem.concat(a, u8, &.{ &ns_table.DEFAULT.bytes(), action_machine.endedAtKey(&ab, "act", 1000, "r1") });
+        var ks = contract_view.KeySet.init(a);
+        try ks.add(action_machine.EndedAt.ID, "", k);
+        var view = contract_view.View.init(&h.t.shard.defaultPartition().store, a, &ks);
+        view.strict = false;
+        try view.put(action_machine.EndedAt, k, .{});
+        try view.commit();
+    }
+    _ = try h.inFlight("act", std.math.maxInt(i64));
+    // Nothing ended before 5: no run, no orphan.
+    const early = try h.now("act", 5, "");
+    try std.testing.expect(early.in_progress);
+    try std.testing.expect(!early.more);
+    // The same caller mid-pass, by its cursor: more.
+    var sb: [2 + 2 + 8]u8 = undefined;
+    std.mem.writeInt(u16, sb[0..2], 2, .big);
+    @memcpy(sb[2..4], "o0");
+    std.mem.writeInt(u64, sb[4..12], 7, .big);
+    const cursor = try (bulk_mod.Cursor{ .clean = true, .before_ms = 5, .suffix = &sb }).encode(a);
+    const mid = try h.now("act", 5, cursor);
+    try std.testing.expect(mid.in_progress);
+    try std.testing.expect(mid.more);
+    try std.testing.expectEqualSlices(u8, cursor, mid.orphans_cursor);
+    _ = try h.acked();
+}
+
+test "actions: a bulk delete's in-flight mark goes when its batch applies, and another owner's batch is never held" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o1", 10);
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o2", 10);
+    try BulkHoldTest.plant(&h.t.shard, a, "bct", "o1", 10);
+    _ = try h.inFlight("act", std.math.maxInt(i64));
+    try std.testing.expectEqual(@as(usize, 1), h.marks());
+    // Another owner's goes ahead.
+    _ = try h.inFlight("bct", std.math.maxInt(i64));
+    try std.testing.expectEqual(@as(usize, 2), h.marks());
+    // Both answered from their applies; both marks gone with them.
+    try ParkTest.ack(&h.t.shard);
+    try std.testing.expectEqual(@as(usize, 0), h.marks());
+}
+
+test "actions: a bulk delete whose propose fails sets no mark, and the next call proposes" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o1", 10);
+    h.t.shard.raft_node.writes_stopped = true;
+    const resp = try h.t.call(.action_runs_delete, "act", try h.body(std.math.maxInt(i64), ""));
+    try std.testing.expect(resp.header.status != @backingInt(proto.StatusCode.ok));
+    try std.testing.expectEqual(@as(usize, 0), h.marks());
+    h.t.shard.raft_node.writes_stopped = false;
+    _ = try h.inFlight("act", std.math.maxInt(i64));
+    _ = try h.acked();
+}
+
+test "actions: a single node's bulk delete is answered inside its dispatch and leaves no mark" {
+    var t: ActionsTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try BulkHoldTest.plant(&t.shard, arena.allocator(), "act", "o1", 10);
+    const Op = BulkHoldTest.Op;
+    var rb: [Op.request.max_size]u8 = undefined;
+    const resp = try t.ok(.action_runs_delete, "act", try Op.request.encodeInto(&rb, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 63, .orphans_cursor = "" }));
+    _ = resp;
+    try std.testing.expectEqual(@as(usize, 0), t.shard.actions_handler.bulk_inflight.marks.count());
+}
+
+test "actions: stepping down clears every bulk delete's mark" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    try BulkHoldTest.plant(&h.t.shard, h.arena.allocator(), "act", "o1", 10);
+    const at = try h.inFlight("act", std.math.maxInt(i64));
+    try std.testing.expectEqual(@as(usize, 1), h.marks());
+    // Without its release, so only the step-down's own clear can take it.
+    h.t.shard.pending[at % PENDING_SLOTS].release = null;
+    h.t.shard.replica.leadershipLost("test");
+    try std.testing.expectEqual(@as(usize, 0), h.marks());
+    // Its caller is told it may have applied.
+    const resp = try nextAnswer(h.t.c, &h.t.shard, &h.t.out);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.unavailable), resp.header.status);
+}
+
+test "actions: a bulk delete's mark from an earlier term is dropped when the same node leads again" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    try BulkHoldTest.plant(&h.t.shard, h.arena.allocator(), "act", "o1", 10);
+    _ = try h.inFlight("act", std.math.maxInt(i64));
+    // A new term without the step-down hooks: only the mark's term says so.
+    const r = h.t.shard.raft_node;
+    r.current_term += 1;
+    r.ready_index = r.last_applied;
+    const last = r.log.lastIndex();
+    try h.t.feed(.action_runs_delete, "act", try h.body(std.math.maxInt(i64), ""));
+    try std.testing.expectEqual(last + 1, r.log.lastIndex());
+}
+
+test "actions: a bulk delete's mark whose release never ran is dropped once its entry applies" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o1", 10);
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o2", 50);
+    const at = try h.inFlight("act", 20);
+    h.t.shard.pending[at % PENDING_SLOTS].release = null;
+    _ = try h.acked();
+    try std.testing.expectEqual(@as(usize, 1), h.marks());
+    // The next call proposes: the mark's entry applied.
+    _ = try h.inFlight("act", std.math.maxInt(i64));
+    _ = try h.acked();
+}
+
+test "actions: an old bulk delete's release leaves a newer batch's mark" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o1", 10);
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o2", 50);
+    const first = try h.inFlight("act", 20);
+    const slot = &h.t.shard.pending[first % PENDING_SLOTS];
+    const release = slot.release.?;
+    const ctx = slot.ctx;
+    try std.testing.expectEqual(first, ctx);
+    slot.release = null;
+    _ = try h.acked();
+    const second = try h.inFlight("act", std.math.maxInt(i64));
+    release(&h.t.shard, ctx);
+    try std.testing.expect(h.t.shard.actions_handler.bulk_inflight.byIndex(second) != null);
+    _ = try h.acked();
+}
+
+/// `count` orphan marks for `owner`, runs `<stem>NNNNN`, ended at `ended_ms`:
+/// a run id's length leads its key after the owner's prefix, so a longer
+/// stem sorts after every shorter one.
+fn plantOrphans(shard: *Shard, a: std.mem.Allocator, owner: []const u8, stem: []const u8, count: usize, ended_ms: u64) !void {
+    const hmm = @import("../stream/history_machine.zig");
+    var ks = contract_view.KeySet.init(a);
+    var keys = try a.alloc([]const u8, count);
+    for (0..count) |i| {
+        keys[i] = try hmm.orphanRowKey(a, .default, owner, try std.fmt.allocPrint(a, "{s}{d:0>5}", .{ stem, i }), 7);
+        try ks.add(hmm.Actions.ID, "", keys[i]);
+    }
+    var view = contract_view.View.init(&shard.defaultPartition().store, a, &ks);
+    view.strict = false;
+    var row = std.mem.zeroes(hmm.Row.Value);
+    row.owner = owner;
+    row.completed_ms = ended_ms;
+    row.retries = hmm.MAX_DROP_RETRIES;
+    for (keys) |k| try view.put(hmm.Actions, k, .{ .v = row });
+    try view.commit();
+}
+
+/// A single node's bulk deletes of `owner`'s, each its answer.
+const BulkWalkTest = struct {
+    t: ActionsTest,
+    arena: std.heap.ArenaAllocator,
+
+    fn init(w: *BulkWalkTest) !void {
+        try w.t.init();
+        w.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    }
+
+    fn deinit(w: *BulkWalkTest) void {
+        w.arena.deinit();
+        w.t.deinit();
+    }
+
+    fn call(w: *BulkWalkTest, owner: []const u8, before: i64, limit: u32, cursor: []const u8) !proto.Response {
+        const Op = BulkHoldTest.Op;
+        const buf = try w.arena.allocator().alloc(u8, Op.request.max_size);
+        return w.t.call(.action_runs_delete, owner, try Op.request.encodeInto(buf, .{ .ended_before_ms = before, .limit = limit, .orphans_cursor = cursor }));
+    }
+
+    fn ask(w: *BulkWalkTest, owner: []const u8, before: i64, cursor: []const u8) !BulkHoldTest.Op.response.Value {
+        const resp = try w.call(owner, before, 63, cursor);
+        if (resp.header.status != @backingInt(proto.StatusCode.ok)) std.debug.print("runs_delete refused: {s}\n", .{if (resp.refused()) |rf| rf.message else |_| "?"});
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), resp.header.status);
+        var diag: schema.Diagnostic = .{};
+        const r = try BulkHoldTest.Op.response.decodeAll(try w.arena.allocator().dupe(u8, resp.data), &diag);
+        return r;
+    }
+
+    /// Whether `owner`'s run `run` is still marked orphaned.
+    fn marked(w: *BulkWalkTest, owner: []const u8, run: []const u8) !bool {
+        const hmm = @import("../stream/history_machine.zig");
+        const k = try hmm.orphanRowKey(w.arena.allocator(), .default, owner, run, 7);
+        return w.t.shard.defaultPartition().store.get(hmm.Actions.ID, k) != null;
+    }
+};
+
+test "actions: an orphan that can be taken, behind more than 4096 rows that can't, is taken by bulk deletes carrying the cursor, each visiting at most 4096" {
+    var w: BulkWalkTest = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    try plantOrphans(&w.t.shard, a, "act", "l", 9000, 200);
+    // A longer id sorts after all of them.
+    try BulkHoldTest.plant(&w.t.shard, a, "act", "zzzzzzzz", 50);
+    // 9000 rows a call can't take: two capped calls, then the third
+    // reaches the one it can, past 4096 + 4096.
+    var cursor: []const u8 = "";
+    for (0..2) |_| {
+        const r = try w.ask("act", 100, cursor);
+        try std.testing.expect(r.more and r.orphans_cursor.len > 0);
+        try std.testing.expect(try w.marked("act", "zzzzzzzz"));
+        cursor = try a.dupe(u8, r.orphans_cursor);
+    }
+    const third = try w.ask("act", 100, cursor);
+    // It took the one, so the pass wasn't clean: more, from the front.
+    try std.testing.expect(third.more);
+    try std.testing.expectEqual(@as(usize, 0), third.orphans_cursor.len);
+    try std.testing.expect(!(try w.marked("act", "zzzzzzzz")) or w.t.shard.actions_handler.orphans_sent.rows.count() > 0);
+    // A clean pass over the 9000 ends it.
+    cursor = "";
+    var calls: usize = 0;
+    while (true) : (calls += 1) {
+        try std.testing.expect(calls < 4);
+        const r = try w.ask("act", 100, cursor);
+        if (!r.more) break;
+        cursor = try a.dupe(u8, r.orphans_cursor);
+    }
+}
+
+test "actions: a bulk delete's cursor at a row deleted since goes on from the next" {
+    var w: BulkWalkTest = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    try plantOrphans(&w.t.shard, a, "act", "l", 5000, 200);
+    const r = try w.ask("act", 100, "");
+    try std.testing.expect(r.more and r.orphans_cursor.len > 0);
+    // Delete the row the cursor names.
+    const c = (try bulk_mod.Cursor.decode(r.orphans_cursor)).?;
+    const hmm = @import("../stream/history_machine.zig");
+    var pb: [1 + 8]u8 = undefined;
+    pb[0] = 'O';
+    pb[1..9].* = hmm.ownerHash("act");
+    const prefix = try std.mem.concat(a, u8, &.{ &ns_table.DEFAULT.bytes(), &pb, c.suffix });
+    const store = &w.t.shard.defaultPartition().store;
+    store.unlink(hmm.Actions.ID, store.find(hmm.Actions.ID, prefix).?);
+    // The rest: 903 rows, the end, a clean pass.
+    const next = try w.ask("act", 100, try a.dupe(u8, r.orphans_cursor));
+    try std.testing.expect(!next.more);
+    try std.testing.expectEqual(@as(usize, 0), next.orphans_cursor.len);
+}
+
+test "actions: a full-runs bulk delete over a takeable orphan isn't clean, so the call that reaches the end says more" {
+    var w: BulkWalkTest = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    _ = try w.t.ok(.action_register, "act", "");
+    var body: [1024]u8 = undefined;
+    for (0..63) |_| {
+        _ = try w.t.ok(.action_invoke, "act", "\x00in");
+        const task = (try w.t.take("w1", "act", 0, null)).?;
+        var run_buf: [64]u8 = undefined;
+        const run_id = run_buf[0..task.run.len];
+        @memcpy(run_id, task.run);
+        _ = try w.t.ok(.action_complete, run_id, try ActionsHandler.for_tests.completeBody(&body, task, "w1", "", "done"));
+    }
+    // A takeable orphan first, then more than a window's worth it can't take.
+    try BulkHoldTest.plant(&w.t.shard, a, "act", "a", 50);
+    try plantOrphans(&w.t.shard, a, "act", "l", 4200, std.math.maxInt(u64));
+    const before: i64 = std.math.maxInt(i64);
+    const first = try w.ask("act", before, "");
+    try std.testing.expectEqual(@as(u32, 63), first.deleted);
+    try std.testing.expect(first.more and first.orphans_cursor.len > 0);
+    const second = try w.ask("act", before, try a.dupe(u8, first.orphans_cursor));
+    try std.testing.expect(second.more);
+    try std.testing.expectEqual(@as(usize, 0), second.orphans_cursor.len);
+}
+
+test "actions: a bulk delete's cursor from another bound starts the pass again, and alternating bounds never conclude done" {
+    var w: BulkWalkTest = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    try plantOrphans(&w.t.shard, a, "act", "l", 5000, 200);
+    var cursor: []const u8 = "";
+    for (0..6) |i| {
+        const r = try w.ask("act", if (i % 2 == 0) 100 else 101, cursor);
+        try std.testing.expect(r.more);
+        try std.testing.expect(r.orphans_cursor.len > 0);
+        cursor = try a.dupe(u8, r.orphans_cursor);
+    }
+}
+
+test "actions: a bulk delete's cursor too long, of another version, a bad clean byte or a malformed position is refused before anything is read, and one only positions within the caller's own orphans" {
+    var w: BulkWalkTest = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    try BulkHoldTest.plant(&w.t.shard, a, "act", "o1", 10);
+    var good: [10 + 2 + 2 + 8]u8 = undefined;
+    good[0] = bulk_mod.Cursor.VERSION;
+    good[1] = 1;
+    std.mem.writeInt(i64, good[2..10], 100, .big);
+    std.mem.writeInt(u16, good[10..12], 2, .big);
+    @memcpy(good[12..14], "o0");
+    std.mem.writeInt(u64, good[14..22], 7, .big);
+    var bad_version = good;
+    bad_version[0] = 9;
+    var bad_clean = good;
+    bad_clean[1] = 2;
+    var bad_len = good;
+    std.mem.writeInt(u16, bad_len[10..12], 5, .big);
+    for ([_][]const u8{ &bad_version, &bad_clean, &bad_len, good[0..12] }) |c| {
+        const resp = try w.call("act", 100, 63, c);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), resp.header.status);
+    }
+    try std.testing.expect(try w.marked("act", "o1"));
+    // Past every row of the owner's: the walk ends there, and takes no
+    // other owner's.
+    try BulkHoldTest.plant(&w.t.shard, a, "zzz-other", "o1", 10);
+    var last = good;
+    std.mem.writeInt(u16, last[10..12], 2, .big);
+    @memcpy(last[12..14], "\xff\xff");
+    std.mem.writeInt(u64, last[14..22], std.math.maxInt(u64), .big);
+    const r = try w.ask("act", 100, &last);
+    try std.testing.expectEqual(@as(usize, 0), r.orphans_cursor.len);
+    try std.testing.expect(try w.marked("zzz-other", "o1"));
+}
+
+test "Shard: a workflow's bulk delete while its batch is in flight proposes nothing and answers in progress; the mark goes when the batch applies" {
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var rn = try RaftNetwork.init(std.testing.allocator, 1, 0, 9000, .{ 127, 0, 0, 1 }, "s");
+    defer rn.deinit();
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .bootstrap, .{}, .{});
+    defer shard.deinit();
+    shard.raft_network = &rn;
+    shard.wireHandlerShardPtrs();
+    try ParkTest.joinPeer(&shard);
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    const conn = try shard.addConnection(pair[0]);
+    var buf: [16 * 1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    const hmm = @import("../stream/history_machine.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    const wh = shard.workflow_handler;
+    {
+        const k = try hmm.orphanRowKey(al, .default, "gate", "o1", 7);
+        var ks = contract_view.KeySet.init(al);
+        try ks.add(hmm.Workflows.ID, "", k);
+        var view = contract_view.View.init(wh.defsRead().store, al, &ks);
+        view.strict = false;
+        var row = std.mem.zeroes(hmm.Row.Value);
+        row.owner = "gate";
+        row.completed_ms = 10;
+        row.retries = hmm.MAX_DROP_RETRIES;
+        try view.put(hmm.Workflows, k, .{ .v = row });
+        try view.commit();
+    }
+    const Op = table_run.op("workflow.runs_delete");
+    var rb: [Op.request.max_size]u8 = undefined;
+    const req = try Op.request.encodeInto(&rb, .{ .ended_before_ms = std.math.maxInt(i64), .limit = 63, .orphans_cursor = "" });
+    const last = shard.raft_node.log.lastIndex();
+    try ParkTest.send(&shard, conn, .workflow_runs_delete, 1, "gate", req);
+    try std.testing.expectEqual(last + 1, shard.raft_node.log.lastIndex());
+    try std.testing.expectEqual(@as(usize, 1), wh.bulk_inflight.marks.count());
+    try ParkTest.send(&shard, conn, .workflow_runs_delete, 2, "gate", req);
+    try std.testing.expectEqual(last + 1, shard.raft_node.log.lastIndex());
+    try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
+    var diag: schema.Diagnostic = .{};
+    const r = try Op.response.decodeAll(one[0].data, &diag);
+    try std.testing.expect(r.in_progress and r.more);
+    try std.testing.expectEqual(@as(u32, 0), r.deleted);
+    try std.testing.expectEqual(@as(u32, 1), r.orphans_left);
+    try ParkTest.ack(&shard);
+    try std.testing.expectEqual(@as(usize, 0), wh.bulk_inflight.marks.count());
 }

@@ -48,6 +48,7 @@ const CommandResult = result_mod.CommandResult;
 const ActionRunStatus = CommandResult.ActionRunStatus;
 const Dispatcher = dispatcher_mod.Dispatcher;
 const Request = proto.Request;
+const he = @import("../protocol/history_entries.zig");
 const OpCode = proto.OpCode;
 const ReadView = view_mod.ReadView;
 const Run = machine.Run.Value;
@@ -166,6 +167,12 @@ pub const ActionsHandler = struct {
     /// Orphaned histories this leader's bulk deletes sent a drop for, this
     /// term: none is proposed again while its drop may be on the lane.
     orphans_sent: hm.OrphansSent = .{},
+    /// Bulk deletes in flight, one per owner (`runsDeleteCall`).
+    bulk_inflight: bulk.InFlight = .{},
+    /// Orphans a bulk delete sent but couldn't note as sent (no memory).
+    orphan_note_failures: u64 = 0,
+    /// The cursor an answer at once gives back, held past the call's arena.
+    bulk_cursor_out: [bulk.Cursor.MAX]u8 = undefined,
 
     /// Runs a deliver is proposed for and hasn't applied, by store key: no
     /// other await is given them meanwhile.
@@ -261,6 +268,7 @@ pub const ActionsHandler = struct {
 
     pub fn deinit(self: *ActionsHandler) void {
         self.orphans_sent.deinit(self.allocator);
+        self.bulk_inflight.deinit(self.allocator);
         self.forgetLeading();
         self.held_expires.deinit(self.allocator);
         self.expire_after.deinit(self.allocator);
@@ -1498,54 +1506,63 @@ pub const ActionsHandler = struct {
     /// `limit`, read from its ended index, with the orphaned histories
     /// under it, as `workflow.runs_delete` takes a workflow's. The action
     /// needn't be registered: its runs outlive its definition.
-    fn runRunsDelete(shard: *Shard, _: *Connection, req: Request, before_ms: i64, limit: u32) Error!table_run.Outcome(RunsDeleteResponse) {
+    fn runRunsDelete(shard: *Shard, _: *Connection, req: Request, before_ms: i64, limit: u32, cursor: []const u8) Error!table_run.Outcome(RunsDeleteResponse) {
         if (!shard.raft_node.leaderReady()) return error.NotLeading;
         if (req.key.len == 0) return error.NotFound;
         if (client_names.hasControl(req.key)) return .{ .refused = .{ .status = .bad_request, .refusal = proto.notRun(comptime client_names.controlRefusal("an action name")) } };
         // No action has a name that long, so none has runs.
-        if (req.key.len > ae.MAX_ACTION_NAME) return .{ .answer = .{ .deleted = 0, .more = false, .orphans_left = 0 } };
-        const self = shard.actions_handler;
-        var arena_state = std.heap.ArenaAllocator.init(shard.allocator);
-        defer arena_state.deinit();
-        const a = arena_state.allocator();
-        const read = readOf(shard);
-        const ns = req.ns_id;
-        var ab: machine.RunAtBuf = undefined;
-        var kb: [@sizeOf(u32) + @sizeOf(machine.RunAtBuf)]u8 = undefined;
-        const under = storeKey(&kb, ns, machine.endedAtPrefix(&ab, req.key)) orelse return error.NotFound;
-        var runs: std.ArrayListUnmanaged(u8) = .empty;
-        var n: u32 = 0;
-        var it = read.range(machine.EndedAt, under);
-        while (n < limit) {
-            const item = (it.next() catch null) orelse break;
-            const ended_ms = bulk.endedMsOf(item.key, under.len);
-            if (ended_ms >= before_ms) break;
-            const id = item.key[under.len + 8 ..];
-            const run = getRun(shard, ns, id) orelse continue;
-            try WorkflowHandler.appendItem(a, &runs, .{ .run = id, .created_ns = run.created_ns, .completed_ms = ended_ms });
-            n += 1;
-        }
-        self.orphans_sent.at(self.allocator, shard.raft_node.current_term);
-        try self.orphans_sent.prune(self.allocator, read, .action);
-        var found: [ae.MAX_RUNS_DELETE]hm.Orphan = undefined;
-        const room = if (self.orphans_sent.full()) 0 else ae.MAX_RUNS_DELETE - n;
-        const got = try hm.orphansOf(read, a, .action, ns, req.key, found[0..room], WorkflowHandler.Skip{ .before_ms = before_ms, .sent = &self.orphans_sent, .ns = ns, .owner = req.key });
-        // Nothing to propose: the orphans left counted as an apply counts
-        // them, as `workflow.runs_delete` answers.
-        if (n == 0 and got.n == 0) {
-            const left = try hm.orphansOf(read, a, .action, ns, req.key, &.{}, bulk.Skip{ .before_ms = before_ms });
-            return .{ .answer = .{ .deleted = 0, .more = false, .orphans_left = left.left } };
-        }
-        var orphans: std.ArrayListUnmanaged(u8) = .empty;
-        for (found[0..got.n]) |o| try WorkflowHandler.appendItem(a, &orphans, .{ .run = o.run, .created_ns = o.created_ns, .completed_ms = @intCast(@min(o.completed_ms, std.math.maxInt(i64))) });
-        const proposed = propose(shard, .action_runs_delete, ae.RunsDelete.Value{ .ns = ns.int(), .owner = req.key, .before_ms = before_ms, .runs = .{ .bytes = runs.items, .count = n }, .orphans = .{ .bytes = orphans.items, .count = @intCast(got.n) } }) catch |err|
-            return .{ .refused = .{ .status = persistence.failureStatus(err), .refusal = persistence.failureRefusal(err, "delete not persisted") } };
-        for (found[0..got.n]) |o| try self.orphans_sent.note(self.allocator, ns, req.key, o);
-        return .{ .park = .{ .proposed = proposed, .answer = answerRunsDelete } };
+        if (req.key.len > ae.MAX_ACTION_NAME) return .{ .answer = WorkflowHandler.noneLeft(cursor) };
+        return WorkflowHandler.runsDeleteCall(BulkSide, shard, req, before_ms, limit, cursor);
     }
 
-    fn answerRunsDelete(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
-        table_run.answer(RunsDeleteResponse, shard, conn, request_id, WorkflowHandler.answerOf(result));
+    /// What the shared bulk delete needs of an action's.
+    const BulkSide = struct {
+        pub const family: he.Family = .action;
+
+        pub fn handler(shard: *Shard) *ActionsHandler {
+            return shard.actions_handler;
+        }
+
+        pub fn read(shard: *Shard) ReadView {
+            return readOf(shard);
+        }
+
+        /// Up to `limit` of the action's runs that ended before the bound,
+        /// oldest first, onto `runs`; and whether one is left.
+        pub fn runsBefore(shard: *Shard, a: std.mem.Allocator, ns: NamespaceId, owner: []const u8, before_ms: i64, limit: u32, runs: *std.ArrayListUnmanaged(u8)) !struct { n: u32, more: bool } {
+            var ab: machine.RunAtBuf = undefined;
+            var kb: [@sizeOf(u32) + @sizeOf(machine.RunAtBuf)]u8 = undefined;
+            const under = storeKey(&kb, ns, machine.endedAtPrefix(&ab, owner)) orelse return error.NotFound;
+            var n: u32 = 0;
+            var it = readOf(shard).range(machine.EndedAt, under);
+            while (true) {
+                const item = (it.next() catch null) orelse return .{ .n = n, .more = false };
+                const ended_ms = bulk.endedMsOf(item.key, under.len);
+                if (ended_ms >= before_ms) return .{ .n = n, .more = false };
+                if (n == limit) return .{ .n = n, .more = true };
+                const id = item.key[under.len + 8 ..];
+                const run = getRun(shard, ns, id) orelse continue;
+                try WorkflowHandler.appendItem(a, runs, .{ .run = id, .created_ns = run.created_ns, .completed_ms = ended_ms });
+                n += 1;
+            }
+        }
+
+        pub fn propose(shard: *Shard, _: NamespaceId, body: ae.RunsDelete.Value) !persistence.ProposeResult {
+            return ActionsHandler.proposeBody(shard, body);
+        }
+
+        pub fn answer(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
+            table_run.answer(RunsDeleteResponse, shard, conn, request_id, WorkflowHandler.answerAfterApply(&shard.actions_handler.bulk_inflight, result));
+        }
+
+        pub fn release(shard: *Shard, ctx: u64) void {
+            const h = shard.actions_handler;
+            h.bulk_inflight.release(h.allocator, ctx);
+        }
+    };
+
+    fn proposeBody(shard: *Shard, body: ae.RunsDelete.Value) !persistence.ProposeResult {
+        return propose(shard, .action_runs_delete, body);
     }
 
     fn answerEmpty(shard: *Shard, conn: *Connection, request_id: u64, _: *const Result) void {
