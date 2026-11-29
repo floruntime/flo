@@ -117,8 +117,8 @@ jobs:
           if zig-out/bin/flo version --verbose | grep -qF 'test-faults'; then
             echo "::error::the release binary says it carries the test faults"; exit 1
           fi
-          if zig-out/bin/flo version --verbose | grep -qF 'plant='; then
-            echo "::error::the release binary says it carries a VOPR plant"; exit 1
+          if zig-out/bin/flo version --verbose | grep -qF 'runtime-plant'; then
+            echo "::error::the release binary is built with the VOPR's options: it could undo a fix"; exit 1
           fi
 
       - name: Package

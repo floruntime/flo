@@ -610,7 +610,7 @@ pub const View = struct {
         var d: i64 = 0;
         for (self.ops.items, 0..) |op, i| {
             if (op.range or !fams.isSet(op.fam)) continue;
-            if (comptime plant.active == .memory_delta_first_write) {
+            if (plant.is(.memory_delta_first_write)) {
                 if (self.firstWrite(op.fam, op.key) != i) continue;
             } else if (self.lastWrite(op.fam, op.key) != i) continue;
             // A later range takes it, and frees what it covers.

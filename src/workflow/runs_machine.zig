@@ -887,7 +887,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
 /// namespace's quota: from its names alone, which its record keeps for
 /// life, so its end releases what its start raised.
 pub fn reserveOf(workflow: []const u8, run: []const u8) u64 {
-    if (comptime plant.active == .quota_reserve_omits_step) return 0;
+    if (plant.is(.quota_reserve_omits_step)) return 0;
     return history_reserve.workflow(workflow.len, run.len);
 }
 
@@ -924,7 +924,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // Only a trigger's start says where it read, and every one does.
     if ((s.trigger != null) != std.mem.eql(u8, s.event, "trigger_started")) return error.Halt;
     // A server's key on a start the server didn't make: refused.
-    if (s.idem) |k| if (serverKey(k)) if (comptime plant.active != .runs_reserved_key_taken) if (!carriesServerKeys(s.event))
+    if (s.idem) |k| if (serverKey(k)) if (!plant.is(.runs_reserved_key_taken)) if (!carriesServerKeys(s.event))
         return out.refuse(.bad_request, .unclassified, SERVER_KEY_REFUSED);
 
     // Two starts with one idempotency key can both pass the handler's
@@ -933,7 +933,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // Checked before the run id, as the handler does: a retry carrying both
     // its key and its own run id is the same start.
     const idem_key: ?[]const u8 = if (s.idem) |k| try idemKey(arena, n.ns, s.workflow, k) else null;
-    if (comptime plant.active != .runs_idem_unchecked) if (idem_key) |k| if (try view.get(IdemFam, k)) |earlier| {
+    if (!plant.is(.runs_idem_unchecked)) if (idem_key) |k| if (try view.get(IdemFam, k)) |earlier| {
         // A trigger's start read again: its event is still read.
         if (s.trigger) |t| {
             const def_key = try idKeyAlloc(arena, n.ns, s.workflow);
@@ -949,7 +949,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // A schedule's slot fires once: its run's key row may be gone (a
     // delete), and its place isn't. One that commits after a later slot is
     // refused too, as no run takes it.
-    if (comptime plant.active != .runs_fired_moves_back) if (std.mem.eql(u8, s.event, "schedule_started")) if (s.idem) |k| if (scheduleSlot(k)) |slot| {
+    if (!plant.is(.runs_fired_moves_back)) if (std.mem.eql(u8, s.event, "schedule_started")) if (s.idem) |k| if (scheduleSlot(k)) |slot| {
         const per = if (try view.get(PerDefFam, try idKeyAlloc(arena, n.ns, s.workflow))) |p| p.v else PER_DEF_NONE;
         if (slot <= per.fired_ms) return out.refuse(.conflict, .unclassified, SLOT_FIRED);
     };
@@ -963,7 +963,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // place logged in its stream (another stream or making reads as none)
     // must be where its leader read from. Refused, its leader reads again
     // from the place logged.
-    if (s.trigger) |t| if (comptime plant.active != .runs_trigger_order_unchecked) {
+    if (s.trigger) |t| if (!plant.is(.runs_trigger_order_unchecked)) {
         const per = if (try view.get(PerDefFam, try idKeyAlloc(arena, n.ns, s.workflow))) |p| p.v else PER_DEF_NONE;
         const here = per.trig_ns == t.ns and per.trig_made == t.made and std.mem.eql(u8, per.trig_stream, t.stream);
         const ts: u64 = if (here) per.trig_ts else 0;
@@ -976,7 +976,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // and tells no one, so no run is left that its parent didn't ask for.
     var pk: [KEY_PREFIX + ae.MAX_RUN_ID]u8 = undefined;
     const parent_key: ?[]const u8 = if (n.run.len <= ae.MAX_RUN_ID) view_mod.idKey(&pk, n.ns, n.run) catch unreachable else null;
-    if (s.isChild()) if (comptime plant.active != .runs_child_without_parent_starts) {
+    if (s.isChild()) if (!plant.is(.runs_child_without_parent_starts)) {
         const pending = if (parent_key) |k| if (try view.get(Parents, k)) |p| p.v.state == .pending else false else false;
         if (!pending) {
             out.putInt(u8, 0);
@@ -994,8 +994,8 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     const client_start = std.mem.eql(u8, s.event, "workflow_started");
     const disabled = if (def) |d| d.enabled == 0 else false;
     if (s.isChild()) {
-        if (comptime plant.active == .runs_disabled_child_refused) if (disabled) return out.refuse(.bad_request, .unclassified, "workflow is disabled");
-        if (comptime plant.active != .runs_disabled_child_created) if (disabled) return refuseChild(view, n);
+        if (plant.is(.runs_disabled_child_refused)) if (disabled) return out.refuse(.bad_request, .unclassified, "workflow is disabled");
+        if (!plant.is(.runs_disabled_child_created)) if (disabled) return refuseChild(view, n);
     } else if (client_start or std.mem.eql(u8, s.event, "schedule_started")) {
         if (disabled) return out.refuse(.bad_request, .unclassified, "workflow is disabled");
         if (client_start and s.idem == null) if (def) |d| {
@@ -1046,10 +1046,10 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // so a refused start raises nothing. One that starts ended reserves
     // nothing, and has nothing to release.
     if (!s.status.isTerminal()) try hq.raise(hq.WorkflowReserved, view, n.ns, reserveOf(run.workflow, n.run));
-    if (comptime plant.active != .runs_idem_unwritten) if (idem_key) |k| try view.put(IdemFam, k, .{ .v = .{ .run = n.run } });
+    if (!plant.is(.runs_idem_unwritten)) if (idem_key) |k| try view.put(IdemFam, k, .{ .v = .{ .run = n.run } });
     // Its places in the lists, staged with it: a start the verdict refuses
     // below rolls them back too.
-    if (comptime plant.active != .runs_child_unindexed) {
+    if (!plant.is(.runs_child_unindexed)) {
         try view.put(RunAtFam, try runAtKey(arena, n.ns, s.workflow, stamp_ms, n.run), .{});
         try view.put(RunAllFam, try runAllKey(arena, n.ns, stamp_ms, n.run), .{});
     } else if (!s.isChild()) {
@@ -1072,7 +1072,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // A child's parent hears it started. Only the child's own start: one
     // of another kind holding its id leaves the record pending, and this
     // shard's leader refuses the child, a conflict.
-    if (s.isChild() or comptime plant.active == .runs_any_start_answers_parent) if (parent_key) |k| {
+    if (s.isChild() or plant.is(.runs_any_start_answers_parent)) if (parent_key) |k| {
         if (try view.get(Parents, k)) |found| if (found.v.state == .pending) {
             var p = found;
             p.v.state = .started;
@@ -1088,7 +1088,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // quota. A run that starts ended reserves nothing, but adds its one
     // chunk: judged with nothing of its own.
     const own = if (s.status.isTerminal()) 0 else reserveOf(run.workflow, n.run);
-    if (comptime plant.active != .quota_start_admits) if (try hq.verdict(hq.WorkflowReserved, view, n.ns, own, .usage_and_reserve)) |o| {
+    if (!plant.is(.quota_start_admits)) if (try hq.verdict(hq.WorkflowReserved, view, n.ns, own, .usage_and_reserve)) |o| {
         if (!s.isChild()) return hq.refuse(out, view, n.ns, o);
         try view.rollback(mark);
         var wb: [128]u8 = undefined;
@@ -1104,7 +1104,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // Held past its shard's share: nothing of it is written. A child's
     // parent is told instead, its record gone, and asks again; dropping the
     // entry would drop that answer too.
-    if (comptime plant.active != .start_verdict_admits) if (start_verdict.startVerdict(view, n.ns)) |v| {
+    if (!plant.is(.start_verdict_admits)) if (start_verdict.startVerdict(view, n.ns)) |v| {
         if (!s.isChild()) return v.refuse(out, view);
         try view.rollback(mark);
         var wb: [128]u8 = undefined;
@@ -1123,10 +1123,10 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
 /// A schedule's start fired its slot, the key's last part. It never moves
 /// back.
 fn noteFired(per: *PerDef.Value, event: []const u8, idem: []const u8) void {
-    const any_fires = comptime plant.active == .runs_any_start_fires;
+    const any_fires = plant.is(.runs_any_start_fires);
     if (!any_fires and !std.mem.eql(u8, event, "schedule_started")) return;
     const slot = scheduleSlot(idem) orelse return;
-    per.fired_ms = if (comptime plant.active == .runs_fired_moves_back) slot else @max(per.fired_ms, slot);
+    per.fired_ms = if (plant.is(.runs_fired_moves_back)) slot else @max(per.fired_ms, slot);
 }
 
 /// The slot a schedule's key names, its last part.
@@ -1144,11 +1144,11 @@ pub const SLOT_FIRED = "conflict: a schedule's slot at or before one already fir
 /// one's) moves nothing.
 fn notePlace(per: *PerDef.Value, t: TriggerAt) void {
     const same_stream = per.trig_ns == t.ns and std.mem.eql(u8, per.trig_stream, t.stream);
-    if (same_stream and comptime plant.active != .runs_trigger_made_unchecked) {
+    if (same_stream and !plant.is(.runs_trigger_made_unchecked)) {
         if (t.made < per.trig_made) return;
         if (t.made == per.trig_made) {
             const later = t.ts > per.trig_ts or (t.ts == per.trig_ts and t.seq > per.trig_seq);
-            if (later or comptime plant.active == .runs_trigger_place_moves_back) {
+            if (later or plant.is(.runs_trigger_place_moves_back)) {
                 per.trig_ts = t.ts;
                 per.trig_seq = t.seq;
             }
@@ -1179,14 +1179,14 @@ fn applySignal(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i
     // Its handler encoded it: one that doesn't decode is a Flo bug.
     const sig = Signal.decodeAll(cmd.value, &diag) catch return error.Halt;
     var run = ((try view.get(RunFam, cmd.key)) orelse return out.refuse(.not_found, .not_found, "")).v;
-    if (comptime plant.active != .runs_signal_after_end) if (statusOf(run).isTerminal()) return out.refuse(.bad_request, .unclassified, "run already finished");
-    const held = if (comptime plant.active == .runs_signal_bound_counts_all) run.sig_next else run.sig_held;
+    if (!plant.is(.runs_signal_after_end)) if (statusOf(run).isTerminal()) return out.refuse(.bad_request, .unclassified, "run already finished");
+    const held = if (plant.is(.runs_signal_bound_counts_all)) run.sig_next else run.sig_held;
     if (held >= MAX_SIGNALS) return out.refuse(.bad_request, .unclassified, "run's signals are full");
     try view.put(SigFam, try sigKey(view.arena, n.ns, n.run, run.sig_next), .{ .v = .{ .type = sig.type, .payload = sig.payload, .at_ms = stamp_ms } });
     run.sig_next += 1;
     run.sig_held += 1;
     try appendHist(view, n, &run, "signal_received", sig.type, stamp_ms);
-    const any_type = comptime plant.active == .runs_wake_any_type;
+    const any_type = plant.is(.runs_wake_any_type);
     const wakes = run.wait == .signal and (any_type or std.mem.eql(u8, run.wait_on, sig.type));
     if (wakes) {
         try appendHist(view, n, &run, "signal_matched", sig.type, stamp_ms);
@@ -1195,7 +1195,7 @@ fn applySignal(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i
         run.wait_due_ms = 0;
         run.wait_timeout_to = "";
         run.status = @backingInt(RunStatus.running);
-        if (comptime plant.active != .runs_signal_wake_keeps_rev) run.rev += 1;
+        if (!plant.is(.runs_signal_wake_keeps_rev)) run.rev += 1;
     }
     try view.put(RunFam, cmd.key, .{ .v = run });
     // At its namespace's run-history quota on this shard: refused, unless it
@@ -1207,7 +1207,7 @@ fn applySignal(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i
     // Held past its shard's share once all of it is staged: nothing lands,
     // and its client sends it again once memory frees. One that wakes its
     // run is taken within the slack.
-    if (comptime plant.active != .signal_verdict_admits) if (start_verdict.signalVerdict(view, n.ns, wakes)) |v| return v.refuse(out, view);
+    if (!plant.is(.signal_verdict_admits)) if (start_verdict.signalVerdict(view, n.ns, wakes)) |v| return v.refuse(out, view);
 }
 
 /// Whether run `run_key` holds a signal of `signal_type` no wait has
@@ -1236,8 +1236,8 @@ fn oldestHeld(view: *View, n: Named, signal_type: []const u8, taken: []const []c
     var newest: ?[]const u8 = null;
     next: while (try it.next()) |item| {
         if (!std.mem.eql(u8, item.value.v.type, signal_type)) continue;
-        if (comptime plant.active != .runs_take_ignores_picked) for (taken) |k| if (std.mem.eql(u8, k, item.key)) continue :next;
-        if (comptime plant.active == .runs_take_newest) {
+        if (!plant.is(.runs_take_ignores_picked)) for (taken) |k| if (std.mem.eql(u8, k, item.key)) continue :next;
+        if (plant.is(.runs_take_newest)) {
             newest = try view.arena.dupe(u8, item.key);
             continue;
         }
@@ -1282,7 +1282,7 @@ fn summarize(view: *View, n: Named, run: *Run.Value, output: ?[]const u8, has_st
     run.output = out[0..@min(out.len, OUTPUT_PREVIEW)];
     run.input = "";
     run.search_tags = "";
-    if (has_steps and comptime plant.active != .runs_end_keeps_outputs) try view.deleteRange(OutFam, try runRange(view.arena, n.ns, n.run), null);
+    if (has_steps and !plant.is(.runs_end_keeps_outputs)) try view.deleteRange(OutFam, try runRange(view.arena, n.ns, n.run), null);
     try flushHist(view, n, run, stamp_ms);
 }
 
@@ -1290,7 +1290,7 @@ fn summarize(view: *View, n: Named, run: *Run.Value, output: ?[]const u8, has_st
 /// `ended_ms` the last, the run having ended then.
 fn flushHist(view: *View, n: Named, run: *Run.Value, ended_ms: ?i64) ApplyError!void {
     var h = histOf(run);
-    try hp.flushKeeping(view, ownerOf(n, run), &h, ended_ms, comptime plant.active == .runs_hist_flushed_kept);
+    try hp.flushKeeping(view, ownerOf(n, run), &h, ended_ms, plant.is(.runs_hist_flushed_kept));
     setHist(run, h);
 }
 
@@ -1307,15 +1307,15 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
     // deleted since. A ready leader decides only from what it applied, so
     // its own come before the delete; the simulator's leader lags.
     if (!std.mem.eql(u8, run.workflow, st.workflow)) return out.refuse(.not_found, .not_found, "run not found");
-    if (comptime plant.active != .runs_step_incarnation_unchecked) if (run.created_ns != st.created_ns) return out.refuse(.not_found, .not_found, "run not found");
+    if (!plant.is(.runs_step_incarnation_unchecked)) if (run.created_ns != st.created_ns) return out.refuse(.not_found, .not_found, "run not found");
     const ends: ?RunStatus = if (st.ends == 0) null else blk: {
         const status = std.enums.fromInt(RunStatus, st.ends) orelse return error.Halt;
         if (!status.isTerminal()) return error.Halt;
         break :blk status;
     };
-    const ended_steps = comptime plant.active == .runs_ended_takes_step;
+    const ended_steps = plant.is(.runs_ended_takes_step);
     if (!ended_steps and statusOf(run).isTerminal()) return out.refuse(.conflict, .unclassified, "conflict: the run has ended");
-    if (comptime plant.active != .runs_step_rev_unchecked) if (st.rev != run.rev) return out.refuse(.conflict, .unclassified, "conflict: the run moved on from that step");
+    if (!plant.is(.runs_step_rev_unchecked)) if (st.rev != run.rev) return out.refuse(.conflict, .unclassified, "conflict: the run moved on from that step");
     // Each wait it passed takes the oldest signal of its type the run holds.
     var taken: std.ArrayListUnmanaged([]const u8) = .empty;
     var takes = st.takes.iterator();
@@ -1326,12 +1326,12 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
     // A signal of its type applied after the wait was decided and before
     // it: the run would wait on what it holds, which wakes nothing. Refused,
     // so its next step is decided with the signal there.
-    if (comptime plant.active != .runs_stale_wait_unchecked) if (st.wait == .signal and try oldestHeld(view, n, st.wait_on, taken.items) != null) return out.refuse(.conflict, .unclassified, "conflict: the run holds that signal already");
+    if (!plant.is(.runs_stale_wait_unchecked)) if (st.wait == .signal and try oldestHeld(view, n, st.wait_on, taken.items) != null) return out.refuse(.conflict, .unclassified, "conflict: the run holds that signal already");
     if (st.progress.len > MAX_PROGRESS) return out.refuse(.bad_request, .unclassified, "a step's counters are past their bound");
     // A step leaves its run's call only by taking its end, or by ending the
     // run (the call then goes with the run, unanswered).
     const leaves_call = run.wait == .call and !(st.wait == .call and std.mem.eql(u8, st.wait_on, run.wait_on));
-    if (comptime plant.active != .runs_call_left_unsettled) if (leaves_call and ends == null and st.settles.len == 0) return out.refuse(.conflict, .unclassified, "conflict: the step leaves its run's call unsettled");
+    if (!plant.is(.runs_call_left_unsettled)) if (leaves_call and ends == null and st.settles.len == 0) return out.refuse(.conflict, .unclassified, "conflict: the step leaves its run's call unsettled");
     if (st.settles.len > 0) {
         if (run.wait != .call or !std.mem.eql(u8, run.wait_on, st.settles)) return out.refuse(.conflict, .unclassified, "conflict: the run waits on another call");
         if (st.caller_slot != calls_mod.callerSlot(n.ns, run.workflow)) return error.Halt;
@@ -1342,13 +1342,13 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
             switch (call.v.state) {
                 .done, .refused, .no_action, .over_budget => {},
                 // Held at its callee's quota, it never settles: it waits.
-                .sent, .started, .over_quota => if (comptime plant.active != .runs_settle_before_call_ends) return out.refuse(.conflict, .unclassified, "conflict: the run's call hasn't ended"),
+                .sent, .started, .over_quota => if (!plant.is(.runs_settle_before_call_ends)) return out.refuse(.conflict, .unclassified, "conflict: the run's call hasn't ended"),
             }
-            if (comptime plant.active != .runs_settled_call_kept) try view.delete(calls_mod.Calls, k);
+            if (!plant.is(.runs_settled_call_kept)) try view.delete(calls_mod.Calls, k);
         }
     }
 
-    if (comptime plant.active != .runs_take_keeps_signal) for (taken.items) |k| try view.delete(SigFam, k);
+    if (!plant.is(.runs_take_keeps_signal)) for (taken.items) |k| try view.delete(SigFam, k);
     run.sig_held -= @intCast(taken.items.len);
 
     if (st.call.len > 0) {
@@ -1415,7 +1415,7 @@ fn applyDelete(view: *View, n: Named, cmd: entry_mod.CommandPayload, out: *Resul
     const run = ((try view.get(RunFam, cmd.key)) orelse return out.refuse(.not_found, .not_found, "run not found")).v;
     if (run.created_ns != d.created_ns or !std.mem.eql(u8, run.workflow, d.workflow) or !std.mem.eql(u8, run.idempotency_key, d.idem))
         return out.refuse(.not_found, .not_found, "run not found");
-    if (comptime plant.active != .runs_delete_takes_live) if (!statusOf(run).isTerminal()) return out.refuse(.bad_request, .run_live, RUN_LIVE);
+    if (!plant.is(.runs_delete_takes_live)) if (!statusOf(run).isTerminal()) return out.refuse(.bad_request, .run_live, RUN_LIVE);
     return deleteEnded(view, n, cmd.key, &run);
 }
 
@@ -1426,7 +1426,7 @@ fn applyDelete(view: *View, n: Named, cmd: entry_mod.CommandPayload, out: *Resul
 /// lane, after its last chunk. One send, the drop.
 fn deleteEnded(view: *View, n: Named, run_key: []const u8, run: *const Run.Value) ApplyError!void {
     const arena = view.arena;
-    if ((comptime plant.active != .runs_delete_keeps_idem) and run.idempotency_key.len > 0) {
+    if (!plant.is(.runs_delete_keeps_idem) and run.idempotency_key.len > 0) {
         const k = try idemKey(arena, n.ns, run.workflow, run.idempotency_key);
         if (try view.get(IdemFam, k)) |i| if (std.mem.eql(u8, i.v.run, n.run)) try view.delete(IdemFam, k);
     }
@@ -1434,7 +1434,7 @@ fn deleteEnded(view: *View, n: Named, run_key: []const u8, run: *const Run.Value
     try view.deleteRange(OutFam, range, null);
     try view.deleteRange(SigFam, range, null);
     try view.delete(RunFam, run_key);
-    if (comptime plant.active != .runs_delete_keeps_index) try view.delete(RunAtFam, try runAtKey(arena, n.ns, run.workflow, run.created_at_ms, n.run));
+    if (!plant.is(.runs_delete_keeps_index)) try view.delete(RunAtFam, try runAtKey(arena, n.ns, run.workflow, run.created_at_ms, n.run));
     try view.delete(RunAllFam, try runAllKey(arena, n.ns, run.created_at_ms, n.run));
     try view.delete(EndedAtFam, try endedAtKey(arena, n.ns, run.workflow, run.completed_at_ms, n.run));
     const def_key = try idKeyAlloc(arena, n.ns, run.workflow);
@@ -1472,7 +1472,7 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
         const run = ((try view.get(RunFam, k)) orelse continue).v;
         if (run.created_ns != item.created_ns or !std.mem.eql(u8, run.workflow, p.owner)) continue;
         if (!statusOf(run).isTerminal() or run.completed_at_ms != item.completed_ms) continue;
-        if (comptime plant.active != .runs_bulk_ignores_bound) if (run.completed_at_ms >= p.before_ms) continue;
+        if (!plant.is(.runs_bulk_ignores_bound)) if (run.completed_at_ms >= p.before_ms) continue;
         try deleteEnded(view, n, k, &run);
         deleted += 1;
     }
@@ -1503,7 +1503,7 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
 fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: RunStatus, output: ?[]const u8, stamp_ms: i64) ApplyError!void {
     const arena = view.arena;
     // What it reserved at its start: the same names, so the same figure.
-    if (comptime plant.active != .quota_end_keeps_reserve) try hq.lower(hq.WorkflowReserved, view, n.ns, reserveOf(run.workflow, n.run));
+    if (!plant.is(.quota_end_keeps_reserve)) try hq.lower(hq.WorkflowReserved, view, n.ns, reserveOf(run.workflow, n.run));
     run.status = @backingInt(status);
     run.completed_at_ms = stamp_ms;
     run.wait = .none;
@@ -1515,7 +1515,7 @@ fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: R
     run.progress = "";
     try summarize(view, n, run, output, true, stamp_ms);
     // Signals no wait took: none can now.
-    if (comptime plant.active != .runs_end_keeps_signals) {
+    if (!plant.is(.runs_end_keeps_signals)) {
         try view.deleteRange(SigFam, try runRange(arena, n.ns, n.run), null);
         run.sig_held = 0;
     }
@@ -1523,7 +1523,7 @@ fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: R
 
     const def_key = try idKeyAlloc(arena, n.ns, run.workflow);
     var per = if (try view.get(PerDefFam, def_key)) |found| found.v else PER_DEF_NONE;
-    const cancel_keeps = comptime plant.active == .runs_cancel_keeps_active;
+    const cancel_keeps = plant.is(.runs_cancel_keeps_active);
     if (!cancel_keeps or status != .cancelled) per.active -|= 1;
     per.ended +|= 1;
     try view.put(PerDefFam, def_key, .{ .v = per });

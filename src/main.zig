@@ -14,6 +14,12 @@ const std = @import("std");
 const build_info = @import("build_info.zig");
 const cli = @import("cli/mod.zig");
 const apply_marker = @import("node/apply_marker.zig");
+
+// The shipped binary undoes no fix: only the VOPR's build may choose a plant
+// (`src/plant.zig`). One built with the VOPR's options fails here.
+comptime {
+    if (@import("plant.zig").runtime) @compileError("flo is built with the VOPR's options: runtime_plant must be false outside the VOPR");
+}
 pub const log = @import("stdx").log;
 
 /// Custom log function that uses the structured logger.

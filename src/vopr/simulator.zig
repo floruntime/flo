@@ -1342,7 +1342,7 @@ pub const Simulator = struct {
         node.raft.log.ual.on_append = SimDisk.onAppend;
         node.raft.log.on_truncate_ctx = @ptrCast(&node.disk);
         node.raft.log.on_truncate = SimDisk.onTruncate;
-        if (comptime plant.active != .no_catch_up) node.raft.log.catch_up = .{
+        if (!plant.is(.no_catch_up)) node.raft.log.catch_up = .{
             .ctx = @ptrCast(&node.disk),
             .read_range = SimDisk.readRange,
             .read_range_async = if (self.scenario.pending_read_permille > 0) SimDisk.readRangeAsync else null,
@@ -1557,7 +1557,7 @@ pub const Simulator = struct {
         // a leader then rewrites it: an entry applied can't be taken back, so
         // the data waits for a leader, as production's async boot does.
         const mark = @min(node.disk.watermark(), node.disk.durable_len);
-        const cold = self.scenario.durability == .async_flush and comptime plant.active != .async_boot_applies;
+        const cold = self.scenario.durability == .async_flush and !plant.is(.async_boot_applies);
         // Replay the durable log before attaching the hook, exactly as
         // production wires persistence after segment replay — a hook active
         // during replay would re-feed the disk. Drive the real boot-replay
@@ -2015,7 +2015,7 @@ pub const Simulator = struct {
         // and never reaches the halt.
         var ids: [membership.MAX_MEMBERS]u32 = undefined;
         for (self.nodes, 0..) |*node, i| {
-            if (!self.core[i] or (plant.active != .repair_waits_on_removed and !membership.names(leader.raft.memberIds(&ids), node.id))) continue;
+            if (!self.core[i] or (!plant.is(.repair_waits_on_removed) and !membership.names(leader.raft.memberIds(&ids), node.id))) continue;
             if (!node.up or node.halted_at != h.index) return;
         }
         if (self.repair_at != 0) {
@@ -2525,7 +2525,7 @@ pub const Simulator = struct {
     fn applyEntryModel(self: *Simulator, node: *SimNode, e: *const entry_mod.Entry, idx: u64, is_op: bool) void {
         while (node.applied_ticks.items.len < idx) node.applied_ticks.append(self.allocator, 0) catch @panic("sim OOM");
         node.applied_ticks.items[idx - 1] = self.now;
-        const learned_at = if (comptime plant.active == .erasure_from_apply) self.now else if (idx <= node.learned.ticks.items.len) @min(self.now, node.learned.ticks.items[idx - 1]) else self.now;
+        const learned_at = if (plant.is(.erasure_from_apply)) self.now else if (idx <= node.learned.ticks.items.len) @min(self.now, node.learned.ticks.items[idx - 1]) else self.now;
         self.checker.onApply(&self.workload, node.id, idx, e.header.term, e.header.entry_type, e.payload, is_op, self.now, learned_at, self.latest_crash_at);
         // A config applied is committed, as production's applier records it.
         if (e.header.entry_type == @backingInt(entry_mod.EntryType.raft_config)) {
@@ -2845,7 +2845,7 @@ pub const Simulator = struct {
         const sampled = idx % SAMPLE_EVERY == 0;
         if (sampled) if (node.actions.danglingRequest()) |why| self.checker.fail(.{ .invariant = .action_rule, .node = node.id, .index = idx, .tick = self.now, .detail = why });
         if (sampled) if (node.actions.historyRows()) |why| self.checker.fail(.{ .invariant = .action_rule, .node = node.id, .index = idx, .tick = self.now, .detail = why });
-        if (comptime plant.active == .pool_load_bypasses_link) loadBypassingLink(&node.kv.store, idx);
+        if (plant.is(.pool_load_bypasses_link)) loadBypassingLink(&node.kv.store, idx);
         if (sampled) if (poolRecountBroke(node)) |why| self.checker.fail(.{ .invariant = .pool_use_recount, .node = node.id, .index = idx, .tick = self.now, .detail = why });
         if (memory_gate.take()) |b| self.checker.fail(.{ .invariant = .memory_gate, .node = node.id, .index = b.index, .tick = self.now, .detail = b.why });
         self.checker.onState(node.id, idx, node.history, node.counter.checksum(mutant), if (sampled) sumsOf(node) else null, poolUseOf(node), !live, self.now);

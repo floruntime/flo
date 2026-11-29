@@ -1,8 +1,9 @@
-//! Undos of fixes the VOPR's regression seeds guard, one each, chosen at build
-//! time with `-Dvopr-plant=<name>`. A seed only guards its fix if it fails with
+//! Undos of fixes the VOPR's regression seeds guard, one each, chosen when the
+//! VOPR runs with `--plant=<name>`. A seed only guards its fix if it fails with
 //! the fix undone, and any change to what Raft sends moves every seed, so each
 //! has to be checked again (`scripts/vopr-seed-undos.sh`). A site reads
-//! `if (comptime plant.active == .name)`, so with none chosen it compiles out.
+//! `if (plant.is(.name))`. Only the VOPR's build can choose one: in every
+//! other, `is` is false at compile time, so the planted code isn't in it.
 
 const std = @import("std");
 
@@ -170,5 +171,34 @@ pub const Plant = enum {
     quota_reserve_omits_step,
 };
 
-pub const active: Plant = std.meta.stringToEnum(Plant, @import("build_options").vopr_plant) orelse
-    @compileError("-Dvopr-plant names no plant in src/plant.zig");
+/// Whether this build chooses its plant at run time: the VOPR's alone.
+pub const runtime: bool = @import("build_options").runtime_plant;
+
+var chosen: Plant = .none;
+
+/// The plant this run undoes, the VOPR's `--plant`, chosen before it runs
+/// anything. Outside the VOPR's build there's nothing to choose.
+pub fn choose(p: Plant) void {
+    if (comptime !runtime) return;
+    chosen = p;
+}
+
+/// The plant this run undoes: `none` outside the VOPR.
+pub fn current() Plant {
+    return if (comptime runtime) chosen else .none;
+}
+
+/// Whether this run undoes `p`'s fix. Known at compile time in every build
+/// but the VOPR's (only `none` holds), so a site's planted branch compiles
+/// out there.
+pub inline fn is(comptime p: Plant) bool {
+    if (comptime !runtime) return p == .none;
+    return chosen == p;
+}
+
+test "plant: no build but the VOPR's undoes a fix" {
+    try std.testing.expect(!runtime);
+    inline for (comptime std.enums.values(Plant)) |p| try std.testing.expect(comptime is(p) == (p == .none));
+    choose(.no_catch_up);
+    try std.testing.expectEqual(Plant.none, current());
+}

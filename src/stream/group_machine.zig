@@ -691,7 +691,7 @@ fn deliverApply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     const shard_held = try qm.heldOf(view);
     // At its shard's share it takes no fresh record, each one more it holds,
     // but still redelivers: a full share of expired leases must drain.
-    const at_share = if (comptime plant.active == .group_deliver_uncapped) null else gate.atShare(view.store);
+    const at_share = if (plant.is(.group_deliver_uncapped)) null else gate.atShare(view.store);
     if (made) if (at_share) |o| return gate.refuse(out, if (view.store.place) |pl| pl.group else null, o);
     // Only records it would have taken are held back by it.
     var capped = at_share != null and got > 0;

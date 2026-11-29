@@ -33,6 +33,8 @@ pub const protocol = struct {
 // Node Layer: Acceptor, Reactor, Shard, Dispatcher, Router, Inbox (NEW)
 // =============================================================================
 pub const node = @import("node/mod.zig");
+/// Undos of fixes the VOPR's seeds guard; chosen at run time in its build alone.
+pub const plant = @import("plant.zig");
 pub const namespace_table = @import("namespace/table.zig");
 
 // =============================================================================

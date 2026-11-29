@@ -815,7 +815,7 @@ pub fn Channels(comptime targets: []const machine_mod.Machine) type {
                     try skipMessage(view, e, m, p.from, lane, seq, ordinal, sk);
                     // A skipped history message adds less than its bytes to
                     // its namespace's usage, if anything: eased.
-                    if (lane == .history and comptime plant.active != .history_skip_untaken) {
+                    if (lane == .history and !plant.is(.history_skip_untaken)) {
                         try takeHistory(view, place.group, .of(m.origin_ns), m.payload.len);
                         view.quota_eased.add(m.origin_ns);
                     }

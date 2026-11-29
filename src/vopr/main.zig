@@ -35,6 +35,7 @@
 //!                                   a swarm fails if a kind of effect never
 //!                                   happens, or too few seeds settle and
 //!                                   expire leases from an earlier term
+//!        [--plant=NAME]             undo the fix a regression seed guards (`src/plant.zig`)
 //!        [--family-mutant=NAME]     plant a family mutant (`families.Mutant`):
 //!                                   the run must fail
 //!        [--catching-up]            namespace creates, and nodes that fall
@@ -49,6 +50,12 @@
 
 const std = @import("std");
 const src = @import("src");
+
+// The VOPR chooses its plant at run time (`--plant`): one built with the
+// shared options would take the flag and undo nothing.
+comptime {
+    if (!src.plant.runtime) @compileError("the VOPR is built without its own options: runtime_plant must be true in it");
+}
 const stdx = @import("stdx");
 
 const vopr = src.vopr;
@@ -75,6 +82,8 @@ const Args = struct {
     bulk_deletes: bool = false,
     kv_reaps: bool = false,
     family_mutant: vopr.families.Mutant = .none,
+    /// The fix this run undoes (`src/plant.zig`), for a seed's undo check.
+    plant: src.plant.Plant = .none,
     catching_up: bool = false,
     txn_limits: bool = false,
     /// Run this many groups on one node, through the mailbox, instead of
@@ -108,7 +117,7 @@ fn usage() void {
     std.debug.print(
         "usage: vopr [--seed=N] [--iterations=K] [--seed-timeout=SECS] [--jobs=N] [--out-dir=DIR] " ++
             "[--skip=N,M,...] [--mode=volatile|persisted] [--small-ring] [--pending-reads] [--wipes] [--membership] [--byzantine] [--halts] [--actions] [--queues] [--consumer-groups] [--processing] [--workflows|--actions [--bulk-deletes]] [--kv-reaps] [--catching-up] [--txn-limits] [--groups=N] [--max-delivered=N] " ++
-            "[--family-mutant=NAME] [--scenario-out=PATH] [--scenario-in=PATH] [--verbose]\n",
+            "[--family-mutant=NAME] [--plant=NAME] [--scenario-out=PATH] [--scenario-in=PATH] [--verbose]\n",
         .{},
     );
 }
@@ -152,6 +161,8 @@ fn parseArgs(argv: []const []const u8) !Args {
             args.bulk_deletes = true;
         } else if (std.mem.eql(u8, arg, "--kv-reaps")) {
             args.kv_reaps = true;
+        } else if (std.mem.startsWith(u8, arg, "--plant=")) {
+            args.plant = std.meta.stringToEnum(src.plant.Plant, arg["--plant=".len..]) orelse return error.Usage;
         } else if (std.mem.startsWith(u8, arg, "--family-mutant=")) {
             args.family_mutant = std.meta.stringToEnum(vopr.families.Mutant, arg["--family-mutant=".len..]) orelse return error.Usage;
         } else if (std.mem.eql(u8, arg, "--catching-up")) {
@@ -375,8 +386,8 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
         std.debug.print("{s}", .{vw.buffered()});
         // A pinned run reproduces from the pin, not the seed — the file may
         // be hand-edited and no longer match fromSeed's sampling.
-        var mb: [64]u8 = undefined;
-        const mutant = if (args.family_mutant == .none) "" else std.fmt.bufPrint(&mb, " --family-mutant={t}", .{args.family_mutant}) catch "";
+        var mb: [128]u8 = undefined;
+        const mutant = std.fmt.bufPrint(&mb, "{s}{s}{s}{s}", .{ if (args.family_mutant == .none) "" else " --family-mutant=", if (args.family_mutant == .none) "" else @tagName(args.family_mutant), if (args.plant == .none) "" else " --plant=", if (args.plant == .none) "" else @tagName(args.plant) }) catch "";
         if (args.scenario_in) |pin| {
             std.debug.print("[vopr] reproduce with: vopr --scenario-in={s}{s}{s}{s}\n", .{
                 pin,
@@ -459,8 +470,8 @@ fn runGroups(allocator: std.mem.Allocator, args: Args, scenario: Scenario) !bool
         };
         for (groups.oracle.violations.items) |v| vw.print("channel {d}->{d} seq {d}: {s} ({s} lane)\n", .{ v.from, v.to, v.seq, v.detail, @tagName(v.lane) }) catch {};
         std.debug.print("{s}", .{vw.buffered()});
-        var mb: [64]u8 = undefined;
-        const mutant = if (args.family_mutant == .none) "" else std.fmt.bufPrint(&mb, " --family-mutant={t}", .{args.family_mutant}) catch "";
+        var mb: [128]u8 = undefined;
+        const mutant = std.fmt.bufPrint(&mb, "{s}{s}{s}{s}", .{ if (args.family_mutant == .none) "" else " --family-mutant=", if (args.family_mutant == .none) "" else @tagName(args.family_mutant), if (args.plant == .none) "" else " --plant=", if (args.plant == .none) "" else @tagName(args.plant) }) catch "";
         var sb: [64]u8 = undefined;
         const from = if (args.scenario_in) |pin| std.fmt.bufPrint(&sb, "--scenario-in={s}", .{pin}) catch pin else std.fmt.bufPrint(&sb, "--seed={d}", .{scenario.seed}) catch "";
         var cmb: [48]u8 = undefined;
@@ -750,6 +761,8 @@ fn spawnChild(allocator: std.mem.Allocator, args: Args, seed: u64, log_path: []c
     if (args.kv_reaps) try argv.append(allocator, "--kv-reaps");
     var mutant_arg: [64]u8 = undefined;
     if (args.family_mutant != .none) try argv.append(allocator, try std.fmt.bufPrint(&mutant_arg, "--family-mutant={t}", .{args.family_mutant}));
+    var plant_arg: [64]u8 = undefined;
+    if (args.plant != .none) try argv.append(allocator, try std.fmt.bufPrint(&plant_arg, "--plant={t}", .{args.plant}));
     if (args.catching_up) try argv.append(allocator, "--catching-up");
     if (args.txn_limits) try argv.append(allocator, "--txn-limits");
     var groups_arg: [16]u8 = undefined;
@@ -1088,6 +1101,8 @@ pub fn main(init: std.process.Init) !void {
         usage();
         std.process.exit(2);
     };
+    // Before anything runs: every site reads it.
+    src.plant.choose(args.plant);
     if (args.log_path) |lp| {
         // Everything this process prints goes to the swarm parent's per-seed
         // file, so failures can be classified after the fact.
@@ -1097,6 +1112,8 @@ pub fn main(init: std.process.Init) !void {
         };
         if (std.c.dup2(file.handle, std.posix.STDERR_FILENO) < 0) std.process.exit(2);
     }
+    // After the redirect, so a swarm child's own log says it too.
+    if (args.plant != .none) std.debug.print("[vopr] plant: {t}\n", .{args.plant});
 
     // Swarm children each derive their own scenario from their seed; a
     // pinned scenario or an output path cannot apply to all of them, and

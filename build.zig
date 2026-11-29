@@ -39,15 +39,17 @@ pub fn build(b: *std.Build) void {
     const require_hw_crc = b.option(bool, "require-hw-crc", "Fail unless the target CPU has a CRC32C instruction (release builds set this)") orelse false;
     // An undo of a fix a VOPR seed guards (src/plant.zig). None unless asked
     // for, so no release or image carries one.
-    const vopr_plant = b.option([]const u8, "vopr-plant", "Undo a fix a VOPR regression seed guards; never for a release") orelse "none";
 
     // The faults e2e drive reaches states no valid request can (a halted shard).
     // It has no build flag: it is compiled only into the separate `flo-faults`
     // test binary (build_options_faults below), which the fault e2e files spawn.
     // The shipped `flo` always gets test_faults=false, so no release or image can
     // carry the hooks — not even a job that also ran test-e2e.
-    const build_options = buildOptions(b, version, require_hw_crc, vopr_plant, false);
-    const build_options_faults = buildOptions(b, version, require_hw_crc, vopr_plant, true);
+    const build_options = buildOptions(b, version, require_hw_crc, false, false);
+    const build_options_faults = buildOptions(b, version, require_hw_crc, false, true);
+    // The VOPR's alone may undo a fix, one it names at run time (`--plant`):
+    // every other build has no plant at compile time.
+    const build_options_vopr = buildOptions(b, version, require_hw_crc, true, false);
 
     // ── Dashboard Assets ──
     // Generate assets.zig by scanning src/node/dashboard/dist at configure time.
@@ -276,13 +278,21 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    vopr_exe.root_module.addImport("src", src_module);
+    // Its own `src`, the one build whose plant is chosen at run time.
+    const vopr_src_module = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    vopr_src_module.addImport("stdx", stdx_module);
+    vopr_src_module.addOptions("build_options", build_options_vopr);
+    vopr_exe.root_module.addImport("src", vopr_src_module);
     vopr_exe.root_module.addImport("stdx", stdx_module);
     b.installArtifact(vopr_exe);
-    // The simulator alone, for building it once per plant.
+    // The simulator alone.
     const vopr_build_step = b.step("vopr-build", "Build only the deterministic cluster simulator");
     vopr_build_step.dependOn(&b.addInstallArtifact(vopr_exe, .{}).step);
-    // Analysed, with no code made: enough to know a plant still compiles.
+    // Analysed, with no code made: enough to know every plant still compiles.
     const vopr_compile = b.addExecutable(.{ .name = "vopr", .root_module = vopr_exe.root_module });
     b.step("vopr-compile", "Check the deterministic cluster simulator compiles").dependOn(&vopr_compile.step);
 
@@ -484,16 +494,17 @@ fn addTestStep(b: *std.Build, name: []const u8, description: []const u8, runs: [
     failIfNoTestMatched(b, step, name, filters, roots);
 }
 
-/// The `build_options` module, built twice: once for the shipped `flo` and
-/// every other artifact (`test_faults` false), and once for the `flo-faults`
-/// test binary (`test_faults` true). Everything else is identical, so a change
-/// to the real options can't drift between the two.
-fn buildOptions(b: *std.Build, version: []const u8, require_hw_crc: bool, vopr_plant: []const u8, test_faults: bool) *std.Build.Step.Options {
+/// The `build_options` module, built three times: for the shipped `flo` and
+/// every other artifact (`test_faults` and `runtime_plant` false), for the
+/// `flo-faults` test binary (`test_faults` true), and for the VOPR
+/// (`runtime_plant` true). Everything else is identical, so a change to the
+/// real options can't drift between them.
+fn buildOptions(b: *std.Build, version: []const u8, require_hw_crc: bool, runtime_plant: bool, test_faults: bool) *std.Build.Step.Options {
     const o = b.addOptions();
     o.addOption([]const u8, "version", version);
     o.addOption(bool, "require_hw_crc", require_hw_crc);
     o.addOption(bool, "test_faults", test_faults);
-    o.addOption([]const u8, "vopr_plant", vopr_plant);
+    o.addOption(bool, "runtime_plant", runtime_plant);
     return o;
 }
 

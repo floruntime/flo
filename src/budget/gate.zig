@@ -126,9 +126,9 @@ pub const Over = struct { use: u64, delta: i64, share: u64 };
 /// it is refusable, at the top level, isn't a sink's direct write, and would
 /// add charged bytes past the share. Null when it may commit.
 pub fn judge(view: *view_mod.View, e: *const Entry) ?Over {
-    const system = (comptime plant.active == .memory_refuses_system) and e.header.entry_type == @backingInt(EntryType.queue_deliver);
+    const system = plant.is(.memory_refuses_system) and e.header.entry_type == @backingInt(EntryType.queue_deliver);
     if (!refusable(e) and !system) return null;
-    if (comptime plant.active == .memory_admits_over_share) return null;
+    if (plant.is(.memory_admits_over_share)) return null;
     return over(view);
 }
 
@@ -139,10 +139,10 @@ pub fn over(view: *view_mod.View) ?Over {
     const read: view_mod.ReadView = .{ .store = view.store };
     const share = (settings.boundShare(read) orelse return null).share_bytes;
     const use = pool.useOf(view.store);
-    if (use +| view.stagedBound(&pool.charged, pool.RESIDENT_RECORD) <= share) return null;
-    const bound = view.chargedDelta(&pool.charged, pool.RESIDENT_RECORD, false);
+    if (use +| view.stagedBound(pool.chargedSet(), pool.RESIDENT_RECORD) <= share) return null;
+    const bound = view.chargedDelta(pool.chargedSet(), pool.RESIDENT_RECORD, false);
     if (fits(use, bound, share)) return null;
-    const exact = view.chargedDelta(&pool.charged, pool.RESIDENT_RECORD, true);
+    const exact = view.chargedDelta(pool.chargedSet(), pool.RESIDENT_RECORD, true);
     if (fits(use, exact, share)) return null;
     return .{ .use = use, .delta = exact, .share = share };
 }
@@ -155,7 +155,7 @@ pub fn over(view: *view_mod.View) ?Over {
 pub fn overSince(view: *view_mod.View, mark: view_mod.Mark) ?Over {
     const share = (settings.boundShare(.{ .store = view.store }) orelse return null).share_bytes;
     const use = pool.useOf(view.store);
-    const add = view.stagedBoundSince(mark, &pool.charged, pool.RESIDENT_RECORD);
+    const add = view.stagedBoundSince(mark, pool.chargedSet(), pool.RESIDENT_RECORD);
     if (use +| add <= share) return null;
     return .{ .use = use, .delta = @intCast(add), .share = share };
 }

@@ -330,14 +330,14 @@ jobs:
         run: |
           mode=check
           if [ "${{ github.event_name }}" = pull_request ] && changed=$(git diff --name-only HEAD^1 HEAD) && [ -n "$changed" ]; then
-            if ! grep -qE '^(src/(vopr|raft|replica|storage/ual|stdx|kv|contract|actions|queue|stream|projection|namespace|protocol|workflow)/|src/node/repair\.zig|src/node/replay\.zig|src/storage/persistence\.zig|src/plant\.zig|build\.zig|scripts/vopr-seed-undos\.sh)' <<< "$changed"; then
+            if ! grep -qE '^(src/(vopr|raft|replica|storage/ual|stdx|kv|contract|actions|queue|stream|projection|namespace|protocol|workflow|budget)/|src/node/repair\.zig|src/node/replay\.zig|src/storage/persistence\.zig|src/plant\.zig|build\.zig|scripts/vopr-seed-undos\.sh)' <<< "$changed"; then
               mode=compile
             fi
           fi
           echo "running $mode"
           scripts/vopr-seed-undos.sh "$mode"
-        # Cold, its 50 release builds alone take 16.5-17.5 min on a runner,
-        # and more as plants are added.
+        # One release build of the VOPR, every undo in it, then a run per
+        # seed: well under the limit, however many plants there are.
         timeout-minutes: 45
   vopr-workflows:
     # Its own job, beside the others: workflow runs and definitions entries
@@ -396,8 +396,8 @@ jobs:
         run: ./zig-out/bin/flo version --verbose | tee /dev/stderr | grep -qF 'alloc=libc'
       - name: The binary carries no VOPR plant
         run: |
-          if ./zig-out/bin/flo version --verbose | grep -qF 'plant='; then
-            echo "::error::a build without -Dvopr-plant says it carries one"; exit 1
+          if ./zig-out/bin/flo version --verbose | grep -qF 'runtime-plant'; then
+            echo "::error::flo is built with the VOPR's options: it could undo a fix"; exit 1
           fi
       - name: Swarm
         run: ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --seed-timeout=120 --out-dir=/tmp/vopr

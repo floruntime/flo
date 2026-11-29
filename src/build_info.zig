@@ -25,11 +25,11 @@ pub fn deinit() void {
 /// e2e binary). The line says so, so a release check can refuse a build that
 /// carries the hooks.
 pub const test_faults = @import("build_options").test_faults;
-const plant = @import("plant.zig");
 
 /// e.g. "zig 0.17.0, safe, alloc=libc", with ", test-faults" when they
-/// are compiled in, and ", plant=<name>" when a VOPR seed's undo is.
-pub const line = std.fmt.comptimePrint("zig {s}, {t}, alloc={s}{s}{s}", .{ builtin.zig_version_string, builtin.mode, allocator_name, if (test_faults) ", test-faults" else "", if (plant.active == .none) "" else ", plant=" ++ @tagName(plant.active) });
+/// are compiled in, and ", runtime-plant" in a build that can undo a fix
+/// (the VOPR's alone; the release checks fail on it).
+pub const line = std.fmt.comptimePrint("zig {s}, {t}, alloc={s}{s}{s}", .{ builtin.zig_version_string, builtin.mode, allocator_name, if (test_faults) ", test-faults" else "", if (@import("build_options").runtime_plant) ", runtime-plant" else "" });
 
 test "build_info: the line names the test faults exactly when they are compiled in" {
     try std.testing.expectEqual(test_faults, std.mem.indexOf(u8, line, ", test-faults") != null);
