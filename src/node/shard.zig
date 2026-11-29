@@ -15064,6 +15064,227 @@ fn sinkJob(two: *TwoShards, c: TestClient, source: []const u8, sinks: []const u8
     return pit.next().?;
 }
 
+/// Appends `n` records to `stream` on `a` as one append, as a client's
+/// append of several records logs it.
+fn appendRecords(a: *Shard, stream: []const u8, n: u32) !void {
+    var batch: std.ArrayList(u8) = .empty;
+    defer batch.deinit(std.testing.allocator);
+    var cb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &cb, n, .little);
+    try batch.appendSlice(std.testing.allocator, &cb);
+    for (0..n) |i| {
+        var rb: [16]u8 = undefined;
+        const r = try std.fmt.bufPrint(&rb, "r{d}", .{i});
+        var lb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &lb, @intCast(r.len), .little);
+        try batch.appendSlice(std.testing.allocator, &lb);
+        try batch.appendSlice(std.testing.allocator, r);
+        try batch.appendSlice(std.testing.allocator, &.{ 0, 0 });
+    }
+    const value = try stream_mod.encodeAppendValue(std.testing.allocator, 0, batch.items);
+    defer std.testing.allocator.free(value);
+    _ = try persistence_mod.proposeEntry(a, .stream_append, entry_mod.Flags.NONE, "default", stream, value);
+}
+
+/// A job of one stream source and a stream sink, at `batch_size`.
+fn pagingJob(two: *TwoShards, c: TestClient, on: *Shard, name: []const u8, source: []const u8, sink: []const u8, batch_size: u32) !*ProcessingHandler.PipelineState {
+    var ybuf: [1024]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: {s}
+        \\batch_size: {d}
+        \\sources:
+        \\  - name: src
+        \\    stream: {{ name: {s} }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: {s} }}
+    , .{ name, batch_size, source, sink });
+    on.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = on.processing_handler.pipelines.valueIterator();
+    while (pit.next()) |pipe| if (std.mem.eql(u8, pipe.src_stream, source)) return pipe;
+    return error.NoPipeline;
+}
+
+/// The processing handler's clock in these tests.
+const PagingClock = struct {
+    var now: u64 = 1_000_000;
+    fn read() u64 {
+        return now;
+    }
+};
+
+/// One tick of `on`'s pipelines at the test clock, its batches applied.
+fn pageTick(two: *TwoShards, on: *Shard) void {
+    _ = on.processing_handler.tickPipelines(on);
+    two.settle();
+}
+
+test "Shard: a poll of a stream of 10-record appends reads its batch_size, a page a tick, then waits the poll interval" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    for (0..40) |_| try appendRecords(a, source, 10);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try pagingJob(&two, c, a, "tens", source, "tens-out", 200);
+    try std.testing.expectEqual(@as(u32, 1000), pipe.src_poll_ms);
+    // Each tick reads one page, whole appends within 64 records: 60, 60,
+    // 60, then the poll's last 20. A page 60 long is not the stream's end.
+    const want = [_]u64{ 60, 120, 180, 200 };
+    for (want) |w| {
+        pageTick(&two, a);
+        try std.testing.expectEqual(w, pipe.records_in);
+    }
+    // The poll's records are spent: nothing more until the poll interval.
+    for (0..5) |_| pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+    try std.testing.expect(!a.processing_handler.nextWork(a, a.processing_handler.nowMs()).due);
+    PagingClock.now += 999;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+    PagingClock.now += 1;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 260), pipe.records_in);
+}
+
+test "Shard: a poll of a stream of appends longer than a page reads past the first append" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    for (0..4) |_| try appendRecords(a, source, 500);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try pagingJob(&two, c, a, "fives", source, "fives-out", 1000);
+    var ticks: usize = 0;
+    while (ticks < 64) : (ticks += 1) {
+        const before = pipe.records_in;
+        pageTick(&two, a);
+        // At most a page a tick: a batch's sends, and the record it carries
+        // to lead the next (counted as read when it is carried).
+        try std.testing.expect(pipe.records_in - before <= channels_mod.MAX_SENDS + 1);
+        if (pipe.records_in == before) break;
+    }
+    // The poll went on past the first append's last, short, page.
+    try std.testing.expect(pipe.records_in >= 1000);
+    try std.testing.expect(pipe.records_in <= 1000 + channels_mod.MAX_SENDS + 1);
+}
+
+test "Shard: a poll that reaches the stream's end stops there, and nothing keeps the loop up for it" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    try appendRecords(a, source, 3);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try pagingJob(&two, c, a, "few", source, "few-out", 100);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    try std.testing.expect(!pipe.more);
+    try std.testing.expect(!a.processing_handler.nextWork(a, a.processing_handler.nowMs()).due);
+}
+
+test "Shard: two jobs reading long sources on one shard each read a page every tick" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var b1: [16]u8 = undefined;
+    const s1 = try keyOn(a, .default, 0, &b1);
+    var b2: [24]u8 = undefined;
+    const s2 = blk: {
+        var i: usize = 0;
+        while (i < 4096) : (i += 1) {
+            const k = try std.fmt.bufPrint(&b2, "second-{d}", .{i});
+            if (!std.mem.eql(u8, k, s1) and a.processing_handler.sinkOwner(a, "default", k) == 0) break :blk k;
+        }
+        return error.NoKey;
+    };
+    for (0..16) |_| {
+        try appendRecords(a, s1, 64);
+        try appendRecords(a, s2, 64);
+    }
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const p1 = try pagingJob(&two, c, a, "one", s1, "one-out", 1024);
+    const p2 = try pagingJob(&two, c, a, "two", s2, "two-out", 1024);
+    for (1..9) |t| {
+        pageTick(&two, a);
+        // Neither drains its source in a tick, and neither waits on the other.
+        try std.testing.expectEqual(@as(u64, 64 * t), p1.records_in);
+        try std.testing.expectEqual(@as(u64, 64 * t), p2.records_in);
+    }
+}
+
+test "Shard: a poll of another shard's stream of 10-record appends reads its batch_size, past each page the owner sends" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(b, .default, 1, &sbuf);
+    for (0..40) |_| try appendRecords(b, source, 10);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    // The job's home is its first source's shard: its second is read from b.
+    var hbuf: [16]u8 = undefined;
+    const home = try keyOn(a, .default, 0, &hbuf);
+    try appendRecords(a, home, 1);
+    two.settle();
+    var ybuf: [1024]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: remote
+        \\batch_size: 200
+        \\sources:
+        \\  - name: home
+        \\    stream: {{ name: {s} }}
+        \\  - name: far
+        \\    stream: {{ name: {s} }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: remote-out }}
+    , .{ home, source });
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    const pipe = blk: {
+        var pit = a.processing_handler.pipelines.valueIterator();
+        while (pit.next()) |p| if (std.mem.eql(u8, p.src_stream, source)) break :blk p;
+        return error.NoPipeline;
+    };
+    var ticks: usize = 0;
+    while (ticks < 32 and pipe.records_in < 200) : (ticks += 1) pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+    for (0..5) |_| pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+}
+
 test "Shard: a pipeline's writes to another shard's queue that fills park there, and every record lands once, in order, as it drains" {
     var two: TwoShards = undefined;
     try two.init();

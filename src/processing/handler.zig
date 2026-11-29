@@ -1780,6 +1780,13 @@ pub const ProcessingHandler = struct {
     /// How long a pipeline waits after a batch stopped short of memory.
     const MEMORY_STALL_MS: i64 = 100;
 
+    /// Pages a pipeline reads in one tick. A poll of `batch_size` records
+    /// is spread over ticks, a page each, so one job's poll takes the
+    /// shard's thread for a page's chain at a time and every other request
+    /// and job on the shard runs between: the next page waits for this
+    /// one's batch to apply (`gateOf`), which is the next tick at soonest.
+    pub const PAGES_PER_TICK: usize = 1;
+
     fn gateOf(run: *const JobRun, pipe: *const PipelineState, raft: *const raft_node_mod.RaftNode, now_ms: i64) Gate {
         if (run.held or run.failure_owned.len > 0) return .skip;
         // Short of memory a moment ago: a wait, retried on the shard's own
@@ -1919,6 +1926,9 @@ pub const ProcessingHandler = struct {
             const t0 = @import("stdx").time.nanoTimestamp();
             self.ticking_job = base_job_id;
             defer self.ticking_job = "";
+            // The one page of `PAGES_PER_TICK`: its batch, once proposed,
+            // gates the next until it applies.
+            comptime std.debug.assert(PAGES_PER_TICK == 1);
             switch (pipe.source_kind) {
                 .ts => self.tickTsSource(pipeline_key, pipe, shard, run.ns_id),
                 .stream => self.tickStreamSource(pipeline_key, pipe, shard, run.ns_id),
@@ -2169,7 +2179,7 @@ pub const ProcessingHandler = struct {
             taken += 1;
             if (ended == .carried) break;
         }
-        self.notePage(pipe, batch, taken, points.len);
+        self.notePage(pipe, batch, taken, points.len > 0 and points.len >= pipe.page_limit);
         self.proposeBatch(shard, job_ns, pipeline_key, pipe, batch, to orelse readAt(pipe));
     }
 
@@ -2182,13 +2192,13 @@ pub const ProcessingHandler = struct {
         const cursor = StreamID{ .timestamp_ms = pipe.stream_cursor_ts, .sequence = pipe.stream_cursor_seq };
         const result = shard.stream_handler.readPayloadsForStream(pipe.src_stream, pipe.src_namespace, cursor, limit);
         defer result.deinit(shard.stream_handler.allocator);
-        self.processStreamPage(pipeline_key, pipe, shard, job_ns, result.payloads, result.ids, result.last_id);
+        self.processStreamPage(pipeline_key, pipe, shard, job_ns, result.payloads, result.ids, result.last_id, result.more);
     }
 
     /// A page of a stream source read from the pipeline's cursor, here or
     /// sent by the shard that owns it: `last_id` is where the read reached.
     /// Its records' writes go in one batch, as many whole records as fit.
-    fn processStreamPage(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, job_ns: NamespaceId, payloads: []const []const u8, ids: []const StreamID, last_id: StreamID) void {
+    fn processStreamPage(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, job_ns: NamespaceId, payloads: []const []const u8, ids: []const StreamID, last_id: StreamID, source_more: bool) void {
         const batch = self.beginBatch(pipe) orelse return;
         var to: ?sinks_machine.At = null;
         var taken: u32 = 0;
@@ -2256,19 +2266,22 @@ pub const ProcessingHandler = struct {
             pipe.stream_cursor_ts = last_id.timestamp_ms;
             pipe.stream_cursor_seq = last_id.sequence;
         }
-        self.notePage(pipe, batch, taken, payloads.len);
+        self.notePage(pipe, batch, taken, source_more);
         self.proposeBatch(shard, job_ns, pipeline_key, pipe, batch, to orelse readAt(pipe));
     }
 
-    /// A page taken: `taken` records of the `got` it held count against
-    /// the poll's `batch_size`; while the page filled its batch, or was as
-    /// long as asked for, and the poll has records left, the next page is
-    /// read once this batch applies.
-    fn notePage(_: *ProcessingHandler, pipe: *PipelineState, batch: *const Batch, taken: u32, got: usize) void {
+    /// A page taken: its `taken` records count against the poll's
+    /// `batch_size`. While the page filled its batch, or the source holds
+    /// more past it, and the poll has records left, the next page is read
+    /// once this batch applies: one page a tick (`PAGES_PER_TICK`), and the
+    /// poll interval's wait once the poll's records are spent. A stream page
+    /// is whole appends, so its length says nothing of the stream's end;
+    /// the read says (`source_more`).
+    fn notePage(_: *ProcessingHandler, pipe: *PipelineState, batch: *const Batch, taken: u32, source_more: bool) void {
         pipe.poll_left -|= taken;
         // More waits only after a page that took something: one cut before
         // its first record (short of memory) tries again at the next poll.
-        pipe.more = taken > 0 and pipe.poll_left > 0 and (batch.full or (got > 0 and got >= pipe.page_limit));
+        pipe.more = taken > 0 and pipe.poll_left > 0 and (batch.full or source_more);
     }
 
     /// Most a read of another shard's source waits for its page before it
@@ -2359,6 +2372,7 @@ pub const ProcessingHandler = struct {
                 const result = sh.readPayloadsForStream(r.source, r.namespace, from, r.limit);
                 defer result.deinit(sh.allocator);
                 for (result.payloads, result.ids) |p, id| try b.record(shard.allocator, id.timestamp_ms, id.sequence, p);
+                b.more = result.more;
                 return b.finish(shard.allocator, result.last_id.timestamp_ms, result.last_id.sequence, 0);
             },
             .ts => {
@@ -2429,7 +2443,7 @@ pub const ProcessingHandler = struct {
                     p.* = rec.payload;
                     id.* = .{ .timestamp_ms = rec.ms, .sequence = rec.seq };
                 }
-                self.processStreamPage(pipeline_key, pipe, shard, ns, payloads, ids, .{ .timestamp_ms = page.last_a, .sequence = page.last_b });
+                self.processStreamPage(pipeline_key, pipe, shard, ns, payloads, ids, .{ .timestamp_ms = page.last_a, .sequence = page.last_b }, page.more);
             },
             .ts => {
                 if (page.kind != .ts) return;

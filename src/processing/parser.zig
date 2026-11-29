@@ -112,6 +112,19 @@ fn optInt(d: D, obj: JsonValue, key: []const u8) ParseError!?i64 {
 
 /// A positive integer key as `T`, or refused when it is zero, negative or
 /// more than `T` holds.
+/// The most records one poll of a source reads. A poll reads a page a
+/// tick, each page gated behind the last one's batch applying, so this
+/// bounds a poll's run of back-to-back pages: 128 of a stream's 64-record
+/// pages, 16 of a TS source's 512-point ones.
+pub const MAX_BATCH_SIZE: u32 = 8192;
+
+/// `batch_size`, at the job or a source: 1 to `MAX_BATCH_SIZE`.
+fn optBatchSize(d: D, obj: JsonValue) ParseError!?u32 {
+    const v = try optInt(d, obj, "batch_size") orelse return null;
+    if (v < 1 or v > MAX_BATCH_SIZE) return d.fail(ParseError.InvalidFormat, "\"batch_size\" must be 1 to {d}, not {d}", .{ MAX_BATCH_SIZE, v });
+    return @intCast(v);
+}
+
 fn optPositive(comptime T: type, d: D, obj: JsonValue, key: []const u8, err: ParseError) ParseError!?T {
     const v = try optInt(d, obj, key) orelse return null;
     if (v <= 0) return d.fail(err, "\"{s}\" must be at least 1, not {d}", .{ key, v });
@@ -201,7 +214,7 @@ fn parseJobDefinitionFromJson(allocator: Allocator, root: JsonValue, fallback_na
     if (name.len > MAX_JOB_NAME) return d.fail(ParseError.InvalidFieldType, "a job name is at most {d} bytes, not {d}", .{ MAX_JOB_NAME, name.len });
     const description = try optString(d, root, "description") orelse "";
     const effective_namespace: []const u8 = try optString(d, root, "namespace") orelse (fallback_namespace orelse "default");
-    const batch_size = try optPositive(u32, d, root, "batch_size", ParseError.InvalidFormat) orelse 100;
+    const batch_size = try optBatchSize(d, root) orelse 100;
 
     // Owns everything from here; "" frees as nothing.
     var def: JobDefinition = .{
@@ -629,7 +642,7 @@ fn appendTsSource(
     const measurement = try reqString(d, ts_obj, "measurement", ParseError.MissingSourceStream);
     const ns = try optString(d, ts_obj, "namespace") orelse default_namespace;
     const field = try optString(d, ts_obj, "field") orelse "";
-    const bs = try optPositive(u32, d, ts_obj, "batch_size", ParseError.InvalidFormat) orelse default_batch_size;
+    const bs = try optBatchSize(d, ts_obj) orelse default_batch_size;
     const poll_ms = try optPositive(u32, d, ts_obj, "poll_interval_ms", ParseError.InvalidFormat) orelse 1000;
     const lateness_ms: u32 = if (try optInt(d, ts_obj, "lateness_ms")) |v| blk: {
         if (v < 0 or v > MAX_LATENESS_MS) return d.fail(ParseError.InvalidFormat, "\"lateness_ms\" must be 0 to {d}, not {d}", .{ MAX_LATENESS_MS, v });
@@ -674,7 +687,7 @@ fn appendStreamSource(
     try checkKeys(d, stream_obj, &.{ "name", "namespace", "partitions", "batch_size", "poll_interval_ms" });
     const stream_name = try reqString(d, stream_obj, "name", ParseError.MissingSourceStream);
     const ns = try optString(d, stream_obj, "namespace") orelse default_namespace;
-    const bs = try optPositive(u32, d, stream_obj, "batch_size", ParseError.InvalidFormat) orelse default_batch_size;
+    const bs = try optBatchSize(d, stream_obj) orelse default_batch_size;
     const poll_ms = try optPositive(u32, d, stream_obj, "poll_interval_ms", ParseError.InvalidFormat) orelse 1000;
 
     // A stream source reads every partition, so `all` is the one value.
@@ -877,6 +890,32 @@ fn parseMatch(allocator: Allocator, d: D, item: JsonValue) ParseError!?[]const [
 // =============================================================================
 // Tests
 // =============================================================================
+
+test "parser: a job's batch_size, and each source's, is 1 to MAX_BATCH_SIZE" {
+    const allocator = std.testing.allocator;
+    var buf: [512]u8 = undefined;
+    for ([_]struct { []const u8, bool }{ .{ "batch_size: 8192", true }, .{ "batch_size: 8193", false }, .{ "batch_size: 0", false } }) |c| {
+        const top = try std.fmt.bufPrint(&buf, "kind: Processing\nname: j\n{s}\nsources:\n  - stream:\n      name: s\nsinks:\n  - stream:\n      name: o\n", .{c[0]});
+        if (parseJobDefinition(allocator, top, null)) |d| {
+            var def = d;
+            def.deinit(allocator);
+            try std.testing.expect(c[1]);
+        } else |_| try std.testing.expect(!c[1]);
+        const src = try std.fmt.bufPrint(&buf, "kind: Processing\nname: j\nsources:\n  - stream:\n      name: s\n      {s}\nsinks:\n  - stream:\n      name: o\n", .{c[0]});
+        if (parseJobDefinition(allocator, src, null)) |d| {
+            var def = d;
+            def.deinit(allocator);
+            try std.testing.expect(c[1]);
+        } else |_| try std.testing.expect(!c[1]);
+        const ts = try std.fmt.bufPrint(&buf, "kind: Processing\nname: j\nsources:\n  - ts:\n      measurement: m\n      field: f\n      {s}\nsinks:\n  - stream:\n      name: o\n", .{c[0]});
+        if (parseJobDefinition(allocator, ts, null)) |d| {
+            var def = d;
+            def.deinit(allocator);
+            try std.testing.expect(c[1]);
+        } else |_| try std.testing.expect(!c[1]);
+    }
+    try std.testing.expectEqual(@as(u32, 8192), MAX_BATCH_SIZE);
+}
 
 test "parser: nested YAML full definition" {
     const allocator = std.testing.allocator;

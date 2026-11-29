@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 79;
+pub const CURRENT: u32 = 80;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -304,6 +304,10 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // two new ended indexes (`workflow.ended_at`, `action.ended_at`), and a
     // workflow counts its ended runs (`workflow.per_def` gains `ended`).
     .{ .format = 79, .segment_version = 46, .entries = 0x22549741993449b0 },
+    // A processing job's `batch_size` is at most 8192 (`processing/parser.zig`
+    // `MAX_BATCH_SIZE`), at the job and at each source: a submit logged with
+    // more no longer parses where it applies.
+    .{ .format = 80, .segment_version = 46, .entries = 0x22549741993449b0 },
 };
 
 comptime {
