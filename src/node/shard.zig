@@ -8202,6 +8202,7 @@ pub const Shard = struct {
         const part = self.defaultPartition();
         const v: @import("../metrics/registry.zig").Reclaim.Value = .{
             .finished_ms = @max(now, 1),
+            .full_ms = if (self.reclaim_scan.full_ms) |full| @max(full, 1) else 0,
             .through = f.through,
             .binding = @backingInt(f.binding),
             .role = @backingInt(if (leads) reclaim_view.Role.leader else .follower),
@@ -11286,6 +11287,8 @@ test "Shard: the reclaim view publishes a pass, rests before the next, runs none
     try std.testing.expectEqual(@as(u64, 1), Shard.reclaimViewTask(@ptrCast(&shard)));
     const v = sm.reclaim.get();
     try std.testing.expect(v.finished_ms > 0);
+    // A whole pass: it counts as the last full one too.
+    try std.testing.expect(v.full_ms > 0);
     try std.testing.expectEqual(@as(u64, 0), v.through);
     try std.testing.expectEqualStrings("snapshot", @import("../metrics/registry.zig").Reclaim.termName(v));
     try std.testing.expectEqual(@as(u64, 0), v.stream_pin);
@@ -37043,4 +37046,33 @@ test "actions: bulk deletes of 600 orphans and no runs reach none left through t
         }
     }
     try std.testing.expectEqual(@as(u64, 600), taken);
+}
+
+test "Shard: a workflow's bulk delete for an owner longer than any workflow's still refuses a malformed cursor" {
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    try std.testing.expect(shard.applyCommitted());
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    const conn = try shard.addConnection(pair[0]);
+    var buf: [16 * 1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    const Op = table_run.op("workflow.runs_delete");
+    var rb: [Op.request.max_size]u8 = undefined;
+    var bad: [10 + 2 + 2 + 8]u8 = @splat(0);
+    bad[0] = 9;
+    std.mem.writeInt(u16, bad[10..12], 2, .big);
+    const long: [@import("../protocol/history_entries.zig").MAX_OWNER + 1]u8 = @splat('w');
+    try ParkTest.send(&shard, conn, .workflow_runs_delete, 1, &long, try Op.request.encodeInto(&rb, .{ .ended_before_ms = 100, .limit = 63, .orphans_cursor = &bad }));
+    try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), one[0].header.status);
+    // With no cursor, the same owner is answered: none of its runs can be.
+    try ParkTest.send(&shard, conn, .workflow_runs_delete, 2, &long, try Op.request.encodeInto(&rb, .{ .ended_before_ms = 100, .limit = 63, .orphans_cursor = "" }));
+    try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
 }
