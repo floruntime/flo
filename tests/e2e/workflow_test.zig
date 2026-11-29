@@ -4856,9 +4856,9 @@ fn shardOfName(shards: u16, id: @import("src").node.router.NamespaceId, name: []
 
 // A step's call, and the answer to it, each cross shards once: neither
 // waits for the loop's idle sleep before it is sent. Under sync durability
-// sixteen calls of a missing child take tens of ms; each used to take two
-// idle sleeps of 100 ms, ≥ 3.2 s for the run.
-test "e2e/workflow: on 12 shards with sync durability, sixteen calls of a missing child on another shard take well under a second" {
+// sixteen calls of a missing child take ~0.5 s here, the fsyncs; with each
+// crossing waiting for an idle sleep they took ~2.2 s.
+test "e2e/workflow: on 12 shards with sync durability, sixteen calls of a missing child on another shard take under 1.5 s" {
     const shards = 12;
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .durability = .sync } });
     defer ctx.deinit();
@@ -4932,5 +4932,5 @@ test "e2e/workflow: on 12 shards with sync durability, sixteen calls of a missin
     try testing.expectEqual(@as(usize, CALLS), answers);
     const took = last - (first orelse return error.NoCall);
     std.debug.print("sixteen missing-child calls on 12 shards took {d} ms\n", .{took});
-    try testing.expect(took < 1_000);
+    try testing.expect(took < 1_500);
 }
