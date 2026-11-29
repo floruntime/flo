@@ -34684,6 +34684,28 @@ test "Shard: a call applied after its tick's channel scan is sent at the next ti
     try std.testing.expect(!one.channel_behind);
 }
 
+test "Shard: a follower holding channel records doesn't keep its loop up for them, through a whole tick" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    var rb: [run_id_mod.MAX_ID_LEN]u8 = undefined;
+    try callAppliedUnscanned(&two, &rb);
+    // Its outbox holds the call's message, committed after its last scan.
+    const fams = &a.defaultPartition().store.families;
+    try std.testing.expect(fams[channels_mod.OutFam.ID].count > 0);
+    try std.testing.expect(a.channel.behind(.{ .store = &a.defaultPartition().store }));
+    // A follower never scans its channels, so nothing it applies is work
+    // for the next tick: a tick that asked as a leader would spin for good.
+    a.raft_node.role = .follower;
+    _ = try a.tick(0);
+    try std.testing.expect(!a.channel_behind);
+    a.more_work = false;
+    a.apply_behind = false;
+    a.quota_propose_refused = true;
+    try std.testing.expect(a.loopTimeoutMs(false) > 0);
+}
+
 test "Shard: a call its scan can't send yet, its entry not yet on disk, doesn't keep the loop up" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
