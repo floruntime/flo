@@ -352,7 +352,7 @@ pub const UAL = struct {
         }
 
         self.entry_count -= removed;
-        if (comptime plant.active != .truncate_keeps_write_pos) self.write_pos = new_write_pos;
+        if (!plant.is(.truncate_keeps_write_pos)) self.write_pos = new_write_pos;
         self.max_index = after_index;
         if (self.entry_count == 0) {
             self.read_pos = self.write_pos;

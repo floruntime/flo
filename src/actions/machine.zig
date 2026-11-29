@@ -246,7 +246,7 @@ fn countField(c: *CountsRec.Value, s: Status) *u64 {
 /// bug, which the simulator's recount catches. A row all zero after a
 /// delete goes.
 fn moveCount(view: *View, ns: NamespaceId, action: []const u8, from: ?Status, to: ?Status) ApplyError!void {
-    if (comptime plant.active == .actions_counts_unmoved) return;
+    if (plant.is(.actions_counts_unmoved)) return;
     const k = try idKey(view, ns, action);
     var c = if (try view.get(Counts, k)) |got| got.v else ZERO_COUNTS;
     if (from) |f| countField(&c, f).* -|= 1;
@@ -511,7 +511,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             // over_quota and asking again later. Before memory on both
             // paths: a call's memory arm follows, a direct invoke's is the
             // top-level gate after this apply.
-            if (comptime plant.active != .quota_invoke_admits) if (try hq.verdict(hq.ActionReserved, view, .of(p.ns), reserveOf(p.run, new), .usage_and_reserve)) |o| {
+            if (!plant.is(.quota_invoke_admits)) if (try hq.verdict(hq.ActionReserved, view, .of(p.ns), reserveOf(p.run, new), .usage_and_reserve)) |o| {
                 if (!call) return hq.refuse(out, view, .of(p.ns), o);
                 try view.rollback(mark);
                 view.store.quota_refusals += 1;
@@ -565,7 +565,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
                 // preview, and changes nothing: no write, and no send.
                 if (sameDelivery(run.v, p.holder, p.deliveries, p.token) and run.v.ended == .settled) {
                     if (std.mem.eql(u8, run.v.outcome, p.outcome) and fnv1a64(p.result) == run.v.result_hash) {
-                        if (comptime plant.active == .actions_resend_rewrites_result) {
+                        if (plant.is(.actions_resend_rewrites_result)) {
                             try tellCaller(view, .of(p.ns), p.run, run.v, p.result);
                             try view.put(Runs, rk, run);
                         }
@@ -727,7 +727,7 @@ pub fn reserveRule(store: *const store_mod_top.Store, a: std.mem.Allocator) erro
 /// Move `ns`'s action reserve from a run's `before` to `now`. It only
 /// falls; a rise would be a Flo bug the VOPR's rule finds.
 fn moveReserve(view: *View, ns: NamespaceId, before: u64, now: u64) ApplyError!void {
-    if (comptime plant.active == .quota_action_end_keeps_reserve) if (now == 0) return;
+    if (plant.is(.quota_action_end_keeps_reserve)) if (now == 0) return;
     if (now > before) return hq.raise(hq.ActionReserved, view, ns, now - before);
     try hq.lower(hq.ActionReserved, view, ns, before - now);
 }
@@ -901,10 +901,10 @@ fn endRun(view: *View, ns: NamespaceId, id: []const u8, run: *Run.Value, status:
     var ab: RunAtBuf = undefined;
     try view.put(EndedAt, try idKey(view, ns, endedAtKey(&ab, run.action, msOf(stamp), id)), .{});
     try tellCaller(view, ns, id, run.*, result);
-    if (comptime plant.active != .actions_end_keeps_input) run.input = "";
+    if (!plant.is(.actions_end_keeps_input)) run.input = "";
     run.labels = null;
     var h = histOf(run);
-    try hp.flushKeeping(view, ownerOf(ns, id, run), &h, msOf(stamp), comptime plant.active == .actions_hist_flushed_kept);
+    try hp.flushKeeping(view, ownerOf(ns, id, run), &h, msOf(stamp), plant.is(.actions_hist_flushed_kept));
     setHist(run, h);
 }
 
@@ -943,7 +943,7 @@ fn deleteEnded(view: *View, ns: NamespaceId, rk: []const u8, id: []const u8, run
     try view.delete(RunAt, try idKey(view, ns, runAtKey(&ab, run.action, msOf(run.created_ns), id)));
     try view.delete(EndedAt, try idKey(view, ns, endedAtKey(&ab, run.action, msOf(run.completed_ns), id)));
     try moveCount(view, ns, run.action, run.status, null);
-    if (comptime plant.active == .actions_delete_keeps_history) return;
+    if (plant.is(.actions_delete_keeps_history)) return;
     try hp.sendDrop(view, ownerOf(ns, id, run), msOf(run.completed_ns));
 }
 
@@ -966,7 +966,7 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
         if (run.v.created_ns != item.created_ns or run.v.completed_ns == 0) continue;
         const ended_ms = msOf(run.v.completed_ns);
         if (ended_ms != item.completed_ms) continue;
-        if (comptime plant.active != .runs_bulk_ignores_bound) if (ended_ms >= p.before_ms) continue;
+        if (!plant.is(.runs_bulk_ignores_bound)) if (ended_ms >= p.before_ms) continue;
         try deleteEnded(view, ns, rk, item.run, &run.v);
         deleted += 1;
     }

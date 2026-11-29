@@ -409,7 +409,7 @@ fn fold(comptime F: type, view: *View, e: *const Entry, msg: view_mod.Message, h
     r.byte_len = @intCast(e.payload.len);
     r.kind = @backingInt(he.Kind.index);
     // The rows it folded move into it; only its own message is new.
-    r.total = (if (comptime plant.active == .history_fold_total_dropped) 0 else folded) +| e.payload.len;
+    r.total = (if (plant.is(.history_fold_total_dropped)) 0 else folded) +| e.payload.len;
     try view.put(F, try inNs(a, h.ns, try liveKey(a, h.owner, h.run, h.created_ns, r.ual_index, r.part)), .{ .v = r });
     try moveUsage(view, h.ns, .{ .add = e.payload.len });
     try orphanGrows(F, view, h, e.payload.len);
@@ -496,7 +496,7 @@ fn drop(comptime F: type, view: *View, h: Head) ApplyError!void {
         m.orphan_bytes_sub = got.v.total;
     }
     try view.delete(F, orphan);
-    if (comptime plant.active == .history_drop_unread) return;
+    if (plant.is(.history_drop_unread)) return;
     try moveUsage(view, h.ns, m);
 }
 
@@ -582,7 +582,7 @@ fn skippedIn(comptime F: type, view: *View, e: *const Entry, msg: view_mod.Messa
             try view.delete(F, final_key);
         },
         .history_drop => {
-            if (comptime plant.active == .history_drop_not_resent) return;
+            if (plant.is(.history_drop_not_resent)) return;
             if (h.first_seq < MAX_DROP_RETRIES - 1) return sendDrop(view, msg, h, h.first_seq + 1);
             // Past its retries: its rows stay, marked, until a later drop,
             // and are counted as orphaned. A mark already there (a later

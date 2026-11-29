@@ -190,7 +190,7 @@ pub fn replayOneEntry(ctx: ReplayCtx, entry: *const entry_mod.Entry, out: *Repla
     }
     // Above the watermark: in the log, not yet in the projections. Past a halt:
     // in the log, and nothing of it applies until a repair.
-    const mark = if (comptime plant.active == .replay_watermark_off_by_one) ctx.watermark + 1 else ctx.watermark;
+    const mark = if (plant.is(.replay_watermark_off_by_one)) ctx.watermark + 1 else ctx.watermark;
     if (entry.header.index > mark or out.halt != null) return;
     // A repair skips an inbound: its skip applies, as live (`channels.zig`).
     const skipped_inbound = skippedHere(ctx.skips, entry) and entry.header.entry_type == @backingInt(entry_mod.EntryType.channel_inbound) and ctx.apply.inbound_skip != null;

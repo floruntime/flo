@@ -328,7 +328,7 @@ pub fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             out.putInt(u8, 1);
             // A call settles once: a run's end after it settled refused or
             // no action (a skipped `started`, say) leaves it as it was.
-            const settled = if (comptime plant.active == .runs_done_overrides_settled) c.state == .done else c.state != .sent and c.state != .started;
+            const settled = if (plant.is(.runs_done_overrides_settled)) c.state == .done else c.state != .sent and c.state != .started;
             if (settled) return;
             c.state = .done;
             c.status = @backingInt(p.status);

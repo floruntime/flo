@@ -540,7 +540,7 @@ pub fn Replica(comptime Io: type) type {
         /// for a committed config newer than this node's and than the
         /// vouch it holds.
         fn takeVouch(self: *Self, resp: raft_node_mod.TermCheckResponse) void {
-            if (comptime plant.active == .no_vouches) return;
+            if (plant.is(.no_vouches)) return;
             if (resp.committed_index == 0 or resp.guarded) return;
             // A config committed in a term later than the responder's own is
             // no history it has: taking it would hold a vouch no honest

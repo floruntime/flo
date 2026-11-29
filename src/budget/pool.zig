@@ -122,9 +122,20 @@ fn listed(comptime set: []const u16, comptime id: u16) bool {
 pub const charged: store_mod.FamilySet = blk: {
     var set: store_mod.FamilySet = .empty;
     for (CHARGED) |id| set.set(id);
-    if (plant.active == .pool_counts_exempt_family) set.set(70);
     break :blk set;
 };
+
+/// The same with an exempt family charged too: its plant's.
+const charged_planted: store_mod.FamilySet = blk: {
+    var set = charged;
+    set.set(70);
+    break :blk set;
+};
+
+/// The charged families this run sums: `charged`, but for its plant.
+pub fn chargedSet() *const store_mod.FamilySet {
+    return if (plant.is(.pool_counts_exempt_family)) &charged_planted else &charged;
+}
 
 comptime {
     @setEvalBranchQuota(100_000);
@@ -151,6 +162,17 @@ pub const data: store_mod.FamilySet = blk: {
     break :blk set;
 };
 
+const data_planted: store_mod.FamilySet = blk: {
+    var set = charged_planted;
+    for (CHANNEL) |id| set.unset(id);
+    break :blk set;
+};
+
+/// The charged families but the channels' this run sums.
+pub fn dataSet() *const store_mod.FamilySet {
+    return if (plant.is(.pool_counts_exempt_family)) &data_planted else &data;
+}
+
 comptime {
     for (CHANNEL) |id| if (!listed(&CHARGED, id)) @compileError(std.fmt.comptimePrint("channel family {d} isn't charged", .{id}));
 }
@@ -165,7 +187,7 @@ fn familyUse(store: *const Store, id: u16) u64 {
 /// and `RESIDENT_RECORD` each.
 pub fn useOf(store: *const Store) u64 {
     var total: u64 = 0;
-    var it = charged.iterator(.{});
+    var it = chargedSet().iterator(.{});
     while (it.next()) |id| total += familyUse(store, @intCast(id));
     return total;
 }
@@ -174,7 +196,7 @@ pub fn useOf(store: *const Store) u64 {
 /// against.
 pub fn dataUseOf(store: *const Store) u64 {
     var total: u64 = 0;
-    var it = data.iterator(.{});
+    var it = dataSet().iterator(.{});
     while (it.next()) |id| total += familyUse(store, @intCast(id));
     return total;
 }

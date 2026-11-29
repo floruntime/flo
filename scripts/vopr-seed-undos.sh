@@ -5,22 +5,21 @@
 # must also show, so a seed that moved onto another bug doesn't pass for this one.
 #
 #   scripts/vopr-seed-undos.sh check [plant]
-#       Build with each undo, and check its seeds fail as the table says.
+#       Build the VOPR once, and check each seed fails with its undo
+#       (`--plant`) as the table says.
 #   scripts/vopr-seed-undos.sh compile
-#       Only check each undo still compiles.
+#       Only check the undos still compile: one build holds them all.
 #   scripts/vopr-seed-undos.sh record <seed file> [iterations] [first seed]
 #       Swarm with the seed's undo until a seed fails as the table says, check
 #       it passes without the undo, and write that scenario over the seed file.
 #       Start each file at its own first seed, so one change to the workload
 #       doesn't move them all.
 #
-# Run from the repository root. Env: ZIG (default zig), SEED_TIMEOUT (default 60),
-# JOBS (plant builds at once; default the CPU count).
+# Run from the repository root. Env: ZIG (default zig), SEED_TIMEOUT (default 60).
 set -uo pipefail
 
 ZIG=${ZIG:-zig}
 SEED_TIMEOUT=${SEED_TIMEOUT:-60}
-JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
 # Far past any run that gets anywhere (at most about 12k here), and short of how far
 # the undos that go round without getting anywhere run on.
 MAX_DELIVERED=200000
@@ -31,28 +30,14 @@ trap 'rm -rf "$WORK"' EXIT
 
 rows() { grep -v '^#' "$TABLE"; }
 
-# Build the VOPR with a plant; its path is $WORK/<plant>/bin/vopr.
+# The VOPR, built once: every undo is in it, chosen when it runs (`--plant`).
+VOPR=$WORK/bin/vopr
 build() {
-  local plant=$1
-  [ -x "$WORK/$plant/bin/vopr" ] && return 0
-  "$ZIG" build vopr-build -Dvopr-plant="$plant" --release=safe --prefix "$WORK/$plant" > "$WORK/build-$plant.log" 2>&1 || {
-    grep -E ' error:' "$WORK/build-$plant.log" | head -5; echo "could not build with $plant" >&2; return 1; }
-}
-
-# Build with each plant named, $JOBS at once: each is a whole release build
-# of its own (the plant is a build option), so one after another they come
-# to most of the check's time. Each build's time is printed, so a check
-# nearing its CI timeout shows where the time went. A failed build is
-# reported again by `build`.
-build_all() {
-  local plant running=0
-  for plant in "$@"; do
-    ( started=$SECONDS; build "$plant" > /dev/null 2>&1; echo "built $plant ($((SECONDS - started)) s)" ) &
-    running=$((running + 1))
-    # In batches: macOS's bash has no `wait -n`.
-    if [ "$running" -ge "$JOBS" ]; then wait; running=0; fi
-  done
-  wait
+  [ -x "$VOPR" ] && return 0
+  local started=$SECONDS
+  "$ZIG" build vopr-build --release=safe --prefix "$WORK" > "$WORK/build.log" 2>&1 || {
+    grep -E ' error:' "$WORK/build.log" | head -5; echo "::error::could not build the VOPR" >&2; return 1; }
+  echo "built the VOPR ($((SECONDS - started)) s)"
 }
 
 # How a run ended: ok, hang, crash, or the first invariant it names.
@@ -87,15 +72,13 @@ check() {
   for f in "$SEEDS"/*.json; do
     rows | cut -f1 | grep -qxF "$(basename "$f")" || { echo "::error::$(basename "$f") has no undo in $TABLE"; bad=1; }
   done
-  # shellcheck disable=SC2046
-  build_all $(rows | cut -f2 | sort -u | { [ -z "$only" ] && cat || grep -xF "$only"; })
+  build || return 1
   while IFS=$'\t' read -r f plant flag values want says; do
     [ -e "$SEEDS/$f" ] || { echo "::error::$TABLE names $f, which isn't there"; bad=1; continue; }
     [ -z "$only" ] || [ "$only" = "$plant" ] || continue
     seen=1
-    build "$plant" || { bad=1; continue; }
     started=$SECONDS
-    got=$(run "$WORK/$plant/bin/vopr" --scenario-in="$SEEDS/$f")
+    got=$(run "$VOPR" --scenario-in="$SEEDS/$f" --plant="$plant")
     if [ "$got" = "$want" ] && grep -qaE -- "$says" "$WORK/run.log"; then
       echo "ok    $f, $plant: $got ($((SECONDS - started)) s)"
     else
@@ -107,19 +90,17 @@ check() {
 }
 
 compile() {
-  local plant bad=0
+  local bad=0
   plants_listed || bad=1
-  for plant in $(rows | cut -f2 | sort -u); do
-    "$ZIG" build vopr-compile -Dvopr-plant="$plant" > "$WORK/build.log" 2>&1 || {
-      grep -E ' error:' "$WORK/build.log" | head -5; echo "::error::$plant doesn't compile"; bad=1; }
-  done
+  "$ZIG" build vopr-compile > "$WORK/build.log" 2>&1 || {
+    grep -E ' error:' "$WORK/build.log" | head -5; echo "::error::the VOPR, with its undos, doesn't compile"; bad=1; }
   return $bad
 }
 
 # The scenario of a seed in a slice, with the table's values set, in $WORK/try.json.
 scenario() {
   local seed=$1 flag=$2 values=$3 pair
-  timeout "$SEED_TIMEOUT" "$WORK/none/bin/vopr" --seed="$seed" $flag --scenario-out="$WORK/try.json" > /dev/null 2>&1
+  timeout "$SEED_TIMEOUT" "$VOPR" --seed="$seed" $flag --scenario-out="$WORK/try.json" > /dev/null 2>&1
   [ "$values" = - ] && return 0
   for pair in ${values//,/ }; do
     sed -E "s/\"${pair%%=*}\": [^,]*/\"${pair%%=*}\": ${pair#*=}/" "$WORK/try.json" > "$WORK/try.next"
@@ -133,14 +114,12 @@ record() {
   [ -n "$row" ] || { echo "$file has no row in $TABLE" >&2; return 2; }
   IFS=$'\t' read -r _ plant flag values want says <<< "$row"
   [ "$flag" = - ] && flag=
-  build_all "$plant" none
-  build "$plant" || return 1
-  build none || return 1
+  build || return 1
   for seed in $(seq "$first" $((first + iterations - 1))); do
     scenario "$seed" "$flag" "$values"
-    got=$(run "$WORK/$plant/bin/vopr" --scenario-in="$WORK/try.json")
+    got=$(run "$VOPR" --scenario-in="$WORK/try.json" --plant="$plant")
     [ "$got" = "$want" ] && grep -qaE -- "$says" "$WORK/run.log" || continue
-    got=$(run "$WORK/none/bin/vopr" --scenario-in="$WORK/try.json")
+    got=$(run "$VOPR" --scenario-in="$WORK/try.json")
     if [ "$got" != ok ]; then
       echo "seed $seed fails without the undo too ($got): a bug of its own"; continue
     fi

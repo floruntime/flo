@@ -117,7 +117,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
                 .created_index = e.header.index,
                 .idempotency = @backingInt(def.idempotency),
                 .own_namespace = @intFromBool(e.header.flags & entry_mod.Flags.OWN_NAMESPACE != 0),
-                .enabled = if (comptime plant.active == .defs_redefine_enables) 1 else if (prev) |p| p.v.enabled else 1,
+                .enabled = if (plant.is(.defs_redefine_enables)) 1 else if (prev) |p| p.v.enabled else 1,
                 .anchor_ms = stamp_ms,
             } });
         },
@@ -126,7 +126,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             // The definition may have gone since its enable was proposed.
             var rec = (prev orelse return out.refuse(.not_found, .not_found, "workflow not found")).v;
             const enable = cmd.value[0] == 1;
-            const moves_always = comptime plant.active == .defs_enable_moves_anchor;
+            const moves_always = plant.is(.defs_enable_moves_anchor);
             if (@intFromBool(enable) == rec.enabled and !(moves_always and enable)) return;
             // Enabled again, its schedule counts slots from now: those
             // missed while disabled don't fire.

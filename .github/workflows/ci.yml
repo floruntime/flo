@@ -336,8 +336,8 @@ jobs:
           fi
           echo "running $mode"
           scripts/vopr-seed-undos.sh "$mode"
-        # Cold, its 50 release builds alone take 16.5-17.5 min on a runner,
-        # and more as plants are added.
+        # One release build of the VOPR, every undo in it, then a run per
+        # seed: well under the limit, however many plants there are.
         timeout-minutes: 45
   vopr-workflows:
     # Its own job, beside the others: workflow runs and definitions entries

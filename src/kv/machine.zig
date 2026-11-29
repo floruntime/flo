@@ -105,7 +105,7 @@ pub const Current = struct {
     /// tombstone deleted `TOMBSTONE_KEEP_MS` before.
     pub fn reapableAt(self: Current, at_ns: u64) bool {
         if (self.tombstone) return at_ns >= self.timestamp_ns +| kv_ops.TOMBSTONE_KEEP_MS * std.time.ns_per_ms;
-        if (comptime plant.active == .kv_reap_keeps_expired) return false;
+        if (plant.is(.kv_reap_keeps_expired)) return false;
         return self.expiredAt(at_ns);
     }
 };
@@ -549,7 +549,7 @@ fn delete(view: *View, q: Key, at: Stamp) ApplyError!bool {
     next.expiry_ns = cur.expiry_ns;
     next.value_type = cur.value_type;
     // A tombstone keeps nothing of the value: its bytes and its history go.
-    if (comptime plant.active == .kv_delete_keeps_history) {
+    if (plant.is(.kv_delete_keeps_history)) {
         const h = try pushVersion(view, q, cur, &c);
         next.history_count = h.count;
         next.history_bytes = h.bytes;
@@ -576,12 +576,12 @@ fn dropHistory(view: *View, q: Key, cur: Current, c: *Counts) ApplyError!void {
 fn reap(view: *View, q: Key, at: Stamp) ApplyError!bool {
     const vk = valueKey(q);
     const cur = (try view.get(Values, vk)) orelse return false;
-    if (comptime plant.active != .kv_reap_trusts_leader) if (!cur.reapableAt(at.ns)) return false;
+    if (!plant.is(.kv_reap_trusts_leader)) if (!cur.reapableAt(at.ns)) return false;
     var c = try counts(view, q.ns);
     try dropHistory(view, q, cur, &c);
     if (!cur.tombstone) c.live -|= 1;
     c.bytes -|= q.raw.len + cur.value.len;
-    if (comptime plant.active != .kv_reap_floor_unraised) c.version_floor = @max(c.version_floor, cur.version);
+    if (!plant.is(.kv_reap_floor_unraised)) c.version_floor = @max(c.version_floor, cur.version);
     try view.delete(Values, vk);
     try putCounts(view, q.ns, c);
     return true;
