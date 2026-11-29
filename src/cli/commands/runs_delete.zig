@@ -57,9 +57,9 @@ pub const Step = union(enum) {
     done,
     /// Ask again after this many ms (0: at once).
     again: u64,
-    /// Nothing deleted for too long, or too many answers that moved nothing:
-    /// stop, and say why.
-    stop: enum { stuck, waited },
+    /// Nothing deleted for too long, too many answers that moved nothing,
+    /// or more calls than any delete needs: stop, and say why.
+    stop: enum { stuck, waited, calls },
 };
 
 /// The loop's state across answers.
@@ -71,6 +71,8 @@ pub const LoopState = struct {
     /// When the current run of answers that deleted nothing began (ms), 0
     /// with none.
     idle_since_ms: u64 = 0,
+    /// Answers so far.
+    calls: u64 = 0,
 
     pub const FIRST_WAIT_MS: u64 = 20;
     pub const MAX_WAIT_MS: u64 = 500;
@@ -78,6 +80,13 @@ pub const LoopState = struct {
     pub const MAX_STUCK: u32 = 8;
     /// How long answers that delete nothing may go on.
     pub const MAX_IDLE_MS: u64 = 60_000;
+    /// The most calls one delete makes. Every call that takes something
+    /// resets the other two limits, so a server that answered "took some,
+    /// more" for ever (an orphan whose drop it can never note as sent is
+    /// taken again each call) would never stop. 100,000 calls is room for
+    /// 6.3 million runs and orphans at 63 a batch, past any owner's: a
+    /// delete that needs more is asked again by its caller.
+    pub const MAX_CALLS: u64 = 100_000;
 };
 
 /// The next step after answer `r` at `now_ms`. None left comes first: for a
@@ -88,8 +97,10 @@ pub const LoopState = struct {
 /// `MAX_IDLE_MS`.
 pub fn nextStep(r: action_ops.RunsDeleteResponse.Value, st: *LoopState, now_ms: u64) Step {
     if (!r.more) return .done;
+    st.calls += 1;
+    if (st.calls >= LoopState.MAX_CALLS) return .{ .stop = .calls };
     if (r.deleted > 0 or r.orphans_taken > 0) {
-        st.* = .{};
+        st.* = .{ .calls = st.calls };
         return .{ .again = 0 };
     }
     if (st.idle_since_ms == 0) st.idle_since_ms = now_ms;
@@ -152,6 +163,7 @@ pub fn run(ctx: *commander.Context, comptime op: proto.OpCode, comptime key: []c
         const why: []const u8 = if (stopped) |s| switch (s) {
             .stuck => "\"stuck\"",
             .waited => "\"waited\"",
+            .calls => "\"calls\"",
         } else "null";
         ctx.print("{{\"deleted\":{d},\"more\":{},\"orphans_left\":{d},\"stopped\":{s}}}\n", .{ deleted, more, left, why });
         return;
@@ -162,6 +174,7 @@ pub fn run(ctx: *commander.Context, comptime op: proto.OpCode, comptime key: []c
         // Answers kept saying more and moved nothing: another delete may
         // be taking them, or they changed since read.
         .stuck => ctx.print("More ended before then; run it again to delete them\n", .{}),
+        .calls => ctx.print("Stopped after {d} calls; run it again to go on\n", .{LoopState.MAX_CALLS}),
     };
     // An orphan whose drop is on its way isn't sent again: it goes when that
     // drop lands, so asking again needn't take it.
@@ -177,7 +190,7 @@ test "runs-delete: a duration's units" {
     try std.testing.expectEqual(@as(?i64, null), durationMs("1w"));
 }
 
-test "runs-delete stops on none left before it looks at in progress, waits with backoff while in progress, sends the cursor back, never counts a walking answer toward giving up, and stops after 8 stuck answers or 60 s with nothing deleted" {
+test "runs-delete stops on none left before it looks at in progress, waits with backoff while in progress, sends the cursor back, never counts a walking answer toward giving up, and stops after 8 stuck answers, 60 s with nothing deleted, or its call cap" {
     const V = action_ops.RunsDeleteResponse.Value;
     const none: V = .{ .deleted = 0, .more = false, .orphans_left = 0, .orphans_taken = 0, .in_progress = true, .orphans_cursor = "" };
     var st: LoopState = .{};
@@ -206,6 +219,15 @@ test "runs-delete stops on none left before it looks at in progress, waits with 
     try std.testing.expectEqual(Step{ .again = 0 }, nextStep(some, &st, 9));
     for (0..7) |i| try std.testing.expectEqual(Step{ .again = 0 }, nextStep(stuck, &st, 10 + i));
     try std.testing.expectEqual(Step{ .stop = .stuck }, nextStep(stuck, &st, 20));
+    // Answers that each take some, for ever: stopped at the call cap.
+    st = .{};
+    var i: u64 = 0;
+    const step = while (i < LoopState.MAX_CALLS + 1) : (i += 1) {
+        const got = nextStep(orphans, &st, 1);
+        if (got != .again) break got;
+    } else Step.done;
+    try std.testing.expectEqual(Step{ .stop = .calls }, step);
+    try std.testing.expectEqual(LoopState.MAX_CALLS, st.calls);
     // 60 s of answers that deleted nothing, of any kind: stop.
     st = .{};
     _ = nextStep(waiting, &st, 1000);

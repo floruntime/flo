@@ -313,7 +313,7 @@ pub const RunsDeleteResponse = Record(&.{
     .{ .name = "deleted", .T = Int(u32), .doc = "Runs deleted by this call" },
     .{ .name = "more", .T = schema.Bool, .doc = "More runs ended before the bound, or orphaned histories not yet walked: ask again, with this answer's orphans_cursor" },
     .{ .name = "orphans_left", .T = Int(u32), .doc = "Histories left orphaned by an earlier delete that this call didn't drop; held-back ones go as their drops land. While more is true it is a floor, and some may be left" },
-    .{ .name = "orphans_taken", .T = Int(u32), .doc = "Orphaned histories this call's batch dropped: progress, as deleted is" },
+    .{ .name = "orphans_taken", .T = Int(u32), .doc = "Orphaned histories this call's batch sent for drop (apply may pass some over): progress, as deleted is" },
     .{ .name = "in_progress", .T = schema.Bool, .doc = "A batch of this owner's is in flight on the leader: this call deleted nothing. Ask again after a short wait (start near 20 ms, back off to about 500 ms); don't count this answer toward giving up" },
     .{ .name = "orphans_cursor", .T = Bytes(MAX_ORPHANS_CURSOR), .doc = "Where this delete's walk over orphaned histories goes on from: send it back with the next call. Empty when a pass ended" },
 });

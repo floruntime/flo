@@ -333,6 +333,7 @@ pub const NodeHealth = struct {
                 try w.print(",\"reclaim\":{{\"through\":{d},\"binding\":\"{s}\",\"view\":\"{s}\",\"pinned_bytes\":{d},\"pass_age_ms\":{d}", .{ rc.through, Reclaim.termName(rc), Reclaim.roleName(rc), rc.pinned_bytes, @import("stdx").time.monotonicMs() -| rc.finished_ms });
                 if (rc.stream_pin > 0) try w.print(",\"stream_pin\":{d}", .{rc.stream_pin});
                 if (rc.skipped > 0) try w.print(",\"scan_skipped\":{d}", .{rc.skipped});
+                if (rc.full_ms > 0) try w.print(",\"full_pass_age_ms\":{d}", .{@import("stdx").time.monotonicMs() -| rc.full_ms});
                 try w.writeAll("}");
             }
             const bar = s.snapshot_bar.load(.monotonic);

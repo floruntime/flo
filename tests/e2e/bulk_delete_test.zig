@@ -113,7 +113,7 @@ fn deleteConcurrently(cluster: *ClusterContext, node: usize, kind: []const u8, n
         if (r.stdoutContains("run it again") or r.stderrContains("run it again")) o.early = true;
         o.deleted += deletedOf(r.stdout) orelse {
             if (o.failure == null) o.failure = try std.fmt.allocPrint(testing.allocator, "{s}{s}", .{ r.stdout, r.stderr });
-            if (r.stdoutContains("leader") or r.stderrContains("leader")) o.leadership = true;
+            if (leadershipChanged(r.stdout) or leadershipChanged(r.stderr)) o.leadership = true;
             continue;
         };
     }
@@ -169,12 +169,36 @@ test "e2e/action/cluster: four concurrent runs-delete of one action, sent to the
     return error.LeadershipChurn;
 }
 
+/// Whether a refusal says leadership changed under the request: a new or
+/// lost leader, not one that is only busy or broken (overloaded, writes
+/// stopped, an entry it can't read), which a retry wouldn't fix.
+fn leadershipChanged(out: []const u8) bool {
+    const changes = [_][]const u8{
+        "leader changed",
+        "the leader changed",
+        "lost leadership",
+        "lost the leader",
+        "stopped leading",
+        "leadership isn't settled",
+        "a leader was just elected",
+        "electing a leader",
+        "a new leader is catching up",
+        "still applying what earlier leaders committed",
+    };
+    for (changes) |c| if (std.mem.indexOf(u8, out, c) != null) return true;
+    return false;
+}
+
 /// Whether to run a phase again: only when leadership moved under it
 /// (the term or the leader changed, or a client was refused for it). A
 /// client that printed no count for any other reason fails the test now,
 /// with its output. Null when every client finished.
 fn settled(cluster: *ClusterContext, leader: usize, term: u64, outcomes: []const Outcome) !?bool {
     const moved = (try leaderOf(cluster)) != leader or (try termOf(cluster, leader)) != term;
+    return decide(moved, outcomes);
+}
+
+fn decide(moved: bool, outcomes: []const Outcome) !?bool {
     for (outcomes) |o| if (o.failure) |f| {
         if (moved or o.leadership) return true;
         std.debug.print("a runs-delete printed no count, and leadership didn't move:\n{s}\n", .{f});
@@ -295,4 +319,26 @@ test "e2e/action/runs-delete: on 12 shards, in a namespace of its own, four conc
     var info = try ctx.cli.run(&.{ "action", "info", action, "-n", ns });
     defer info.deinit();
     try stdx.testing.assertContains(info, "completed: 0");
+}
+
+test "e2e/bulk-delete: a client's refusal counts as leadership moving only when it says leadership changed; any other fails at once" {
+    try testing.expect(leadershipChanged("unavailable: leader changed, write not applied — retry"));
+    try testing.expect(leadershipChanged("unavailable: lost leadership before commit — write may still apply"));
+    try testing.expect(leadershipChanged("unavailable: this node's leadership isn't settled yet — retry"));
+    // Mention the leader, and are no change of it.
+    for ([_][]const u8{
+        "overloaded: too many requests waiting for the leader; this one was not run — retry",
+        "unavailable: the leader stopped taking writes (an entry could not reach disk); restart it, then repair",
+        "unavailable: the leader can't read that entry right now — retry",
+    }) |busy| {
+        try testing.expect(!leadershipChanged(busy));
+        const f = try testing.allocator.dupe(u8, busy);
+        const o: Outcome = .{ .deleted = 0, .early = false, .failure = f, .leadership = leadershipChanged(busy) };
+        defer testing.allocator.free(f);
+        try testing.expectError(error.ClientRefused, decide(false, &.{o}));
+    }
+    // A leadership refusal, or leadership seen moving: run it again.
+    const lost: Outcome = .{ .deleted = 0, .early = false, .failure = null, .leadership = true };
+    try testing.expectEqual(@as(?bool, true), try decide(true, &.{lost}));
+    try testing.expectEqual(@as(?bool, null), try decide(false, &.{.{ .deleted = 1, .early = false }}));
 }
