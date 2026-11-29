@@ -707,22 +707,54 @@ pub const Orphan = struct { run: []const u8, created_ns: u64, completed_ms: u64 
 /// The most of an owner's orphans `orphansOf` counts past those it returns.
 pub const MAX_ORPHANS_COUNTED: u32 = 1024;
 
+/// The most rows one `orphansOf` walk visits, whatever it makes of them:
+/// a walk a client can drive stays bounded, and goes on from `last`.
+pub const MAX_ORPHANS_VISITED: u32 = 4096;
+
+/// What an `orphansOf` walk found.
+pub const OrphanWalk = struct {
+    /// Orphans returned in `out`.
+    n: usize,
+    /// Orphans it left: counted, past `out`'s room.
+    left: u32,
+    /// Orphans `skip` held back (its `held`, when it has one): left too,
+    /// their drop on its way.
+    held: u32 = 0,
+    /// Whether it stopped short of the prefix's end, at a cap.
+    capped: bool,
+    /// Where it stopped: the last row's key after the owner's prefix, in
+    /// the caller's arena; empty when it reached the end.
+    last: []const u8 = "",
+};
+
 /// Up to `out.len` of `owner`'s orphan marks in `ns`, as committed, in key
-/// order; and how many more of the owner's it found and left. Filtered on
-/// the owner each mark stores, as two names can hash alike. `skip` says
-/// which to leave out (one whose drop is already on its way).
-pub fn orphansOf(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, out: []Orphan, skip: anytype) error{OutOfMemory}!struct { n: usize, left: u32 } {
+/// order from just after `after` (a key within the owner's prefix, or the
+/// front when empty); and how many more of the owner's it found and left.
+/// Filtered on the owner each mark stores, as two names can hash alike.
+/// `skip` says which to leave out (one that ended past a bound, or whose
+/// drop is already on its way). Every row visited counts toward
+/// `MAX_ORPHANS_VISITED`, skipped or not; the prefix is the owner's own,
+/// so no `after` walks another's.
+pub fn orphansOf(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, after: []const u8, out: []Orphan, skip: anytype) error{OutOfMemory}!OrphanWalk {
     var pb: [1 + 8]u8 = undefined;
     pb[0] = @backingInt(Tag.orphan);
     pb[1..9].* = ownerHash(owner);
     const prefix = try inNs(a, ns, &pb);
-    var n: usize = 0;
-    var left: u32 = 0;
+    var w: OrphanWalk = .{ .n = 0, .left = 0, .capped = false };
+    var visits: u32 = 0;
     switch (family) {
         inline else => |f| {
             const F = if (f == .workflow) Workflows else Actions;
-            var it = read.range(F, prefix);
-            while (it.next() catch null) |item| {
+            var it = if (after.len == 0) read.range(F, prefix) else read.rangeAfter(F, prefix, try std.mem.concat(a, u8, &.{ prefix, after }));
+            while (true) {
+                if (visits == MAX_ORPHANS_VISITED or w.left >= MAX_ORPHANS_COUNTED) {
+                    // Enough: the walk stays bounded, and goes on from here.
+                    w.capped = true;
+                    break;
+                }
+                const item = (it.next() catch null) orelse break;
+                visits += 1;
+                w.last = item.key[prefix.len..];
                 if (!std.mem.eql(u8, item.value.v.owner, owner)) continue;
                 // `4 ‖ 'O' ‖ hash ‖ len ‖ run ‖ created_ns`, as `runKey` wrote it.
                 const k = item.key[prefix.len..];
@@ -730,20 +762,21 @@ pub fn orphansOf(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: Na
                 const len = std.mem.readInt(u16, k[0..2], .big);
                 if (k.len != 2 + len + 8) continue;
                 const o: Orphan = .{ .run = k[2..][0..len], .created_ns = std.mem.readInt(u64, k[2 + len ..][0..8], .big), .completed_ms = item.value.v.completed_ms };
-                if (skip.has(o)) continue;
-                if (n < out.len) {
-                    out[n] = .{ .run = try a.dupe(u8, o.run), .created_ns = o.created_ns, .completed_ms = o.completed_ms };
-                    n += 1;
-                } else {
-                    left +|= 1;
-                    // Enough to say some are left: a count past it is no
-                    // more use to the caller, and the walk stays bounded.
-                    if (left >= MAX_ORPHANS_COUNTED) break;
+                if (skip.has(o)) {
+                    if (comptime @hasDecl(@TypeOf(skip), "held")) {
+                        if (skip.held(o)) w.held +|= 1;
+                    }
+                    continue;
                 }
+                if (w.n < out.len) {
+                    out[w.n] = .{ .run = try a.dupe(u8, o.run), .created_ns = o.created_ns, .completed_ms = o.completed_ms };
+                    w.n += 1;
+                } else w.left +|= 1;
             }
         },
     }
-    return .{ .n = n, .left = left };
+    w.last = if (w.capped) try a.dupe(u8, w.last) else "";
+    return w;
 }
 
 /// The orphans a leader's bulk deletes have sent a drop for and whose mark
@@ -805,7 +838,14 @@ pub const OrphansSent = struct {
         return self.rows.contains(id(ns, owner, o));
     }
 
+    /// Tests: the next `note` fails as if out of memory.
+    pub var fail_note_for_tests: bool = false;
+
     pub fn note(self: *OrphansSent, a: std.mem.Allocator, ns: NamespaceId, owner: []const u8, o: Orphan) error{OutOfMemory}!void {
+        if (@import("builtin").is_test and fail_note_for_tests) {
+            fail_note_for_tests = false;
+            return error.OutOfMemory;
+        }
         if (self.full()) return;
         const gop = try self.rows.getOrPut(a, id(ns, owner, o));
         if (gop.found_existing) return;

@@ -215,6 +215,12 @@ pub const WorkflowHandler = struct {
     /// Orphaned histories this leader's bulk deletes sent a drop for, this
     /// term: none is proposed again while its drop may be on the lane.
     orphans_sent: history_machine.OrphansSent = .{},
+    /// Bulk deletes in flight, one per owner (`runsDeleteCall`).
+    bulk_inflight: bulk.InFlight = .{},
+    /// Orphans a bulk delete sent but couldn't note as sent (no memory).
+    orphan_note_failures: u64 = 0,
+    /// The cursor an answer at once gives back, held past the call's arena.
+    bulk_cursor_out: [bulk.Cursor.MAX]u8 = undefined,
     /// An index couldn't keep an entry: the runs are walked again
     /// (`leadCaches`).
     rewatch: bool = false,
@@ -732,6 +738,7 @@ pub const WorkflowHandler = struct {
 
     pub fn deinit(self: *WorkflowHandler) void {
         self.orphans_sent.deinit(self.allocator);
+        self.bulk_inflight.deinit(self.allocator);
         self.calls_sweep_after.deinit(self.allocator);
         self.freeChildStarting();
         self.child_starting.deinit(self.allocator);
@@ -1819,59 +1826,69 @@ pub const WorkflowHandler = struct {
         pub const refusal = RunDelete.refusal;
         const Response = table_run.op("workflow.runs_delete").response;
 
-        fn run(shard: *Shard, _: *Connection, req: Request, before_ms: i64, limit: u32) Error!table_run.Outcome(Response) {
-            const self = shard.workflow_handler;
+        fn run(shard: *Shard, _: *Connection, req: Request, before_ms: i64, limit: u32, cursor: []const u8) Error!table_run.Outcome(Response) {
             if (!shard.raft_node.leaderReady()) return error.NotLeading;
             if (req.key.len == 0) return error.NotFound;
             const names = @import("../protocol/names.zig");
             if (names.hasControl(req.key)) return .{ .refused = .{ .status = .bad_request, .refusal = proto.notRun(comptime names.controlRefusal("a workflow name")) } };
             // No workflow has a name that long, so none has runs: as for
             // any other with none.
-            if (req.key.len > he.MAX_OWNER) return .{ .answer = .{ .deleted = 0, .more = false, .orphans_left = 0 } };
-            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena_state.deinit();
-            const a = arena_state.allocator();
-            const read = self.defsRead();
-            const ns = req.ns_id;
-            var runs: std.ArrayListUnmanaged(u8) = .empty;
-            var n: u32 = 0;
-            const under = try runs_machine.underWorkflow(a, ns, req.key);
-            var it = read.range(runs_machine.EndedAtFam, under);
-            while (n < limit) {
-                const item = (it.next() catch null) orelse break;
-                const ended_ms = bulk.endedMsOf(item.key, under.len);
-                if (ended_ms >= before_ms) break;
-                const id = item.key[under.len + 8 ..];
-                const rk = try runs_machine.idKeyOf(a, ns, id);
-                const rec = runs_machine.runOf(read, rk) orelse continue;
-                try appendItem(a, &runs, .{ .run = id, .created_ns = rec.created_ns, .completed_ms = ended_ms });
-                n += 1;
-            }
-            self.orphans_sent.at(self.allocator, shard.raft_node.current_term);
-            try self.orphans_sent.prune(self.allocator, read, .workflow);
-            var found: [ae.MAX_RUNS_DELETE]history_machine.Orphan = undefined;
-            const room = if (self.orphans_sent.full()) 0 else ae.MAX_RUNS_DELETE - n;
-            const got = try history_machine.orphansOf(read, a, .workflow, ns, req.key, found[0..room], Skip{ .before_ms = before_ms, .sent = &self.orphans_sent, .ns = ns, .owner = req.key });
-            // Nothing to propose: the orphans left counted as an apply counts
-            // them, its own sent ones among them, so the two answers agree.
-            if (n == 0 and got.n == 0) {
-                const left = try history_machine.orphansOf(read, a, .workflow, ns, req.key, &.{}, bulk.Skip{ .before_ms = before_ms });
-                return .{ .answer = .{ .deleted = 0, .more = false, .orphans_left = left.left } };
-            }
-            var orphans: std.ArrayListUnmanaged(u8) = .empty;
-            for (found[0..got.n]) |o| try appendItem(a, &orphans, .{ .run = o.run, .created_ns = o.created_ns, .completed_ms = @intCast(@min(o.completed_ms, std.math.maxInt(i64))) });
-            const body: ae.RunsDelete.Value = .{ .ns = ns.int(), .owner = req.key, .before_ms = before_ms, .runs = .{ .bytes = runs.items, .count = n }, .orphans = .{ .bytes = orphans.items, .count = @intCast(got.n) } };
-            const buf = try a.alloc(u8, ae.RunsDelete.encodedSize(body) catch return error.OutOfMemory);
-            const bytes = ae.RunsDelete.encodeInto(buf, body) catch return error.OutOfMemory;
-            const proposed = proposeIn(shard, ns, .workflow_runs_delete, bytes) catch |err|
-                return .{ .refused = .{ .status = persistence_mod.failureStatus(err), .refusal = persistence_mod.failureRefusal(err, "delete not persisted") } };
-            for (found[0..got.n]) |o| try self.orphans_sent.note(self.allocator, ns, req.key, o);
-            return .{ .park = .{ .proposed = proposed, .answer = answer } };
+            // A malformed cursor is refused, whatever the owner.
+            _ = bulk.Cursor.decode(cursor) catch return .{ .refused = .{ .status = .bad_request, .refusal = WorkflowHandler.BAD_CURSOR } };
+            if (req.key.len > he.MAX_OWNER) return .{ .answer = noneLeft("") };
+            return runsDeleteCall(Side, shard, req, before_ms, limit, cursor);
         }
 
-        fn answer(shard: *Shard, conn: *Connection, request_id: u64, result: *const persistence_mod.Result) void {
-            table_run.answer(Response, shard, conn, request_id, answerOf(result));
-        }
+        /// What the shared bulk delete needs of a workflow's.
+        const Side = struct {
+            pub const family: he.Family = .workflow;
+
+            pub fn handler(shard: *Shard) *WorkflowHandler {
+                return shard.workflow_handler;
+            }
+
+            pub fn read(shard: *Shard) contract_view.ReadView {
+                return shard.workflow_handler.defsRead();
+            }
+
+            /// Up to `limit` of the workflow's runs that ended before the
+            /// bound, oldest first, onto `runs`; and whether one is left.
+            pub fn runsBefore(shard: *Shard, a: Allocator, ns: NamespaceId, owner: []const u8, before_ms: i64, limit: u32, runs: *std.ArrayListUnmanaged(u8)) !struct { n: u32, more: bool } {
+                const rd = read(shard);
+                var n: u32 = 0;
+                const under = try runs_machine.underWorkflow(a, ns, owner);
+                var it = rd.range(runs_machine.EndedAtFam, under);
+                while (true) {
+                    const item = (it.next() catch null) orelse return .{ .n = n, .more = false };
+                    const ended_ms = bulk.endedMsOf(item.key, under.len);
+                    if (ended_ms >= before_ms) return .{ .n = n, .more = false };
+                    if (n == limit) return .{ .n = n, .more = true };
+                    const id = item.key[under.len + 8 ..];
+                    const rk = try runs_machine.idKeyOf(a, ns, id);
+                    const rec = runs_machine.runOf(rd, rk) orelse continue;
+                    try appendItem(a, runs, .{ .run = id, .created_ns = rec.created_ns, .completed_ms = ended_ms });
+                    n += 1;
+                }
+            }
+
+            pub fn propose(shard: *Shard, ns: NamespaceId, body: ae.RunsDelete.Value) !persistence_mod.ProposeResult {
+                var arena_state = std.heap.ArenaAllocator.init(shard.workflow_handler.allocator);
+                defer arena_state.deinit();
+                const a = arena_state.allocator();
+                const buf = try a.alloc(u8, ae.RunsDelete.encodedSize(body) catch return error.OutOfMemory);
+                const bytes = ae.RunsDelete.encodeInto(buf, body) catch return error.OutOfMemory;
+                return proposeIn(shard, ns, .workflow_runs_delete, bytes);
+            }
+
+            pub fn answer(shard: *Shard, conn: *Connection, request_id: u64, result: *const persistence_mod.Result) void {
+                table_run.answer(Response, shard, conn, request_id, answerAfterApply(&shard.workflow_handler.bulk_inflight, result));
+            }
+
+            pub fn release(shard: *Shard, ctx: u64) void {
+                const h = shard.workflow_handler;
+                h.bulk_inflight.release(h.allocator, ctx);
+            }
+        };
 
         /// An entry naming no namespace halts every replica that applies
         /// it, so it is refused here, as the action side's is.
@@ -1881,19 +1898,89 @@ pub const WorkflowHandler = struct {
         }
     };
 
-    /// The orphans a bulk delete's leader leaves out: those that ended at
-    /// or after its bound, and those whose drop it sent this term.
-    pub const Skip = struct {
-        before_ms: i64,
-        sent: *const history_machine.OrphansSent,
-        ns: NamespaceId,
-        owner: []const u8,
+    const RunsDeleteValue = table_run.op("workflow.runs_delete").response.Value;
 
-        pub fn has(self: Skip, o: history_machine.Orphan) bool {
-            if (o.completed_ms >= @as(u64, @intCast(@max(self.before_ms, 0)))) return true;
-            return self.sent.has(self.ns, self.owner, o);
+    /// A bulk delete's cursor that doesn't parse as one.
+    pub const BAD_CURSOR = proto.notRun("bad request: orphans_cursor is malformed; send back the last answer's, or none");
+
+    /// The answer for an owner none of whose runs can be left: nothing
+    /// deleted, nothing more, the caller's cursor as it was.
+    pub fn noneLeft(cursor: []const u8) RunsDeleteValue {
+        return .{ .deleted = 0, .more = false, .orphans_left = 0, .orphans_taken = 0, .in_progress = false, .orphans_cursor = cursor };
+    }
+
+    /// A bulk delete, a workflow's or an action's (`S`, the side): at most
+    /// one batch per owner in flight on this leader. A call finding one
+    /// proposes nothing and answers in progress. Otherwise it reads up to
+    /// `limit` runs that ended before the bound and, with the room left,
+    /// walks the owner's orphans from the caller's cursor, at most
+    /// `MAX_ORPHANS_VISITED` rows a call. Nothing to delete answers at
+    /// once. Nothing after the propose can fail: the mark is set aside
+    /// before it, so a proposed entry is never answered as not run.
+    pub fn runsDeleteCall(comptime S: type, shard: *Shard, req: Request, before_ms: i64, limit: u32, cursor_bytes: []const u8) error{ NotFound, NotLeading, OutOfMemory }!table_run.Outcome(table_run.op("workflow.runs_delete").response) {
+        const h = S.handler(shard);
+        const gpa = h.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const ns = req.ns_id;
+        const raft = shard.raft_node;
+        const read = S.read(shard);
+        const decoded = bulk.Cursor.decode(cursor_bytes) catch
+            return .{ .refused = .{ .status = .bad_request, .refusal = BAD_CURSOR } };
+        const from = bulk.cursorFor(decoded, before_ms);
+        const suffix = if (from) |c| c.suffix else "";
+        // First, before any read: a batch of this owner's in flight.
+        const key = try bulk.markKey(a, ns, req.key);
+        if (h.bulk_inflight.live(gpa, key, raft.current_term, raft.last_applied) != null) {
+            var none: std.ArrayListUnmanaged(u8) = .empty;
+            const runs = try S.runsBefore(shard, a, ns, req.key, before_ms, 0, &none);
+            const window = try history_machine.orphansOf(read, a, S.family, ns, req.key, suffix, &.{}, bulk.Skip{ .before_ms = before_ms });
+            const more = runs.more or from != null or window.capped or window.left > 0;
+            return .{ .answer = .{ .deleted = 0, .more = more, .orphans_left = window.left, .orphans_taken = 0, .in_progress = true, .orphans_cursor = cursor_bytes } };
         }
-    };
+        var runs: std.ArrayListUnmanaged(u8) = .empty;
+        const got_runs = try S.runsBefore(shard, a, ns, req.key, before_ms, limit, &runs);
+        const n = got_runs.n;
+        h.orphans_sent.at(gpa, raft.current_term);
+        try h.orphans_sent.prune(gpa, read, S.family);
+        var found: [ae.MAX_RUNS_DELETE]history_machine.Orphan = undefined;
+        const room = if (h.orphans_sent.full()) 0 else ae.MAX_RUNS_DELETE - n;
+        const walk = try history_machine.orphansOf(read, a, S.family, ns, req.key, suffix, found[0..room], bulk.LeaderSkip{ .before_ms = before_ms, .sent = &h.orphans_sent, .ns = ns, .owner = req.key });
+        const pass = try bulk.passAfter(a, from, before_ms, walk);
+        if (n == 0 and walk.n == 0) {
+            // Answered after this returns, past the arena: from the side's
+            // own buffer, which nothing else uses before the answer is sent.
+            const out = h.bulk_cursor_out[0..pass.cursor.len];
+            @memcpy(out, pass.cursor);
+            return .{ .answer = .{ .deleted = 0, .more = !pass.done, .orphans_left = pass.left, .orphans_taken = 0, .in_progress = false, .orphans_cursor = out } };
+        }
+        var orphans: std.ArrayListUnmanaged(u8) = .empty;
+        for (found[0..walk.n]) |o| try appendItem(a, &orphans, .{ .run = o.run, .created_ns = o.created_ns, .completed_ms = @intCast(@min(o.completed_ms, std.math.maxInt(i64))) });
+        // Set aside before the propose: nothing after it may fail.
+        const reserved = try h.bulk_inflight.reserve(gpa, key, pass.cursor);
+        const proposed = S.propose(shard, ns, .{ .ns = ns.int(), .owner = req.key, .before_ms = before_ms, .runs = .{ .bytes = runs.items, .count = n }, .orphans = .{ .bytes = orphans.items, .count = @intCast(walk.n) } }) catch |err| {
+            h.bulk_inflight.unreserve(gpa, reserved);
+            return .{ .refused = .{ .status = persistence_mod.failureStatus(err), .refusal = persistence_mod.failureRefusal(err, "delete not persisted") } };
+        };
+        // A hint against resending a drop on its way: one not noted costs
+        // at most a second drop of the same rows, which takes nothing.
+        for (found[0..walk.n]) |o| h.orphans_sent.note(gpa, ns, req.key, o) catch {
+            h.orphan_note_failures +|= 1;
+        };
+        h.bulk_inflight.put(gpa, reserved, proposed.index, proposed.term, pass.done, pass.left, @intCast(walk.n));
+        return .{ .park = .{ .proposed = proposed, .answer = S.answer, .release = S.release, .ctx = proposed.index } };
+    }
+
+    /// The answer once a bulk delete's entry applied: apply's, with what
+    /// the proposing call's walk found, from its mark (still there: the
+    /// release comes after the answer). No mark found answers more, so
+    /// the caller asks again rather than stopping early.
+    pub fn answerAfterApply(inflight: *const bulk.InFlight, result: *const persistence_mod.Result) RunsDeleteValue {
+        const applied = answerOf(result);
+        const mark = inflight.byIndex(result.index) orelse return .{ .deleted = applied.deleted, .more = true, .orphans_left = applied.orphans_left, .orphans_taken = 0, .in_progress = false, .orphans_cursor = "" };
+        return .{ .deleted = applied.deleted, .more = applied.more or !mark.done, .orphans_left = @max(applied.orphans_left, mark.left), .orphans_taken = mark.taken, .in_progress = false, .orphans_cursor = mark.cursor };
+    }
 
     /// One run a bulk delete takes, onto its encoded list.
     pub fn appendItem(a: Allocator, list: *std.ArrayListUnmanaged(u8), v: ae.DeletedRun.Value) error{OutOfMemory}!void {
@@ -1908,7 +1995,7 @@ pub const WorkflowHandler = struct {
         const deleted = r.int(u32) orelse 0;
         const more = (r.int(u8) orelse 0) != 0;
         const left = r.int(u32) orelse 0;
-        return .{ .deleted = deleted, .more = more, .orphans_left = left };
+        return .{ .deleted = deleted, .more = more, .orphans_left = left, .orphans_taken = 0, .in_progress = false, .orphans_cursor = "" };
     }
 
     fn noteEnding(self: *WorkflowHandler, run_key: []const u8, proposed: persistence_mod.ProposeResult) void {
@@ -5864,7 +5951,7 @@ test "workflow handler: a bulk delete's leader leaves out an orphan that ended a
     var sent: history_machine.OrphansSent = .{};
     defer sent.deinit(testing.allocator);
     sent.at(testing.allocator, 1);
-    const skip: WorkflowHandler.Skip = .{ .before_ms = 100, .sent = &sent, .ns = .default, .owner = "wf" };
+    const skip: bulk.LeaderSkip = .{ .before_ms = 100, .sent = &sent, .ns = .default, .owner = "wf" };
     const early: history_machine.Orphan = .{ .run = "a", .created_ns = 1, .completed_ms = 99 };
     try testing.expect(!skip.has(early));
     try testing.expect(skip.has(.{ .run = "b", .created_ns = 1, .completed_ms = 100 }));
@@ -11807,4 +11894,30 @@ test "workflow schedule: held at its namespace's quota, a disable clears the hol
     handler.tickSchedules(&shard);
     try testing.expectEqual(@as(?u64, 1 << 30), sched.quota_hold.share);
     try testing.expectEqual(said + 1, handler.holds_said);
+}
+
+test "workflow handler: a bulk delete's answer after apply says more while its pass is incomplete, takes the larger floor, and says more when it finds no mark" {
+    const a = testing.allocator;
+    var f: bulk.InFlight = .{};
+    defer f.deinit(a);
+    var res = persistence_mod.Result{ .index = 9 };
+    res.putInt(u32, 5);
+    res.putInt(u8, 0);
+    res.putInt(u32, 1);
+    // No mark: apply's answer, but more, so the caller asks again.
+    const none = WorkflowHandler.answerAfterApply(&f, &res);
+    try testing.expect(none.more);
+    try testing.expectEqual(@as(u32, 5), none.deleted);
+    try testing.expectEqual(@as(usize, 0), none.orphans_cursor.len);
+    // Its mark: a pass not done says more; the larger floor; its cursor.
+    f.put(a, try f.reserve(a, "\x00\x00\x00\x01wf", "cur"), 9, 1, false, 7, 3);
+    const mid = WorkflowHandler.answerAfterApply(&f, &res);
+    try testing.expect(mid.more);
+    try testing.expectEqual(@as(u32, 7), mid.orphans_left);
+    try testing.expectEqualStrings("cur", mid.orphans_cursor);
+    try testing.expectEqual(@as(u32, 3), mid.orphans_taken);
+    // Done: apply's more stands.
+    f.clear(a);
+    f.put(a, try f.reserve(a, "\x00\x00\x00\x01wf", ""), 9, 1, true, 0, 0);
+    try testing.expect(!WorkflowHandler.answerAfterApply(&f, &res).more);
 }

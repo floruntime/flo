@@ -51,11 +51,67 @@ pub fn durationMs(s: []const u8) ?i64 {
     return std.math.mul(i64, n, unit) catch null;
 }
 
-/// Sends `op` for the owner `key` names until no more ended before the
-/// bound, or a request deleted none (another delete took them meanwhile).
+/// What the loop does after an answer.
+pub const Step = union(enum) {
+    /// None left before the bound: done.
+    done,
+    /// Ask again after this many ms (0: at once).
+    again: u64,
+    /// Nothing deleted for too long, or too many answers that moved nothing:
+    /// stop, and say why.
+    stop: enum { stuck, waited },
+};
+
+/// The loop's state across answers.
+pub const LoopState = struct {
+    /// The wait after an in-progress answer; doubles to `MAX_WAIT_MS`.
+    wait_ms: u64 = 0,
+    /// Answers in a row that deleted nothing and walked nothing.
+    stuck: u32 = 0,
+    /// When the current run of answers that deleted nothing began (ms), 0
+    /// with none.
+    idle_since_ms: u64 = 0,
+
+    pub const FIRST_WAIT_MS: u64 = 20;
+    pub const MAX_WAIT_MS: u64 = 500;
+    /// Answers in a row with more, nothing deleted and no walk going on.
+    pub const MAX_STUCK: u32 = 8;
+    /// How long answers that delete nothing may go on.
+    pub const MAX_IDLE_MS: u64 = 60_000;
+};
+
+/// The next step after answer `r` at `now_ms`. None left comes first: for a
+/// past bound it's final, whatever else is in flight. A call that deleted
+/// runs or dropped orphans made progress. An in-progress answer waits,
+/// backing off; one that walked orphans (its cursor not empty) asks again
+/// at once; neither is a stall, but neither may go on taking nothing past
+/// `MAX_IDLE_MS`.
+pub fn nextStep(r: action_ops.RunsDeleteResponse.Value, st: *LoopState, now_ms: u64) Step {
+    if (!r.more) return .done;
+    if (r.deleted > 0 or r.orphans_taken > 0) {
+        st.* = .{};
+        return .{ .again = 0 };
+    }
+    if (st.idle_since_ms == 0) st.idle_since_ms = now_ms;
+    if (now_ms -| st.idle_since_ms >= LoopState.MAX_IDLE_MS) return .{ .stop = .waited };
+    if (r.in_progress) {
+        st.wait_ms = if (st.wait_ms == 0) LoopState.FIRST_WAIT_MS else @min(st.wait_ms * 2, LoopState.MAX_WAIT_MS);
+        return .{ .again = st.wait_ms };
+    }
+    st.wait_ms = 0;
+    if (r.orphans_cursor.len > 0) return .{ .again = 0 };
+    st.stuck += 1;
+    if (st.stuck >= LoopState.MAX_STUCK) return .{ .stop = .stuck };
+    return .{ .again = 0 };
+}
+
+/// Sends `op` for the owner `key` names until none is left before the
+/// bound, which is computed once: every call of one delete carries it, and
+/// the cursor each answer gives back.
 pub fn run(ctx: *commander.Context, comptime op: proto.OpCode, comptime key: []const u8) commander.Error!void {
     const owner = ctx.getPositional(key) orelse return outcome.usage(ctx, key ++ " is required", .{});
-    const before_ms = boundOf(ctx, @import("stdx").time.milliTimestamp()) orelse
+    const stdx = @import("stdx");
+    const before_ms = boundOf(ctx, stdx.time.milliTimestamp()) orelse
         return outcome.usage(ctx, "give exactly one of --older-than (30d) or --ended-before (Unix ms)", .{});
     const namespace = cli_config.getNamespace(ctx);
     var client = Client.init(ctx.allocator, cli_config.getEndpoint(ctx));
@@ -65,9 +121,13 @@ pub fn run(ctx: *commander.Context, comptime op: proto.OpCode, comptime key: []c
     var deleted: u64 = 0;
     var left: u32 = 0;
     var more = false;
+    var stopped: ?@FieldType(Step, "stop") = null;
+    var cursor_buf: [action_ops.MAX_ORPHANS_CURSOR]u8 = undefined;
+    var cursor: []const u8 = "";
+    var st: LoopState = .{};
     while (true) {
         var body: [action_ops.RunsDeleteRequest.max_size]u8 = undefined;
-        const value = action_ops.RunsDeleteRequest.encodeInto(&body, .{ .ended_before_ms = before_ms, .limit = action_ops.MAX_RUNS_DELETE }) catch return outcome.malformed(ctx, "request");
+        const value = action_ops.RunsDeleteRequest.encodeInto(&body, .{ .ended_before_ms = before_ms, .limit = action_ops.MAX_RUNS_DELETE, .orphans_cursor = cursor }) catch return outcome.malformed(ctx, "request");
         var result = client.sendRequest(op, namespace, owner, value) catch |err| return outcome.requestFailed(ctx, err);
         defer result.deinit();
         try outcome.check(ctx, result);
@@ -77,16 +137,32 @@ pub fn run(ctx: *commander.Context, comptime op: proto.OpCode, comptime key: []c
         deleted += r.deleted;
         left = r.orphans_left;
         more = r.more;
-        if (!r.more or r.deleted == 0) break;
+        @memcpy(cursor_buf[0..r.orphans_cursor.len], r.orphans_cursor);
+        cursor = cursor_buf[0..r.orphans_cursor.len];
+        switch (nextStep(r, &st, stdx.time.monotonicMs())) {
+            .done => break,
+            .again => |ms| if (ms > 0) stdx.time.sleep(ms * std.time.ns_per_ms),
+            .stop => |why| {
+                stopped = why;
+                break;
+            },
+        }
     }
     if (output.getFormat(ctx) == .json) {
-        ctx.print("{{\"deleted\":{d},\"more\":{},\"orphans_left\":{d}}}\n", .{ deleted, more, left });
+        const why: []const u8 = if (stopped) |s| switch (s) {
+            .stuck => "\"stuck\"",
+            .waited => "\"waited\"",
+        } else "null";
+        ctx.print("{{\"deleted\":{d},\"more\":{},\"orphans_left\":{d},\"stopped\":{s}}}\n", .{ deleted, more, left, why });
         return;
     }
     ctx.print("Deleted {d} ended run(s) of {s}\n", .{ deleted, owner });
-    // A batch took none though more ended before the bound: another delete
-    // took them meanwhile, or they changed since read.
-    if (more) ctx.print("More ended before then; run it again to delete them\n", .{});
+    if (stopped) |why| switch (why) {
+        .waited => ctx.print("Nothing deleted for {d} s (a delete of this {s}'s may still be in flight on the leader, which may lack a quorum); run it again later\n", .{ LoopState.MAX_IDLE_MS / 1000, key }),
+        // Answers kept saying more and moved nothing: another delete may
+        // be taking them, or they changed since read.
+        .stuck => ctx.print("More ended before then; run it again to delete them\n", .{}),
+    };
     // An orphan whose drop is on its way isn't sent again: it goes when that
     // drop lands, so asking again needn't take it.
     if (left > 0) ctx.print("{d} orphaned histories are left; they go as their drops land\n", .{left});
@@ -99,4 +175,39 @@ test "runs-delete: a duration's units" {
     try std.testing.expectEqual(@as(?i64, null), durationMs("30"));
     try std.testing.expectEqual(@as(?i64, null), durationMs("-1d"));
     try std.testing.expectEqual(@as(?i64, null), durationMs("1w"));
+}
+
+test "runs-delete stops on none left before it looks at in progress, waits with backoff while in progress, sends the cursor back, never counts a walking answer toward giving up, and stops after 8 stuck answers or 60 s with nothing deleted" {
+    const V = action_ops.RunsDeleteResponse.Value;
+    const none: V = .{ .deleted = 0, .more = false, .orphans_left = 0, .orphans_taken = 0, .in_progress = true, .orphans_cursor = "" };
+    var st: LoopState = .{};
+    try std.testing.expectEqual(Step.done, nextStep(none, &st, 1));
+    // In progress: backs off, and doesn't count toward the 8.
+    const waiting: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .orphans_taken = 0, .in_progress = true, .orphans_cursor = "" };
+    st = .{};
+    try std.testing.expectEqual(Step{ .again = 20 }, nextStep(waiting, &st, 1));
+    try std.testing.expectEqual(Step{ .again = 40 }, nextStep(waiting, &st, 2));
+    for (0..10) |i| _ = nextStep(waiting, &st, 3 + i);
+    try std.testing.expectEqual(Step{ .again = 500 }, nextStep(waiting, &st, 20));
+    try std.testing.expectEqual(@as(u32, 0), st.stuck);
+    // A batch of orphans only, nothing deleted: progress, as a deletion is.
+    const orphans: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .orphans_taken = 63, .in_progress = false, .orphans_cursor = "" };
+    st = .{};
+    for (0..20) |i| try std.testing.expectEqual(Step{ .again = 0 }, nextStep(orphans, &st, 1 + i * 10_000));
+    // A long walk (40,000 skipped rows, 10 answers) is progress, not a stall.
+    const walking: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .orphans_taken = 0, .in_progress = false, .orphans_cursor = "c" };
+    st = .{};
+    for (0..10) |i| try std.testing.expectEqual(Step{ .again = 0 }, nextStep(walking, &st, 1 + i));
+    // A deletion resets everything; 8 answers that moved nothing stop it.
+    const stuck: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .orphans_taken = 0, .in_progress = false, .orphans_cursor = "" };
+    const some: V = .{ .deleted = 3, .more = true, .orphans_left = 0, .orphans_taken = 0, .in_progress = false, .orphans_cursor = "" };
+    st = .{};
+    for (0..7) |i| try std.testing.expectEqual(Step{ .again = 0 }, nextStep(stuck, &st, 1 + i));
+    try std.testing.expectEqual(Step{ .again = 0 }, nextStep(some, &st, 9));
+    for (0..7) |i| try std.testing.expectEqual(Step{ .again = 0 }, nextStep(stuck, &st, 10 + i));
+    try std.testing.expectEqual(Step{ .stop = .stuck }, nextStep(stuck, &st, 20));
+    // 60 s of answers that deleted nothing, of any kind: stop.
+    st = .{};
+    _ = nextStep(waiting, &st, 1000);
+    try std.testing.expectEqual(Step{ .stop = .waited }, nextStep(walking, &st, 1000 + LoopState.MAX_IDLE_MS));
 }

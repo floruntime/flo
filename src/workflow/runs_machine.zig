@@ -1492,7 +1492,7 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     const under = try underWorkflow(arena, ns, p.owner);
     var rest = try view.range(EndedAtFam, under);
     const more = if (try rest.next()) |r| bulk.endedMsOf(r.key, under.len) < p.before_ms else false;
-    const left = try he_machine.orphansOf(.{ .store = view.store }, arena, .workflow, ns, p.owner, &.{}, bulk.Skip{ .before_ms = p.before_ms, .taken = p.orphans });
+    const left = try he_machine.orphansOf(.{ .store = view.store }, arena, .workflow, ns, p.owner, "", &.{}, bulk.Skip{ .before_ms = p.before_ms, .taken = p.orphans });
     out.putInt(u32, deleted);
     out.putInt(u8, @intFromBool(more));
     out.putInt(u32, left.left);
@@ -2462,12 +2462,12 @@ test "workflow runs machine: a leader's sent orphan leaves its set once its mark
     };
     var out: [4]he_machine.Orphan = undefined;
     // At MAX a bulk delete has no room for orphans: the next is left, and counted.
-    const at_cap = try he_machine.orphansOf(read, a, .workflow, .default, "wf", out[0..0], Skip{ .sent = &sent });
+    const at_cap = try he_machine.orphansOf(read, a, .workflow, .default, "wf", "", out[0..0], Skip{ .sent = &sent });
     try testing.expectEqual(@as(u32, 1), at_cap.left);
     // Pruned, only the one still marked stays; the next is taken, it isn't.
     try sent.prune(gpa, read, .workflow);
     try testing.expectEqual(@as(usize, 1), sent.rows.count());
-    const got = try he_machine.orphansOf(read, a, .workflow, .default, "wf", &out, Skip{ .sent = &sent });
+    const got = try he_machine.orphansOf(read, a, .workflow, .default, "wf", "", &out, Skip{ .sent = &sent });
     try testing.expectEqual(@as(usize, 1), got.n);
     try testing.expectEqualStrings("next", out[0].run);
     // Its drop lands: it leaves too.
@@ -3450,4 +3450,51 @@ test "workflow runs machine: past its shard's share a signal is refused, writing
     try testing.expect((try f.command(.workflow_signal, key, try Signal.encodeInto(&sb, .{ .type = "go", .payload = "" }), 7)).refused() == null);
     try testing.expectEqual(Wait.none, f.get("r1").?.wait);
     try testing.expect(pool.useOf(&f.store) > use);
+}
+
+test "history machine: orphansOf stops at its visit cap counting every row, skipped ones too, and goes on from where it stopped" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.scratch.allocator();
+    const read: ReadView = .{ .store = &f.store };
+    // 5000 the walk skips (ended past the bound), then one it can take.
+    var i: u64 = 0;
+    while (i < 5000) : (i += 1) try f.plantOrphan("wf", try std.fmt.allocPrint(a, "l{d:0>5}", .{i}), 7, 200);
+    try f.plantOrphan("wf", "zzzzzzzz", 7, 10);
+    const skip = bulk.Skip{ .before_ms = 100 };
+    var out: [4]he_machine.Orphan = undefined;
+    const first = try he_machine.orphansOf(read, a, .workflow, .default, "wf", "", &out, skip);
+    try testing.expect(first.capped);
+    try testing.expectEqual(@as(usize, 0), first.n);
+    try testing.expect(first.last.len > 0);
+    const second = try he_machine.orphansOf(read, a, .workflow, .default, "wf", first.last, &out, skip);
+    try testing.expect(!second.capped);
+    try testing.expectEqual(@as(usize, 1), second.n);
+    try testing.expectEqualStrings("zzzzzzzz", out[0].run);
+}
+
+test "history machine: orphansOf from the owner's last row stops at the prefix's end, and never walks into the next owner's" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.scratch.allocator();
+    const read: ReadView = .{ .store = &f.store };
+    try f.plantOrphan("wf", "o1", 7, 10);
+    // An owner whose rows sort after "wf"'s, more than a walk's worth: a
+    // walk that left the prefix would reach them and stop at its cap.
+    const after_wf = for (0..1000) |k| {
+        const n = try std.fmt.allocPrint(a, "w{d}", .{k});
+        if (std.mem.order(u8, &he_machine.ownerHash(n), &he_machine.ownerHash("wf")) == .gt) break n;
+    } else unreachable;
+    var i: u64 = 0;
+    while (i < 4200) : (i += 1) try f.plantOrphan(after_wf, try std.fmt.allocPrint(a, "x{d:0>5}", .{i}), 7, 10);
+    const all = try he_machine.orphansOf(read, a, .workflow, .default, "wf", "", &.{}, bulk.Skip{ .before_ms = 100 });
+    try testing.expectEqual(@as(u32, 1), all.left);
+    // From the one row's own position: none after it in this prefix.
+    var key_tail: [2 + 2 + 8]u8 = undefined;
+    std.mem.writeInt(u16, key_tail[0..2], 2, .big);
+    @memcpy(key_tail[2..4], "o1");
+    std.mem.writeInt(u64, key_tail[4..12], 7, .big);
+    const after = try he_machine.orphansOf(read, a, .workflow, .default, "wf", &key_tail, &.{}, bulk.Skip{ .before_ms = 100 });
+    try testing.expect(!after.capped);
+    try testing.expectEqual(@as(u32, 0), after.left);
 }

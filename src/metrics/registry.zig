@@ -954,6 +954,9 @@ pub const ShardMetrics = struct {
     /// The last snapshot bar's index, and the logical bytes applied since.
     bar_last: Atomic(u64) = Atomic(u64).init(0),
     bar_bytes: Atomic(u64) = Atomic(u64).init(0),
+    /// Orphans a bulk delete sent but couldn't note as sent, out of memory:
+    /// each may be sent again once, which takes nothing more.
+    bulk_orphan_note_failures: Atomic(u64) = Atomic(u64).init(0),
     /// HARDSTATE writes (term + vote) that could not be persisted (cumulative),
     /// and how long the current run of failures has lasted in ms (0 while they
     /// persist), computed at publish. While a run holds, each unpersisted vote
@@ -1209,6 +1212,7 @@ pub const ShardMetrics = struct {
         channel_parked_oldest_ms: u64,
         bar_last: u64,
         bar_bytes: u64,
+        bulk_orphan_note_failures: u64,
         reclaim: Reclaim.Value,
         hardstate_failures: u64,
         hardstate_failing_for_ms: u64,
@@ -1300,6 +1304,7 @@ pub const ShardMetrics = struct {
             .channel_parked_oldest_ms = self.channel_parked_oldest_ms.load(.monotonic),
             .bar_last = self.bar_last.load(.monotonic),
             .bar_bytes = self.bar_bytes.load(.monotonic),
+            .bulk_orphan_note_failures = self.bulk_orphan_note_failures.load(.monotonic),
             .reclaim = self.reclaim.get(),
             .hardstate_failures = self.hardstate_failures.load(.monotonic),
             .hardstate_failing_for_ms = self.hardstate_failing_for_ms.load(.monotonic),
@@ -2231,6 +2236,7 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_snapshot_bar_last{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.bar_last });
     try writer.print("flo_shard_snapshot_bar_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.bar_bytes });
     try writeReclaim(writer, snap.shard_id, snap.reclaim);
+    try writer.print("flo_shard_bulk_orphan_note_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.bulk_orphan_note_failures });
     try writer.print("flo_shard_hardstate_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.hardstate_failures });
     try writer.print("flo_shard_hardstate_failing_for_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ snap.shard_id, snap.hardstate_failing_for_ms / 1000, snap.hardstate_failing_for_ms % 1000 });
     try writer.print("flo_shard_buffer_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.buffer_failures });
