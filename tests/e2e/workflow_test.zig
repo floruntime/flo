@@ -4844,3 +4844,93 @@ test "e2e/workflow/runs-delete: on 12 shards, in a namespace of its own, a workf
     try stdx.testing.assertFailed(bad);
     try stdx.testing.assertContains(bad, "give exactly one of --older-than");
 }
+
+/// The shard `name` routes to among `shards`, in namespace `id`.
+fn shardOfName(shards: u16, id: @import("src").node.router.NamespaceId, name: []const u8) u16 {
+    const router = @import("src").node.router;
+    return switch (router.Router.init(shards, 0).route(router.routeNsKey(id, name))) {
+        .local => 0,
+        .shard => |s| s.shard_id,
+    };
+}
+
+// A step's call, and the answer to it, each cross shards once: neither
+// waits for the loop's idle sleep before it is sent. Under sync durability
+// sixteen calls of a missing child take tens of ms; each used to take two
+// idle sleeps of 100 ms, ≥ 3.2 s for the run.
+test "e2e/workflow: on 12 shards with sync durability, sixteen calls of a missing child on another shard take well under a second" {
+    const shards = 12;
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .durability = .sync } });
+    defer ctx.deinit();
+    const ns = "lap-sync";
+    try ctx.exec(&.{ "namespace", "create", ns });
+    // The first namespace created after boot's.
+    const id: @import("src").node.router.NamespaceId = .of(16);
+    var wb: [32]u8 = undefined;
+    var cb: [32]u8 = undefined;
+    var wf: []const u8 = "";
+    var child: []const u8 = "";
+    var i: usize = 0;
+    while (i < 256 and child.len == 0) : (i += 1) {
+        const w = try std.fmt.bufPrint(&wb, "lap-wf-{d}", .{i});
+        if (shardOfName(shards, id, w) == 0) continue;
+        var j: usize = 0;
+        while (j < 256) : (j += 1) {
+            const c = try std.fmt.bufPrint(&cb, "lap-missing-{d}", .{j});
+            if (shardOfName(shards, id, c) != shardOfName(shards, id, w)) {
+                wf = w;
+                child = c;
+                break;
+            }
+        }
+    }
+    if (child.len == 0) return error.TooFewShards;
+
+    const CALLS = 16;
+    var def: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer def.deinit();
+    const w = &def.writer;
+    try w.print("{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"start\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\",\"target_not_found\":\"s1\"}}}},\"steps\":{{", .{ wf, child });
+    for (1..CALLS) |k| {
+        if (k > 1) try w.writeAll(",");
+        var nb: [16]u8 = undefined;
+        const next = if (k + 1 < CALLS) try std.fmt.bufPrint(&nb, "s{d}", .{k + 1}) else "flo.Failed";
+        try w.print("\"s{d}\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\",\"target_not_found\":\"{s}\"}}}}", .{ k, child, next });
+    }
+    try w.writeAll("}}");
+    const path = try writeTempYaml(testing.allocator, def.written(), "lap-sync.json");
+    defer cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", ns });
+    try ctx.exec(&.{ "workflow", "start", wf, "{}", "--run-id", "lap-1", "-n", ns });
+
+    // Ended: every call answered, the last step's not-found failing it.
+    var ended = false;
+    var tries: usize = 0;
+    while (tries < 300 and !ended) : (tries += 1) {
+        var st = try ctx.cli.run(&.{ "workflow", "status", "lap-1", "-n", ns });
+        defer st.deinit();
+        ended = st.stdoutContains("Status:   failed");
+        if (!ended) stdx.time.sleep(50 * std.time.ns_per_ms);
+    }
+    try testing.expect(ended);
+
+    var h = try ctx.cli.run(&.{ "workflow", "history", "lap-1", "-l", "1000", "-o", "json", "-n", ns });
+    defer h.deinit();
+    const Event = struct { type: []const u8, timestamp: i64 };
+    const parsed = try std.json.parseFromSlice([]Event, testing.allocator, h.stdout, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    var first: ?i64 = null;
+    var last: i64 = 0;
+    var answers: usize = 0;
+    for (parsed.value) |e| {
+        if (first == null and std.mem.eql(u8, e.type, "awaiting_child")) first = e.timestamp;
+        if (std.mem.eql(u8, e.type, "child_not_found")) {
+            answers += 1;
+            last = e.timestamp;
+        }
+    }
+    try testing.expectEqual(@as(usize, CALLS), answers);
+    const took = last - (first orelse return error.NoCall);
+    std.debug.print("sixteen missing-child calls on 12 shards took {d} ms\n", .{took});
+    try testing.expect(took < 1_000);
+}
