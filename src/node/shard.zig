@@ -34672,6 +34672,16 @@ test "Shard: a call applied after its tick's channel scan is sent at the next ti
     a.noteChannelBehind(true);
     try std.testing.expect(!a.channel_behind);
     try std.testing.expect(a.loopTimeoutMs(false) > 0);
+    // A shard whose channels hold nothing (a sender's last message acked
+    // and trimmed, nothing ever received) stops its scans early, so the
+    // trim's commit is never seen: that mustn't keep an idle shard up.
+    const one = &two.shards[1];
+    const fams = &one.defaultPartition().store.families;
+    for ([_]usize{ channels_mod.OutFam.ID, channels_mod.InFam.ID, channels_mod.ParkFam.ID }) |id| try std.testing.expectEqual(@as(usize, 0), fams[id].count);
+    one.channel.seen.out +%= 1;
+    try std.testing.expect(one.channel.behind(.{ .store = &one.defaultPartition().store }));
+    one.noteChannelBehind(true);
+    try std.testing.expect(!one.channel_behind);
 }
 
 test "Shard: a call its scan can't send yet, its entry not yet on disk, doesn't keep the loop up" {
