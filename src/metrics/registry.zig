@@ -687,8 +687,8 @@ pub const ServerMetrics = struct {
 /// my_metrics.recordCommand();
 /// my_metrics.recordBytesReceived(1024);
 /// ```
-/// The most namespaces a shard's log-bytes series names; the rest sum as
-/// `other`, so the series stay bounded however many namespaces write.
+/// The most namespaces a shard's log-bytes series names; the rest sum under
+/// `LogTop.REST`, so the series stay bounded however many namespaces write.
 pub const LOG_TOP = 64;
 
 /// A shard's log bytes by namespace, as its last reclaim pass published
@@ -696,6 +696,9 @@ pub const LOG_TOP = 64;
 /// path; a scrape only copies them out.
 pub const LogTop = struct {
     pub const NAME_MAX = @import("../protocol/limits.zig").MAX_NAMESPACE_NAME;
+    /// The remainder's label: a leading '_' is refused in a name, so no
+    /// namespace has it.
+    pub const REST = "_other";
     pub const Row = struct { name: [NAME_MAX]u8 = undefined, name_len: u8 = 0, bytes: u64 = 0 };
 
     mutex: @import("stdx").Mutex = .{},
@@ -719,8 +722,10 @@ pub const LogTop = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (!self.published) return;
+        // Names print unescaped: a namespace name is `[a-z0-9_-]`, which
+        // needs none in a label. A wider charset must add escaping here.
         for (self.rows[0..self.len]) |r| try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"{s}\"}} {d}\n", .{ shard_id, r.name[0..r.name_len], r.bytes });
-        try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"other\"}} {d}\n", .{ shard_id, self.other });
+        try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"" ++ REST ++ "\"}} {d}\n", .{ shard_id, self.other });
     }
 };
 
@@ -1699,7 +1704,7 @@ pub const MetricsRegistry = struct {
             for (counters) |*shard| {
                 try writeShardMetrics(writer, shard.snapshot());
             }
-            try writer.print("\n# HELP flo_namespace_log_bytes Log bytes each namespace's entries took on a shard, refused ones too, as its last reclaim pass counted them: appended, not reclaimed; not disk usage of live data. The top 64 by bytes, the rest as other\n", .{});
+            try writer.print("\n# HELP flo_namespace_log_bytes Log bytes each namespace's entries took on a shard, refused ones too, as its last reclaim pass counted them: appended, not reclaimed; not disk usage of live data. The top 64 by bytes, the rest as _other\n", .{});
             try writer.print("# TYPE flo_namespace_log_bytes gauge\n", .{});
             for (counters) |*shard| try shard.log_top.write(writer, shard.shard_id);
         }
@@ -2600,5 +2605,28 @@ test "metrics: a shard's reclaim view and its log bytes by namespace show once a
     try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_pinned_bytes{shard_id=\"0\"} 900") != null);
     try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_stream_pin{shard_id=\"0\"} 7") != null);
     try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"orgs\"} 600") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"other\"} 300") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"_other\"} 300") != null);
+}
+
+test "metrics: a namespace named other and the remainder are two series, never one label set twice" {
+    const allocator = testing.allocator;
+    var registry = MetricsRegistry.init(allocator);
+    defer registry.deinit();
+    try registry.initShards(1);
+    const s = registry.shardMetrics(0).?;
+    var row: LogTop.Row = .{ .bytes = 600 };
+    @memcpy(row.name[0..5], "other");
+    row.name_len = 5;
+    s.log_top.publish(&.{row}, 300);
+    const text = try registry.exportPrometheus(allocator);
+    defer allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"other\"} 600") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"_other\"} 300") != null);
+    // Each label set once.
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var seen: usize = 0;
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"other\"}")) seen += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
 }

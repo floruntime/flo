@@ -8226,7 +8226,9 @@ pub const Shard = struct {
         var rows: [LOG_TOP]LogTop.Row = undefined;
         for (top.rows[0..top.len], rows[0..top.len]) |t, *r| {
             r.* = .{ .bytes = t.bytes };
-            const name = self.metricsNamespace(.of(t.ns)) orelse (if (t.ns == ns_table.SYSTEM.int()) "system" else std.fmt.bufPrint(&r.name, "id {d}", .{t.ns}) catch "");
+            // One the table doesn't name yet gets a label no namespace can
+            // have (a leading '_'), as the system's own name has.
+            const name = self.metricsNamespace(.of(t.ns)) orelse (if (t.ns == ns_table.SYSTEM.int()) "_flo" else std.fmt.bufPrint(&r.name, "_id_{d}", .{t.ns}) catch "");
             const len = @min(name.len, LogTop.NAME_MAX);
             if (name.ptr != &r.name) @memcpy(r.name[0..len], name[0..len]);
             r.name_len = @intCast(len);
