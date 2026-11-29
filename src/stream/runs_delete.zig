@@ -1,10 +1,15 @@
 //! What the two bulk deletes of ended runs share, a workflow's and an
 //! action's (`workflow_runs_delete`, `action_runs_delete`): reading their
-//! ended indexes, and which orphans an answer counts.
+//! ended indexes; which orphans an answer counts and which a leader leaves
+//! out; the cursor a caller carries through its walk over an owner's
+//! orphans (`Cursor`, `passAfter`); and a leader's one batch in flight per
+//! owner (`InFlight`).
 
 const std = @import("std");
 const ae = @import("../protocol/action_entries.zig");
+const he = @import("../protocol/history_entries.zig");
 const hm = @import("history_machine.zig");
+const NamespaceId = @import("../namespace/table.zig").Id;
 
 /// The time an ended-index key under `prefix_len` bytes says its run ended.
 pub fn endedMsOf(key: []const u8, prefix_len: usize) i64 {
@@ -27,9 +32,6 @@ pub const Skip = struct {
         return false;
     }
 };
-
-const he = @import("../protocol/history_entries.zig");
-const NamespaceId = @import("../namespace/table.zig").Id;
 
 /// The orphans a bulk delete's leader leaves out: those that ended at or
 /// after its bound, and those whose drop it sent this term, which it
@@ -126,6 +128,8 @@ pub const InFlight = struct {
         /// The proposing call's pass, for the answer after its entry applies.
         done: bool,
         left: u32,
+        /// Orphans its batch takes.
+        taken: u32,
         cursor: []u8,
     };
 
@@ -160,8 +164,15 @@ pub const InFlight = struct {
         return null;
     }
 
+    /// Tests: the next `reserve` fails as if out of memory.
+    pub var fail_reserve_for_tests: bool = false;
+
     /// Room for one mark more, and its key and cursor: before the propose.
     pub fn reserve(self: *InFlight, a: std.mem.Allocator, key: []const u8, cursor: []const u8) error{OutOfMemory}!Reserved {
+        if (@import("builtin").is_test and fail_reserve_for_tests) {
+            fail_reserve_for_tests = false;
+            return error.OutOfMemory;
+        }
         try self.marks.ensureUnusedCapacity(a, 1);
         const k = try a.dupe(u8, key);
         errdefer a.free(k);
@@ -175,12 +186,12 @@ pub const InFlight = struct {
 
     /// The mark, set from what `reserve` set aside: it can't fail. A mark
     /// for the key already there is a stale one `live` would drop.
-    pub fn put(self: *InFlight, a: std.mem.Allocator, r: Reserved, index: u64, term: u64, done: bool, left: u32) void {
+    pub fn put(self: *InFlight, a: std.mem.Allocator, r: Reserved, index: u64, term: u64, done: bool, left: u32, taken: u32) void {
         if (self.marks.fetchRemove(r.key)) |old| {
             a.free(old.key);
             a.free(old.value.cursor);
         }
-        self.marks.putAssumeCapacityNoClobber(r.key, .{ .index = index, .term = term, .done = done, .left = left, .cursor = r.cursor });
+        self.marks.putAssumeCapacityNoClobber(r.key, .{ .index = index, .term = term, .done = done, .left = left, .taken = taken, .cursor = r.cursor });
     }
 
     /// The mark whose entry is at `index`, if any.
@@ -218,7 +229,7 @@ test "runs delete: the answer after a batch applies says more while its pass is 
     var f: InFlight = .{};
     defer f.deinit(a);
     const r = try f.reserve(a, "\x00\x00\x00\x01act", "cur");
-    f.put(a, r, 9, 1, false, 4);
+    f.put(a, r, 9, 1, false, 4, 0);
     const m = f.byIndex(9).?;
     try std.testing.expect(!m.done);
     try std.testing.expectEqual(@as(u32, 4), m.left);
@@ -236,11 +247,11 @@ test "runs delete: a live mark is one of this term whose entry hasn't applied; a
     var f: InFlight = .{};
     defer f.deinit(a);
     const key = "\x00\x00\x00\x01act";
-    f.put(a, try f.reserve(a, key, ""), 9, 2, true, 0);
+    f.put(a, try f.reserve(a, key, ""), 9, 2, true, 0, 0);
     try std.testing.expect(f.live(a, key, 2, 8) != null);
     try std.testing.expect(f.live(a, key, 3, 8) == null);
     try std.testing.expectEqual(@as(usize, 0), f.marks.count());
-    f.put(a, try f.reserve(a, key, ""), 9, 2, true, 0);
+    f.put(a, try f.reserve(a, key, ""), 9, 2, true, 0, 0);
     try std.testing.expect(f.live(a, key, 2, 9) == null);
     try std.testing.expectEqual(@as(usize, 0), f.marks.count());
 }

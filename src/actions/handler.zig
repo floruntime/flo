@@ -1511,7 +1511,9 @@ pub const ActionsHandler = struct {
         if (req.key.len == 0) return error.NotFound;
         if (client_names.hasControl(req.key)) return .{ .refused = .{ .status = .bad_request, .refusal = proto.notRun(comptime client_names.controlRefusal("an action name")) } };
         // No action has a name that long, so none has runs.
-        if (req.key.len > ae.MAX_ACTION_NAME) return .{ .answer = WorkflowHandler.noneLeft(cursor) };
+        // A malformed cursor is refused, whatever the owner.
+        _ = bulk.Cursor.decode(cursor) catch return .{ .refused = .{ .status = .bad_request, .refusal = WorkflowHandler.BAD_CURSOR } };
+        if (req.key.len > ae.MAX_ACTION_NAME) return .{ .answer = WorkflowHandler.noneLeft("") };
         return WorkflowHandler.runsDeleteCall(BulkSide, shard, req, before_ms, limit, cursor);
     }
 

@@ -6179,6 +6179,7 @@ pub const Shard = struct {
             self.publishParked(sm);
             sm.bar_last.store(self.defaultPartition().last_bar, .monotonic);
             sm.bar_bytes.store(self.defaultPartition().bar_bytes, .monotonic);
+            sm.bulk_orphan_note_failures.store(self.workflow_handler.orphan_note_failures +| self.actions_handler.orphan_note_failures, .monotonic);
             // A duration, not the monotonic start: a raw clock reading means
             // nothing to a reader and Prometheus can't subtract it.
             sm.flushes_failing_for_ms.store(if (self.flushes_failing_since_ms == 0) 0 else nowMs() -| self.flushes_failing_since_ms, .monotonic);
@@ -36910,11 +36911,16 @@ test "actions: a bulk delete's cursor too long, of another version, a bad clean 
     bad_clean[1] = 2;
     var bad_len = good;
     std.mem.writeInt(u16, bad_len[10..12], 5, .big);
-    for ([_][]const u8{ &bad_version, &bad_clean, &bad_len, good[0..12] }) |c| {
+    // Too short to hold even an empty position, at every length short of it.
+    for ([_][]const u8{ &bad_version, &bad_clean, &bad_len, good[0..1], good[0..10], good[0..11], good[0..12], good[0..19] }) |c| {
         const resp = try w.call("act", 100, 63, c);
         try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), resp.header.status);
     }
     try std.testing.expect(try w.marked("act", "o1"));
+    // An owner longer than any action's still has its cursor checked: one
+    // rule, a malformed cursor is refused.
+    const long: [@import("../protocol/action_entries.zig").MAX_ACTION_NAME + 1]u8 = @splat('a');
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), (try w.call(&long, 100, 63, &bad_version)).header.status);
     // Past every row of the owner's: the walk ends there, and takes no
     // other owner's.
     try BulkHoldTest.plant(&w.t.shard, a, "zzz-other", "o1", 10);
@@ -36979,4 +36985,62 @@ test "Shard: a workflow's bulk delete while its batch is in flight proposes noth
     try std.testing.expectEqual(@as(u32, 1), r.orphans_left);
     try ParkTest.ack(&shard);
     try std.testing.expectEqual(@as(usize, 0), wh.bulk_inflight.marks.count());
+}
+
+test "actions: a bulk delete out of memory before its propose is refused with nothing proposed, and one out of memory after it still parks and is answered" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o1", 10);
+    // Through test-only hooks: the handler's allocator also backs the call's
+    // arena and its long-lived maps, so a failing allocator's index would
+    // have to count every allocation before the reservation.
+    // At the mark's reservation: nothing proposed, so "not run" is true.
+    const last = h.t.shard.raft_node.log.lastIndex();
+    bulk_mod.InFlight.fail_reserve_for_tests = true;
+    const resp = try h.t.call(.action_runs_delete, "act", try h.body(std.math.maxInt(i64), ""));
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.internal_error), resp.header.status);
+    try std.testing.expectEqual(proto.Ran.no, (try resp.refused()).ran);
+    try std.testing.expectEqual(last, h.t.shard.raft_node.log.lastIndex());
+    try std.testing.expectEqual(@as(usize, 0), h.marks());
+    // At the note after the propose: proposed, so it parks; its mark is set,
+    // the failure counted, and it's answered from its apply.
+    @import("../stream/history_machine.zig").OrphansSent.fail_note_for_tests = true;
+    _ = try h.inFlight("act", std.math.maxInt(i64));
+    try std.testing.expectEqual(@as(usize, 1), h.marks());
+    try std.testing.expectEqual(@as(u64, 1), h.t.shard.actions_handler.orphan_note_failures);
+    // And it shows.
+    var sm: @import("../metrics/registry.zig").ShardMetrics = .{ .shard_id = 0 };
+    h.t.shard.shard_metrics = &sm;
+    defer h.t.shard.shard_metrics = null;
+    h.t.shard.publishHealth();
+    try std.testing.expectEqual(@as(u64, 1), sm.bulk_orphan_note_failures.load(.monotonic));
+    const r = try h.acked();
+    try std.testing.expect(!r.in_progress);
+}
+
+test "actions: bulk deletes of 600 orphans and no runs reach none left through the CLI's own loop, never stopping on a batch of orphans" {
+    const cli = @import("../cli/commands/runs_delete.zig");
+    var w: BulkWalkTest = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    try plantOrphans(&w.t.shard, a, "act", "o", 600, 10);
+    var st: cli.LoopState = .{};
+    var cursor: []const u8 = "";
+    var taken: u64 = 0;
+    var calls: usize = 0;
+    while (true) : (calls += 1) {
+        try std.testing.expect(calls < 20);
+        const r = try w.ask("act", 100, cursor);
+        taken += r.orphans_taken;
+        cursor = try a.dupe(u8, r.orphans_cursor);
+        switch (cli.nextStep(r, &st, 1 + calls)) {
+            .done => break,
+            .again => {},
+            .stop => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 600), taken);
 }

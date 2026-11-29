@@ -24,6 +24,16 @@ fn roleOf(cluster: *ClusterContext, node: usize) ![]const u8 {
     return "other";
 }
 
+/// The term node `node` reports.
+fn termOf(cluster: *ClusterContext, node: usize) !u64 {
+    const out = try cluster.execCaptureOn(node, &.{ "cluster", "status", "-o", "json" });
+    defer cluster.allocator.free(out);
+    const start = (std.mem.indexOf(u8, out, "\"term\":") orelse return error.NoTerm) + "\"term\":".len;
+    var end = start;
+    while (end < out.len and std.ascii.isDigit(out[end])) end += 1;
+    return std.fmt.parseInt(u64, out[start..end], 10);
+}
+
 fn leaderOf(cluster: *ClusterContext) !usize {
     for (0..100) |_| {
         for (0..cluster.node_count) |i| {
@@ -77,23 +87,33 @@ fn logBytes(cluster: *ClusterContext, node: usize, ns: []const u8) !u64 {
     return logBytesOf(out) orelse error.NoLogBytes;
 }
 
-/// What `clients` concurrent runs-deletes of `action` did: deleted in all,
-/// and whether any stopped early or was refused.
-const Outcome = struct { deleted: u64, early: bool, refused: bool };
+/// What `clients` concurrent runs-deletes did: deleted in all, whether any
+/// stopped early, and the output of one that printed no count, if any,
+/// with whether it was refused for leadership (which a retry may meet).
+const Outcome = struct {
+    deleted: u64,
+    early: bool,
+    failure: ?[]u8 = null,
+    leadership: bool = false,
+
+    fn deinit(o: *Outcome) void {
+        if (o.failure) |f| testing.allocator.free(f);
+    }
+};
 
 fn deleteConcurrently(cluster: *ClusterContext, node: usize, kind: []const u8, ns: []const u8, owner: []const u8, clients: usize) !Outcome {
     var cmds: [CLIENTS]Async = undefined;
     for (cmds[0..clients]) |*c| c.* = try cluster.clis[node].?.runAsync(&.{ kind, "runs-delete", owner, "--ended-before", "9999999999999", "-n", ns });
-    var o: Outcome = .{ .deleted = 0, .early = false, .refused = false };
+    var o: Outcome = .{ .deleted = 0, .early = false };
     for (cmds[0..clients]) |c| {
         defer c.deinit();
         var r = try c.waitWithTimeout(120_000);
         defer r.deinit();
         // The CLI exits 0 on a refusal: its output says.
         if (r.stdoutContains("run it again") or r.stderrContains("run it again")) o.early = true;
-        if (r.stderrContains("unavailable") or r.stdoutContains("unavailable")) o.refused = true;
         o.deleted += deletedOf(r.stdout) orelse {
-            o.refused = true;
+            if (o.failure == null) o.failure = try std.fmt.allocPrint(testing.allocator, "{s}{s}", .{ r.stdout, r.stderr });
+            if (r.stdoutContains("leader") or r.stderrContains("leader")) o.leadership = true;
             continue;
         };
     }
@@ -121,13 +141,16 @@ test "e2e/action/cluster: four concurrent runs-delete of one action, sent to the
         try endRuns(&cluster, leader, ns, a);
         try endRuns(&cluster, leader, ns, b);
         // One client: the baseline.
+        const term = try termOf(&cluster, leader);
         const before_a = try logBytes(&cluster, leader, ns);
-        const one = try deleteConcurrently(&cluster, leader, "action", ns, a, 1);
+        var one = try deleteConcurrently(&cluster, leader, "action", ns, a, 1);
+        defer one.deinit();
         const after_a = try logBytes(&cluster, leader, ns);
         // Four at once.
-        const many = try deleteConcurrently(&cluster, leader, "action", ns, b, CLIENTS);
+        var many = try deleteConcurrently(&cluster, leader, "action", ns, b, CLIENTS);
+        defer many.deinit();
         const after_b = try logBytes(&cluster, leader, ns);
-        if (one.refused or many.refused or try leaderOf(&cluster) != leader) continue;
+        if (try settled(&cluster, leader, term, &.{ one, many })) |again| if (again) continue;
         try testing.expectEqual(@as(u64, RUNS), one.deleted);
         try testing.expectEqual(@as(u64, RUNS), many.deleted);
         try testing.expect(!one.early and !many.early);
@@ -142,8 +165,23 @@ test "e2e/action/cluster: four concurrent runs-delete of one action, sent to the
         try testing.expect(many_delta < one_delta + 63 * 18);
         return;
     }
-    std.debug.print("leadership moved or a client was refused in each of 3 attempts; no bytes asserted\n", .{});
+    std.debug.print("leadership moved in each of 3 attempts; no bytes asserted\n", .{});
     return error.LeadershipChurn;
+}
+
+/// Whether to run a phase again: only when leadership moved under it
+/// (the term or the leader changed, or a client was refused for it). A
+/// client that printed no count for any other reason fails the test now,
+/// with its output. Null when every client finished.
+fn settled(cluster: *ClusterContext, leader: usize, term: u64, outcomes: []const Outcome) !?bool {
+    const moved = (try leaderOf(cluster)) != leader or (try termOf(cluster, leader)) != term;
+    for (outcomes) |o| if (o.failure) |f| {
+        if (moved or o.leadership) return true;
+        std.debug.print("a runs-delete printed no count, and leadership didn't move:\n{s}\n", .{f});
+        return error.ClientRefused;
+    };
+    if (moved) return true;
+    return null;
 }
 
 /// `RUNS` ended runs of a new workflow `wf` in `ns`, through node `node`:
@@ -191,12 +229,15 @@ test "e2e/workflow/cluster: four concurrent runs-delete of one workflow, sent to
         const b = try std.fmt.bufPrint(&bb, "wf-b{d}", .{attempt});
         try endWorkflowRuns(&cluster, leader, ns, a);
         try endWorkflowRuns(&cluster, leader, ns, b);
+        const term = try termOf(&cluster, leader);
         const before_a = try logBytes(&cluster, leader, ns);
-        const one = try deleteConcurrently(&cluster, leader, "workflow", ns, a, 1);
+        var one = try deleteConcurrently(&cluster, leader, "workflow", ns, a, 1);
+        defer one.deinit();
         const after_a = try logBytes(&cluster, leader, ns);
-        const many = try deleteConcurrently(&cluster, leader, "workflow", ns, b, CLIENTS);
+        var many = try deleteConcurrently(&cluster, leader, "workflow", ns, b, CLIENTS);
+        defer many.deinit();
         const after_b = try logBytes(&cluster, leader, ns);
-        if (one.refused or many.refused or try leaderOf(&cluster) != leader) continue;
+        if (try settled(&cluster, leader, term, &.{ one, many })) |again| if (again) continue;
         try testing.expectEqual(@as(u64, RUNS), one.deleted);
         try testing.expectEqual(@as(u64, RUNS), many.deleted);
         try testing.expect(!one.early and !many.early);

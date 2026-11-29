@@ -838,7 +838,14 @@ pub const OrphansSent = struct {
         return self.rows.contains(id(ns, owner, o));
     }
 
+    /// Tests: the next `note` fails as if out of memory.
+    pub var fail_note_for_tests: bool = false;
+
     pub fn note(self: *OrphansSent, a: std.mem.Allocator, ns: NamespaceId, owner: []const u8, o: Orphan) error{OutOfMemory}!void {
+        if (@import("builtin").is_test and fail_note_for_tests) {
+            fail_note_for_tests = false;
+            return error.OutOfMemory;
+        }
         if (self.full()) return;
         const gop = try self.rows.getOrPut(a, id(ns, owner, o));
         if (gop.found_existing) return;

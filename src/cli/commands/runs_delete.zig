@@ -81,13 +81,14 @@ pub const LoopState = struct {
 };
 
 /// The next step after answer `r` at `now_ms`. None left comes first: for a
-/// past bound it's final, whatever else is in flight. An in-progress
-/// answer waits, backing off; one that walked orphans (its cursor not
-/// empty) asks again at once; both are progress, not a stall, but neither
-/// may go on deleting nothing past `MAX_IDLE_MS`.
+/// past bound it's final, whatever else is in flight. A call that deleted
+/// runs or dropped orphans made progress. An in-progress answer waits,
+/// backing off; one that walked orphans (its cursor not empty) asks again
+/// at once; neither is a stall, but neither may go on taking nothing past
+/// `MAX_IDLE_MS`.
 pub fn nextStep(r: action_ops.RunsDeleteResponse.Value, st: *LoopState, now_ms: u64) Step {
     if (!r.more) return .done;
-    if (r.deleted > 0) {
+    if (r.deleted > 0 or r.orphans_taken > 0) {
         st.* = .{};
         return .{ .again = 0 };
     }
@@ -148,7 +149,11 @@ pub fn run(ctx: *commander.Context, comptime op: proto.OpCode, comptime key: []c
         }
     }
     if (output.getFormat(ctx) == .json) {
-        ctx.print("{{\"deleted\":{d},\"more\":{},\"orphans_left\":{d}}}\n", .{ deleted, more, left });
+        const why: []const u8 = if (stopped) |s| switch (s) {
+            .stuck => "\"stuck\"",
+            .waited => "\"waited\"",
+        } else "null";
+        ctx.print("{{\"deleted\":{d},\"more\":{},\"orphans_left\":{d},\"stopped\":{s}}}\n", .{ deleted, more, left, why });
         return;
     }
     ctx.print("Deleted {d} ended run(s) of {s}\n", .{ deleted, owner });
@@ -174,24 +179,28 @@ test "runs-delete: a duration's units" {
 
 test "runs-delete stops on none left before it looks at in progress, waits with backoff while in progress, sends the cursor back, never counts a walking answer toward giving up, and stops after 8 stuck answers or 60 s with nothing deleted" {
     const V = action_ops.RunsDeleteResponse.Value;
-    const none: V = .{ .deleted = 0, .more = false, .orphans_left = 0, .in_progress = true, .orphans_cursor = "" };
+    const none: V = .{ .deleted = 0, .more = false, .orphans_left = 0, .orphans_taken = 0, .in_progress = true, .orphans_cursor = "" };
     var st: LoopState = .{};
     try std.testing.expectEqual(Step.done, nextStep(none, &st, 1));
     // In progress: backs off, and doesn't count toward the 8.
-    const waiting: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .in_progress = true, .orphans_cursor = "" };
+    const waiting: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .orphans_taken = 0, .in_progress = true, .orphans_cursor = "" };
     st = .{};
     try std.testing.expectEqual(Step{ .again = 20 }, nextStep(waiting, &st, 1));
     try std.testing.expectEqual(Step{ .again = 40 }, nextStep(waiting, &st, 2));
     for (0..10) |i| _ = nextStep(waiting, &st, 3 + i);
     try std.testing.expectEqual(Step{ .again = 500 }, nextStep(waiting, &st, 20));
     try std.testing.expectEqual(@as(u32, 0), st.stuck);
+    // A batch of orphans only, nothing deleted: progress, as a deletion is.
+    const orphans: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .orphans_taken = 63, .in_progress = false, .orphans_cursor = "" };
+    st = .{};
+    for (0..20) |i| try std.testing.expectEqual(Step{ .again = 0 }, nextStep(orphans, &st, 1 + i * 10_000));
     // A long walk (40,000 skipped rows, 10 answers) is progress, not a stall.
-    const walking: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .in_progress = false, .orphans_cursor = "c" };
+    const walking: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .orphans_taken = 0, .in_progress = false, .orphans_cursor = "c" };
     st = .{};
     for (0..10) |i| try std.testing.expectEqual(Step{ .again = 0 }, nextStep(walking, &st, 1 + i));
     // A deletion resets everything; 8 answers that moved nothing stop it.
-    const stuck: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .in_progress = false, .orphans_cursor = "" };
-    const some: V = .{ .deleted = 3, .more = true, .orphans_left = 0, .in_progress = false, .orphans_cursor = "" };
+    const stuck: V = .{ .deleted = 0, .more = true, .orphans_left = 0, .orphans_taken = 0, .in_progress = false, .orphans_cursor = "" };
+    const some: V = .{ .deleted = 3, .more = true, .orphans_left = 0, .orphans_taken = 0, .in_progress = false, .orphans_cursor = "" };
     st = .{};
     for (0..7) |i| try std.testing.expectEqual(Step{ .again = 0 }, nextStep(stuck, &st, 1 + i));
     try std.testing.expectEqual(Step{ .again = 0 }, nextStep(some, &st, 9));

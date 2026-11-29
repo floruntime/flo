@@ -3479,9 +3479,14 @@ test "history machine: orphansOf from the owner's last row stops at the prefix's
     const a = f.scratch.allocator();
     const read: ReadView = .{ .store = &f.store };
     try f.plantOrphan("wf", "o1", 7, 10);
-    // Another owner whose rows sort right after "wf"'s, whatever its hash.
-    const names = [_][]const u8{ "wf1", "wf2", "wf3", "wf4", "wf5", "wf6", "wf7", "wf8" };
-    for (names) |n| try f.plantOrphan(n, "o1", 7, 10);
+    // An owner whose rows sort after "wf"'s, more than a walk's worth: a
+    // walk that left the prefix would reach them and stop at its cap.
+    const after_wf = for (0..1000) |k| {
+        const n = try std.fmt.allocPrint(a, "w{d}", .{k});
+        if (std.mem.order(u8, &he_machine.ownerHash(n), &he_machine.ownerHash("wf")) == .gt) break n;
+    } else unreachable;
+    var i: u64 = 0;
+    while (i < 4200) : (i += 1) try f.plantOrphan(after_wf, try std.fmt.allocPrint(a, "x{d:0>5}", .{i}), 7, 10);
     const all = try he_machine.orphansOf(read, a, .workflow, .default, "wf", "", &.{}, bulk.Skip{ .before_ms = 100 });
     try testing.expectEqual(@as(u32, 1), all.left);
     // From the one row's own position: none after it in this prefix.
