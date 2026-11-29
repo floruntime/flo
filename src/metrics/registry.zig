@@ -671,22 +671,6 @@ pub const ServerMetrics = struct {
 // Per-Shard Metrics
 // =============================================================================
 
-/// Per-shard metrics for the thread-per-shard architecture.
-///
-/// Each CPU-pinned shard thread updates its own ShardMetrics instance via
-/// lock-free atomics. The dedicated metrics HTTP thread reads all shard
-/// instances during Prometheus export — no mutex contention on the hot path.
-///
-/// Usage:
-/// ```zig
-/// // During node startup (once)
-/// try registry.initShards(num_cpus);
-///
-/// // In each shard thread
-/// const my_metrics = registry.shardMetrics(shard_id).?;
-/// my_metrics.recordCommand();
-/// my_metrics.recordBytesReceived(1024);
-/// ```
 /// The most namespaces a shard's log-bytes series names; the rest sum under
 /// `LogTop.REST`, so the series stay bounded however many namespaces write.
 pub const LOG_TOP = 64;
@@ -736,6 +720,9 @@ pub const Reclaim = struct {
     pub const TERMS = [_][]const u8{ "snapshot", "applied", "peers", "streams" };
     pub const ROLES = [_][]const u8{ "leader", "follower" };
 
+    /// Odd while a pass's values are being written: a reader that saw it
+    /// odd, or saw it move, reads again, so it never mixes two passes.
+    seq: Atomic(u64) = .init(0),
     /// When the pass finished, monotonic ms; 0 before the first.
     finished_ms: Atomic(u64) = .init(0),
     through: Atomic(u64) = .init(0),
@@ -748,18 +735,30 @@ pub const Reclaim = struct {
 
     pub const Value = struct { finished_ms: u64, through: u64, binding: u8, role: u8, stream_pin: u64, pinned_bytes: u64, skipped: u64 };
 
+    /// One writer: the shard's own thread.
     pub fn set(self: *Reclaim, v: Value) void {
+        _ = self.seq.fetchAdd(1, .acq_rel);
+        defer _ = self.seq.fetchAdd(1, .release);
         self.through.store(v.through, .monotonic);
         self.binding.store(v.binding, .monotonic);
         self.role.store(v.role, .monotonic);
         self.stream_pin.store(v.stream_pin, .monotonic);
         self.pinned_bytes.store(v.pinned_bytes, .monotonic);
         self.skipped.store(v.skipped, .monotonic);
-        self.finished_ms.store(v.finished_ms, .release);
+        self.finished_ms.store(v.finished_ms, .monotonic);
     }
 
     pub fn get(self: *const Reclaim) Value {
-        return .{ .finished_ms = self.finished_ms.load(.acquire), .through = self.through.load(.monotonic), .binding = self.binding.load(.monotonic), .role = self.role.load(.monotonic), .stream_pin = self.stream_pin.load(.monotonic), .pinned_bytes = self.pinned_bytes.load(.monotonic), .skipped = self.skipped.load(.monotonic) };
+        while (true) {
+            const before = self.seq.load(.acquire);
+            const v = self.read();
+            if (before & 1 == 0 and self.seq.load(.acquire) == before) return v;
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn read(self: *const Reclaim) Value {
+        return .{ .finished_ms = self.finished_ms.load(.acquire), .through = self.through.load(.acquire), .binding = self.binding.load(.acquire), .role = self.role.load(.acquire), .stream_pin = self.stream_pin.load(.acquire), .pinned_bytes = self.pinned_bytes.load(.acquire), .skipped = self.skipped.load(.acquire) };
     }
 
     pub fn termName(v: Value) []const u8 {
@@ -771,6 +770,22 @@ pub const Reclaim = struct {
     }
 };
 
+/// Per-shard metrics for the thread-per-shard architecture.
+///
+/// Each CPU-pinned shard thread updates its own ShardMetrics instance via
+/// lock-free atomics. The dedicated metrics HTTP thread reads all shard
+/// instances during Prometheus export — no mutex contention on the hot path.
+///
+/// Usage:
+/// ```zig
+/// // During node startup (once)
+/// try registry.initShards(num_cpus);
+///
+/// // In each shard thread
+/// const my_metrics = registry.shardMetrics(shard_id).?;
+/// my_metrics.recordCommand();
+/// my_metrics.recordBytesReceived(1024);
+/// ```
 pub const ShardMetrics = struct {
     shard_id: u16,
     /// Log bytes by namespace (`LogTop`).
@@ -1701,10 +1716,19 @@ pub const MetricsRegistry = struct {
             try writer.print("# TYPE flo_shards_total gauge\n", .{});
             try writer.print("flo_shards_total {d}\n", .{counters.len});
 
+            try writer.writeAll(
+                \\# HELP flo_shard_reclaim_through The index a shard's log could be reclaimed through, by its last reclaim pass: none is reclaimed yet
+                \\# HELP flo_shard_reclaim_binding The term that holds the reclaim point, and whose view it is: a follower's isn't the group's
+                \\# HELP flo_shard_reclaim_pinned_bytes The applied log bytes at or above the reclaim point
+                \\# HELP flo_shard_reclaim_stream_pin The least log index a live stream record points into
+                \\# HELP flo_shard_reclaim_pass_age_seconds Seconds since the last reclaim pass finished
+                \\# HELP flo_shard_reclaim_scan_skipped_total Skips over every reclaim pass: a stream key or first record a pass couldn't read, counted once per pass that met it, not distinct records
+                \\
+            );
             for (counters) |*shard| {
                 try writeShardMetrics(writer, shard.snapshot());
             }
-            try writer.print("\n# HELP flo_namespace_log_bytes Log bytes each namespace's entries took on a shard, refused ones too, as its last reclaim pass counted them: appended, not reclaimed; not disk usage of live data. The top 64 by bytes, the rest as _other\n", .{});
+            try writer.print("\n# HELP flo_namespace_log_bytes Log bytes each namespace's entries took on a shard, refused ones too, as its last reclaim pass counted them; an entry naming several namespaces counts whole under the highest id it names: appended, not reclaimed; not disk usage of live data. The top 64 by bytes, the rest as _other\n", .{});
             try writer.print("# TYPE flo_namespace_log_bytes gauge\n", .{});
             for (counters) |*shard| try shard.log_top.write(writer, shard.shard_id);
         }
@@ -2112,7 +2136,6 @@ fn writeMemoryBudgetMetrics(writer: anytype, snapshot: MemoryBudgetMetrics.Snaps
     try writer.print("flo_memory_budget_provisional_node {d}\n", .{snapshot.provisional_node});
 }
 
-/// Write per-shard metrics in Prometheus format
 /// A shard's reclaim view: how far its log could go, which term holds it
 /// and whose view it is (a follower's isn't the group's), what it keeps,
 /// and how old the pass is.
@@ -2127,6 +2150,7 @@ fn writeReclaim(writer: anytype, shard_id: u16, r: Reclaim.Value) !void {
     try writer.print("flo_shard_reclaim_scan_skipped_total{{shard_id=\"{d}\"}} {d}\n", .{ shard_id, r.skipped });
 }
 
+/// Write per-shard metrics in Prometheus format
 fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_connections{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.connections });
     try writer.print("flo_shard_commands_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.commands_total });
@@ -2591,7 +2615,7 @@ test "metrics: a shard's reclaim view and its log bytes by namespace show once a
     const s = registry.shardMetrics(0).?;
     const none = try registry.exportPrometheus(allocator);
     defer allocator.free(none);
-    try testing.expect(std.mem.indexOf(u8, none, "flo_shard_reclaim_through") == null);
+    try testing.expect(std.mem.indexOf(u8, none, "flo_shard_reclaim_through{") == null);
     try testing.expect(std.mem.indexOf(u8, none, "flo_namespace_log_bytes{") == null);
     s.reclaim.set(.{ .finished_ms = 1, .through = 0, .binding = 0, .role = 1, .stream_pin = 7, .pinned_bytes = 900, .skipped = 0 });
     var row: LogTop.Row = .{ .bytes = 600 };

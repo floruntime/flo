@@ -7984,7 +7984,6 @@ pub const Shard = struct {
             ) catch {};
         }
 
-        // Stream retention enforcement — runs every 10 seconds
         // How far the log could be reclaimed, and its bytes by namespace,
         // for metrics and /status. A task gives the loop no deadline, so it
         // never wakes an idle shard: it runs on the ticks the loop makes
@@ -7996,6 +7995,7 @@ pub const Shard = struct {
             @ptrCast(self),
         ) catch {};
 
+        // Stream retention enforcement — runs every 10 seconds
         self.task_scheduler.register(
             "stream_retention",
             10_000, // check every 10 seconds
@@ -8166,13 +8166,6 @@ pub const Shard = struct {
     /// one pass per this many keys.
     const KV_REAP_VISITS: usize = 8 * 4096;
 
-    /// TaskScheduler callback: on the leader, propose the drop of KV keys
-    /// that have gone (`Current.reapableAt`) by its clock, up to
-    /// `KV_REAP_BATCHES` reaps a pass, from after the last key looked at.
-    /// Each replica judges every key again from the entry's stamp, so one
-    /// written meanwhile stays. A pass waits for the last pass's reaps to
-    /// apply, so it names none of their keys again and at most one pass's
-    /// reaps are ever in flight.
     /// How often a reclaim view run may go on with a pass.
     const RECLAIM_VIEW_INTERVAL_MS: u64 = 1_000;
 
@@ -8198,10 +8191,7 @@ pub const Shard = struct {
     fn publishReclaim(self: *Shard, now: u64) void {
         const raft = self.raft_node;
         const leads = raft.role == .leader;
-        var peers: ?u64 = null;
-        if (leads) for (raft.peers[0..raft.peer_count]) |p| {
-            if (p.voter) peers = @min(peers orelse p.match_index, p.match_index);
-        };
+        const peers: ?u64 = if (leads) reclaim_view.leastVoterMatch(raft.peers[0..raft.peer_count]) else null;
         // No snapshot is written yet: none to start from below the log.
         const f = reclaim_view.floor(0, raft.last_applied, peers, self.reclaim_scan.pin);
         const part = self.defaultPartition();
@@ -8236,6 +8226,13 @@ pub const Shard = struct {
         sm.log_top.publish(rows[0..top.len], top.other);
     }
 
+    /// TaskScheduler callback: on the leader, propose the drop of KV keys
+    /// that have gone (`Current.reapableAt`) by its clock, up to
+    /// `KV_REAP_BATCHES` reaps a pass, from after the last key looked at.
+    /// Each replica judges every key again from the entry's stamp, so one
+    /// written meanwhile stays. A pass waits for the last pass's reaps to
+    /// apply, so it names none of their keys again and at most one pass's
+    /// reaps are ever in flight.
     fn kvReapTask(ctx: *anyopaque) u64 {
         const self: *Shard = @ptrCast(@alignCast(ctx));
         if (self.raft_node.role != .leader) return 0;

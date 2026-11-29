@@ -5,6 +5,9 @@
 //! the log, so nothing of it is stored. An entry not yet applied (the
 //! uncommitted tail) isn't counted. These are bytes appended, not live
 //! data: nothing is reclaimed yet, so a delete adds bytes and frees none.
+//! An entry naming several namespaces (a leader's batch, as an action
+//! expire's items) counts whole under the highest id it names, as
+//! `entryNamespaceId` reads it; a channel inbound is split by message.
 
 const std = @import("std");
 const entry_mod = @import("ual/entry.zig");
@@ -68,10 +71,10 @@ pub const LogBytes = struct {
                 out.len += 1;
                 siftUp(k, out, out.len - 1);
             } else if (n > out.rows[0].bytes) {
-                out.other += out.rows[0].bytes;
+                out.other +%= out.rows[0].bytes;
                 out.rows[0] = row;
                 siftDown(k, out, 0);
-            } else out.other += n;
+            } else out.other +%= n;
         }
         std.mem.sort(Top(k).Row, out.rows[0..out.len], {}, Top(k).Row.more);
     }
@@ -152,6 +155,18 @@ test "log bytes: an inbound counts each message at its namespace and its framing
     try testing.expectEqual(@as(u64, 6), lb.of(.of(31)));
     try testing.expectEqual(@as(u64, e.totalSize() - 18), lb.of(ns_table.SYSTEM));
     try testing.expectEqual(@as(u64, e.totalSize()), lb.total);
+}
+
+test "log bytes: an id no namespace can have, or one past every slot, counts under system" {
+    var lb: LogBytes = .{};
+    var p: [8]u8 = undefined;
+    for ([_]u32{ ns_table.INVALID.int(), SLOTS, std.math.maxInt(u32) }, 1..) |id, i| {
+        std.mem.writeInt(u32, p[0..4], id, .little);
+        const e = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 1, i, i, &p);
+        lb.count(&e, nsFirst);
+    }
+    try testing.expectEqual(lb.total, lb.of(ns_table.SYSTEM));
+    try testing.expectEqual(@as(u64, 0), lb.of(ns_table.INVALID));
 }
 
 test "log bytes: the top k by bytes, most first, the rest summed as other" {

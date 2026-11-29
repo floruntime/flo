@@ -13,6 +13,13 @@
 //!   into, found by a pass over the streams (`Scan`). Run history is left
 //!   out: a folded history row hides the older entries it still reads, so
 //!   its rows don't bound what it pins.
+//!
+//! No other family points into the log: KV values and history, queue,
+//! channel and time-series rows hold their bytes in the store (a point's
+//! log index is only its order), and a processing job's cursor names
+//! stream records. Boot reads the log itself, for the newest Raft config
+//! and for repair skips: the snapshot term holds those until a snapshot
+//! carries them.
 
 const std = @import("std");
 const store_mod = @import("../contract/store.zig");
@@ -25,6 +32,8 @@ pub const Role = enum(u8) { leader, follower };
 pub const REST_MS: u64 = 30_000;
 /// The most streams one run of the pass visits.
 pub const VISITS: usize = 256;
+/// The longest key the cursor holds: no request's key is longer.
+pub const MAX_KEY = @import("../protocol/limits.zig").MAX_QUALIFIED_KEY;
 
 pub const Floor = struct { through: u64, binding: Term };
 
@@ -43,6 +52,16 @@ pub fn floor(snapshot: u64, applied: u64, peers: ?u64, stream_pin: ?u64) Floor {
     return f;
 }
 
+/// The least matched index over the voters among `peers`, null with none:
+/// below it, some voter still needs the leader's entries.
+pub fn leastVoterMatch(peers: anytype) ?u64 {
+    var least: ?u64 = null;
+    for (peers) |p| if (p.voter) {
+        least = @min(least orelse p.match_index, p.match_index);
+    };
+    return least;
+}
+
 /// A pass over every stream's first live record, a run at a time. Streams
 /// are visited in key order from a cursor, so a run sees the store as it
 /// is then: a stream trimmed or deleted under the pass may leave the pin
@@ -51,7 +70,9 @@ pub fn floor(snapshot: u64, applied: u64, peers: ?u64, stream_pin: ?u64) Floor {
 /// finished pass's pin is at most the least index any record that was live
 /// for the whole pass points into.
 pub const Scan = struct {
-    after: ?stream_machine.StreamKey = null,
+    /// The last meta key a run visited, whatever its length.
+    after: [MAX_KEY]u8 = undefined,
+    after_len: ?usize = null,
     in_pass: bool = false,
     pass_min: ?u64 = null,
     /// When the last pass finished (monotonic ms); null before the first.
@@ -73,24 +94,34 @@ pub const Scan = struct {
         if (!self.in_pass) {
             self.in_pass = true;
             self.pass_min = null;
-            self.after = null;
+            self.after_len = null;
         }
-        var metas = if (self.after) |*a| store.rangeAfter(stream_machine.Metas.ID, "", a) else store.range(stream_machine.Metas.ID, "");
+        var metas = if (self.after_len) |len| store.rangeAfter(stream_machine.Metas.ID, "", self.after[0..len]) else store.range(stream_machine.Metas.ID, "");
         var n: usize = 0;
         while (n < visits) : (n += 1) {
             const meta = metas.next() orelse {
                 self.in_pass = false;
-                self.after = null;
+                self.after_len = null;
                 self.pin = self.pass_min;
                 self.finished_ms = now_ms;
                 return true;
             };
             const key = meta.key();
+            if (key.len > MAX_KEY) {
+                // The cursor can't hold it, so the pass can't go past it:
+                // drop the pass, and keep the last one's pin.
+                self.skipped += 1;
+                self.in_pass = false;
+                self.after_len = null;
+                self.finished_ms = now_ms;
+                return true;
+            }
+            @memcpy(self.after[0..key.len], key);
+            self.after_len = key.len;
             if (key.len != @sizeOf(stream_machine.StreamKey)) {
                 self.skipped += 1;
                 continue;
             }
-            self.after = key[0..@sizeOf(stream_machine.StreamKey)].*;
             var recs = store.range(stream_machine.Records.ID, key);
             const first = recs.next() orelse continue;
             const rec = stream_machine.Records.Value.decode(first.value) catch {
@@ -127,7 +158,17 @@ fn streamKey(n: u8) stream_machine.StreamKey {
     return k;
 }
 
+test "reclaim view: the peers term is the least voter's match, a non-voter's left out" {
+    const P = struct { voter: bool, match_index: u64 };
+    try testing.expectEqual(@as(?u64, 30), leastVoterMatch(&[_]P{ .{ .voter = true, .match_index = 80 }, .{ .voter = true, .match_index = 30 }, .{ .voter = false, .match_index = 5 } }));
+    try testing.expectEqual(@as(?u64, null), leastVoterMatch(&[_]P{.{ .voter = false, .match_index = 5 }}));
+    try testing.expectEqual(@as(?u64, null), leastVoterMatch(&[_]P{}));
+}
+
 test "reclaim view: the floor is the least term present, the first in order on a tie; a stream pin holds its own entry" {
+    // Every term at 50: the first, snapshot, binds.
+    try testing.expectEqual(Floor{ .through = 50, .binding = .snapshot }, floor(50, 50, 50, 51));
+    try testing.expectEqual(Floor{ .through = 40, .binding = .applied }, floor(100, 40, 40, 41));
     try testing.expectEqual(Floor{ .through = 0, .binding = .snapshot }, floor(0, 50, 40, 10));
     try testing.expectEqual(Floor{ .through = 40, .binding = .peers }, floor(100, 50, 40, null));
     try testing.expectEqual(Floor{ .through = 9, .binding = .streams }, floor(100, 50, 40, 10));
@@ -172,6 +213,32 @@ test "reclaim view: a record that doesn't decode is counted and passed over" {
     var scan: Scan = .{};
     try testing.expect(scan.step(&store, 0, VISITS));
     try testing.expectEqual(@as(u64, 1), scan.skipped);
+    try testing.expectEqual(@as(?u64, 70), scan.pin);
+}
+
+test "reclaim view: meta keys of the wrong length, more than a run's worth, are counted and passed, and the pass ends" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var store = store_mod.Store.init(testing.allocator);
+    defer store.deinit();
+    try putRecord(&store, a, streamKey(9), 1, 70);
+    {
+        var ks = view_mod.KeySet.init(a);
+        var keys: [VISITS + 10][]const u8 = undefined;
+        for (&keys, 0..) |*k, i| {
+            k.* = try std.fmt.allocPrint(a, "\x00\x00\x00\x01bad{d:0>6}", .{i});
+            try ks.add(stream_machine.Metas.ID, "", k.*);
+        }
+        var view = view_mod.View.init(&store, a, &ks);
+        view.strict = false;
+        for (keys) |k| try view.put(stream_machine.Metas, k, .{ .v = std.mem.zeroes(stream_machine.Meta.Value) });
+        try view.commit();
+    }
+    var scan: Scan = .{};
+    var runs: usize = 0;
+    while (!scan.step(&store, 0, VISITS)) : (runs += 1) try testing.expect(runs < 4);
+    try testing.expectEqual(@as(u64, VISITS + 10), scan.skipped);
     try testing.expectEqual(@as(?u64, 70), scan.pin);
 }
 
