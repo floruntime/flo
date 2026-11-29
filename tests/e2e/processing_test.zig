@@ -3962,3 +3962,130 @@ test "e2e/processing/routing: on 12 shards, in a namespace of its own, jobs home
         }
     }
 }
+
+/// The shard `name` routes to among `shards`, in namespace `id`.
+fn pagesShardOf(shards: u16, id: src.node.router.NamespaceId, name: []const u8) u16 {
+    const router = src.node.router;
+    return switch (router.Router.init(shards, 0).route(router.routeNsKey(id, name))) {
+        .local => 0,
+        .shard => |s| s.shard_id,
+    };
+}
+
+/// The records `stream` holds, from `stream info`.
+fn streamRecords(ctx: *stdx.testing.TestContext, stream: []const u8, ns: []const u8) !u64 {
+    var r = try ctx.cli.run(&.{ "stream", "info", stream, "-n", ns });
+    defer r.deinit();
+    const at = std.mem.indexOf(u8, r.stdout, "Records: ") orelse return 0;
+    const rest = r.stdout[at + "Records: ".len ..];
+    const end = std.mem.indexOfAny(u8, rest, " \r\n") orelse rest.len;
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch 0;
+}
+
+// A poll reads its batch_size even when the source's appends hold several
+// records each: a page of whole appends shorter than a page's records is
+// not the stream's end. 2,000 records in 10-record appends, batch_size
+// 1000, take two polls; before, a poll stopped after a page (60 records),
+// about 33 s for them.
+test "e2e/processing: on 12 shards, a source of 10-record appends drains at its batch_size a poll, and a read in another namespace stays quick" {
+    const shards = 12;
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
+    defer ctx.deinit();
+    const ns = "poll-pages";
+    try ctx.exec(&.{ "namespace", "create", ns });
+    try ctx.exec(&.{ "namespace", "create", "poll-bystander" });
+    try ctx.exec(&.{ "stream", "append", "by", "x", "-n", "poll-bystander" });
+    // The first namespace created after boot's.
+    const id: src.node.router.NamespaceId = .of(16);
+    var sb: [32]u8 = undefined;
+    var ob: [32]u8 = undefined;
+    var source: []const u8 = "";
+    var sink: []const u8 = "";
+    var i: usize = 0;
+    while (i < 256 and sink.len == 0) : (i += 1) {
+        const s = try std.fmt.bufPrint(&sb, "pages-src-{d}", .{i});
+        if (pagesShardOf(shards, id, s) == 0) continue;
+        var j: usize = 0;
+        while (j < 256) : (j += 1) {
+            const o = try std.fmt.bufPrint(&ob, "pages-out-{d}", .{j});
+            const os = pagesShardOf(shards, id, o);
+            if (os != 0 and os != pagesShardOf(shards, id, s)) {
+                source = s;
+                sink = o;
+                break;
+            }
+        }
+    }
+    if (sink.len == 0) return error.TooFewShards;
+
+    const APPENDS = 200;
+    var args: [6 + 10][]const u8 = undefined;
+    var recs: [10][16]u8 = undefined;
+    for (0..APPENDS) |a| {
+        args[0] = "stream";
+        args[1] = "append";
+        args[2] = source;
+        for (0..10) |k| args[3 + k] = try std.fmt.bufPrint(&recs[k], "r{d}-{d}", .{ a, k });
+        args[13] = "-n";
+        args[14] = ns;
+        try ctx.exec(args[0..15]);
+    }
+    try testing.expectEqual(@as(u64, APPENDS * 10), try streamRecords(ctx, source, ns));
+
+    var yb: [512]u8 = undefined;
+    const job = try std.fmt.bufPrint(&yb, "kind: Processing\nname: pages\nnamespace: {s}\nbatch_size: 1000\nsources:\n  - stream:\n      name: {s}\nsinks:\n  - stream:\n      name: {s}\n", .{ ns, source, sink });
+    const path = try writeTempYaml(testing.allocator, job, "poll-pages.yaml");
+    defer cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "processing", "submit", path, "-n", ns });
+
+    const t0 = stdx.time.milliTimestamp();
+    var worst_read_ms: i64 = 0;
+    var reads: [512]i64 = undefined;
+    var nreads: usize = 0;
+    var got: u64 = 0;
+    while (got < APPENDS * 10 and stdx.time.milliTimestamp() - t0 < 20_000) {
+        const r0 = stdx.time.milliTimestamp();
+        _ = try streamRecords(ctx, "by", "poll-bystander");
+        worst_read_ms = @max(worst_read_ms, stdx.time.milliTimestamp() - r0);
+        if (nreads < reads.len) {
+            reads[nreads] = stdx.time.milliTimestamp() - r0;
+            nreads += 1;
+        }
+        got = try streamRecords(ctx, sink, ns);
+        if (got < APPENDS * 10) stdx.time.sleep(50 * std.time.ns_per_ms);
+    }
+    const took = stdx.time.milliTimestamp() - t0;
+    try testing.expect(nreads > 0);
+    std.mem.sort(i64, reads[0..nreads], {}, std.sort.asc(i64));
+    const median_read_ms = reads[nreads / 2];
+    std.debug.print("2000 records in 10-record appends drained in {d} ms; bystander reads median {d} ms, slowest {d} ms\n", .{ took, median_read_ms, worst_read_ms });
+    try testing.expectEqual(@as(u64, APPENDS * 10), got);
+    try testing.expect(took < 8_000);
+    // A read in another namespace isn't held behind the drain: the median,
+    // as a loaded machine's scheduling can stretch any one.
+    try testing.expect(median_read_ms < 500);
+}
+
+test "e2e/processing: a job whose batch_size is over 8192 is refused, at the job and at a source" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", "poll-cap" });
+    for ([_][]const u8{
+        "kind: Processing\nname: cap\nnamespace: poll-cap\nbatch_size: 8193\nsources:\n  - stream:\n      name: s\nsinks:\n  - stream:\n      name: o\n",
+        "kind: Processing\nname: cap\nnamespace: poll-cap\nsources:\n  - stream:\n      name: s\n      batch_size: 8193\nsinks:\n  - stream:\n      name: o\n",
+    }) |job| {
+        const path = try writeTempYaml(testing.allocator, job, "poll-cap.yaml");
+        defer cleanupTempFile(testing.allocator, path);
+        var r = try ctx.cli.run(&.{ "processing", "submit", path, "-n", "poll-cap" });
+        defer r.deinit();
+        try testing.expect(r.stdoutContains("\"batch_size\" must be 1 to 8192, not 8193") or r.stderrContains("\"batch_size\" must be 1 to 8192, not 8193"));
+        try testing.expect(!r.stdoutContains("Job submitted"));
+    }
+    // At the cap, it runs.
+    const ok = "kind: Processing\nname: cap\nnamespace: poll-cap\nbatch_size: 8192\nsources:\n  - stream:\n      name: s\nsinks:\n  - stream:\n      name: o\n";
+    const path = try writeTempYaml(testing.allocator, ok, "poll-cap-ok.yaml");
+    defer cleanupTempFile(testing.allocator, path);
+    var r = try ctx.cli.run(&.{ "processing", "submit", path, "-n", "poll-cap" });
+    defer r.deinit();
+    try testing.expect(r.stdoutContains("Job submitted"));
+}
