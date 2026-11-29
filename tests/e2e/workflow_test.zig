@@ -4855,10 +4855,10 @@ fn shardOfName(shards: u16, id: @import("src").node.router.NamespaceId, name: []
 }
 
 // A step's call, and the answer to it, each cross shards once: neither
-// waits for the loop's idle sleep before it is sent. Under sync durability
-// sixteen calls of a missing child take ~0.5 s here, the fsyncs; with each
-// crossing waiting for an idle sleep they took ~2.2 s.
-test "e2e/workflow: on 12 shards with sync durability, sixteen calls of a missing child on another shard take under 1.5 s" {
+// waits for the loop's idle sleep before it is sent.
+const MEDIAN_CALL_MS = 80;
+
+test "e2e/workflow: on 12 shards with sync durability, a call of a missing child on another shard is answered in under 80 ms, at the median of sixteen" {
     const shards = 12;
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .durability = .sync } });
     defer ctx.deinit();
@@ -4919,18 +4919,23 @@ test "e2e/workflow: on 12 shards with sync durability, sixteen calls of a missin
     const Event = struct { type: []const u8, timestamp: i64 };
     const parsed = try std.json.parseFromSlice([]Event, testing.allocator, h.stdout, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    var first: ?i64 = null;
-    var last: i64 = 0;
+    // Each call alone, from its awaiting_child to its child_not_found: a
+    // run's fsyncs are in every call, so the median, not the total, is
+    // what an idle sleep moves; other load on the machine moves the tail.
+    var waits: [CALLS]i64 = undefined;
+    var awaiting: ?i64 = null;
     var answers: usize = 0;
     for (parsed.value) |e| {
-        if (first == null and std.mem.eql(u8, e.type, "awaiting_child")) first = e.timestamp;
+        if (std.mem.eql(u8, e.type, "awaiting_child")) awaiting = e.timestamp;
         if (std.mem.eql(u8, e.type, "child_not_found")) {
+            if (answers == CALLS) return error.TooManyAnswers;
+            waits[answers] = e.timestamp - (awaiting orelse return error.NoCall);
             answers += 1;
-            last = e.timestamp;
         }
     }
     try testing.expectEqual(@as(usize, CALLS), answers);
-    const took = last - (first orelse return error.NoCall);
-    std.debug.print("sixteen missing-child calls on 12 shards took {d} ms\n", .{took});
-    try testing.expect(took < 1_500);
+    std.mem.sort(i64, &waits, {}, std.sort.asc(i64));
+    const median = waits[CALLS / 2];
+    std.debug.print("missing-child calls on 12 shards: per call min {d} median {d} max {d} ms\n", .{ waits[0], median, waits[CALLS - 1] });
+    try testing.expect(median < MEDIAN_CALL_MS);
 }
