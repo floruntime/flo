@@ -725,6 +725,8 @@ pub const Reclaim = struct {
     seq: Atomic(u64) = .init(0),
     /// When the pass finished, monotonic ms; 0 before the first.
     finished_ms: Atomic(u64) = .init(0),
+    /// When a pass last went over every stream, monotonic ms; 0 before.
+    full_ms: Atomic(u64) = .init(0),
     through: Atomic(u64) = .init(0),
     binding: Atomic(u8) = .init(0),
     role: Atomic(u8) = .init(0),
@@ -733,19 +735,23 @@ pub const Reclaim = struct {
     pinned_bytes: Atomic(u64) = .init(0),
     skipped: Atomic(u64) = .init(0),
 
-    pub const Value = struct { finished_ms: u64, through: u64, binding: u8, role: u8, stream_pin: u64, pinned_bytes: u64, skipped: u64 };
+    pub const Value = struct { finished_ms: u64, full_ms: u64 = 0, through: u64, binding: u8, role: u8, stream_pin: u64, pinned_bytes: u64, skipped: u64 };
 
     /// One writer: the shard's own thread.
     pub fn set(self: *Reclaim, v: Value) void {
+        // Each field's store releases, so a reader that sees a field's new
+        // value also sees the odd seq before it, and retries: a scrape
+        // never mixes two passes, on any CPU.
         _ = self.seq.fetchAdd(1, .acq_rel);
         defer _ = self.seq.fetchAdd(1, .release);
-        self.through.store(v.through, .monotonic);
-        self.binding.store(v.binding, .monotonic);
-        self.role.store(v.role, .monotonic);
-        self.stream_pin.store(v.stream_pin, .monotonic);
-        self.pinned_bytes.store(v.pinned_bytes, .monotonic);
-        self.skipped.store(v.skipped, .monotonic);
-        self.finished_ms.store(v.finished_ms, .monotonic);
+        self.through.store(v.through, .release);
+        self.binding.store(v.binding, .release);
+        self.role.store(v.role, .release);
+        self.stream_pin.store(v.stream_pin, .release);
+        self.pinned_bytes.store(v.pinned_bytes, .release);
+        self.skipped.store(v.skipped, .release);
+        self.full_ms.store(v.full_ms, .release);
+        self.finished_ms.store(v.finished_ms, .release);
     }
 
     pub fn get(self: *const Reclaim) Value {
@@ -758,7 +764,7 @@ pub const Reclaim = struct {
     }
 
     fn read(self: *const Reclaim) Value {
-        return .{ .finished_ms = self.finished_ms.load(.acquire), .through = self.through.load(.acquire), .binding = self.binding.load(.acquire), .role = self.role.load(.acquire), .stream_pin = self.stream_pin.load(.acquire), .pinned_bytes = self.pinned_bytes.load(.acquire), .skipped = self.skipped.load(.acquire) };
+        return .{ .finished_ms = self.finished_ms.load(.acquire), .full_ms = self.full_ms.load(.acquire), .through = self.through.load(.acquire), .binding = self.binding.load(.acquire), .role = self.role.load(.acquire), .stream_pin = self.stream_pin.load(.acquire), .pinned_bytes = self.pinned_bytes.load(.acquire), .skipped = self.skipped.load(.acquire) };
     }
 
     pub fn termName(v: Value) []const u8 {
@@ -1728,6 +1734,16 @@ pub const MetricsRegistry = struct {
                 \\# HELP flo_shard_reclaim_stream_pin The least log index a live stream record points into
                 \\# HELP flo_shard_reclaim_pass_age_seconds Seconds since the last reclaim pass finished
                 \\# HELP flo_shard_reclaim_scan_skipped_total Skips over every reclaim pass: a stream key or first record a pass couldn't read, counted once per pass that met it, not distinct records
+                \\# HELP flo_shard_reclaim_full_pass_age_seconds Seconds since a reclaim pass last went over every stream; one abandoned short of the end doesn't count
+                \\# HELP flo_shard_bulk_orphan_note_failures_total Orphans a bulk delete sent for drop but couldn't note as sent (out of memory): each may be sent again once, which takes nothing more
+                \\# TYPE flo_shard_reclaim_through gauge
+                \\# TYPE flo_shard_reclaim_binding gauge
+                \\# TYPE flo_shard_reclaim_pinned_bytes gauge
+                \\# TYPE flo_shard_reclaim_stream_pin gauge
+                \\# TYPE flo_shard_reclaim_pass_age_seconds gauge
+                \\# TYPE flo_shard_reclaim_full_pass_age_seconds gauge
+                \\# TYPE flo_shard_reclaim_scan_skipped_total counter
+                \\# TYPE flo_shard_bulk_orphan_note_failures_total counter
                 \\
             );
             for (counters) |*shard| {
@@ -2153,6 +2169,10 @@ fn writeReclaim(writer: anytype, shard_id: u16, r: Reclaim.Value) !void {
     const age = @import("stdx").time.monotonicMs() -| r.finished_ms;
     try writer.print("flo_shard_reclaim_pass_age_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ shard_id, age / 1000, age % 1000 });
     try writer.print("flo_shard_reclaim_scan_skipped_total{{shard_id=\"{d}\"}} {d}\n", .{ shard_id, r.skipped });
+    if (r.full_ms > 0) {
+        const full_age = @import("stdx").time.monotonicMs() -| r.full_ms;
+        try writer.print("flo_shard_reclaim_full_pass_age_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ shard_id, full_age / 1000, full_age % 1000 });
+    }
 }
 
 /// Write per-shard metrics in Prometheus format
@@ -2623,7 +2643,7 @@ test "metrics: a shard's reclaim view and its log bytes by namespace show once a
     defer allocator.free(none);
     try testing.expect(std.mem.indexOf(u8, none, "flo_shard_reclaim_through{") == null);
     try testing.expect(std.mem.indexOf(u8, none, "flo_namespace_log_bytes{") == null);
-    s.reclaim.set(.{ .finished_ms = 1, .through = 0, .binding = 0, .role = 1, .stream_pin = 7, .pinned_bytes = 900, .skipped = 0 });
+    s.reclaim.set(.{ .finished_ms = 1, .full_ms = 1, .through = 0, .binding = 0, .role = 1, .stream_pin = 7, .pinned_bytes = 900, .skipped = 0 });
     var row: LogTop.Row = .{ .bytes = 600 };
     @memcpy(row.name[0..4], "orgs");
     row.name_len = 4;
@@ -2634,6 +2654,8 @@ test "metrics: a shard's reclaim view and its log bytes by namespace show once a
     try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_binding{shard_id=\"0\",term=\"snapshot\",view=\"follower\"} 1") != null);
     try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_pinned_bytes{shard_id=\"0\"} 900") != null);
     try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_stream_pin{shard_id=\"0\"} 7") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "flo_shard_reclaim_full_pass_age_seconds{shard_id=\"0\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "# TYPE flo_shard_bulk_orphan_note_failures_total counter") != null);
     try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"orgs\"} 600") != null);
     try testing.expect(std.mem.indexOf(u8, text, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"_other\"} 300") != null);
 }

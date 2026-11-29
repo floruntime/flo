@@ -77,6 +77,10 @@ pub const Scan = struct {
     pass_min: ?u64 = null,
     /// When the last pass finished (monotonic ms); null before the first.
     finished_ms: ?u64 = null,
+    /// When a pass last went over every stream (monotonic ms); one
+    /// abandoned short of the end leaves it, so it shows how stale the pin
+    /// really is.
+    full_ms: ?u64 = null,
     /// The last finished pass's pin: null when no stream held a record.
     pin: ?u64 = null,
     /// Records that didn't decode, passed over and counted.
@@ -104,6 +108,7 @@ pub const Scan = struct {
                 self.after_len = null;
                 self.pin = self.pass_min;
                 self.finished_ms = now_ms;
+                self.full_ms = now_ms;
                 return true;
             };
             const key = meta.key();
@@ -266,4 +271,31 @@ test "reclaim view: a stream trimmed under the pass leaves the pin lower than th
     }
     while (!scan.step(&store, 1, 1)) {}
     try testing.expectEqual(@as(?u64, 10), scan.pin);
+}
+
+test "reclaim view: a pass abandoned short of the end leaves the last full pass's time" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var store = store_mod.Store.init(testing.allocator);
+    defer store.deinit();
+    try putRecord(&store, a, streamKey(1), 1, 70);
+    var scan: Scan = .{};
+    try testing.expect(scan.step(&store, 5, VISITS));
+    try testing.expectEqual(@as(?u64, 5), scan.full_ms);
+    // A meta key the cursor can't hold: the next pass is abandoned there.
+    {
+        const k = try a.alloc(u8, MAX_KEY + 1);
+        @memset(k, 0xff);
+        var ks = view_mod.KeySet.init(a);
+        try ks.add(stream_machine.Metas.ID, "", k);
+        var view = view_mod.View.init(&store, a, &ks);
+        view.strict = false;
+        try view.put(stream_machine.Metas, k, .{ .v = std.mem.zeroes(stream_machine.Meta.Value) });
+        try view.commit();
+    }
+    try testing.expect(scan.step(&store, 100_000, VISITS));
+    try testing.expectEqual(@as(?u64, 100_000), scan.finished_ms);
+    try testing.expectEqual(@as(?u64, 5), scan.full_ms);
+    try testing.expectEqual(@as(u64, 1), scan.skipped);
 }
