@@ -10,6 +10,7 @@ const contract_store = @import("../contract/store.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const entry_mod = @import("ual/entry.zig");
+const log_bytes_mod = @import("log_bytes.zig");
 const kv_entries = @import("../protocol/kv_entries.zig");
 const ual_mod = @import("ual/ual.zig");
 const tombstones = @import("tombstones.zig");
@@ -56,6 +57,11 @@ pub const Partition = struct {
     last_bar: u64 = 0,
     /// The highest index counted toward a bar.
     bar_counted_through: u64 = 0,
+    /// Each namespace's log bytes taken here, counted with the bar's bytes
+    /// (each index once), by `log_ns_of`'s namespace for an entry. Unset,
+    /// nothing is counted.
+    log_bytes: log_bytes_mod.LogBytes = .{},
+    log_ns_of: ?*const fn (*const Entry) ?u32 = null,
     apply_scratch: std.heap.ArenaAllocator,
 
     /// Raft state placeholders (real Raft added in Phase 3).
@@ -292,6 +298,7 @@ pub const Partition = struct {
     fn countForBar(self: *Partition, e: *const Entry) void {
         if (e.header.index <= self.bar_counted_through) return;
         self.bar_counted_through = e.header.index;
+        if (self.log_ns_of) |ns_of| self.log_bytes.count(e, ns_of);
         self.bar_bytes += entry_mod.HEADER_SIZE + e.payload.len;
         if (self.bar_bytes < self.barThreshold()) return;
         self.last_bar = e.header.index;

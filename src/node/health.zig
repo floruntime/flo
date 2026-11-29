@@ -11,6 +11,7 @@ const Atomic = std.atomic.Value;
 const Role = @import("../raft/node.zig").Role;
 const silent_loss = @import("silent_loss.zig");
 const MetricsRegistry = @import("../metrics/registry.zig").MetricsRegistry;
+const Reclaim = @import("../metrics/registry.zig").Reclaim;
 
 /// Ordered: a state after `offline` keeps the node out of `/ready`, and of
 /// several, the latest in this order is the word `/ready` gives. That puts
@@ -172,6 +173,8 @@ pub const ShardSlot = struct {
     bar_last: Atomic(u64) = .init(0),
     bar_bytes: Atomic(u64) = .init(0),
     bar_threshold: Atomic(u64) = .init(0),
+    /// How far this shard's log could be reclaimed (none is yet).
+    reclaim: Reclaim = .{},
     snapshot_suspended_for_ms: Atomic(u64) = .init(0),
     /// HARDSTATE writes (term + vote) that could not be persisted (cumulative)
     /// and how long the current run has lasted in ms (0 while they persist),
@@ -325,6 +328,13 @@ pub const NodeHealth = struct {
             if (skipped > 0) try w.print(",\"snapshot_skipped_leader_not_ready\":{d}", .{skipped});
             const bar_threshold = s.bar_threshold.load(.monotonic);
             if (bar_threshold > 0) try w.print(",\"bars\":{{\"last\":{d},\"bytes\":{d},\"threshold\":{d}}}", .{ s.bar_last.load(.monotonic), s.bar_bytes.load(.monotonic), bar_threshold });
+            const rc = s.reclaim.get();
+            if (rc.finished_ms > 0) {
+                try w.print(",\"reclaim\":{{\"through\":{d},\"binding\":\"{s}\",\"view\":\"{s}\",\"pinned_bytes\":{d},\"pass_age_ms\":{d}", .{ rc.through, Reclaim.termName(rc), Reclaim.roleName(rc), rc.pinned_bytes, @import("stdx").time.monotonicMs() -| rc.finished_ms });
+                if (rc.stream_pin > 0) try w.print(",\"stream_pin\":{d}", .{rc.stream_pin});
+                if (rc.skipped > 0) try w.print(",\"scan_skipped\":{d}", .{rc.skipped});
+                try w.writeAll("}");
+            }
             const bar = s.snapshot_bar.load(.monotonic);
             if (bar > 0) try w.print(",\"snapshot\":{{\"bar\":{d},\"suspended_for_ms\":{d}}}", .{ bar, s.snapshot_suspended_for_ms.load(.monotonic) });
             const hardstate_failures = s.hardstate_failures.load(.monotonic);
@@ -693,6 +703,30 @@ test "health: /status shows a shard's snapshot bars: the last, the bytes since, 
     try testing.expectEqual(@as(i64, 1200), bars.get("last").?.integer);
     try testing.expectEqual(@as(i64, 4096), bars.get("bytes").?.integer);
     try testing.expectEqual(@as(i64, 64 * 1024 * 1024), bars.get("threshold").?.integer);
+}
+
+test "health: /status shows a shard's reclaim view once a pass published it, with whose view it is" {
+    var h = try NodeHealth.init(testing.allocator, 1, 1);
+    defer h.deinit(testing.allocator);
+    h.accepting.store(true, .release);
+    h.shards[0].publish(.ok, .follower, 10, 10);
+    var none: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer none.deinit();
+    try h.writeStatus(&none.writer, null);
+    try testing.expect(std.mem.indexOf(u8, none.written(), "\"reclaim\"") == null);
+    h.shards[0].reclaim.set(.{ .finished_ms = 1, .through = 0, .binding = 0, .role = 1, .stream_pin = 5, .pinned_bytes = 2048, .skipped = 0 });
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.writeStatus(&out.writer, null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const rc = parsed.value.object.get("shards").?.array.items[0].object.get("reclaim").?.object;
+    try testing.expectEqual(@as(i64, 0), rc.get("through").?.integer);
+    try testing.expectEqualStrings("snapshot", rc.get("binding").?.string);
+    try testing.expectEqualStrings("follower", rc.get("view").?.string);
+    try testing.expectEqual(@as(i64, 2048), rc.get("pinned_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 5), rc.get("stream_pin").?.integer);
+    try testing.expect(rc.get("pass_age_ms") != null);
 }
 
 fn laneName(byte: u8) []const u8 {

@@ -412,7 +412,7 @@ test "e2e/namespace: a read the leader answers in a namespace never created is r
 const QuotaInfo = struct {
     history_quota: ?u64,
     history_quota_own: bool,
-    shards: []const struct { shard: u16, bound: bool, part_bytes: ?u64, usage_bytes: u64, reserved_workflow_bytes: u64 = 0, reserved_action_bytes: u64 = 0, in_flight_bytes: u64 = 0, held_runs: ?u32 = null },
+    shards: []const struct { shard: u16, bound: bool, part_bytes: ?u64, usage_bytes: u64, reserved_workflow_bytes: u64 = 0, reserved_action_bytes: u64 = 0, in_flight_bytes: u64 = 0, held_runs: ?u32 = null, log_bytes: u64 = 0 },
 };
 
 fn quotaInfo(ctx: *stdx.testing.TestContext, name: []const u8) !std.json.Parsed(QuotaInfo) {
@@ -1108,4 +1108,45 @@ test "e2e/namespace: on 12 shards, in a namespace of its own, a schedule and a t
         stdx.time.sleep(100 * std.time.ns_per_ms);
     }
     try testing.expect(both);
+}
+
+/// Each shard's log bytes for `name`, once every shard has bound its part
+/// (a bind is an entry of its own, so the count settles after it).
+fn logBytes(ctx: *stdx.testing.TestContext, name: []const u8, out: []u64) !void {
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        const info = try quotaInfo(ctx, name);
+        defer info.deinit();
+        var all = info.value.shards.len == out.len;
+        for (info.value.shards) |s| all = all and s.bound;
+        if (all) {
+            for (info.value.shards) |s| out[s.shard] = s.log_bytes;
+            return;
+        }
+        if (tries == 100) return error.NotBound;
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+}
+
+test "e2e/namespace: each shard's log bytes for a namespace count its entries, and a restart counts them again to the same bytes, on 12 shards" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 12, .durability = .sync } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "ns", "create", "logged" });
+    var before: [12]u64 = undefined;
+    try logBytes(ctx, "logged", &before);
+    var key: [16]u8 = undefined;
+    for (0..48) |i| try ctx.exec(&.{ "kv", "set", try std.fmt.bufPrint(&key, "k{d}", .{i}), "a value of some length", "-n", "logged" });
+    var after: [12]u64 = undefined;
+    try logBytes(ctx, "logged", &after);
+    var grew: usize = 0;
+    for (before, after) |b, a| {
+        try testing.expect(a >= b);
+        grew += @intFromBool(a > b);
+    }
+    // 48 keys over 12 shards: most of them took some.
+    try testing.expect(grew >= 6);
+    try ctx.restartServer();
+    var again: [12]u64 = undefined;
+    try logBytes(ctx, "logged", &again);
+    try testing.expectEqualSlices(u64, &after, &again);
 }

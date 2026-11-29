@@ -275,7 +275,8 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
                 out.print(ctx.allocator, "{{\"shard\":{d},\"bound\":{},\"part_bytes\":", .{ s.shard, s.bound }) catch return error.OutOfMemory;
                 (if (s.part_bytes) |p| out.print(ctx.allocator, "{d}", .{p}) else out.appendSlice(ctx.allocator, "null")) catch return error.OutOfMemory;
                 out.print(ctx.allocator, ",\"usage_bytes\":{d},\"orphans\":{d},\"orphan_bytes\":{d},\"reserved_workflow_bytes\":{d},\"reserved_action_bytes\":{d},\"in_flight_bytes\":{d},\"held_runs\":", .{ s.usage_bytes, s.orphans, s.orphan_bytes, s.reserved_workflow_bytes, s.reserved_action_bytes, s.in_flight_bytes }) catch return error.OutOfMemory;
-                (if (s.held_runs) |h| out.print(ctx.allocator, "{d}}}", .{h}) else out.appendSlice(ctx.allocator, "null}")) catch return error.OutOfMemory;
+                (if (s.held_runs) |h| out.print(ctx.allocator, "{d}", .{h}) else out.appendSlice(ctx.allocator, "null")) catch return error.OutOfMemory;
+                out.print(ctx.allocator, ",\"log_bytes\":{d}}}", .{s.log_bytes}) catch return error.OutOfMemory;
             }
             ctx.print("{{\"name\":{f},\"created_at_ms\":{d},\"history_quota\":", .{ output.jsonString(name), info.created_at_ms });
             if (info.history_quota) |q| ctx.print("{d}", .{q}) else ctx.print("null", .{});
@@ -289,10 +290,10 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
             if (info.history_quota) |q| ctx.print("History quota: {s} over every shard ({s})\n", .{ bytesText(&qb, q), if (info.history_quota_own) "its own" else "the default" }) else ctx.print("History quota: none ({s})\n", .{if (info.history_quota_own) "its own" else "the default"});
             var table = output.Table.init(ctx.allocator);
             defer table.deinit();
-            for ([_][]const u8{ "SHARD", "PART", "USAGE", "IN FLIGHT", "RESERVED", "HELD", "ORPHANS" }) |h| table.addColumn(h, .left) catch return error.OutOfMemory;
+            for ([_][]const u8{ "SHARD", "PART", "USAGE", "IN FLIGHT", "RESERVED", "HELD", "ORPHANS", "LOG" }) |h| table.addColumn(h, .left) catch return error.OutOfMemory;
             var it = info.shards.iterator();
             while (it.next() catch return outcome.malformed(ctx, "namespace.info answer")) |s| {
-                var b: [7][24]u8 = undefined;
+                var b: [8][24]u8 = undefined;
                 table.addRow(&.{
                     std.fmt.bufPrint(&b[0], "{d}", .{s.shard}) catch unreachable,
                     if (!s.bound) "not bound" else if (s.part_bytes) |p| bytesText(&b[1], p) else "none",
@@ -301,6 +302,7 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
                     bytesText(&b[4], s.reserved_workflow_bytes +| s.reserved_action_bytes),
                     if (s.held_runs) |h| std.fmt.bufPrint(&b[5], "{d}", .{h}) catch unreachable else "-",
                     std.fmt.bufPrint(&b[3], "{d}", .{s.orphans}) catch unreachable,
+                    bytesText(&b[7], s.log_bytes),
                 }) catch return error.OutOfMemory;
             }
             table.print(ctx);
