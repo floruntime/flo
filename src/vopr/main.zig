@@ -50,6 +50,12 @@
 
 const std = @import("std");
 const src = @import("src");
+
+// The VOPR chooses its plant at run time (`--plant`): one built with the
+// shared options would take the flag and undo nothing.
+comptime {
+    if (!src.plant.runtime) @compileError("the VOPR is built without its own options: runtime_plant must be true in it");
+}
 const stdx = @import("stdx");
 
 const vopr = src.vopr;
@@ -1097,7 +1103,6 @@ pub fn main(init: std.process.Init) !void {
     };
     // Before anything runs: every site reads it.
     src.plant.choose(args.plant);
-    if (args.plant != .none) std.debug.print("[vopr] plant: {t}\n", .{args.plant});
     if (args.log_path) |lp| {
         // Everything this process prints goes to the swarm parent's per-seed
         // file, so failures can be classified after the fact.
@@ -1107,6 +1112,8 @@ pub fn main(init: std.process.Init) !void {
         };
         if (std.c.dup2(file.handle, std.posix.STDERR_FILENO) < 0) std.process.exit(2);
     }
+    // After the redirect, so a swarm child's own log says it too.
+    if (args.plant != .none) std.debug.print("[vopr] plant: {t}\n", .{args.plant});
 
     // Swarm children each derive their own scenario from their seed; a
     // pinned scenario or an output path cannot apply to all of them, and

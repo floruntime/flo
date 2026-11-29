@@ -6,6 +6,13 @@ const builtin = @import("builtin");
 const src = @import("src");
 const stdx = @import("stdx");
 
+// A bench undoes no fix: only the VOPR's build may choose a plant
+// (`src/plant.zig`). Every bench imports this file, so one built with the
+// VOPR's options fails here.
+comptime {
+    if (@import("src").plant.runtime) @compileError("a bench is built with the VOPR's options: runtime_plant must be false outside the VOPR");
+}
+
 /// For a bench whose measured code is linked into it.
 pub fn print() void {
     std.debug.print("modes: bench {t}, server code {t}, stdx {t}\n", .{ builtin.mode, src.optimize_mode, stdx.optimize_mode });

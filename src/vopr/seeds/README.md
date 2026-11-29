@@ -29,7 +29,8 @@ reach their bug.
 
 `undos.tsv` names each seed's undo, a plant in `src/plant.zig`, and what it fails with, and the
 script passes `--max-delivered` so a run going round fails `message_storm`.
-`scripts/vopr-seed-undos.sh check` builds each one and checks its seeds still fail that way, and
+`scripts/vopr-seed-undos.sh check` builds the VOPR once and runs each seed with its undo
+(`--plant`), checking it still fails that way, and
 `record` finds a new seed for one that stopped.
 
 The same cases also live on as unit tests in `src/raft/log.zig`,

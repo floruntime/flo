@@ -196,14 +196,6 @@ pub inline fn is(comptime p: Plant) bool {
     return chosen == p;
 }
 
-// No plant is reachable outside the VOPR: in a build without the run-time
-// choice, every plant's `is` must be false at compile time.
-comptime {
-    if (!runtime) {
-        for (std.enums.values(Plant)) |p| if (p != .none and is(p)) @compileError("plant " ++ @tagName(p) ++ " is reachable outside the VOPR");
-    }
-}
-
 test "plant: no build but the VOPR's undoes a fix" {
     try std.testing.expect(!runtime);
     inline for (comptime std.enums.values(Plant)) |p| try std.testing.expect(comptime is(p) == (p == .none));
