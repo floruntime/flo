@@ -347,6 +347,8 @@ test "pacing: the rate is the definition's within the leader's ceiling, 64 by de
     try testing.expectEqual(@as(u32, 100), rateOf(100, 256));
     try testing.expectEqual(@as(u32, 16), rateOf(16, 256));
     try testing.expectEqual(@as(u32, 64), rateOf(100, 64));
+    // A ceiling under the default holds an unset rate to it.
+    try testing.expectEqual(@as(u32, 32), rateOf(null, 32));
     try testing.expectEqual(@as(u32, 16), rateOf(100, 1));
 }
 
@@ -377,9 +379,15 @@ fn lapOf(b: Bucket, now: *i64, rate: u32, first: bool) Taken {
 /// lap, and reports its bucket and pace back; the parent resumes on it, free,
 /// and calls again. When the parent is ended, if within `limit_ms`, and how
 /// many child runs it made.
-fn loopThroughChild(rate: u32, child_ms: i64, limit_ms: i64, start_tokens: u32, last: ?*Bucket) struct { spun_at: ?i64, children: u64 } {
+const LoopEnd = struct { spun_at: ?i64, children: u64 };
+
+fn loopThroughChild(rate: u32, child_ms: i64, limit_ms: i64, start_tokens: u32, last: ?*Bucket) LoopEnd {
+    return loopFrom(.{ .tokens_milli = start_tokens, .at_ms = 0 }, rate, child_ms, limit_ms, last);
+}
+
+fn loopFrom(start: Bucket, rate: u32, child_ms: i64, limit_ms: i64, last: ?*Bucket) LoopEnd {
     var now: i64 = 0;
-    var par = lapOf(.{ .tokens_milli = start_tokens, .at_ms = 0 }, &now, rate, false).bucket;
+    var par = lapOf(start, &now, rate, false).bucket;
     var children: u64 = 0;
     while (now < limit_ms) {
         const seed: Bucket = .{ .tokens_milli = par.tokens_milli, .paced_ms = par.paced_ms, .unpaced_ms = par.unpaced_ms, .in_stretch = par.in_stretch };
@@ -556,4 +564,39 @@ test "pacing: with 100 ms between a paced lap and an unpaced one, a paced lap cl
         spun = unpaced.spun;
     }
     try testing.expect(spun);
+}
+
+/// A supervisor that catches its child's failure and calls a new child
+/// each time: each child loops on its own, from the supervisor's bucket,
+/// until its window ends it. When the supervisor is ended, if ever.
+fn catchingLoop(rate: u32, limit_ms: i64) ?i64 {
+    var now: i64 = 0;
+    var sup = lapOf(.{ .tokens_milli = CAP, .at_ms = 0 }, &now, rate, false).bucket;
+    while (now < limit_ms) {
+        // The child: from the seed, lapping until its own window ends it.
+        var kid = lapOf(.{ .tokens_milli = sup.tokens_milli, .paced_ms = sup.paced_ms, .unpaced_ms = sup.unpaced_ms, .in_stretch = sup.in_stretch }, &now, rate, true);
+        while (!kid.spun and now < limit_ms) kid = lapOf(kid.bucket, &now, rate, false);
+        // The supervisor catches it, free, and calls again.
+        const t = decide(.{ .bucket = sup, .now_ms = now, .rate = rate, .child = .{ .tokens_milli = kid.bucket.tokens_milli, .paced_ms = kid.bucket.paced_ms, .unpaced_ms = kid.bucket.unpaced_ms, .in_stretch = kid.bucket.in_stretch } }).take;
+        sup = t.bucket;
+        if (t.spun) return now;
+    }
+    return null;
+}
+
+test "pacing: a supervisor that keeps catching a spinning child is ended after its first child's window and about GRACE_MS more" {
+    const at = catchingLoop(64, 10 * 60_000).?;
+    // The first child spins at SPIN_MS of paced time; the supervisor keeps
+    // short of it; the second, seeded there, spins GRACE_MS later, and that
+    // ends it. A paced lap counts ceil(1000 / 64) = 16 ms for 15.6 taken, so
+    // paced time runs ~2.4% ahead of wall time.
+    try testing.expect(at > SPIN_MS);
+    try testing.expect(at >= SPIN_MS + GRACE_MS - 4_000 and at <= SPIN_MS + GRACE_MS + 3_000);
+}
+
+test "pacing: a loop at the cap through children each paced a little keeps its stretch and is ended within about GRACE_MS" {
+    // Its stretch at the cap: each child it seeds is paced past it, so the
+    // wait is paced below, and the cap can't clear it.
+    const at = loopFrom(.{ .tokens_milli = 0, .at_ms = 0, .paced_ms = ADOPT_CAP_MS, .in_stretch = true }, 64, 0, 60_000, null).spun_at.?;
+    try testing.expect(at <= GRACE_MS + 2_000);
 }
