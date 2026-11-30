@@ -458,7 +458,7 @@ test "e2e/workflow_pacing: on 12 shards, a paced child on another shard cancelle
 /// for the root, round again). A failure below ends it.
 fn levelDef(buf: []u8, name: []const u8, next: []const u8, calls: usize, root: bool) ![]const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    try w.print("{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"start\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"c1\",\"failure\":\"flo.Failed\"}}}},\"steps\":{{", .{ name, next });
+    try w.print("{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"lap_rate\":16,\"start\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"c1\",\"failure\":\"flo.Failed\"}}}},\"steps\":{{", .{ name, next });
     for (1..calls) |i| {
         const after: []const u8 = if (i + 1 < calls) "" else if (root) "c1" else "flo.Completed";
         if (i > 1) try w.writeAll(",");
@@ -479,7 +479,7 @@ test "e2e/workflow_pacing: a five-level call tree shares one bucket: its runs st
     var db: [4096]u8 = undefined;
     // The leaf calls a workflow that doesn't exist and completes.
     try create(ctx,
-        \\{"kind":"Workflow","name":"t4","version":"1.0.0","start":{"run":"@workflow/no-such-workflow","transitions":{"success":"flo.Completed","failure":"flo.Completed","target_not_found":"flo.Completed"}}}
+        \\{"kind":"Workflow","name":"t4","version":"1.0.0","lap_rate":16,"start":{"run":"@workflow/no-such-workflow","transitions":{"success":"flo.Completed","failure":"flo.Completed","target_not_found":"flo.Completed"}}}
     , "e2e-pace-t4.yaml");
     try create(ctx, try levelDef(&db, "t3", "t4", 5, false), "e2e-pace-t3.yaml");
     try create(ctx, try levelDef(&db, "t2", "t3", 6, false), "e2e-pace-t2.yaml");
@@ -488,15 +488,16 @@ test "e2e/workflow_pacing: a five-level call tree shares one bucket: its runs st
     try ctx.exec(&.{ "workflow", "start", "t0", "{}", "--run-id", "root", "-n", NS });
     stdx.time.sleep(1500 * std.time.ns_per_ms);
     // Every run's first lap is paid from the tree's one bucket: 16 at once,
-    // then 64 a second, across every level. Unpaced, the same tree starts
-    // hundreds a second.
+    // then 16 a second (each level's lap_rate, low so a debug build's tree
+    // is past it), across every level. A bucket copied to each child would
+    // refill once per copy: such a tree laps without bound and never ends.
     var started: usize = 0;
     for ([_][]const u8{ "t1", "t2", "t3", "t4" }) |wf| {
         const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", wf, "--limit", "1000", "-n", NS });
         started += std.mem.count(u8, listed, wf) -| 1;
     }
-    std.debug.print("call tree: {d} runs started under the root in 1.5 s at 64 a second\n", .{started});
-    try testing.expect(started <= 16 + 64 * 2 + 16);
+    std.debug.print("call tree: {d} runs started under the root in 1.5 s at 16 a second\n", .{started});
+    try testing.expect(started <= 16 + 16 * 2 + 8);
     try testing.expect(started >= 16);
     // Paced, its time reaches the window, and the root ends.
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "root", "-n", NS }, "failed", 300));
