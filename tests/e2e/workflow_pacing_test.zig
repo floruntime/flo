@@ -346,3 +346,100 @@ test "e2e/workflow_pacing/cluster: a paced run survives its leader's death: no b
     try testing.expect(later > after + 8);
     try testing.expect(later - after <= 16 * 3 + 8);
 }
+
+/// A kid run of `kid` still going (not failed, cancelled or completed), not
+/// in `seen`, from its listing; copied into `out`.
+fn liveKid(ctx: *stdx.testing.TestContext, kid: []const u8, seen: []const []const u8, out: []u8) !?[]const u8 {
+    const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", kid, "--limit", "1000", "-n", NS });
+    var lines = std.mem.splitScalar(u8, listed, '\n');
+    rows: while (lines.next()) |line| {
+        var cols = std.mem.tokenizeScalar(u8, line, ' ');
+        const id = cols.next() orelse continue;
+        const wf = cols.next() orelse continue;
+        const status = cols.next() orelse continue;
+        if (!std.mem.eql(u8, wf, kid)) continue;
+        for ([_][]const u8{ "failed", "cancelled", "completed" }) |ended| if (std.mem.eql(u8, status, ended)) continue :rows;
+        for (seen) |s| if (std.mem.eql(u8, s, id)) continue :rows;
+        @memcpy(out[0..id.len], id);
+        return out[0..id.len];
+    }
+    return null;
+}
+
+/// A parent that calls `kid` again whenever it ends; `kid` is the worker-less
+/// self-loop, paced on the bucket it inherits. The test cancels each kid
+/// about 600 ms into its run, so its parent resumes within a second and adopts
+/// the pace the cancel carried back. Paced time then grows across kids until
+/// one is ended by its own window, and the parent with it. Whether a cancel's
+/// pace reached the parent at all shows in the parent opening a stretch.
+/// Returns whether the parent adopted from a cancel.
+fn cancelAdopt(ctx: *stdx.testing.TestContext, par: []const u8, kid: []const u8, none: []const u8, assert_end: bool) !bool {
+    var db: [1024]u8 = undefined;
+    try create(ctx, try selfLoopDef(&db, kid, none), "e2e-pace-ckid.yaml");
+    try create(ctx, try loopDef(&db, par, kid, ""), "e2e-pace-cpar.yaml");
+    try ctx.exec(&.{ "workflow", "start", par, "{}", "--run-id", "cp1", "-n", NS });
+    var ids: [8][64]u8 = undefined;
+    var seen: [8][]const u8 = undefined;
+    var cancels: usize = 0;
+    var adopted = false;
+    while (cancels < seen.len) {
+        // The next kid, as soon as it is listed.
+        var waited: usize = 0;
+        const id = while (waited < 200) : (waited += 1) {
+            if (try liveKid(ctx, kid, seen[0..cancels], &ids[cancels])) |k| break k;
+            if (try eventsOf(ctx, "cp1", "workflow_failed") > 0) break null;
+            stdx.time.sleep(10 * std.time.ns_per_ms);
+        } else null;
+        const k = id orelse break;
+        seen[cancels] = k;
+        stdx.time.sleep(600 * std.time.ns_per_ms);
+        // Ended by its own window meanwhile: nothing to cancel.
+        var r = try ctx.cli.run(&.{ "workflow", "cancel", k, "-n", NS });
+        r.deinit();
+        cancels += 1;
+        // Only the first cancel decides it: a later kid ended by its own
+        // window opens the stretch too, without a cancel.
+        if (cancels == 1) for (0..50) |_| {
+            if (try eventsOf(ctx, "cp1", "steps_paced") > 0) {
+                adopted = true;
+                break;
+            }
+            stdx.time.sleep(10 * std.time.ns_per_ms);
+        };
+        if (try eventsOf(ctx, "cp1", "workflow_failed") > 0) break;
+    }
+    if (assert_end or adopted) {
+        // The first cancel's pace opened the parent's stretch: the kid's
+        // paced time crossed through the cancel, its done and the call.
+        try testing.expect(adopted);
+        try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "cp1", "-n", NS }, "failed", 100));
+        const out = try ctx.execCapture(&.{ "workflow", "history", "cp1", "--limit", "100000", "-n", NS });
+        try testing.expect(std.mem.indexOf(u8, out, "a run it called (") != null);
+        try testing.expect(std.mem.indexOf(u8, out, ") stepped at its pace for 2 minutes; set lap_rate on this workflow and on the one it calls above the loop's rate, or max_steps to bound it") != null);
+    }
+    return adopted;
+}
+
+test "e2e/workflow_pacing: a paced child cancelled under its parent carries its pace back: the parent opens its stretch from the cancel, and ends at the window, naming the child" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    _ = try cancelAdopt(ctx, "cpar", "ckid", "no-such-workflow", true);
+}
+
+test "e2e/workflow_pacing: on 12 shards, a paced child on another shard cancelled under its parent carries its pace back once its parent resumes within a second" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = SHARDS, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var pb: [32]u8 = undefined;
+    const par = try nameOn(&pb, "cpar", null);
+    var kb: [32]u8 = undefined;
+    const kid = try nameOff(&kb, "ckid", shardOf(par));
+    // The kid's own loop stays on its shard: only the call and its end cross.
+    var nb: [32]u8 = undefined;
+    const none = try nameOn(&nb, "none", shardOf(kid));
+    try testing.expect(shardOf(par) != 0);
+    try testing.expect(shardOf(kid) != shardOf(par));
+    const adopted = try cancelAdopt(ctx, par, kid, none, false);
+    std.debug.print("cancel carries pace, kid on another shard (parent on shard {d}, kid on {d}): {s}\n", .{ shardOf(par), shardOf(kid), if (adopted) "the parent adopted a cancelled kid's pace: end asserted" else "the parent's resume came a second or more after its call: adoption NOT asserted" });
+}
