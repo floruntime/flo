@@ -348,7 +348,7 @@ pub const ChildStart = Record(&.{
     .{ .name = "run", .T = RunId },
     .{ .name = "input", .T = Bytes(MAX_INPUT) },
     // The calling run's pace after the lap that called (`workflow/pacing.zig`
-    // Seed): a child starts from it. For an action, unread.
+    // Seed): a child starts from it.
     .{ .name = "pace_tokens", .T = Int(u32) },
     .{ .name = "pace_paced_ms", .T = Int(u32) },
     .{ .name = "pace_unpaced_ms", .T = Int(u16) },

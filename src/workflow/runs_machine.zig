@@ -1525,12 +1525,12 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     out.putInt(u32, left.left);
 }
 
-/// `run` ended `status` at `stamp_ms`: no longer counted among its
-/// workflow's, and a child's parent hears how, its record gone.
 /// A run's pace as it ended, told its caller: durations its leader logged
 /// with the entry that ended it, never a stamp, never its tokens.
 pub const Back = struct { paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false };
 
+/// `run` ended `status` at `stamp_ms`: no longer counted among its
+/// workflow's, and a child's parent hears how, its record gone.
 fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: RunStatus, output: ?[]const u8, back: Back, stamp_ms: i64) ApplyError!void {
     const arena = view.arena;
     // What it reserved at its start: the same names, so the same figure.
@@ -3549,6 +3549,11 @@ test "completion: a cancel's end pace round-trips, size counts it, and a cut or 
     try testing.expectEqual(c.end, got.end);
     try testing.expectEqual(@as(u64, 9), got.created_ns);
     for (0..bytes.len) |n| try testing.expect(Complete.parse(bytes[0..n]) == null);
+    // One byte past its end is refused too.
+    var long: [257]u8 = undefined;
+    @memcpy(long[0..bytes.len], bytes);
+    long[bytes.len] = 0;
+    try testing.expect(Complete.parse(long[0 .. bytes.len + 1]) == null);
     var bad = buf;
     bad[bytes.len - 1] = 2;
     try testing.expect(Complete.parse(bad[0..bytes.len]) == null);

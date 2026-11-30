@@ -336,7 +336,11 @@ pub const WorkflowRuns = struct {
         if (at.ts < p.ts or (at.ts == p.ts and at.seq <= p.seq)) return p;
         return at;
     }
-    const ParentL = struct { slot: usize, parent_run: usize, started: bool };
+    /// A run's pace as a record carries it (`workflow/pacing.zig`): the seed
+    /// a call sends its child, or the pace a child's end tells its caller.
+    /// Apply copies it and never reads it.
+    const PaceL = struct { tokens: u32 = 0, paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false };
+    const ParentL = struct { slot: usize, parent_run: usize, started: bool, pace: PaceL = .{} };
     /// A step's call, under its workflow's slot and its callee.
     const CallL = struct {
         kind: ae.CallKind,
@@ -353,6 +357,10 @@ pub const WorkflowRuns = struct {
         status: u8 = 0,
         outcome: []const u8 = "",
         result: []const u8 = "",
+        /// The caller's pace its call sends the child, and the child's pace
+        /// its done tells back.
+        seed: PaceL = .{},
+        back: PaceL = .{},
     };
 
     const Ledger = struct {
@@ -450,6 +458,8 @@ pub const WorkflowRuns = struct {
         /// A start's caller run, and a child start's parent slot.
         caller: []const u8 = "",
         parent_slot: u16 = 0,
+        /// A child start's seed, or a done's end pace.
+        pace: PaceL = .{},
     };
     /// What an entry does: its sends, or refused, with why the ledger
     /// refuses it, which a failure names.
@@ -489,12 +499,13 @@ pub const WorkflowRuns = struct {
             .run = CALLEES[callee],
             .caller = RUNS[c.caller],
             .parent_slot = slotOf(NAMES[c.wf]),
+            .pace = if (c.kind == .workflow) c.seed else .{},
         };
     }
 
     /// `run` ended `status`: no longer counted, its wait gone, and a
     /// child's parent told, in `want.sends[at]`.
-    fn endL(l: *Ledger, r: usize, run: *RunL, status: RunStatus, output: ?usize, stamp_ms: i64, want: *Want, at: usize) void {
+    fn endL(l: *Ledger, r: usize, run: *RunL, status: RunStatus, output: ?usize, back: PaceL, stamp_ms: i64, want: *Want, at: usize) void {
         run.status = status;
         run.completed_ms = stamp_ms;
         run.output = output;
@@ -508,7 +519,7 @@ pub const WorkflowRuns = struct {
         run.woken_rev = null;
         if (l.per_def[run.wf]) |*per| per.active -|= 1;
         if (l.parents[r]) |f| {
-            want.sends[at] = .{ .entry_type = .call_done, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .done = doneOf(status), .result = if (output) |o| OUTPUTS[o] else "" };
+            want.sends[at] = .{ .entry_type = .call_done, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .done = doneOf(status), .result = if (output) |o| OUTPUTS[o] else "", .pace = back };
             l.parents[r] = null;
         }
     }
@@ -542,7 +553,7 @@ pub const WorkflowRuns = struct {
                         return want;
                     }
                 }
-                l.parents[r] = .{ .slot = slot, .parent_run = pr, .started = false };
+                l.parents[r] = .{ .slot = slot, .parent_run = pr, .started = false, .pace = .{ .tokens = p.pace_tokens, .paced_ms = p.pace_paced_ms, .unpaced_ms = p.pace_unpaced_ms, .in_stretch = p.pace_in_stretch } };
             },
             .child_refuse => {
                 const p = ae.ChildRefuse.decodeAll(e.payload, &diag) catch return null;
@@ -665,6 +676,7 @@ pub const WorkflowRuns = struct {
                                     .attempts = 1,
                                     .first_ns = at,
                                     .last_ns = at,
+                                    .seed = .{ .tokens = p.pace_tokens, .paced_ms = p.pace_paced_ms, .unpaced_ms = p.pace_unpaced_ms, .in_stretch = p.pace_in_stretch },
                                 };
                                 l.calls[so][c] = call;
                                 want.sends[sends] = startOf(call, c);
@@ -695,7 +707,7 @@ pub const WorkflowRuns = struct {
                         run.status = if (st.wait == .none) .running else .waiting;
                         if (ends) |s| {
                             const output: ?usize = if (st.has_output) indexOf(&OUTPUTS, st.output) orelse return null else null;
-                            endL(l, r, &run, s, output, stamp_ms, &want, sends);
+                            endL(l, r, &run, s, output, .{ .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch }, stamp_ms, &want, sends);
                         }
                         l.runs[r] = run;
                     },
@@ -810,7 +822,7 @@ pub const WorkflowRuns = struct {
                         const output: ?usize = if (c.output) |o| indexOf(&OUTPUTS, o) orelse return null else null;
                         run.ended_at = run.hist_next;
                         run.hist_next += 1;
-                        endL(l, r, &run, c.status, output, stamp_ms, &want, 0);
+                        endL(l, r, &run, c.status, output, .{ .paced_ms = c.end.paced_ms, .unpaced_ms = c.end.unpaced_ms, .in_stretch = c.end.in_stretch }, stamp_ms, &want, 0);
                         l.runs[r] = run;
                     },
                     .signal => {
@@ -958,6 +970,7 @@ pub const WorkflowRuns = struct {
                 c.status = @backingInt(p.status);
                 c.outcome = if (p.outcome.len == 0) "" else static(&DONE_OUTCOMES, p.outcome) orelse return null;
                 c.result = if (p.result.len == 0) "" else static(&RESULTS, p.result) orelse return null;
+                c.back = .{ .paced_ms = p.back_paced_ms, .unpaced_ms = p.back_unpaced_ms, .in_stretch = p.back_in_stretch };
             },
             .retry => {
                 if (c.state != .no_action and c.state != .over_budget and c.state != .over_quota) return want;
@@ -1136,6 +1149,7 @@ pub const WorkflowRuns = struct {
             .call_done => {
                 const d = ae.Done.decodeAll(m.payload, &diag) catch return "a parent's call_done doesn't decode";
                 if (!std.mem.eql(u8, d.run, w.run) or d.status != w.done.? or !std.mem.eql(u8, d.result, w.result)) return "a parent's call_done is not the ledger's";
+                if (d.back_paced_ms != w.pace.paced_ms or d.back_unpaced_ms != w.pace.unpaced_ms or d.back_in_stretch != w.pace.in_stretch) return "a child's end pace is not its ending entry's";
             },
             .action_invoke => {
                 const p = ae.Invoke.decodeAll(m.payload, &diag) catch return "a call's start doesn't decode";
@@ -1146,6 +1160,7 @@ pub const WorkflowRuns = struct {
                 const p = ae.ChildStart.decodeAll(m.payload, &diag) catch return "a call's start doesn't decode";
                 if (!std.mem.eql(u8, p.run, w.run) or !std.mem.eql(u8, p.workflow, CHILD_TARGET) or
                     !std.mem.eql(u8, p.parent_run, w.caller) or p.parent_slot != w.parent_slot) return "a call's start is not the ledger's";
+                if (p.pace_tokens != w.pace.tokens or p.pace_paced_ms != w.pace.paced_ms or p.pace_unpaced_ms != w.pace.unpaced_ms or p.pace_in_stretch != w.pace.in_stretch) return "a child's seed is not its call's";
             },
             else => unreachable,
         }
@@ -1275,6 +1290,10 @@ pub const WorkflowRuns = struct {
             if (v.state != want.state or v.attempts != want.attempts or v.first_ns != want.first_ns or v.last_ns != want.last_ns or
                 v.status != want.status or !std.mem.eql(u8, v.outcome, want.outcome) or !std.mem.eql(u8, v.result, want.result))
                 return "a call's state is not the ledger's";
+            if (v.pace_tokens != want.seed.tokens or v.pace_paced_ms != want.seed.paced_ms or v.pace_unpaced_ms != want.seed.unpaced_ms or v.pace_in_stretch != want.seed.in_stretch)
+                return "a call's seed is not its step's";
+            if (v.back_paced_ms != want.back.paced_ms or v.back_unpaced_ms != want.back.unpaced_ms or v.back_in_stretch != want.back.in_stretch)
+                return "a call's end pace is not its done's";
             // A call whose caller the ledger deleted, or deleted and started
             // again since the call was made, stays recorded: the leader's
             // sweep clears a call only once its caller has ended or is gone,
@@ -1311,6 +1330,7 @@ pub const WorkflowRuns = struct {
             const g = pgot.?;
             if (g.parent_slot != PARENT_SLOTS[p.slot] or !std.mem.eql(u8, g.parent_run, PARENT_RUNS[p.parent_run])) return "a child's parent is not the ledger's";
             if ((g.state == .started) != p.started) return "whether a child started is not the ledger's";
+            if (g.pace_tokens != p.pace.tokens or g.pace_paced_ms != p.pace.paced_ms or g.pace_unpaced_ms != p.pace.unpaced_ms or g.pace_in_stretch != p.pace.in_stretch) return "a child's parent record's seed is not its start's";
             if (g.state == .started and got == null) return "a started child's run is gone";
         }
         const prefix = try rm.runRange(a, NS, name);
@@ -1868,6 +1888,8 @@ fn completeValue(r: std.Random, buf: []u8, status: RunStatus, wf: []const u8, cr
         .detail = "",
         .workflow = wf,
         .created_ns = created_ns,
+        // Any end pace: apply carries it to the caller as it is.
+        .end = .{ .paced_ms = r.int(u32), .unpaced_ms = r.int(u16), .in_stretch = r.boolean() },
     };
     return c.encode(buf);
 }
