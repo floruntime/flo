@@ -705,6 +705,11 @@ pub const WorkflowDefinition = struct {
     trigger: ?StreamTriggerDef = null,
     /// Optional output expression (JSONPath, e.g. "$.steps.process_expense.output")
     output: ?[]const u8 = null,
+    /// Laps a second its runs may take (`pacing.zig`), within the server's
+    /// `max_lap_rate`; null: the default.
+    lap_rate: ?u32 = null,
+    /// The most steps one of its runs takes before it fails; null: no limit.
+    max_steps: ?u64 = null,
 
     const WIRE_VERSION: u8 = 1;
 

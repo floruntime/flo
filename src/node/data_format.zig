@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 80;
+pub const CURRENT: u32 = 81;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -308,6 +308,14 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // `MAX_BATCH_SIZE`), at the job and at each source: a submit logged with
     // more no longer parses where it applies.
     .{ .format = 80, .segment_version = 46, .entries = 0x22549741993449b0 },
+    // A run's steps are paced: its step counters (version 4) log its
+    // bucket and step count, so a log from before ends each run at its next
+    // step. A step's call, its stored call, a child's start and its parent
+    // record carry the calling run's pace, and a run's ending step, its
+    // cancel, a call's done and its stored call carry its pace back. A
+    // definition may set `lap_rate` and `max_steps`, refused at apply out of
+    // range.
+    .{ .format = 81, .segment_version = 47, .entries = 0x207e46094b2aba02 },
 };
 
 comptime {

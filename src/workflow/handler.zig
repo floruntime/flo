@@ -76,6 +76,7 @@ const bulk = @import("../stream/runs_delete.zig");
 const waiter_pool_mod = @import("../node/waiter_pool.zig");
 const runs_machine = @import("runs_machine.zig");
 const progress_mod = @import("progress.zig");
+const pacing = @import("pacing.zig");
 const children_mod = runs_machine;
 const contract_view = @import("../contract/view.zig");
 const run_id_mod = @import("../node/run_id.zig");
@@ -178,6 +179,19 @@ pub const WorkflowHandler = struct {
     /// Decisions taken (`takeRun`), each a copy built from what applied:
     /// what an idle pass must not grow.
     taken: u64 = 0,
+    /// The most laps a second a definition may give its runs, on this node
+    /// when it leads (`[workflows] max_lap_rate`): checked where a
+    /// definition is taken, and held to when a run's pace is decided.
+    max_lap_rate: u32 = pacing.DEFAULT_MAX_RATE,
+    /// Runs whose next lap their pace put off (`pacing.zig`), due earliest
+    /// first, keys owned; and each run's entry, keys owned. A heap entry
+    /// another deferral replaced is stale and dropped when it pops. A
+    /// leader's cache: nothing of it is logged, and a new leader decides
+    /// again from each run's logged bucket.
+    paced: std.PriorityQueue(Timer, void, timerCompare) = .empty,
+    paced_runs: std.StringHashMapUnmanaged(PaceEntry) = .empty,
+    /// The clock a test sets; the wall clock otherwise.
+    test_now_ms: ?i64 = null,
     /// When a run's timer or signal deadline is due, earliest first, keys
     /// owned. An entry is checked against the run's wait as applied when it
     /// comes due, so one the run moved past is dropped then.
@@ -423,6 +437,22 @@ pub const WorkflowHandler = struct {
         /// it, so it can't give up as the start goes out again.
         call_retry_at_ms: i64 = 0,
         call_retry_index: u64 = 0,
+        /// The run's pace, as its step counters log it, and whether this
+        /// copy's bucket came from its parent's call (its first lap).
+        pace: pacing.Bucket = .{},
+        pace_seeded: bool = false,
+        /// This copy's pass was put off until then, for its pace: nothing
+        /// of it is logged (`commitRun`).
+        paced_until: ?i64 = null,
+        /// This copy's lap was decided: a pass resumed within it isn't
+        /// another lap.
+        lap_decided: bool = false,
+        /// Steps the run took over its life, against `max_steps`.
+        steps_taken: u64 = 0,
+        /// The pace the child run this decision resumes from ended with, and
+        /// that child's id: for this lap's pace, not logged.
+        child_report: ?pacing.Report = null,
+        child_report_from_owned: ?[]u8 = null,
 
         /// Retry attempt counter for the current step (reset on step transition).
         retry_count: u32 = 0,
@@ -715,6 +745,11 @@ pub const WorkflowHandler = struct {
     const QuotaEpisode = struct { open: bool, said: bool, said_at_ms: i64 };
     const Ending = struct { index: u64, term: u64 };
 
+    /// A run its pace put off: when this leader first did, and when it is
+    /// due; `queued` until its heap entry pops. Kept until its next lap is
+    /// logged: a lap taken while it stands was the pace's.
+    const PaceEntry = struct { first_seen_ms: i64, due_ms: i64, queued: bool };
+
     fn timerCompare(_: void, a: Timer, b: Timer) std.math.Order {
         return std.math.order(a.at_ms, b.at_ms);
     }
@@ -772,6 +807,9 @@ pub const WorkflowHandler = struct {
         self.stepping.deinit(self.allocator);
         while (self.timers.pop()) |t| self.allocator.free(t.ns_key);
         self.timers.deinit(self.allocator);
+        self.clearPaced();
+        self.paced.deinit(self.allocator);
+        self.paced_runs.deinit(self.allocator);
         self.clearHeld();
         self.held.deinit(self.allocator);
         self.held_by.deinit(self.allocator);
@@ -949,6 +987,7 @@ pub const WorkflowHandler = struct {
         if (run.wait_signal_type_owned) |s| self.allocator.free(s);
         if (run.pending_action_run_id_owned) |a| self.allocator.free(a);
         if (run.pending_step_name_owned) |s| self.allocator.free(s);
+        if (run.child_report_from_owned) |c| self.allocator.free(c);
         if (run.wait_timeout_target_owned) |t| self.allocator.free(t);
         if (run.output_owned) |o| self.allocator.free(o);
         if (run.search_tags_owned) |t| self.allocator.free(t);
@@ -1196,6 +1235,14 @@ pub const WorkflowHandler = struct {
             shard.sendErrorResponse(conn, req.header.request_id, .bad_request, comptime @import("../protocol/names.zig").controlRefusal("a workflow version"));
             return null;
         }
+        // Its rate within this server's ceiling. Checked here, not by the
+        // parser, which runs at apply too: a node's own config never decides
+        // what a replica stores.
+        if (def.lap_rate) |r| if (r > self.max_lap_rate) {
+            var mb: [96]u8 = undefined;
+            shard.sendErrorResponse(conn, req.header.request_id, .bad_request, std.fmt.bufPrint(&mb, "lap_rate {d} is above this server's max_lap_rate {d}", .{ r, self.max_lap_rate }) catch "lap_rate is above this server's max_lap_rate");
+            return null;
+        };
         // The names it waits on and reads from are names, as a request's are.
         if (def.trigger) |t| if (@import("../protocol/names.zig").hasControl(t.stream)) {
             shard.sendErrorResponse(conn, req.header.request_id, .bad_request, comptime @import("../protocol/names.zig").controlRefusal("a stream name"));
@@ -1468,7 +1515,73 @@ pub const WorkflowHandler = struct {
     }
 
     pub fn hasDutyWork(self: *const WorkflowHandler) bool {
-        return self.to_step.count() > 0 or self.parked.count() > 0 or self.timers.count() > 0 or self.held.count() > 0 or self.rewatch or self.walk != .idle;
+        return self.to_step.count() > 0 or self.parked.count() > 0 or self.timers.count() > 0 or self.paced.count() > 0 or self.held.count() > 0 or self.rewatch or self.walk != .idle;
+    }
+
+    /// Run `run_key`'s pass put off until `at_ms` for its pace: out of
+    /// `to_step` and `call_dirty`, on `paced` until then. A run put off again
+    /// keeps when this leader first did, so what re-indexes it early (a
+    /// signal, its call) doesn't start its wait over. An entry that can't be
+    /// kept loses the run's index, found again by the walk: never a lap.
+    fn notePaced(self: *WorkflowHandler, run_key: []const u8, at_ms: i64) void {
+        self.unindexToStep(run_key);
+        unindexKey(self, &self.call_dirty, run_key);
+        const now = self.nowMs();
+        const heap_key = self.allocator.dupe(u8, run_key) catch return self.lostIndex(run_key);
+        self.paced.push(self.allocator, .{ .at_ms = at_ms, .ns_key = heap_key }) catch {
+            self.allocator.free(heap_key);
+            return self.lostIndex(run_key);
+        };
+        if (self.paced_runs.getPtr(run_key)) |e| {
+            e.due_ms = at_ms;
+            e.queued = true;
+            return;
+        }
+        const owned = self.allocator.dupe(u8, run_key) catch return self.lostIndex(run_key);
+        self.paced_runs.put(self.allocator, owned, .{ .first_seen_ms = now, .due_ms = at_ms, .queued = true }) catch {
+            self.allocator.free(owned);
+            return self.lostIndex(run_key);
+        };
+    }
+
+    /// Most paced runs one stepping pass takes back.
+    const PACED_PER_PASS: usize = 64;
+
+    /// Runs whose pace is due, indexed again from their wait as applied,
+    /// earliest first, before this pass steps anything: the first comes
+    /// back in this pass. A run gone or ended since is dropped. Leader only.
+    /// How many it took back.
+    pub fn popPaced(self: *WorkflowHandler, shard: *Shard) usize {
+        if (shard.raft_node.role != .leader) return 0;
+        const now = self.nowMs();
+        var n: usize = 0;
+        while (n < PACED_PER_PASS) {
+            const top = self.paced.peek() orelse break;
+            if (top.at_ms > now) break;
+            const t = self.paced.popIndex(0);
+            defer self.allocator.free(t.ns_key);
+            const e = self.paced_runs.getEntry(t.ns_key) orelse continue;
+            // Replaced by a later deferral, or already back.
+            if (!e.value_ptr.queued or e.value_ptr.due_ms != t.at_ms) continue;
+            n += 1;
+            const live = if (self.appliedRun(t.ns_key)) |r| !appliedStatus(r).isTerminal() else false;
+            if (!live) {
+                const k = e.key_ptr.*;
+                self.paced_runs.removeByPtr(e.key_ptr);
+                self.allocator.free(k);
+                continue;
+            }
+            e.value_ptr.queued = false;
+            self.reindexReleased(t.ns_key);
+        }
+        return n;
+    }
+
+    fn clearPaced(self: *WorkflowHandler) void {
+        while (self.paced.pop()) |t| self.allocator.free(t.ns_key);
+        var it = self.paced_runs.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.paced_runs.clearRetainingCapacity();
     }
 
     /// Most step_started entries one pass proposes, and most runs it looks
@@ -1628,6 +1741,7 @@ pub const WorkflowHandler = struct {
         self.to_step_cursor = 0;
         self.call_dirty_cursor = 0;
         while (self.timers.pop()) |t| self.allocator.free(t.ns_key);
+        self.clearPaced();
         self.clearHeld();
         self.rewatch = false;
         var tit = self.stream_triggers.iterator();
@@ -1724,6 +1838,14 @@ pub const WorkflowHandler = struct {
 
     // ── CANCEL ──────────────────────────────────────────────────────────
 
+    /// A cancelled run's pace as last logged, for its caller: read here by
+    /// its leader, from its applied counters. None for counters that won't
+    /// decode, which its next step would end it for.
+    fn endPaceOf(progress: []const u8) runs_machine.Back {
+        const last = progress_mod.Progress.decode(progress) catch return .{};
+        return .{ .paced_ms = last.paced_ms, .unpaced_ms = last.unpaced_ms, .in_stretch = last.in_stretch };
+    }
+
     fn handleCancel(self: *WorkflowHandler, shard: *Shard, conn: *Connection, req: Request) ?persistence_mod.ProposeResult {
         const run_id = req.key;
 
@@ -1752,7 +1874,7 @@ pub const WorkflowHandler = struct {
             return null;
         }
         const reason = if (req.value.len > 0) req.value else "cancelled by user";
-        const c: runs_machine.Complete = .{ .status = .cancelled, .output = null, .event = terminalEventType(.cancelled), .detail = reason, .workflow = run.workflow, .created_ns = run.created_ns };
+        const c: runs_machine.Complete = .{ .status = .cancelled, .output = null, .event = terminalEventType(.cancelled), .detail = reason, .workflow = run.workflow, .created_ns = run.created_ns, .end = endPaceOf(run.progress) };
         var vbuf: [MAX_CANCEL_REASON + MAX_WORKFLOW_NAME_LEN + 72]u8 = undefined;
         const value = c.encode(&vbuf) orelse {
             shard.sendRefusal(conn, req.header.request_id, .internal_error, proto.notRun("internal error: a cancel that doesn't encode"));
@@ -2389,6 +2511,17 @@ pub const WorkflowHandler = struct {
     /// out as a safety net against infinite-loop workflow definitions.
     const MAX_ADVANCE_STEPS: u32 = 256;
 
+    /// Why a run its pace held for two minutes ended, and what to change.
+    const SPUN_DETAIL = "the run stepped at its pace ({d} laps a second) for 2 minutes; set lap_rate above the loop's rate, or max_steps to bound it";
+    /// Why a run whose loop through a child was held at its pace ended.
+    const SPUN_CHILD_DETAIL = "a run it called ({f}) stepped at its pace for 2 minutes; set lap_rate on this workflow and on the one it calls above the loop's rate, or max_steps to bound it";
+
+    /// This leader's clock, or a test's.
+    fn nowMs(self: *const WorkflowHandler) i64 {
+        if (@import("builtin").is_test) if (self.test_now_ms) |t| return t;
+        return @import("stdx").time.milliTimestamp();
+    }
+
     /// Drive a run through the workflow step graph.
     ///
     /// Starting from the run's current position (start step if null),
@@ -2449,8 +2582,46 @@ pub const WorkflowHandler = struct {
             return self.completeRun(shard, run_ns_key, run, .failed, "workflow definition doesn't parse", 0);
         defer def.deinit(self.allocator);
 
-        const now_ms: i64 = @import("stdx").time.milliTimestamp();
+        const now_ms: i64 = self.nowMs();
         var steps_executed: u32 = 0;
+
+        // Its pace: a pass is a lap, and one past its bucket waits for it,
+        // logging nothing. Decided once a copy: a pass resumed within this
+        // decision is the same lap.
+        if (!run.lap_decided) {
+            run.lap_decided = true;
+            const rate = pacing.rateOf(def.lap_rate, self.max_lap_rate);
+            const entry = self.paced_runs.get(run_ns_key);
+            switch (pacing.decide(.{
+                .bucket = run.pace,
+                .first_from_seed = run.pace_seeded,
+                .first_seen_ms = if (entry) |e| e.first_seen_ms else null,
+                .now_ms = now_ms,
+                .rate = rate,
+                .child = run.child_report,
+            })) {
+                .defer_until => |at| {
+                    run.paced_until = at;
+                    return;
+                },
+                .take => |t| {
+                    run.pace = t.bucket;
+                    run.pace_seeded = false;
+                    if (t.stretch_began) {
+                        var rb: [32]u8 = undefined;
+                        self.addHistoryEvent(run, "steps_paced", std.fmt.bufPrint(&rb, "{d} laps a second", .{rate}) catch "", now_ms);
+                    }
+                    if (t.spun) {
+                        var db: [MAX_CANCEL_REASON]u8 = undefined;
+                        const why = if (t.adopted)
+                            std.fmt.bufPrint(&db, SPUN_CHILD_DETAIL, .{client_names.escaped(run.child_report_from_owned orelse "")}) catch "a run it called stepped at its pace for 2 minutes"
+                        else
+                            std.fmt.bufPrint(&db, SPUN_DETAIL, .{rate}) catch "the run stepped at its pace for 2 minutes";
+                        return self.completeRun(shard, run_ns_key, run, .failed, why, now_ms);
+                    }
+                },
+            }
+        }
 
         // Initialize step_outputs if needed
         if (run.step_outputs == null) {
@@ -2459,6 +2630,11 @@ pub const WorkflowHandler = struct {
 
         while (steps_executed < MAX_ADVANCE_STEPS) {
             steps_executed += 1;
+            if (def.max_steps) |most| if (run.steps_taken >= most) {
+                var db: [MAX_CANCEL_REASON]u8 = undefined;
+                return self.completeRun(shard, run_ns_key, run, .failed, std.fmt.bufPrint(&db, "the run took its definition's max_steps ({d})", .{most}) catch "the run took its definition's max_steps", now_ms);
+            };
+            run.steps_taken +|= 1;
 
             // Determine current step
             const step: definition.Step = if (run.current_step_name_owned) |step_name|
@@ -2860,6 +3036,11 @@ pub const WorkflowHandler = struct {
             .run = run_id,
             .input = input,
             .can_wait = can_wait,
+            // A child starts from this run's bucket after this lap.
+            .pace_tokens = run.pace.tokens_milli,
+            .pace_paced_ms = run.pace.paced_ms,
+            .pace_unpaced_ms = run.pace.unpaced_ms,
+            .pace_in_stretch = run.pace.in_stretch,
         }) catch {
             self.allocator.free(buf);
             return definition.StepOutcome.execution_failure;
@@ -3229,7 +3410,7 @@ pub const WorkflowHandler = struct {
     /// step logged. Called periodically by the shard's task scheduler;
     /// leader only.
     pub fn checkPendingActions(self: *WorkflowHandler, shard: *Shard) void {
-        self.checkPendingActionsAt(shard, @import("stdx").time.milliTimestamp());
+        self.checkPendingActionsAt(shard, self.nowMs());
     }
 
     /// `checkPendingActions` at `now_ms`: a seam so tests needn't sleep.
@@ -3282,6 +3463,8 @@ pub const WorkflowHandler = struct {
                             self.holdQuota(ns_key);
                             continue;
                         },
+                        // Out of `call_dirty` until its pace is due.
+                        .paced => continue,
                         else => {},
                     }
                     // Not logged (the log was full): looked at again.
@@ -3342,7 +3525,7 @@ pub const WorkflowHandler = struct {
             switch (self.commitRun(shard, ns_key)) {
                 .held => |hold| self.holdTimer(hold, ns_key),
                 .retry => self.armTimer(ns_key, now_ms +| UNLOGGED_RECHECK_MS),
-                .logged, .unchanged, .failed => {},
+                .logged, .unchanged, .failed, .paced => {},
             }
         }
     }
@@ -3511,6 +3694,14 @@ pub const WorkflowHandler = struct {
         // (its definition's mapping is for completion), so a failed one
         // gives "{}".
         const child = run.pending_call_kind == .workflow;
+        // A child run's end tells this run's next lap how its pace ended.
+        // Only a done carries one; an action's is zero.
+        if (child and settled != .lost and settled != .no_action and settled != .refused) {
+            const c = call.?;
+            run.child_report = .{ .paced_ms = c.back_paced_ms, .unpaced_ms = c.back_unpaced_ms, .in_stretch = c.back_in_stretch };
+            if (run.child_report_from_owned) |old| self.allocator.free(old);
+            run.child_report_from_owned = self.allocator.dupe(u8, action_rid) catch null;
+        }
         const outcome: []const u8 = switch (settled) {
             .completed => blk: {
                 // The outcome the worker named, "success" when it named none.
@@ -3833,7 +4024,9 @@ pub const WorkflowHandler = struct {
     /// What came of a run's step: logged; unchanged (nothing to log); held
     /// (its history lane, its parent's outbox); not logged for now
     /// (`retry`); or not logged, and won't be (`failed`, said once).
-    pub const Committed = union(enum) { logged, unchanged, held: Hold, retry, failed };
+    /// `paced`: put off for its pace, nothing logged, and indexed nowhere
+    /// until then (`notePaced`).
+    pub const Committed = union(enum) { logged, unchanged, held: Hold, retry, failed, paced: i64 };
 
     fn commitRun(self: *WorkflowHandler, shard: *Shard, run_key: []const u8) Committed {
         var kv = self.runs.fetchRemove(run_key) orelse return .unchanged;
@@ -3842,6 +4035,10 @@ pub const WorkflowHandler = struct {
             self.allocator.free(kv.key);
         }
         const run = &kv.value;
+        if (run.paced_until) |at| {
+            self.notePaced(run_key, at);
+            return .{ .paced = at };
+        }
         const index = self.proposeStep(shard, run) catch |err| {
             // An error that can pass belongs in `.retry`: one left to the
             // last arm is said once and its timer's run waits until the
@@ -3869,6 +4066,8 @@ pub const WorkflowHandler = struct {
             }
         };
         _ = index;
+        // Its lap is logged: the next is the pace's only if put off again.
+        if (self.paced_runs.fetchRemove(run_key)) |e| self.allocator.free(e.key);
         self.applyPlanEffects(shard, run);
         const owned = self.allocator.dupe(u8, run_key) catch return .logged;
         const gop = self.stepping.getOrPut(self.allocator, owned) catch {
@@ -4002,6 +4201,11 @@ pub const WorkflowHandler = struct {
             .output = output orelse "",
             .call = if (wait == .call) run.call_payload orelse "" else "",
             .takes = .{ .bytes = takes.written(), .count = @intCast(run.takes.items.len) },
+            // Its pace as it ends, for its caller: its progress isn't logged
+            // with its end, so this is all that carries it.
+            .end_paced_ms = if (run.ending != null) run.pace.paced_ms else 0,
+            .end_unpaced_ms = if (run.ending != null) run.pace.unpaced_ms else 0,
+            .end_in_stretch = run.ending != null and run.pace.in_stretch,
         };
         const bytes = Step.encodeInto(try a.alloc(u8, limit), value) catch |err| switch (err) {
             error.NoSpaceLeft, error.TooLong => return self.proposeTooLarge(shard, run, a, limit, now_ms),
@@ -4047,6 +4251,10 @@ pub const WorkflowHandler = struct {
             .has_output = false,
             .output = "",
             .call = "",
+            // Ended too large, its pace still goes to its caller.
+            .end_paced_ms = run.pace.paced_ms,
+            .end_unpaced_ms = run.pace.unpaced_ms,
+            .end_in_stretch = run.pace.in_stretch,
         };
         const bytes = try runs_machine.Step.encodeInto(try a.alloc(u8, limit), value);
         return (try persistence_mod.proposeEntryIn(shard, .workflow_step, entry_mod.Flags.NONE, ns, run.ns_key, bytes)).index;
@@ -5775,6 +5983,25 @@ pub const WorkflowHandler = struct {
         run.plan_executor_retry_count = p.plan_executor_retry_count;
         run.plan_order = p.plan_order;
         run.plan_order_len = p.plan_order_len;
+        run.pace = .{
+            .tokens_milli = p.lap_tokens_milli,
+            .at_ms = p.lap_at_ms,
+            .paced_ms = p.paced_ms,
+            .unpaced_ms = p.unpaced_ms,
+            .in_stretch = p.in_stretch,
+        };
+        run.steps_taken = p.steps_taken;
+        // A child's first lap starts from its parent's bucket, as the call
+        // carried it: no stamp, so this leader reads no other node's clock.
+        if (rec.progress.len == 0) if (runs_machine.parentOf(self.defsRead(), keyNamespace(run_key), keyName(run_key))) |par| {
+            run.pace = .{
+                .tokens_milli = par.pace_tokens,
+                .paced_ms = par.pace_paced_ms,
+                .unpaced_ms = par.pace_unpaced_ms,
+                .in_stretch = par.pace_in_stretch,
+            };
+            run.pace_seeded = true;
+        };
         return keepCopy(self, into, run_key, &run);
     }
 
@@ -5801,6 +6028,12 @@ pub const WorkflowHandler = struct {
             .plan_executor_retry_count = run.plan_executor_retry_count,
             .plan_order = run.plan_order,
             .plan_order_len = run.plan_order_len,
+            .lap_tokens_milli = run.pace.tokens_milli,
+            .lap_at_ms = run.pace.at_ms,
+            .paced_ms = run.pace.paced_ms,
+            .unpaced_ms = run.pace.unpaced_ms,
+            .in_stretch = run.pace.in_stretch,
+            .steps_taken = run.steps_taken,
         };
     }
 
@@ -7468,7 +7701,7 @@ test "workflow duty: a child's end its timer decided, held for its parent's outb
         view.strict = false;
         var kb: [64]u8 = undefined;
         const k = try contract_view.idKey(&kb, .default, "kid");
-        try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "test-wf", .version = "", .input = "", .state = .started } });
+        try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "test-wf", .version = "", .input = "", .state = .started, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false } });
         try view.commit();
     }
     // Its wait times out to its end.
@@ -8851,6 +9084,9 @@ test "workflow replay: a start that runs out of memory fails and creates nothing
 }
 
 /// A completion's incarnation, last in its value: a start at `ms`.
+/// A completion's end pace, none: paced_ms u32, unpaced_ms u16, in_stretch.
+const NO_END_PACE: [7]u8 = @splat(0);
+
 fn incarnationAt(comptime ms: u64) [8]u8 {
     var b: [8]u8 = undefined;
     std.mem.writeInt(u64, &b, ms * std.time.ns_per_ms, .little);
@@ -8935,8 +9171,8 @@ test "workflow replay: a run starts and completes at its entries' stamps, not th
         try handler.replayEntry(&entry_mod.buildCommandEntry(.workflow_start, 0, 1, 1, stamp_ns, .default, testKey(.default, "r1"), &start, &pbuf).?, &out);
         try testing.expectEqual(stamp_ms, shownOf(&handler, testKey(.default, "r1")).?.created_at_ms);
         // completed, no output, no event, workflow "wf"
-        // Its incarnation, the start's stamp, last.
-        var complete = [_]u8{ 3, 0, 0, 0, 0, 0, 2, 0, 'w', 'f' } ++ @as([8]u8, @splat(0));
+        // Its incarnation, the start's stamp, then its end pace (none).
+        var complete = [_]u8{ 3, 0, 0, 0, 0, 0, 2, 0, 'w', 'f' } ++ @as([8]u8, @splat(0)) ++ NO_END_PACE;
         std.mem.writeInt(u64, complete[10..18], stamp_ns, .little);
         try handler.replayEntry(&entry_mod.buildCommandEntry(.workflow_complete, 0, 1, 2, stamp_ns + 9 * std.time.ns_per_ms, .default, testKey(.default, "r1"), &complete, &pbuf).?, &out);
         const run = shownOf(&handler, testKey(.default, "r1")).?;
@@ -8957,7 +9193,7 @@ test "workflow replay: a complete entry cut short leaves the run as it was, and 
 
     // completed, output "ok", last event "e"/"d", workflow "wf"
     // Its incarnation last: the start's stamp, 1 ms.
-    const whole = [_]u8{3} ++ [_]u8{ 1, 2, 0, 0, 0, 'o', 'k' } ++ [_]u8{ 1, 0, 'e', 1, 0, 'd' } ++ [_]u8{ 2, 0, 'w', 'f' } ++ incarnationAt(1);
+    const whole = [_]u8{3} ++ [_]u8{ 1, 2, 0, 0, 0, 'o', 'k' } ++ [_]u8{ 1, 0, 'e', 1, 0, 'd' } ++ [_]u8{ 2, 0, 'w', 'f' } ++ incarnationAt(1) ++ NO_END_PACE;
 
     var events: std.ArrayListUnmanaged(WorkflowHandler.HistoryEvent) = .empty;
     defer events.deinit(allocator);
@@ -8992,8 +9228,8 @@ test "workflow replay: a cancel logged after a completion is refused and changes
     // next leader took while that completion hadn't applied there.
     const start = [_]u8{ 2, 0, 'w', 'f', 1, 0, '1', 1 } ++ [_]u8{ 0, 0, 0, 0, 0 };
     const wf = [_]u8{ 2, 0, 'w', 'f' };
-    const completed = [_]u8{3} ++ [_]u8{ 1, 2, 0, 0, 0, 'o', 'k' } ++ [_]u8{ 0, 0 } ++ [_]u8{ 0, 0 } ++ wf ++ incarnationAt(1);
-    const cancelled = [_]u8{5} ++ [_]u8{0} ++ [_]u8{ 0, 0 } ++ [_]u8{ 0, 0 } ++ wf ++ incarnationAt(1);
+    const completed = [_]u8{3} ++ [_]u8{ 1, 2, 0, 0, 0, 'o', 'k' } ++ [_]u8{ 0, 0 } ++ [_]u8{ 0, 0 } ++ wf ++ incarnationAt(1) ++ NO_END_PACE;
+    const cancelled = [_]u8{5} ++ [_]u8{0} ++ [_]u8{ 0, 0 } ++ [_]u8{ 0, 0 } ++ wf ++ incarnationAt(1) ++ NO_END_PACE;
 
     // Two replicas apply the same log.
     for (0..2) |_| {
@@ -9256,6 +9492,9 @@ test "a step's logged counters that won't decode end the run failed, saying why,
         .has_output = false,
         .output = "",
         .call = "",
+        .end_paced_ms = 0,
+        .end_unpaced_ms = 0,
+        .end_in_stretch = false,
     };
     var sb: [512]u8 = undefined;
     var out: Result = .{};
@@ -9810,6 +10049,9 @@ fn createTestRunAt(handler: *WorkflowHandler, run_id: []const u8, wf_name: []con
                 .has_output = false,
                 .output = "",
                 .call = "",
+                .end_paced_ms = 0,
+                .end_unpaced_ms = 0,
+                .end_in_stretch = false,
             };
             var sb: [512]u8 = undefined;
             try handler.applyDirect(.workflow_step, 0, ns_key, try runs_machine.Step.encodeInto(&sb, step), started_at, &out);
@@ -10783,6 +11025,9 @@ fn stepTestRun(handler: *WorkflowHandler, key: []const u8, wf: []const u8, rev: 
         .output = "",
         .call = "",
         .takes = .{ .bytes = "", .count = 0 },
+        .end_paced_ms = 0,
+        .end_unpaced_ms = 0,
+        .end_in_stretch = false,
     };
     const vb = testing.allocator.alloc(u8, detail.len + 1024) catch unreachable;
     defer testing.allocator.free(vb);
@@ -11920,4 +12165,434 @@ test "workflow handler: a bulk delete's answer after apply says more while its p
     f.clear(a);
     f.put(a, try f.reserve(a, "\x00\x00\x00\x01wf", ""), 9, 1, true, 0, 0);
     try testing.expect(!WorkflowHandler.answerAfterApply(&f, &res).more);
+}
+
+/// A step that calls itself on success: a lap per call.
+const test_loop_json =
+    \\{"kind":"Workflow","name":"loop","version":"1.0.0",
+    \\"start":{"run":"@actions/a","transitions":{"success":"again"}},
+    \\"steps":{"again":{"run":"@actions/a","transitions":{"success":"again","failure":"flo.Failed"}}}}
+;
+
+const PacingFixture = struct {
+    handler: WorkflowHandler,
+    actions: ActionsHandler,
+    shard: Shard,
+
+    fn init(self: *PacingFixture, def_json: []const u8, comptime name: []const u8) !void {
+        self.handler = WorkflowHandler.init(testing.allocator);
+        self.actions = ActionsHandler.init(testing.allocator);
+        self.shard = try createTestShard(&self.actions);
+        self.handler.store = &self.shard.defaultPartition().store;
+        self.handler.history = self.shard.stream_handler;
+        self.shard.workflow_handler = &self.handler;
+        self.handler.test_now_ms = 1_000_000;
+        registerTestAction(&self.shard, "a");
+        createTestDef(&self.handler, testKey(.default, name), name, def_json);
+    }
+
+    fn deinit(self: *PacingFixture) void {
+        destroyTestShard(&self.shard);
+        self.actions.deinit();
+        self.handler.deinit();
+    }
+
+    /// The action run `key`'s step waits on, if any, as applied.
+    fn pending(self: *PacingFixture, key: []const u8) ?[]const u8 {
+        const rec = runs_machine.runOf(self.handler.defsRead(), key) orelse return null;
+        return if (rec.wait == .call) rec.wait_on else null;
+    }
+
+    /// Ends the action `key` waits on and lets the handler take its next
+    /// lap. Whether a new call went out.
+    fn lap(self: *PacingFixture, key: []const u8) bool {
+        var was: [64]u8 = undefined;
+        const p = self.pending(key) orelse return false;
+        @memcpy(was[0..p.len], p);
+        completeTestAction(&self.shard, was[0..p.len]);
+        self.handler.checkPendingActions(&self.shard);
+        settleTest(&self.shard);
+        const now = self.pending(key) orelse return false;
+        return !std.mem.eql(u8, now, was[0..p.len]);
+    }
+};
+
+test "workflow pacing: a run's 17th lap inside a second waits for its token, through apply, and nothing is logged while it waits" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    // The first lap called; 15 more are in the bucket, each read back from
+    // the step it applied.
+    for (0..15) |_| try testing.expect(f.lap(key));
+    try testing.expect(!f.lap(key));
+    // Put off, and indexed nowhere a pass looks: nothing taken or logged
+    // until it is due.
+    try testing.expectEqual(@as(usize, 1), f.handler.paced.count());
+    try testing.expect(!f.handler.to_step.contains(key));
+    try testing.expect(!f.handler.call_dirty.contains(key));
+    const taken = f.handler.taken;
+    const applied = f.shard.raft_node.last_applied;
+    f.handler.checkPendingActions(&f.shard);
+    f.handler.advanceStartedRuns(&f.shard);
+    try testing.expectEqual(taken, f.handler.taken);
+    try testing.expectEqual(applied, f.shard.raft_node.last_applied);
+    // A token later it comes back in the same pass as its pop, and its call
+    // ends once: one new call, the old one's end settled.
+    f.handler.test_now_ms.? += 63;
+    try testing.expectEqual(@as(usize, 1), f.handler.popPaced(&f.shard));
+    const before = f.pending(key).?;
+    var was: [64]u8 = undefined;
+    @memcpy(was[0..before.len], before);
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    try testing.expect(!std.mem.eql(u8, f.pending(key).?, was[0..before.len]));
+    try testing.expectEqual(@as(usize, 0), f.handler.paced_runs.count());
+    // Its stretch opened, said once.
+    const run = f.handler.inspect(key).?;
+    try testing.expect(run.pace.in_stretch);
+    var paced: usize = 0;
+    for (run.history.items) |e| paced += @intFromBool(std.mem.eql(u8, e.event_type_owned, "steps_paced"));
+    try testing.expectEqual(@as(usize, 1), paced);
+}
+
+test "workflow pacing: a definition's lap_rate refills within the deciding leader's max_lap_rate" {
+    for ([_]struct { ceiling: u32, back: bool }{ .{ .ceiling = 1000, .back = true }, .{ .ceiling = 16, .back = false } }) |c| {
+        var f: PacingFixture = undefined;
+        try f.init(
+            \\{"kind":"Workflow","name":"loop","version":"1.0.0","lap_rate":1000,
+            \\"start":{"run":"@actions/a","transitions":{"success":"again"}},
+            \\"steps":{"again":{"run":"@actions/a","transitions":{"success":"again","failure":"flo.Failed"}}}}
+        , "loop");
+        defer f.deinit();
+        f.handler.max_lap_rate = c.ceiling;
+        const key = testKey(.default, "r");
+        createTestRun(&f.handler, key, "r", "loop");
+        f.handler.advanceWorkflow(&f.shard, key);
+        settleTest(&f.shard);
+        for (0..15) |_| try testing.expect(f.lap(key));
+        try testing.expect(!f.lap(key));
+        // 2 ms is two laps at 1000/s, none at 16/s.
+        f.handler.test_now_ms.? += 2;
+        f.handler.clearPaced();
+        f.handler.indexKey(&f.handler.call_dirty, key);
+        f.handler.checkPendingActions(&f.shard);
+        settleTest(&f.shard);
+        try testing.expectEqual(c.back, f.handler.paced.count() == 0);
+    }
+}
+
+test "workflow pacing: a run past its definition's max_steps fails at its next step, saying so" {
+    var f: PacingFixture = undefined;
+    try f.init(
+        \\{"kind":"Workflow","name":"loop","version":"1.0.0","max_steps":3,
+        \\"start":{"run":"@actions/a","transitions":{"success":"again"}},
+        \\"steps":{"again":{"run":"@actions/a","transitions":{"success":"again","failure":"flo.Failed"}}}}
+    , "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    try testing.expect(f.lap(key));
+    try testing.expect(f.lap(key));
+    try testing.expect(!f.lap(key));
+    const run = f.handler.inspect(key).?;
+    // An ended run logs no counters: its status and history say it.
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, run.status);
+    const last = run.history.items[run.history.items.len - 1];
+    try testing.expectEqualStrings("the run took its definition's max_steps (3)", last.detail_owned);
+}
+
+test "workflow pacing: a step-down drops the pace queue; the next decision defers again from the logged bucket, with no burst" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    for (0..15) |_| try testing.expect(f.lap(key));
+    try testing.expect(!f.lap(key));
+    f.handler.clearCaches();
+    try testing.expectEqual(@as(usize, 0), f.handler.paced.count());
+    try testing.expectEqual(@as(usize, 0), f.handler.paced_runs.count());
+    // As a new leader's walk finds it: its call settled, its bucket dry.
+    f.handler.caches_built = true;
+    f.handler.indexKey(&f.handler.call_dirty, key);
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    try testing.expectEqual(@as(usize, 1), f.handler.paced.count());
+}
+
+test "workflow pacing: a run that ends while put off is dropped when its pace comes due, nothing taken" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    for (0..15) |_| try testing.expect(f.lap(key));
+    try testing.expect(!f.lap(key));
+    f.handler.endRunForTests(&f.shard, key, .cancelled, "cancelled");
+    settleTest(&f.shard);
+    const taken = f.handler.taken;
+    // Its end was a step logged, so its entry went; the heap's goes at its
+    // due, taking nothing back.
+    try testing.expectEqual(@as(usize, 0), f.handler.paced_runs.count());
+    f.handler.test_now_ms.? += 1_000;
+    try testing.expectEqual(@as(usize, 0), f.handler.popPaced(&f.shard));
+    try testing.expectEqual(@as(usize, 0), f.handler.paced.count());
+    f.handler.checkPendingActions(&f.shard);
+    f.handler.advanceStartedRuns(&f.shard);
+    try testing.expectEqual(taken, f.handler.taken);
+}
+
+test "workflow pacing: 65 runs due are taken back 64 then 1, earliest first" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    var keys: [65][KEY_PREFIX + 8]u8 = undefined;
+    var nb: [8]u8 = undefined;
+    for (0..65) |i| {
+        const name = try std.fmt.bufPrint(&nb, "r{d:0>7}", .{i});
+        const k = writeKey(&keys[i], .default, name);
+        createTestRun(&f.handler, k, name, "loop");
+        f.handler.unindexToStep(k);
+        // The first due last.
+        f.handler.notePaced(k, 1_000_000 - 100 + @as(i64, @intCast(64 - i)));
+    }
+    try testing.expectEqual(@as(usize, 64), f.handler.popPaced(&f.shard));
+    // The one left is the latest due: run 0.
+    try testing.expect(f.handler.paced_runs.get(&keys[0]).?.queued);
+    try testing.expect(!f.handler.paced_runs.get(&keys[64]).?.queued);
+    try testing.expect(f.handler.to_step.contains(&keys[64]));
+    try testing.expectEqual(@as(usize, 1), f.handler.popPaced(&f.shard));
+}
+
+test "workflow pacing: a run put off again keeps when this leader first put it off" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.notePaced(key, 1_000_050);
+    f.handler.test_now_ms.? += 30;
+    f.handler.notePaced(key, 1_000_090);
+    const e = f.handler.paced_runs.get(key).?;
+    try testing.expectEqual(@as(i64, 1_000_000), e.first_seen_ms);
+    try testing.expectEqual(@as(i64, 1_000_090), e.due_ms);
+}
+
+test "workflow pacing: a pace entry that can't be kept loses the run's index and grants nothing" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const kept = f.handler.allocator;
+    f.handler.allocator = failing.allocator();
+    f.handler.notePaced(key, 1_000_050);
+    f.handler.allocator = kept;
+    try testing.expectEqual(@as(usize, 0), f.handler.paced.count());
+    try testing.expect(f.handler.rewatch);
+    try testing.expect(!f.handler.to_step.contains(key));
+}
+
+test "workflow pacing: a halted shard with only paced runs has duty work" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.unindexToStep(key);
+    try testing.expect(!f.handler.hasDutyWork());
+    f.handler.notePaced(key, 1_000_050);
+    try testing.expect(f.handler.hasDutyWork());
+}
+
+test "workflow pacing: a child starts from its parent's bucket, carried by the call, its stored call and its start" {
+    var f: PacingFixture = undefined;
+    try f.init(test_parent_json, "par-wf");
+    defer f.deinit();
+    registerTestAction(&f.shard, "step-a");
+    createTestDef(&f.handler, testKey(.default, "kid-wf"), "kid-wf", test_kid_json);
+    const key = testKey(.default, "par");
+    createTestRun(&f.handler, key, "par", "par-wf");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    const parent = f.handler.inspect(key).?.*;
+    const kid = parent.pending_action_run_id_owned.?;
+    // The parent's bucket after its lap: 15 laps.
+    try testing.expectEqual(@as(u32, 15_000), parent.pace.tokens_milli);
+    const call = WorkflowHandler.callOf(&f.shard, &parent, kid).?;
+    try testing.expectEqual(@as(u32, 15_000), call.pace_tokens);
+    const rec = runs_machine.parentOf(f.handler.defsRead(), .default, kid).?;
+    try testing.expectEqual(@as(u32, 15_000), rec.pace_tokens);
+    // Its first lap spends from that, not a full bucket; later passes read
+    // their own logged bucket.
+    var kb: [KEY_PREFIX + 64]u8 = undefined;
+    const kid_key = writeKey(&kb, .default, kid);
+    f.handler.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    const child = f.handler.inspect(kid_key).?;
+    try testing.expectEqual(@as(u32, 14_000), child.pace.tokens_milli);
+    try testing.expect(!child.pace_seeded);
+}
+
+/// A parent that calls its child again when the child fails.
+const test_loop_parent_json =
+    \\{"kind":"Workflow","name":"par-wf","version":"1.0.0",
+    \\"start":{"run":"@workflow/kid-wf","transitions":{"success":"flo.Completed","failure":"again"}},
+    \\"steps":{"again":{"run":"@workflow/kid-wf","transitions":{"success":"flo.Completed","failure":"again"}}}}
+;
+
+test "workflow pacing: a child's end carries its pace back to its parent's call, and the parent's lap reads it" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_parent_json, "par-wf");
+    defer f.deinit();
+    registerTestAction(&f.shard, "step-a");
+    createTestDef(&f.handler, testKey(.default, "kid-wf"), "kid-wf", test_kid_json);
+    const key = testKey(.default, "par");
+    createTestRun(&f.handler, key, "par", "par-wf");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    const parent = f.handler.inspect(key).?.*;
+    const kid = parent.pending_action_run_id_owned.?;
+    var kb: [KEY_PREFIX + 64]u8 = undefined;
+    const kid_key = writeKey(&kb, .default, kid);
+    // The kid in a paced stretch when it ends.
+    f.handler.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    {
+        const r = f.handler.takeRun(&f.shard, kid_key).?;
+        r.pace.paced_ms = 5_000;
+        r.pace.unpaced_ms = 7;
+        r.pace.in_stretch = true;
+        f.handler.completeRun(&f.shard, kid_key, r, .failed, "gone", 0);
+        _ = f.handler.commitRun(&f.shard, kid_key);
+    }
+    settleTest(&f.shard);
+    const after = f.handler.inspect(key).?.*;
+    const call = WorkflowHandler.callOf(&f.shard, &after, kid).?;
+    try testing.expectEqual(@as(u32, 5_000), call.back_paced_ms);
+    try testing.expectEqual(@as(u16, 7), call.back_unpaced_ms);
+    try testing.expect(call.back_in_stretch);
+    // The parent's resume within a second adopts it whole.
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    const par = f.handler.inspect(key).?;
+    try testing.expectEqual(@as(u32, 5_000), par.pace.paced_ms);
+    try testing.expect(par.pace.in_stretch);
+}
+
+test "workflow pacing: an action's end carries no pace" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    const rid = f.pending(key).?;
+    var was: [64]u8 = undefined;
+    @memcpy(was[0..rid.len], rid);
+    completeTestAction(&f.shard, was[0..rid.len]);
+    const run = f.handler.inspect(key).?.*;
+    const call = WorkflowHandler.callOf(&f.shard, &run, was[0..rid.len]).?;
+    try testing.expectEqual(@as(u32, 0), call.back_paced_ms);
+    try testing.expectEqual(@as(u16, 0), call.back_unpaced_ms);
+    try testing.expect(!call.back_in_stretch);
+}
+
+test "workflow pacing: a cancelled run reports its last applied bucket" {
+    const p: progress_mod.Progress = .{ .paced_ms = 5_000, .unpaced_ms = 9, .in_stretch = true };
+    var buf: [progress_mod.Progress.max_size]u8 = undefined;
+    const got = WorkflowHandler.endPaceOf(p.encode(&buf));
+    try testing.expectEqual(runs_machine.Back{ .paced_ms = 5_000, .unpaced_ms = 9, .in_stretch = true }, got);
+    try testing.expectEqual(runs_machine.Back{}, WorkflowHandler.endPaceOf("\x01"));
+}
+
+test "workflow pacing: a run that ends by a step too large to log still reports its pace" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    const run = f.handler.takeRun(&f.shard, key).?;
+    run.pace.paced_ms = 7_000;
+    run.pace.unpaced_ms = 3;
+    run.pace.in_stretch = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = try f.handler.proposeTooLarge(&f.shard, run, arena.allocator(), 64 * 1024, 0);
+    f.handler.dropRun(key);
+    const e = f.shard.raft_node.log.getEntry(f.shard.raft_node.log.lastIndex()).?;
+    const cmd = e.commandPayload().?;
+    var diag: wire_schema.Diagnostic = .{};
+    const st = try runs_machine.Step.decodeAll(cmd.value, &diag);
+    try testing.expectEqual(@as(u8, @backingInt(WorkflowHandler.RunStatus.failed)), st.ends);
+    try testing.expectEqual(@as(u32, 7_000), st.end_paced_ms);
+    try testing.expectEqual(@as(u16, 3), st.end_unpaced_ms);
+    try testing.expect(st.end_in_stretch);
+}
+
+test "workflow pacing: a refused or missing child adopts nothing: its call settles with no pace" {
+    var f: PacingFixture = undefined;
+    try f.init(
+        \\{"kind":"Workflow","name":"loop","version":"1.0.0",
+        \\"start":{"run":"@workflow/no-such","transitions":{"success":"flo.Completed","failure":"again","target_not_found":"again"}},
+        \\"steps":{"again":{"run":"@workflow/no-such","transitions":{"success":"flo.Completed","failure":"again","target_not_found":"again"}}}}
+    , "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    const before = f.handler.inspect(key).?.*;
+    const kid = before.pending_action_run_id_owned.?;
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    const settled = f.handler.inspect(key).?.*;
+    if (WorkflowHandler.callOf(&f.shard, &settled, kid)) |c| {
+        try testing.expectEqual(@as(u32, 0), c.back_paced_ms);
+        try testing.expect(!c.back_in_stretch);
+    }
+    // Its next lap read no report: its own bucket only.
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    const after = f.handler.inspect(key).?;
+    try testing.expectEqual(@as(u32, 0), after.pace.paced_ms);
+    try testing.expect(!after.pace.in_stretch);
+}
+
+test "workflow pacing: a run cancelled while put off, its end not logged by this leader, leaves no pace entry once its pace is due" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    for (0..15) |_| try testing.expect(f.lap(key));
+    try testing.expect(!f.lap(key));
+    try testing.expectEqual(@as(usize, 1), f.handler.paced_runs.count());
+    // A cancel applied as any replica applies one: no step of this leader's.
+    const c: runs_machine.Complete = .{ .status = .cancelled, .output = null, .event = "workflow_cancelled", .detail = "stop", .workflow = "loop", .created_ns = f.handler.appliedRun(key).?.created_ns };
+    var cb: [256]u8 = undefined;
+    var out: Result = .{};
+    try f.handler.replayComplete(key, c.encode(&cb).?, 7, &out);
+    f.handler.test_now_ms.? += 1_000;
+    try testing.expectEqual(@as(usize, 1), f.handler.popPaced(&f.shard));
+    try testing.expectEqual(@as(usize, 0), f.handler.paced_runs.count());
+    try testing.expect(!f.handler.to_step.contains(key));
 }

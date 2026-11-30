@@ -535,7 +535,7 @@ pub const WorkflowRuns = struct {
                 // Its parent record past the share the shard committed to:
                 // answered over_budget, recording nothing.
                 if (settings.boundShare(.{ .store = store })) |b| {
-                    const row = rm.Parent.encodedSize(.{ .parent_slot = p.parent_slot, .parent_run = p.parent_run, .parent_workflow = p.parent_workflow, .workflow = p.workflow, .version = p.version, .input = p.input, .state = .pending }) catch return null;
+                    const row = rm.Parent.encodedSize(.{ .parent_slot = p.parent_slot, .parent_run = p.parent_run, .parent_workflow = p.parent_workflow, .workflow = p.workflow, .version = p.version, .input = p.input, .state = .pending, .pace_tokens = p.pace_tokens, .pace_paced_ms = p.pace_paced_ms, .pace_unpaced_ms = p.pace_unpaced_ms, .pace_in_stretch = p.pace_in_stretch }) catch return null;
                     if (pool.useOf(store) +| (4 + p.run.len + row + pool.RESIDENT_RECORD) > b.share_bytes) {
                         want.sends[0] = .{ .entry_type = .call_reply, .to = PARENT_SLOTS[slot], .run = RUNS[r], .answer = .over_budget };
                         want.classes.insert(.child_held);
@@ -1497,6 +1497,11 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
             .version = "",
             .run = RUNS[run],
             .input = INPUT,
+            // Any pace: apply stores it as sent, never reads it.
+            .pace_tokens = r.int(u32),
+            .pace_paced_ms = r.int(u32),
+            .pace_unpaced_ms = r.int(u16),
+            .pace_in_stretch = r.boolean(),
         }) catch return null;
         return .{ .entry_type = .child_start, .payload = p };
     }
@@ -1662,6 +1667,10 @@ fn callAnswer(r: std.Random, buf: []u8, l: *const WorkflowRuns.Ledger) ?Made {
             .status = statuses[r.uintLessThan(usize, statuses.len)],
             .outcome = DONE_OUTCOMES[r.uintLessThan(usize, DONE_OUTCOMES.len)],
             .result = RESULTS[r.uintLessThan(usize, RESULTS.len)],
+            // Any pace: apply stores it as sent, never reads it.
+            .back_paced_ms = r.int(u32),
+            .back_unpaced_ms = r.int(u16),
+            .back_in_stretch = r.boolean(),
         }) catch return null;
         return .{ .entry_type = .call_done, .payload = p };
     }
@@ -1759,6 +1768,9 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: 
         .has_output = false,
         .output = "",
         .call = "",
+        .end_paced_ms = r.int(u32),
+        .end_unpaced_ms = r.int(u16),
+        .end_in_stretch = r.boolean(),
     };
     var next = true;
     const roll = r.uintLessThan(u8, 100);
@@ -1809,6 +1821,10 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: 
                 .run = callee,
                 .input = INPUT,
                 .can_wait = r.boolean(),
+                .pace_tokens = r.int(u32),
+                .pace_paced_ms = r.int(u32),
+                .pace_unpaced_ms = r.int(u16),
+                .pace_in_stretch = r.boolean(),
             }) catch return null;
             setWait(&value, .{ .wait = .call, .kind = kind, .slot = slotOf(targetOf(kind)), .on = callee });
         } else if (w < 47) {

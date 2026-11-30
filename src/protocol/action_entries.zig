@@ -267,6 +267,12 @@ pub const Call = Record(&.{
     .{ .name = "input", .T = Bytes(MAX_INPUT) },
     // Whether the step waits for an action not registered yet.
     .{ .name = "can_wait", .T = schema.Bool },
+    // The calling run's pace after the lap that called (`workflow/pacing.zig`
+    // Seed): a child starts from it. For an action, unread.
+    .{ .name = "pace_tokens", .T = Int(u32) },
+    .{ .name = "pace_paced_ms", .T = Int(u32) },
+    .{ .name = "pace_unpaced_ms", .T = Int(u16) },
+    .{ .name = "pace_in_stretch", .T = schema.Bool },
 });
 
 /// A call whose action wasn't registered, asked for again: its start is
@@ -341,6 +347,12 @@ pub const ChildStart = Record(&.{
     .{ .name = "version", .T = Version },
     .{ .name = "run", .T = RunId },
     .{ .name = "input", .T = Bytes(MAX_INPUT) },
+    // The calling run's pace after the lap that called (`workflow/pacing.zig`
+    // Seed): a child starts from it. For an action, unread.
+    .{ .name = "pace_tokens", .T = Int(u32) },
+    .{ .name = "pace_paced_ms", .T = Int(u32) },
+    .{ .name = "pace_unpaced_ms", .T = Int(u16) },
+    .{ .name = "pace_in_stretch", .T = schema.Bool },
 });
 
 /// A child the child's shard couldn't start, and the answer its parent
@@ -363,6 +375,11 @@ pub const Done = Record(&.{
     .{ .name = "status", .T = schema.Enum(DoneStatus) },
     .{ .name = "outcome", .T = Outcome },
     .{ .name = "result", .T = Bytes(action_ops.MAX_OUTPUT) },
+    // A child workflow run's pace as it ended (`workflow/pacing.zig`):
+    // durations from the entry that ended it. Zero for an action's run.
+    .{ .name = "back_paced_ms", .T = Int(u32) },
+    .{ .name = "back_unpaced_ms", .T = Int(u16) },
+    .{ .name = "back_in_stretch", .T = schema.Bool },
 });
 
 pub const table = [_]entries.Entry{
