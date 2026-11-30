@@ -21728,6 +21728,19 @@ test "Shard: a group answer tells a record on its way back from disk from one it
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, body[24..28], .little));
 }
 
+test "Shard: a pipeline's read that stops before an append being read back from disk says the stream holds no more" {
+    var c: ColdStream = undefined;
+    try c.init(.async_flush, 60, 0, 10);
+    defer c.deinit();
+    // The first append is past the hot ring and the warm store: the read
+    // stops before it, and the next poll resumes there once it's back. Its
+    // buffer was full (10 of 60), so only the stop says no more.
+    const r = c.shard.stream_handler.readPayloadsForStream("s", "default", StreamID.MIN, 10);
+    defer r.deinit(c.shard.stream_handler.allocator);
+    try std.testing.expectEqual(@as(usize, 0), r.payloads.len);
+    try std.testing.expect(!r.more);
+}
+
 test "Shard: a cold group read delivers only what its reply carries" {
     var c: ColdStream = undefined;
     try c.init(.async_flush, 60, 0, 10);
