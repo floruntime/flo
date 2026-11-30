@@ -515,7 +515,6 @@ test "pacing: a supervisor that waits two seconds on its own after catching clea
     try testing.expectEqual(@as(u32, 0), t.bucket.paced_ms);
 }
 
-
 test "pacing: a long-lived child paced 100 s, then quiet, ends with its stretch closed, and its parent doesn't adopt it" {
     // The child: paced 100 s, then a quiet minute of unpaced laps.
     var b: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = 100_000, .in_stretch = true };

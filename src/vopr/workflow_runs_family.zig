@@ -1894,7 +1894,7 @@ fn completeValue(r: std.Random, buf: []u8, status: RunStatus, wf: []const u8, cr
         .workflow = wf,
         .created_ns = created_ns,
         // Any end pace: apply carries it to the caller as it is.
-.end = .{ .paced_ms = r.int(u32), .unpaced_ms = r.int(u16), .in_stretch = r.boolean(), .tokens_milli = r.int(u32) },
+        .end = .{ .paced_ms = r.int(u32), .unpaced_ms = r.int(u16), .in_stretch = r.boolean(), .tokens_milli = r.int(u32) },
     };
     return c.encode(buf);
 }
