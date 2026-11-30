@@ -2578,53 +2578,25 @@ pub const WorkflowHandler = struct {
 
         // A run with no definition to step by ends, saying so, rather than
         // waiting at its step for good.
-        const def_record = self.defOf(def_ns_key) orelse
+        // Ended for want of a definition: still a lap, at the default rate.
+        const def_record = self.defOf(def_ns_key) orelse {
+            if (self.takeLap(shard, run_ns_key, run, null, self.nowMs()) != .go) return;
             return self.completeRun(shard, run_ns_key, run, .failed, "workflow definition not found", 0);
+        };
 
         // Parse the definition to access the step graph
-        var def = self.parseStored(def_record.yaml, def_ns_key) catch
+        var def = self.parseStored(def_record.yaml, def_ns_key) catch {
+            if (self.takeLap(shard, run_ns_key, run, null, self.nowMs()) != .go) return;
             return self.completeRun(shard, run_ns_key, run, .failed, "workflow definition doesn't parse", 0);
+        };
         defer def.deinit(self.allocator);
 
         const now_ms: i64 = self.nowMs();
         var steps_executed: u32 = 0;
 
-        // Its pace: a pass is a lap, and one past its bucket waits for it,
-        // logging nothing. Decided once a copy: a pass resumed within this
-        // decision is the same lap.
-        if (!run.lap_decided) {
-            run.lap_decided = true;
-            const rate = pacing.rateOf(def.lap_rate, self.max_lap_rate);
-            const entry = self.paced_runs.get(run_ns_key);
-            switch (pacing.decide(.{
-                .bucket = run.pace,
-                .first_from_seed = run.pace_seeded,
-                .first_seen_ms = if (entry) |e| e.first_seen_ms else null,
-                .now_ms = now_ms,
-                .rate = rate,
-                .child = run.child_report,
-            })) {
-                .defer_until => |at| {
-                    run.paced_until = at;
-                    return;
-                },
-                .take => |t| {
-                    run.pace = t.bucket;
-                    run.pace_seeded = false;
-                    if (t.stretch_began) {
-                        var rb: [32]u8 = undefined;
-                        self.addHistoryEvent(run, "steps_paced", std.fmt.bufPrint(&rb, "{d} laps a second", .{rate}) catch "", now_ms);
-                    }
-                    if (t.spun) {
-                        var db: [MAX_CANCEL_REASON]u8 = undefined;
-                        const why = if (t.adopted)
-                            std.fmt.bufPrint(&db, SPUN_CHILD_DETAIL, .{client_names.escaped(run.child_report_from_owned orelse "")}) catch "a run it called stepped at its pace for 2 minutes of paced time"
-                        else
-                            std.fmt.bufPrint(&db, SPUN_DETAIL, .{rate}) catch "the run stepped at its pace for 2 minutes of paced time";
-                        return self.completeRun(shard, run_ns_key, run, .failed, why, now_ms);
-                    }
-                },
-            }
+        switch (self.takeLap(shard, run_ns_key, run, def.lap_rate, now_ms)) {
+            .go => {},
+            .put_off, .ended => return,
         }
 
         // Initialize step_outputs if needed
@@ -2798,6 +2770,63 @@ pub const WorkflowHandler = struct {
 
         // Safety: too many steps — possible infinite loop in definition
         self.completeRun(shard, run_ns_key, run, .failed, "max step limit reached", now_ms);
+    }
+
+    /// Its pace decides this pass, before it logs anything: a pass is a lap,
+    /// and one past its bucket waits for its token, logging nothing. Every
+    /// pass that logs a step comes here, the ones that end the run on a
+    /// resume included: a caller's end must carry the bucket it took over
+    /// from its child, never its own from before its call. Decided once a
+    /// copy: a pass resumed within it is the same lap.
+    const Lap = enum { go, put_off, ended };
+
+    /// Run `run`'s definition's `lap_rate`, for a lap decided where it isn't
+    /// parsed already; the default's when it can't be read.
+    fn lapRateOf(self: *WorkflowHandler, run_ns_key: []const u8, run: *const RunRecord) ?u32 {
+        const def_ns_key = self.nsKey(keyNamespace(run_ns_key), run.workflow_name_owned) orelse return null;
+        defer self.allocator.free(def_ns_key);
+        const rec = self.defOf(def_ns_key) orelse return null;
+        var def = self.parseStored(rec.yaml, def_ns_key) catch return null;
+        defer def.deinit(self.allocator);
+        return def.lap_rate;
+    }
+
+    fn takeLap(self: *WorkflowHandler, shard: *Shard, run_ns_key: []const u8, run: *RunRecord, lap_rate: ?u32, now_ms: i64) Lap {
+        if (run.lap_decided) return .go;
+        run.lap_decided = true;
+        const rate = pacing.rateOf(lap_rate, self.max_lap_rate);
+        const entry = self.paced_runs.get(run_ns_key);
+        switch (pacing.decide(.{
+            .bucket = run.pace,
+            .first_from_seed = run.pace_seeded,
+            .first_seen_ms = if (entry) |e| e.first_seen_ms else null,
+            .now_ms = now_ms,
+            .rate = rate,
+            .child = run.child_report,
+        })) {
+            .defer_until => |at| {
+                run.paced_until = at;
+                return .put_off;
+            },
+            .take => |t| {
+                run.pace = t.bucket;
+                run.pace_seeded = false;
+                if (t.stretch_began) {
+                    var rb: [32]u8 = undefined;
+                    self.addHistoryEvent(run, "steps_paced", std.fmt.bufPrint(&rb, "{d} laps a second", .{rate}) catch "", now_ms);
+                }
+                if (t.spun) {
+                    var db: [MAX_CANCEL_REASON]u8 = undefined;
+                    const why = if (t.adopted)
+                        std.fmt.bufPrint(&db, SPUN_CHILD_DETAIL, .{client_names.escaped(run.child_report_from_owned orelse "")}) catch "a run it called stepped at its pace for 2 minutes of paced time"
+                    else
+                        std.fmt.bufPrint(&db, SPUN_DETAIL, .{rate}) catch "the run stepped at its pace for 2 minutes of paced time";
+                    self.completeRun(shard, run_ns_key, run, .failed, why, now_ms);
+                    return .ended;
+                }
+                return .go;
+            },
+        }
     }
 
     /// Execute a single run step. Returns the step outcome string, or null
@@ -3883,11 +3912,14 @@ pub const WorkflowHandler = struct {
                     }
                 }
 
+                // Ending here is a lap too: paced as any.
                 const transition = run_step.resolveTransition(eff_outcome) orelse {
+                    if (self.takeLap(shard, run_ns_key, run, def.lap_rate, now_ms) != .go) return;
                     self.completeRun(shard, run_ns_key, run, .failed, "no transition for outcome", now_ms);
                     return;
                 };
                 if (resolveTerminalStatus(transition.target, def.terminals)) |status| {
+                    if (self.takeLap(shard, run_ns_key, run, def.lap_rate, now_ms) != .go) return;
                     self.completeRun(shard, run_ns_key, run, status, transition.target, now_ms);
                     return;
                 }
@@ -3923,6 +3955,8 @@ pub const WorkflowHandler = struct {
 
             // Check if timeout target is a terminal (builtin or custom)
             if (resolveTerminalStatus(target, def.terminals)) |status| {
+                // Ending here is a lap too: paced as any.
+                if (self.takeLap(shard, run_ns_key, run, def.lap_rate, now_ms) != .go) return;
                 // Free before completing since completeRun doesn't touch these fields
                 run.status = .running; // transition to running briefly
                 self.allocator.free(target);
@@ -3942,7 +3976,9 @@ pub const WorkflowHandler = struct {
             defer self.allocator.free(key_copy);
             self.advanceWorkflow(shard, key_copy);
         } else {
-            // No timeout target configured — just time out the run
+            // No timeout target configured — just time out the run, a lap
+            // like any.
+            if (self.takeLap(shard, run_ns_key, run, self.lapRateOf(run_ns_key, run), now_ms) != .go) return;
             if (run.wait_signal_type_owned) |s| self.allocator.free(s);
             run.wait_signal_type_owned = null;
             run.wait_timeout_at_ms = 0;
