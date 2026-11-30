@@ -2616,7 +2616,7 @@ pub const WorkflowHandler = struct {
                     if (t.spun) {
                         var db: [MAX_CANCEL_REASON]u8 = undefined;
                         const why = if (t.adopted)
-                            std.fmt.bufPrint(&db, SPUN_CHILD_DETAIL, .{client_names.escaped(run.child_report_from_owned orelse "")}) catch "a run it called stepped at its pace for 2 minutes"
+                            std.fmt.bufPrint(&db, SPUN_CHILD_DETAIL, .{client_names.escaped(run.child_report_from_owned orelse "")}) catch "a run it called stepped at its pace for 2 minutes of paced time"
                         else
                             std.fmt.bufPrint(&db, SPUN_DETAIL, .{rate}) catch "the run stepped at its pace for 2 minutes of paced time";
                         return self.completeRun(shard, run_ns_key, run, .failed, why, now_ms);
