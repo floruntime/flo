@@ -15193,6 +15193,59 @@ test "Shard: a poll that outlasts its interval with records left waits the inter
     try std.testing.expectEqual(@as(u64, 1060), pipe.records_in);
 }
 
+/// A job reading TS measurement `m` on shard 0 at `batch_size`, its filter
+/// dropping every point: its batches never fill, so only the source's
+/// pages say whether a poll goes on.
+fn tsFilteredJob(two: *TwoShards, c: TestClient, m: []const u8, batch_size: u32) !*ProcessingHandler.PipelineState {
+    const a = &two.shards[0];
+    var ybuf: [640]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: ts-pages
+        \\batch_size: {d}
+        \\sources:
+        \\  - name: src
+        \\    ts: {{ measurement: {s}, field: value, lateness_ms: 0 }}
+        \\operators:
+        \\  - name: none
+        \\    type: filter
+        \\    condition: value_contains:never-in-a-record
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: ts-pages-out }}
+    , .{ batch_size, m });
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = a.processing_handler.pipelines.valueIterator();
+    return pit.next() orelse error.NoPipeline;
+}
+
+test "Shard: a TS poll reads past a full page of points, and stops at a short one" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var mbuf: [16]u8 = undefined;
+    const m = try keyOn(a, .default, 0, &mbuf);
+    const POINTS = 1200;
+    for (0..POINTS) |i| try tsPut(a, m, @floatFromInt(i), 1_000_000 + @as(u64, @intCast(i)), "");
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try tsFilteredJob(&two, c, m, 2000);
+    // 512 points a page: a full page goes on, the 176-point one is the end.
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 512), pipe.records_in);
+    try std.testing.expect(pipe.more);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1024), pipe.records_in);
+    try std.testing.expect(pipe.more);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, POINTS), pipe.records_in);
+    try std.testing.expect(!pipe.more);
+}
+
 test "Shard: a poll of a stream of appends longer than a page reads past the first append" {
     var two: TwoShards = undefined;
     try two.init();
