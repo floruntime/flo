@@ -3984,21 +3984,26 @@ fn streamRecords(ctx: *stdx.testing.TestContext, stream: []const u8, ns: []const
 
 // A poll reads its batch_size even when the source's appends hold several
 // records each: a page of whole appends shorter than a page's records is
-// not the stream's end. 2,000 records in 10-record appends, batch_size
-// 1000, take two polls; before, a poll stopped after a page (60 records),
-// about 33 s for them.
-test "e2e/processing: on 12 shards, a source of 10-record appends drains at its batch_size a poll, and a read in another namespace stays quick" {
+// not the stream's end. 16,000 records in 500-record appends at batch_size
+// 8192 take two polls; before, a poll stopped at each append's last page,
+// 500 records a second, about 32 s for them. Meanwhile a client's reads in
+// another namespace, on the job's own shard, are timed.
+test "e2e/processing: on 12 shards, a source of 500-record appends drains at its batch_size a poll, and a read on the job's shard in another namespace stays quick" {
     const shards = 12;
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
     defer ctx.deinit();
+    // Namespace ids are allocated in order from 16: the bystander's first,
+    // the job's next. The job's id says where the server homed it, checked
+    // below, so a wrong guess fails rather than testing other shards.
+    const by_ns = "poll-bystander";
     const ns = "poll-pages";
+    try ctx.exec(&.{ "namespace", "create", by_ns });
     try ctx.exec(&.{ "namespace", "create", ns });
-    try ctx.exec(&.{ "namespace", "create", "poll-bystander" });
-    try ctx.exec(&.{ "stream", "append", "by", "x", "-n", "poll-bystander" });
-    // The first namespace created after boot's.
-    const id: src.node.router.NamespaceId = .of(16);
+    const by_id: src.node.router.NamespaceId = .of(16);
+    const id: src.node.router.NamespaceId = .of(17);
     var sb: [32]u8 = undefined;
     var ob: [32]u8 = undefined;
+    var kb: [32]u8 = undefined;
     var source: []const u8 = "";
     var sink: []const u8 = "";
     var i: usize = 0;
@@ -4017,54 +4022,69 @@ test "e2e/processing: on 12 shards, a source of 10-record appends drains at its 
         }
     }
     if (sink.len == 0) return error.TooFewShards;
+    const job_shard = pagesShardOf(shards, id, source);
+    const key = blk: {
+        var k: usize = 0;
+        while (k < 4096) : (k += 1) {
+            const name = try std.fmt.bufPrint(&kb, "by-{d}", .{k});
+            if (pagesShardOf(shards, by_id, name) == job_shard) break :blk name;
+        }
+        return error.TooFewShards;
+    };
+    try ctx.exec(&.{ "kv", "set", key, "v", "-n", by_ns });
 
-    const APPENDS = 200;
-    var args: [6 + 10][]const u8 = undefined;
-    var recs: [10][16]u8 = undefined;
+    const APPENDS = 32;
+    const PER = 500;
+    var args: [5 + PER][]const u8 = undefined;
+    var recs: [PER][16]u8 = undefined;
     for (0..APPENDS) |a| {
         args[0] = "stream";
         args[1] = "append";
         args[2] = source;
-        for (0..10) |k| args[3 + k] = try std.fmt.bufPrint(&recs[k], "r{d}-{d}", .{ a, k });
-        args[13] = "-n";
-        args[14] = ns;
-        try ctx.exec(args[0..15]);
+        for (0..PER) |k| args[3 + k] = try std.fmt.bufPrint(&recs[k], "r{d}-{d}", .{ a, k });
+        args[3 + PER] = "-n";
+        args[4 + PER] = ns;
+        try ctx.exec(&args);
     }
-    try testing.expectEqual(@as(u64, APPENDS * 10), try streamRecords(ctx, source, ns));
+    try testing.expectEqual(@as(u64, APPENDS * PER), try streamRecords(ctx, source, ns));
 
     var yb: [512]u8 = undefined;
-    const job = try std.fmt.bufPrint(&yb, "kind: Processing\nname: pages\nnamespace: {s}\nbatch_size: 1000\nsources:\n  - stream:\n      name: {s}\nsinks:\n  - stream:\n      name: {s}\n", .{ ns, source, sink });
+    const job = try std.fmt.bufPrint(&yb, "kind: Processing\nname: pages\nnamespace: {s}\nbatch_size: 8192\nsources:\n  - stream:\n      name: {s}\nsinks:\n  - stream:\n      name: {s}\n", .{ ns, source, sink });
     const path = try writeTempYaml(testing.allocator, job, "poll-pages.yaml");
     defer cleanupTempFile(testing.allocator, path);
-    try ctx.exec(&.{ "processing", "submit", path, "-n", ns });
+    const job_id = extractJobId(try ctx.execCapture(&.{ "processing", "submit", path, "-n", ns })) orelse return error.NoJobId;
+    const router = src.node.router.Router.init(shards, 0);
+    try testing.expectEqual(job_shard, router.slotToShard(src.node.run_id.extractSlot(job_id).?));
 
     const t0 = stdx.time.milliTimestamp();
-    var worst_read_ms: i64 = 0;
-    var reads: [512]i64 = undefined;
+    var reads: [1024]i64 = undefined;
     var nreads: usize = 0;
     var got: u64 = 0;
-    while (got < APPENDS * 10 and stdx.time.milliTimestamp() - t0 < 20_000) {
+    while (got < APPENDS * PER and stdx.time.milliTimestamp() - t0 < 30_000) {
         const r0 = stdx.time.milliTimestamp();
-        _ = try streamRecords(ctx, "by", "poll-bystander");
-        worst_read_ms = @max(worst_read_ms, stdx.time.milliTimestamp() - r0);
+        var r = try ctx.cli.run(&.{ "kv", "get", key, "-n", by_ns });
+        r.deinit();
         if (nreads < reads.len) {
             reads[nreads] = stdx.time.milliTimestamp() - r0;
             nreads += 1;
         }
         got = try streamRecords(ctx, sink, ns);
-        if (got < APPENDS * 10) stdx.time.sleep(50 * std.time.ns_per_ms);
     }
     const took = stdx.time.milliTimestamp() - t0;
-    try testing.expect(nreads > 0);
+    try testing.expect(nreads > 4);
     std.mem.sort(i64, reads[0..nreads], {}, std.sort.asc(i64));
     const median_read_ms = reads[nreads / 2];
-    std.debug.print("2000 records in 10-record appends drained in {d} ms; bystander reads median {d} ms, slowest {d} ms\n", .{ took, median_read_ms, worst_read_ms });
-    try testing.expectEqual(@as(u64, APPENDS * 10), got);
-    try testing.expect(took < 8_000);
-    // A read in another namespace isn't held behind the drain: the median,
-    // as a loaded machine's scheduling can stretch any one.
-    try testing.expect(median_read_ms < 500);
+    std.debug.print("16000 records in 500-record appends drained in {d} ms; {d} bystander gets on shard {d}: median {d} ms, slowest {d} ms\n", .{ took, nreads, job_shard, median_read_ms, reads[nreads - 1] });
+    try testing.expectEqual(@as(u64, APPENDS * PER), got);
+    try testing.expect(took < 10_000);
+    try testing.expect(median_read_ms < BYSTANDER_MEDIAN_MS);
 }
+
+/// A bystander get's median during the drain: measured 67-71 ms against
+/// ~62 ms idle (the CLI's own start is most of it), the slowest 144-157 ms.
+/// About 3.5 times the measured median, as a loaded machine stretches
+/// every read.
+const BYSTANDER_MEDIAN_MS = 250;
 
 test "e2e/processing: a job whose batch_size is over 8192 is refused, at the job and at a source" {
     var ctx = try stdx.testing.TestContext.init(testing.allocator);
