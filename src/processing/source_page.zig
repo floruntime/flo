@@ -126,7 +126,7 @@ pub const TsPoint = struct { timestamp_ns: u64, ual: u64, value: f64, tags: []co
 ///
 /// `[term u64][seq u64][kind u8][asker u8][key len u16][key][source len u16]
 /// [source][from_a u64][from_b u64][status u8][made_ns u64][ns u32][last_a u64]
-/// [last_b u64][late u64][count u32]` then each
+/// [last_b u64][late u64][more u8][count u32]` then each
 /// stream record `[ms u64][seq u64][len u32][payload]` or TS point
 /// `[ns u64][ual u64][value u64][tags len u16][tags]`.
 pub const Page = struct {
@@ -156,6 +156,9 @@ pub const Page = struct {
     /// TS: the field's late points past the edge the read's window
     /// reports against (`lateEdgeFor`); 0 for a stream.
     late: u64,
+    /// Stream: the source holds more past `last` than the page took
+    /// (`PayloadRead.more`). Anything but 1 is the end.
+    more: bool = false,
     count: u32,
     items: []const u8,
 
@@ -168,6 +171,7 @@ pub const Page = struct {
         status: Status = .ok,
         made_ns: u64 = 0,
         ns: u32 = 0,
+        more: bool = false,
 
         pub fn begin(b: *Builder, allocator: Allocator, r: Read) !void {
             const w = &b.list;
@@ -188,6 +192,7 @@ pub const Page = struct {
             try appendInt(w, allocator, u64, 0);
             try appendInt(w, allocator, u64, 0);
             try appendInt(w, allocator, u64, 0);
+            try appendInt(w, allocator, u8, 0);
             b.count_at = w.items.len;
             try appendInt(w, allocator, u32, 0);
         }
@@ -222,6 +227,7 @@ pub const Page = struct {
             std.mem.writeInt(u64, s[b.last_at + 13 ..][0..8], last_a, .little);
             std.mem.writeInt(u64, s[b.last_at + 21 ..][0..8], last_b, .little);
             std.mem.writeInt(u64, s[b.last_at + 29 ..][0..8], late, .little);
+            s[b.last_at + 37] = @intFromBool(b.more);
             std.mem.writeInt(u32, s[b.count_at..][0..4], b.count, .little);
             return b.list.toOwnedSlice(allocator);
         }
@@ -251,8 +257,9 @@ pub const Page = struct {
         const last_a = r.int(u64) orelse return null;
         const last_b = r.int(u64) orelse return null;
         const late = r.int(u64) orelse return null;
+        const more = (r.int(u8) orelse return null) == 1;
         const count = r.int(u32) orelse return null;
-        return .{ .term = term, .seq = seq, .kind = kind, .asker = asker, .key = key, .source = source, .from_a = from_a, .from_b = from_b, .status = status, .made_ns = made_ns, .ns = ns, .last_a = last_a, .last_b = last_b, .late = late, .count = count, .items = bytes[r.at..] };
+        return .{ .term = term, .seq = seq, .kind = kind, .asker = asker, .key = key, .source = source, .from_a = from_a, .from_b = from_b, .status = status, .made_ns = made_ns, .ns = ns, .last_a = last_a, .last_b = last_b, .late = late, .more = more, .count = count, .items = bytes[r.at..] };
     }
 
     pub const Record = struct { ms: u64, seq: u64, payload: []const u8 };
@@ -364,6 +371,8 @@ test "source read and page: fields come back as sent; a cut one doesn't decode" 
     try std.testing.expectEqual(@as(u64, 10), page.last_a);
     try std.testing.expectEqual(@as(u64, 1), page.last_b);
     try std.testing.expectEqual(Status.ok, page.status);
+    // Unsaid, a page is the source's end.
+    try std.testing.expect(!page.more);
 
     // A refusal carries its status, its stream's stamp and asker, and no records.
     var nb: Page.Builder = .{ .status = .not_ready, .made_ns = 5 };
@@ -381,6 +390,27 @@ test "source read and page: fields come back as sent; a cut one doesn't decode" 
     try std.testing.expectEqualStrings("x", rs[0].payload);
     try std.testing.expectEqual(@as(u64, 1), rs[1].seq);
     try std.testing.expectEqual(@as(?[]Page.Record, null), (Page{ .term = 0, .seq = 0, .kind = .stream, .asker = .pipeline, .key = "", .source = "", .from_a = 0, .from_b = 0, .status = .ok, .made_ns = 0, .ns = 0, .last_a = 0, .last_b = 0, .late = 0, .count = 2, .items = page.items[0 .. page.items.len - 1] }).records(&recs));
+}
+
+test "Page: says whether the source holds more past it, and anything but 1 reads as its end" {
+    const a = std.testing.allocator;
+    var b: Page.Builder = .{ .more = true };
+    defer b.deinit(a);
+    try b.begin(a, .{ .term = 1, .seq = 1, .kind = .stream, .key = "j", .namespace = "default", .source = "s", .from_a = 0, .from_b = 0, .limit = 64 });
+    try b.record(a, 1, 0, "x");
+    const pb = try b.finish(a, 1, 0, 0);
+    defer a.free(pb);
+    try std.testing.expect(Page.decode(pb).?.more);
+    try std.testing.expectEqual(@as(u32, 1), Page.decode(pb).?.count);
+    // The byte sits just before the count.
+    const at = b.count_at - 1;
+    try std.testing.expectEqual(@as(u8, 1), pb[at]);
+    for ([_]u8{ 0, 2, 0xff }) |v| {
+        pb[at] = v;
+        try std.testing.expect(!Page.decode(pb).?.more);
+    }
+    // A page cut before it doesn't decode: dropped, and asked again.
+    try std.testing.expectEqual(@as(?Page, null), Page.decode(pb[0..at]));
 }
 
 test "readTsPage: pages may end among points sharing a time, and together read each point once" {
