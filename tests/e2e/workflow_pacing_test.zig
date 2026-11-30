@@ -503,3 +503,18 @@ test "e2e/workflow_pacing: a five-level call tree shares one bucket: its runs st
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "root", "-n", NS }, "failed", 300));
     try testing.expect(try eventsOf(ctx, "root", "steps_paced") >= 1);
 }
+
+test "e2e/workflow_pacing: worker-less spin, lap_rate 16: an explicit rate below the default is taken and held, 16 laps a second, not raised to 64" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1 } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var db: [1024]u8 = undefined;
+    try create(ctx, try selfLoopDefWith(&db, "slow", "no-such-workflow", "\"lap_rate\":16,"), "e2e-pace-slow.yaml");
+    try ctx.exec(&.{ "workflow", "start", "slow", "{}", "--run-id", "r16", "-n", NS });
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    const laps = try eventsOf(ctx, "r16", "step_started");
+    std.debug.print("worker-less spin: {d} laps in 1.5 s at lap_rate 16\n", .{laps});
+    // 16 at once, then 16 a second: ~40, far under the default's ~110.
+    try testing.expect(laps >= 16 + 8);
+    try testing.expect(laps <= 16 + 16 * 2 + 8);
+}
