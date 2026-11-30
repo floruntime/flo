@@ -2578,17 +2578,12 @@ pub const WorkflowHandler = struct {
 
         // A run with no definition to step by ends, saying so, rather than
         // waiting at its step for good.
-        // Ended for want of a definition: still a lap, at the default rate.
-        const def_record = self.defOf(def_ns_key) orelse {
-            if (self.takeLap(shard, run_ns_key, run, null, self.nowMs()) != .go) return;
+        const def_record = self.defOf(def_ns_key) orelse
             return self.completeRun(shard, run_ns_key, run, .failed, "workflow definition not found", 0);
-        };
 
         // Parse the definition to access the step graph
-        var def = self.parseStored(def_record.yaml, def_ns_key) catch {
-            if (self.takeLap(shard, run_ns_key, run, null, self.nowMs()) != .go) return;
+        var def = self.parseStored(def_record.yaml, def_ns_key) catch
             return self.completeRun(shard, run_ns_key, run, .failed, "workflow definition doesn't parse", 0);
-        };
         defer def.deinit(self.allocator);
 
         const now_ms: i64 = self.nowMs();
@@ -2773,11 +2768,12 @@ pub const WorkflowHandler = struct {
     }
 
     /// Its pace decides this pass, before it logs anything: a pass is a lap,
-    /// and one past its bucket waits for its token, logging nothing. Every
-    /// pass that logs a step comes here, the ones that end the run on a
-    /// resume included: a caller's end must carry the bucket it took over
-    /// from its child, never its own from before its call. Decided once a
-    /// copy: a pass resumed within it is the same lap.
+    /// and one past its bucket waits for its token, logging nothing. A step
+    /// pass decides it as it starts (`advanceCopy`); every other pass is
+    /// decided where its step is logged (`commitRun`), an end on a resume
+    /// included, so a caller's end carries the bucket it took over from its
+    /// child, never its own from before its call. Decided once a copy: a
+    /// pass resumed within it is the same lap.
     const Lap = enum { go, put_off, ended };
 
     /// Run `run`'s definition's `lap_rate`, for a lap decided where it isn't
@@ -3912,14 +3908,13 @@ pub const WorkflowHandler = struct {
                     }
                 }
 
-                // Ending here is a lap too: paced as any.
+                // Ending here is a lap too, paced where it is logged
+                // (`commitRun`).
                 const transition = run_step.resolveTransition(eff_outcome) orelse {
-                    if (self.takeLap(shard, run_ns_key, run, def.lap_rate, now_ms) != .go) return;
                     self.completeRun(shard, run_ns_key, run, .failed, "no transition for outcome", now_ms);
                     return;
                 };
                 if (resolveTerminalStatus(transition.target, def.terminals)) |status| {
-                    if (self.takeLap(shard, run_ns_key, run, def.lap_rate, now_ms) != .go) return;
                     self.completeRun(shard, run_ns_key, run, status, transition.target, now_ms);
                     return;
                 }
@@ -3955,8 +3950,6 @@ pub const WorkflowHandler = struct {
 
             // Check if timeout target is a terminal (builtin or custom)
             if (resolveTerminalStatus(target, def.terminals)) |status| {
-                // Ending here is a lap too: paced as any.
-                if (self.takeLap(shard, run_ns_key, run, def.lap_rate, now_ms) != .go) return;
                 // Free before completing since completeRun doesn't touch these fields
                 run.status = .running; // transition to running briefly
                 self.allocator.free(target);
@@ -3976,9 +3969,7 @@ pub const WorkflowHandler = struct {
             defer self.allocator.free(key_copy);
             self.advanceWorkflow(shard, key_copy);
         } else {
-            // No timeout target configured — just time out the run, a lap
-            // like any.
-            if (self.takeLap(shard, run_ns_key, run, self.lapRateOf(run_ns_key, run), now_ms) != .go) return;
+            // No timeout target configured — just time out the run
             if (run.wait_signal_type_owned) |s| self.allocator.free(s);
             run.wait_signal_type_owned = null;
             run.wait_timeout_at_ms = 0;
@@ -4076,6 +4067,11 @@ pub const WorkflowHandler = struct {
             self.allocator.free(kv.key);
         }
         const run = &kv.value;
+        // The one place a workflow step is logged (`proposeStep` has no other
+        // caller): a lap not yet decided is decided here, so no step, an end
+        // on a resume or a call's note included, carries a bucket its pace
+        // didn't decide. One it puts off logs nothing.
+        if (!run.lap_decided) _ = self.takeLap(shard, run_key, run, self.lapRateOf(run_key, run), self.nowMs());
         if (run.paced_until) |at| {
             self.notePaced(run_key, at);
             return .{ .paced = at };
@@ -5890,6 +5886,8 @@ pub const WorkflowHandler = struct {
     /// For tests: run `run_key` ended `status` by a step this leader logs.
     pub fn endRunForTests(self: *WorkflowHandler, shard: *Shard, run_key: []const u8, status: RunStatus, detail: []const u8) void {
         const run = self.takeRun(shard, run_key) orelse return;
+        // An end forced from outside, not a lap: its pace isn't decided.
+        run.lap_decided = true;
         self.completeRun(shard, run_key, run, status, detail, 0);
         _ = self.commitRun(shard, run_key);
     }
@@ -12683,8 +12681,9 @@ test "workflow pacing: a caller whose resume from its child ends it carries the 
     f.handler.checkPendingActions(&f.shard);
     settleTest(&f.shard);
     try testing.expectEqual(WorkflowHandler.RunStatus.failed, f.handler.inspect(key).?.status);
-    // Its ending step: the kid's bucket and paced time, the parent's 15
-    // laps from before its call gone.
+    // Its ending step: the kid's bucket after the kid's own ending lap (3
+    // laps less one) and its paced time, the parent's 15 laps from before
+    // its call gone.
     const raft = f.shard.raft_node;
     var i = raft.log.lastIndex();
     const st = while (i > 0) : (i -= 1) {
@@ -12696,7 +12695,7 @@ test "workflow pacing: a caller whose resume from its child ends it carries the 
         break try runs_machine.Step.decodeAll(cmd.value, &diag);
     } else return error.NoEndingStep;
     try testing.expect(st.ends != 0);
-    try testing.expectEqual(@as(u32, 3_000), st.end_tokens_milli);
+    try testing.expectEqual(@as(u32, 2_000), st.end_tokens_milli);
     try testing.expectEqual(@as(u32, 5_000), st.end_paced_ms);
     try testing.expect(st.end_in_stretch);
 }
