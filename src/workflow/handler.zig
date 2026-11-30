@@ -12645,3 +12645,52 @@ test "workflow pacing: a run cancelled while put off, its end not logged by this
     try testing.expectEqual(@as(usize, 0), f.handler.paced_runs.count());
     try testing.expect(!f.handler.to_step.contains(key));
 }
+
+test "workflow pacing: a caller whose resume from its child ends it carries the child's bucket in its end, not its own from before the call" {
+    var f: PacingFixture = undefined;
+    try f.init(test_parent_json, "par-wf");
+    defer f.deinit();
+    registerTestAction(&f.shard, "step-a");
+    createTestDef(&f.handler, testKey(.default, "kid-wf"), "kid-wf", test_kid_json);
+    const key = testKey(.default, "par");
+    createTestRun(&f.handler, key, "par", "par-wf");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    const kid = (f.handler.inspect(key).?.*).pending_action_run_id_owned.?;
+    var kb: [KEY_PREFIX + 64]u8 = undefined;
+    const kid_key = writeKey(&kb, .default, kid);
+    f.handler.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    {
+        // The kid ends failed, its bucket nearly dry and its stretch open.
+        const r = f.handler.takeRun(&f.shard, kid_key).?;
+        r.pace.tokens_milli = 3_000;
+        r.pace.paced_ms = 5_000;
+        r.pace.in_stretch = true;
+        f.handler.completeRun(&f.shard, kid_key, r, .failed, "gone", 0);
+        _ = f.handler.commitRun(&f.shard, kid_key);
+    }
+    settleTest(&f.shard);
+    // The parent's failure transition ends it on this resume.
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, f.handler.inspect(key).?.status);
+    // Its ending step: the kid's bucket and paced time, the parent's 15
+    // laps from before its call gone.
+    const raft = f.shard.raft_node;
+    var i = raft.log.lastIndex();
+    const st = while (i > 0) : (i -= 1) {
+        const e = raft.log.getEntry(i) orelse continue;
+        if (e.header.entry_type != @backingInt(entry_mod.EntryType.workflow_step)) continue;
+        const cmd = e.commandPayload() orelse continue;
+        if (!std.mem.eql(u8, cmd.key, key)) continue;
+        var diag: wire_schema.Diagnostic = .{};
+        break try runs_machine.Step.decodeAll(cmd.value, &diag);
+    } else return error.NoEndingStep;
+    try testing.expect(st.ends != 0);
+    try testing.expectEqual(@as(u32, 3_000), st.end_tokens_milli);
+    try testing.expectEqual(@as(u32, 5_000), st.end_paced_ms);
+    try testing.expect(st.end_in_stretch);
+}
