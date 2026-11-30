@@ -2511,10 +2511,12 @@ pub const WorkflowHandler = struct {
     /// out as a safety net against infinite-loop workflow definitions.
     const MAX_ADVANCE_STEPS: u32 = 256;
 
-    /// Why a run its pace held for two minutes ended, and what to change.
-    const SPUN_DETAIL = "the run stepped at its pace ({d} laps a second) for 2 minutes; set lap_rate above the loop's rate, or max_steps to bound it";
+    /// Why a run its pace held for two minutes of paced time ended, and what
+    /// to change. Wall time is up to about twice that until the loop wakes
+    /// for the pace queue.
+    const SPUN_DETAIL = "the run stepped at its pace ({d} laps a second) for 2 minutes of paced time; set lap_rate above the loop's rate, or max_steps to bound it";
     /// Why a run whose loop through a child was held at its pace ended.
-    const SPUN_CHILD_DETAIL = "a run it called ({f}) stepped at its pace for 2 minutes; set lap_rate on this workflow and on the one it calls above the loop's rate, or max_steps to bound it";
+    const SPUN_CHILD_DETAIL = "a run it called ({f}) stepped at its pace for 2 minutes of paced time; set lap_rate on the workflows in the tree above the loop's rate, or max_steps to bound it";
 
     /// This leader's clock, or a test's.
     fn nowMs(self: *const WorkflowHandler) i64 {
@@ -2616,7 +2618,7 @@ pub const WorkflowHandler = struct {
                         const why = if (t.adopted)
                             std.fmt.bufPrint(&db, SPUN_CHILD_DETAIL, .{client_names.escaped(run.child_report_from_owned orelse "")}) catch "a run it called stepped at its pace for 2 minutes"
                         else
-                            std.fmt.bufPrint(&db, SPUN_DETAIL, .{rate}) catch "the run stepped at its pace for 2 minutes";
+                            std.fmt.bufPrint(&db, SPUN_DETAIL, .{rate}) catch "the run stepped at its pace for 2 minutes of paced time";
                         return self.completeRun(shard, run_ns_key, run, .failed, why, now_ms);
                     }
                 },

@@ -124,7 +124,7 @@ test "e2e/workflow_pacing: a run held at its pace for the window ends failed, sa
     // detail names the kid and both rates.
     const out = try ctx.execCapture(&.{ "workflow", "history", "s1", "--limit", "100000", "-n", NS });
     try testing.expect(std.mem.indexOf(u8, out, "a run it called (") != null);
-    try testing.expect(std.mem.indexOf(u8, out, ") stepped at its pace for 2 minutes; set lap_rate on this workflow and on the one it calls above the loop's rate, or max_steps to bound it") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ") stepped at its pace for 2 minutes of paced time; set lap_rate on the workflows in the tree above the loop's rate, or max_steps to bound it") != null);
 }
 
 test "e2e/workflow_pacing: a workflow that calls itself grows its chain at its pace, and the chain ends at the window" {
@@ -226,7 +226,7 @@ fn workerlessSpin(ctx: *stdx.testing.TestContext, name: []const u8, none: []cons
     try testing.expect(laps <= 16 + 16 * 2 + 8);
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "w1", "-n", NS }, "failed", 100));
     const out = try ctx.execCapture(&.{ "workflow", "history", "w1", "--limit", "100000", "-n", NS });
-    try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (16 laps a second) for 2 minutes; set lap_rate above the loop's rate, or max_steps to bound it") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (16 laps a second) for 2 minutes of paced time; set lap_rate above the loop's rate, or max_steps to bound it") != null);
 }
 
 test "e2e/workflow_pacing: worker-less spin, 1 shard: a run calling a missing workflow on its own target_not_found is held at 16 laps a second and ends at the window" {
@@ -281,7 +281,7 @@ test "e2e/workflow_pacing: worker-less spin, 12 shards, target on another shard:
         std.debug.print("worker-less spin, target on another shard (run on shard {d}, target on {d}): {d} laps in 3 s, at its pace: spin failure asserted\n", .{ shardOf(name), shardOf(none), laps });
         try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "f1", "-n", NS }, "failed", 100));
         const out = try ctx.execCapture(&.{ "workflow", "history", "f1", "--limit", "100000", "-n", NS });
-        try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (16 laps a second) for 2 minutes") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (16 laps a second) for 2 minutes of paced time") != null);
     } else {
         std.debug.print("worker-less spin, target on another shard (run on shard {d}, target on {d}): {d} laps in 3 s, below its pace: rate bound only, spin failure NOT asserted\n", .{ shardOf(name), shardOf(none), laps });
     }
@@ -415,7 +415,7 @@ fn cancelAdopt(ctx: *stdx.testing.TestContext, par: []const u8, kid: []const u8,
         try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "cp1", "-n", NS }, "failed", 100));
         const out = try ctx.execCapture(&.{ "workflow", "history", "cp1", "--limit", "100000", "-n", NS });
         try testing.expect(std.mem.indexOf(u8, out, "a run it called (") != null);
-        try testing.expect(std.mem.indexOf(u8, out, ") stepped at its pace for 2 minutes; set lap_rate on this workflow and on the one it calls above the loop's rate, or max_steps to bound it") != null);
+        try testing.expect(std.mem.indexOf(u8, out, ") stepped at its pace for 2 minutes of paced time; set lap_rate on the workflows in the tree above the loop's rate, or max_steps to bound it") != null);
     }
     return adopted;
 }
