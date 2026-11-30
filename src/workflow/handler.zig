@@ -12534,6 +12534,8 @@ test "workflow pacing: a child's end carries its pace back to its parent's call,
     try testing.expectEqual(@as(u32, 5_000), call.back_paced_ms);
     try testing.expectEqual(@as(u16, 7), call.back_unpaced_ms);
     try testing.expect(call.back_in_stretch);
+    // A workflow run's end reports, its bucket with it.
+    try testing.expect(call.back_reported);
     // The parent's resume within a second adopts it whole.
     f.handler.checkPendingActions(&f.shard);
     settleTest(&f.shard);
@@ -12559,6 +12561,10 @@ test "workflow pacing: an action's end carries no pace" {
     try testing.expectEqual(@as(u32, 0), call.back_paced_ms);
     try testing.expectEqual(@as(u16, 0), call.back_unpaced_ms);
     try testing.expect(!call.back_in_stretch);
+    // Not reported at all: its caller refills its own bucket, never takes
+    // a zero count for one.
+    try testing.expect(!call.back_reported);
+    try testing.expectEqual(@as(u32, 0), call.back_tokens_milli);
 }
 
 test "workflow pacing: a cancelled run reports its last applied bucket" {
