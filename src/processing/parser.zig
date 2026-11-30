@@ -110,12 +110,12 @@ fn optInt(d: D, obj: JsonValue, key: []const u8) ParseError!?i64 {
     return if (v == .integer) v.integer else wrongKind(d, key, "an integer", v);
 }
 
-/// A positive integer key as `T`, or refused when it is zero, negative or
-/// more than `T` holds.
 /// The most records one poll of a source reads. A poll reads a page a
 /// tick, each page gated behind the last one's batch applying, so this
 /// bounds a poll's run of back-to-back pages: 128 of a stream's 64-record
-/// pages, 16 of a TS source's 512-point ones.
+/// pages, 16 of a TS source's 512-point ones. A poll that reads all of it
+/// with the source holding more waits the poll interval from its last
+/// page before the next.
 pub const MAX_BATCH_SIZE: u32 = 8192;
 
 /// `batch_size`, at the job or a source: 1 to `MAX_BATCH_SIZE`.
@@ -125,6 +125,8 @@ fn optBatchSize(d: D, obj: JsonValue) ParseError!?u32 {
     return @intCast(v);
 }
 
+/// A positive integer key as `T`, or refused when it is zero, negative or
+/// more than `T` holds.
 fn optPositive(comptime T: type, d: D, obj: JsonValue, key: []const u8, err: ParseError) ParseError!?T {
     const v = try optInt(d, obj, key) orelse return null;
     if (v <= 0) return d.fail(err, "\"{s}\" must be at least 1, not {d}", .{ key, v });

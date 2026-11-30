@@ -1927,7 +1927,10 @@ pub const ProcessingHandler = struct {
             self.ticking_job = base_job_id;
             defer self.ticking_job = "";
             // The one page of `PAGES_PER_TICK`: its batch, once proposed,
-            // gates the next until it applies.
+            // gates the next until it applies. This assert is only a
+            // tripwire for whoever changes the constant; the behaviour is
+            // checked by the Shard test "two jobs reading long sources on
+            // one shard each read a page every tick".
             comptime std.debug.assert(PAGES_PER_TICK == 1);
             switch (pipe.source_kind) {
                 .ts => self.tickTsSource(pipeline_key, pipe, shard, run.ns_id),
