@@ -380,6 +380,11 @@ pub const Done = Record(&.{
     .{ .name = "back_paced_ms", .T = Int(u32) },
     .{ .name = "back_unpaced_ms", .T = Int(u16) },
     .{ .name = "back_in_stretch", .T = schema.Bool },
+    // Its bucket as it ended, and whether this end reports a pace at all:
+    // a workflow run's does, an action's never. Zero tokens with the flag is
+    // a child that ended dry.
+    .{ .name = "back_tokens_milli", .T = Int(u32) },
+    .{ .name = "back_reported", .T = schema.Bool },
 });
 
 pub const table = [_]entries.Entry{

@@ -258,6 +258,8 @@ pub const Step = Record(&.{
     .{ .name = "end_paced_ms", .T = Int(u32) },
     .{ .name = "end_unpaced_ms", .T = Int(u16) },
     .{ .name = "end_in_stretch", .T = schema.Bool },
+    // Its bucket as it ended, which its caller takes over.
+    .{ .name = "end_tokens_milli", .T = Int(u32) },
 });
 
 pub const HistRec = hp.HistRec;
@@ -642,6 +644,7 @@ pub const Complete = struct {
                 1 => true,
                 else => return null,
             },
+            .tokens_milli = c.int(u32) orelse return null,
         };
         if (c.off != value.len) return null;
         return .{ .status = status, .output = output, .event = event, .detail = detail, .workflow = workflow, .created_ns = created_ns, .end = end };
@@ -664,12 +667,13 @@ pub const Complete = struct {
         w.writeInt(u32, c.end.paced_ms, .little) catch return null;
         w.writeInt(u16, c.end.unpaced_ms, .little) catch return null;
         w.writeByte(@intFromBool(c.end.in_stretch)) catch return null;
+        w.writeInt(u32, c.end.tokens_milli, .little) catch return null;
         return w.buffered();
     }
 
     pub fn size(c: Complete) usize {
-        // ... created_ns, then its end pace: u32, u16, bool.
-        return 2 + (if (c.output) |o| 4 + o.len else 0) + 6 + c.event.len + c.detail.len + c.workflow.len + 8 + 7;
+        // ... created_ns, then its end pace: u32, u16, bool, u32.
+        return 2 + (if (c.output) |o| 4 + o.len else 0) + 6 + c.event.len + c.detail.len + c.workflow.len + 8 + 11;
     }
 };
 
@@ -1401,7 +1405,7 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
     run.wait_timeout_to = st.wait_timeout_to;
     run.progress = st.progress;
     run.status = @backingInt(if (st.wait == .none) RunStatus.running else RunStatus.waiting);
-    if (ends) |status| return endRun(view, n, cmd.key, &run, status, if (st.has_output) st.output else null, .{ .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch }, stamp_ms);
+    if (ends) |status| return endRun(view, n, cmd.key, &run, status, if (st.has_output) st.output else null, .{ .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch, .tokens_milli = st.end_tokens_milli }, stamp_ms);
     try view.put(RunFam, cmd.key, .{ .v = run });
 }
 
@@ -1525,9 +1529,10 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     out.putInt(u32, left.left);
 }
 
-/// A run's pace as it ended, told its caller: durations its leader logged
-/// with the entry that ended it, never a stamp, never its tokens.
-pub const Back = struct { paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false };
+/// A run's pace as it ended, told its caller: its bucket, which the caller
+/// takes over, and its paced time, as its leader logged them with the entry
+/// that ended it. Never a stamp.
+pub const Back = struct { paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false, tokens_milli: u32 = 0 };
 
 /// `run` ended `status` at `stamp_ms`: no longer counted among its
 /// workflow's, and a child's parent hears how, its record gone.
@@ -1576,6 +1581,9 @@ fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: R
         .back_paced_ms = back.paced_ms,
         .back_unpaced_ms = back.unpaced_ms,
         .back_in_stretch = back.in_stretch,
+        .back_tokens_milli = back.tokens_milli,
+        // A workflow run's end: its caller takes over this bucket.
+        .back_reported = true,
     }) catch return error.Halt;
     try view.send(.user(n.ns), p.v.parent_slot, @backingInt(EntryType.call_done), bytes);
     try view.delete(Parents, k);

@@ -339,7 +339,7 @@ pub const WorkflowRuns = struct {
     /// A run's pace as a record carries it (`workflow/pacing.zig`): the seed
     /// a call sends its child, or the pace a child's end tells its caller.
     /// Apply copies it and never reads it.
-    const PaceL = struct { tokens: u32 = 0, paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false };
+    const PaceL = struct { tokens: u32 = 0, paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false, reported: bool = false };
     const ParentL = struct { slot: usize, parent_run: usize, started: bool, pace: PaceL = .{} };
     /// A step's call, under its workflow's slot and its callee.
     const CallL = struct {
@@ -707,7 +707,7 @@ pub const WorkflowRuns = struct {
                         run.status = if (st.wait == .none) .running else .waiting;
                         if (ends) |s| {
                             const output: ?usize = if (st.has_output) indexOf(&OUTPUTS, st.output) orelse return null else null;
-                            endL(l, r, &run, s, output, .{ .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch }, stamp_ms, &want, sends);
+                            endL(l, r, &run, s, output, .{ .tokens = st.end_tokens_milli, .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch, .reported = true }, stamp_ms, &want, sends);
                         }
                         l.runs[r] = run;
                     },
@@ -822,7 +822,7 @@ pub const WorkflowRuns = struct {
                         const output: ?usize = if (c.output) |o| indexOf(&OUTPUTS, o) orelse return null else null;
                         run.ended_at = run.hist_next;
                         run.hist_next += 1;
-                        endL(l, r, &run, c.status, output, .{ .paced_ms = c.end.paced_ms, .unpaced_ms = c.end.unpaced_ms, .in_stretch = c.end.in_stretch }, stamp_ms, &want, 0);
+                        endL(l, r, &run, c.status, output, .{ .tokens = c.end.tokens_milli, .paced_ms = c.end.paced_ms, .unpaced_ms = c.end.unpaced_ms, .in_stretch = c.end.in_stretch, .reported = true }, stamp_ms, &want, 0);
                         l.runs[r] = run;
                     },
                     .signal => {
@@ -970,7 +970,7 @@ pub const WorkflowRuns = struct {
                 c.status = @backingInt(p.status);
                 c.outcome = if (p.outcome.len == 0) "" else static(&DONE_OUTCOMES, p.outcome) orelse return null;
                 c.result = if (p.result.len == 0) "" else static(&RESULTS, p.result) orelse return null;
-                c.back = .{ .paced_ms = p.back_paced_ms, .unpaced_ms = p.back_unpaced_ms, .in_stretch = p.back_in_stretch };
+                c.back = .{ .tokens = p.back_tokens_milli, .paced_ms = p.back_paced_ms, .unpaced_ms = p.back_unpaced_ms, .in_stretch = p.back_in_stretch, .reported = p.back_reported };
             },
             .retry => {
                 if (c.state != .no_action and c.state != .over_budget and c.state != .over_quota) return want;
@@ -1149,7 +1149,8 @@ pub const WorkflowRuns = struct {
             .call_done => {
                 const d = ae.Done.decodeAll(m.payload, &diag) catch return "a parent's call_done doesn't decode";
                 if (!std.mem.eql(u8, d.run, w.run) or d.status != w.done.? or !std.mem.eql(u8, d.result, w.result)) return "a parent's call_done is not the ledger's";
-                if (d.back_paced_ms != w.pace.paced_ms or d.back_unpaced_ms != w.pace.unpaced_ms or d.back_in_stretch != w.pace.in_stretch) return "a child's end pace is not its ending entry's";
+                if (d.back_paced_ms != w.pace.paced_ms or d.back_unpaced_ms != w.pace.unpaced_ms or d.back_in_stretch != w.pace.in_stretch or
+                    d.back_tokens_milli != w.pace.tokens or d.back_reported != w.pace.reported) return "a child's end pace is not its ending entry's";
             },
             .action_invoke => {
                 const p = ae.Invoke.decodeAll(m.payload, &diag) catch return "a call's start doesn't decode";
@@ -1292,7 +1293,8 @@ pub const WorkflowRuns = struct {
                 return "a call's state is not the ledger's";
             if (v.pace_tokens != want.seed.tokens or v.pace_paced_ms != want.seed.paced_ms or v.pace_unpaced_ms != want.seed.unpaced_ms or v.pace_in_stretch != want.seed.in_stretch)
                 return "a call's seed is not its step's";
-            if (v.back_paced_ms != want.back.paced_ms or v.back_unpaced_ms != want.back.unpaced_ms or v.back_in_stretch != want.back.in_stretch)
+            if (v.back_paced_ms != want.back.paced_ms or v.back_unpaced_ms != want.back.unpaced_ms or v.back_in_stretch != want.back.in_stretch or
+                v.back_tokens_milli != want.back.tokens or v.back_reported != want.back.reported)
                 return "a call's end pace is not its done's";
             // A call whose caller the ledger deleted, or deleted and started
             // again since the call was made, stays recorded: the leader's
@@ -1691,6 +1693,8 @@ fn callAnswer(r: std.Random, buf: []u8, l: *const WorkflowRuns.Ledger) ?Made {
             .back_paced_ms = r.int(u32),
             .back_unpaced_ms = r.int(u16),
             .back_in_stretch = r.boolean(),
+            .back_tokens_milli = r.int(u32),
+            .back_reported = r.boolean(),
         }) catch return null;
         return .{ .entry_type = .call_done, .payload = p };
     }
@@ -1791,6 +1795,7 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: 
         .end_paced_ms = r.int(u32),
         .end_unpaced_ms = r.int(u16),
         .end_in_stretch = r.boolean(),
+        .end_tokens_milli = r.int(u32),
     };
     var next = true;
     const roll = r.uintLessThan(u8, 100);
@@ -1889,7 +1894,7 @@ fn completeValue(r: std.Random, buf: []u8, status: RunStatus, wf: []const u8, cr
         .workflow = wf,
         .created_ns = created_ns,
         // Any end pace: apply carries it to the caller as it is.
-        .end = .{ .paced_ms = r.int(u32), .unpaced_ms = r.int(u16), .in_stretch = r.boolean() },
+.end = .{ .paced_ms = r.int(u32), .unpaced_ms = r.int(u16), .in_stretch = r.boolean(), .tokens_milli = r.int(u32) },
     };
     return c.encode(buf);
 }

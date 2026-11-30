@@ -97,6 +97,8 @@ pub const Call = Record(&.{
     .{ .name = "back_paced_ms", .T = Int(u32) },
     .{ .name = "back_unpaced_ms", .T = Int(u16) },
     .{ .name = "back_in_stretch", .T = schema.Bool },
+    .{ .name = "back_tokens_milli", .T = Int(u32) },
+    .{ .name = "back_reported", .T = schema.Bool },
 });
 
 pub const Calls = view_mod.Family(25, "step.calls", .id, delivery.Stored(Call));
@@ -277,6 +279,8 @@ pub fn record(view: *View, p: ae.Call.Value, stamp: u64) ApplyError!void {
         .back_paced_ms = 0,
         .back_unpaced_ms = 0,
         .back_in_stretch = false,
+        .back_tokens_milli = 0,
+        .back_reported = false,
     };
     // One that can't start is recorded refused, saying why, and its step
     // fails as for any refused call.
@@ -359,6 +363,8 @@ pub fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             c.back_paced_ms = p.back_paced_ms;
             c.back_unpaced_ms = p.back_unpaced_ms;
             c.back_in_stretch = p.back_in_stretch;
+            c.back_tokens_milli = p.back_tokens_milli;
+            c.back_reported = p.back_reported;
             c.last_ns = stamp;
             try view.put(Calls, k, .{ .v = c });
         },

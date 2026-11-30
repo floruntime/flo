@@ -1839,11 +1839,13 @@ pub const WorkflowHandler = struct {
     // ── CANCEL ──────────────────────────────────────────────────────────
 
     /// A cancelled run's pace as last logged, for its caller: read here by
-    /// its leader, from its applied counters. None for counters that won't
-    /// decode, which its next step would end it for.
-    fn endPaceOf(progress: []const u8) runs_machine.Back {
+    /// its leader, from its applied counters. Parked on its own call, its
+    /// bucket is down the tree with the run it called, so it hands up none:
+    /// one tree holds one bucket. None for counters that won't decode, which
+    /// its next step would end it for.
+    fn endPaceOf(progress: []const u8, parked_on_call: bool) runs_machine.Back {
         const last = progress_mod.Progress.decode(progress) catch return .{};
-        return .{ .paced_ms = last.paced_ms, .unpaced_ms = last.unpaced_ms, .in_stretch = last.in_stretch };
+        return .{ .paced_ms = last.paced_ms, .unpaced_ms = last.unpaced_ms, .in_stretch = last.in_stretch, .tokens_milli = if (parked_on_call) 0 else last.lap_tokens_milli };
     }
 
     fn handleCancel(self: *WorkflowHandler, shard: *Shard, conn: *Connection, req: Request) ?persistence_mod.ProposeResult {
@@ -1874,7 +1876,7 @@ pub const WorkflowHandler = struct {
             return null;
         }
         const reason = if (req.value.len > 0) req.value else "cancelled by user";
-        const c: runs_machine.Complete = .{ .status = .cancelled, .output = null, .event = terminalEventType(.cancelled), .detail = reason, .workflow = run.workflow, .created_ns = run.created_ns, .end = endPaceOf(run.progress) };
+        const c: runs_machine.Complete = .{ .status = .cancelled, .output = null, .event = terminalEventType(.cancelled), .detail = reason, .workflow = run.workflow, .created_ns = run.created_ns, .end = endPaceOf(run.progress, run.wait == .call) };
         var vbuf: [MAX_CANCEL_REASON + MAX_WORKFLOW_NAME_LEN + 72]u8 = undefined;
         const value = c.encode(&vbuf) orelse {
             shard.sendRefusal(conn, req.header.request_id, .internal_error, proto.notRun("internal error: a cancel that doesn't encode"));
@@ -3700,7 +3702,8 @@ pub const WorkflowHandler = struct {
         // Only a done carries one; an action's is zero.
         if (child and settled != .lost and settled != .no_action and settled != .refused) {
             const c = call.?;
-            run.child_report = .{ .paced_ms = c.back_paced_ms, .unpaced_ms = c.back_unpaced_ms, .in_stretch = c.back_in_stretch };
+            // Only an end that reports one: never inferred from its values.
+            if (c.back_reported) run.child_report = .{ .tokens_milli = c.back_tokens_milli, .paced_ms = c.back_paced_ms, .unpaced_ms = c.back_unpaced_ms, .in_stretch = c.back_in_stretch };
             if (run.child_report_from_owned) |old| self.allocator.free(old);
             run.child_report_from_owned = self.allocator.dupe(u8, action_rid) catch null;
         }
@@ -4208,6 +4211,7 @@ pub const WorkflowHandler = struct {
             .end_paced_ms = if (run.ending != null) run.pace.paced_ms else 0,
             .end_unpaced_ms = if (run.ending != null) run.pace.unpaced_ms else 0,
             .end_in_stretch = run.ending != null and run.pace.in_stretch,
+            .end_tokens_milli = if (run.ending != null) run.pace.tokens_milli else 0,
         };
         const bytes = Step.encodeInto(try a.alloc(u8, limit), value) catch |err| switch (err) {
             error.NoSpaceLeft, error.TooLong => return self.proposeTooLarge(shard, run, a, limit, now_ms),
@@ -4257,6 +4261,7 @@ pub const WorkflowHandler = struct {
             .end_paced_ms = run.pace.paced_ms,
             .end_unpaced_ms = run.pace.unpaced_ms,
             .end_in_stretch = run.pace.in_stretch,
+            .end_tokens_milli = run.pace.tokens_milli,
         };
         const bytes = try runs_machine.Step.encodeInto(try a.alloc(u8, limit), value);
         return (try persistence_mod.proposeEntryIn(shard, .workflow_step, entry_mod.Flags.NONE, ns, run.ns_key, bytes)).index;
@@ -9086,8 +9091,9 @@ test "workflow replay: a start that runs out of memory fails and creates nothing
 }
 
 /// A completion's incarnation, last in its value: a start at `ms`.
-/// A completion's end pace, none: paced_ms u32, unpaced_ms u16, in_stretch.
-const NO_END_PACE: [7]u8 = @splat(0);
+/// A completion's end pace, none: paced_ms u32, unpaced_ms u16, in_stretch,
+/// tokens_milli u32.
+const NO_END_PACE: [11]u8 = @splat(0);
 
 fn incarnationAt(comptime ms: u64) [8]u8 {
     var b: [8]u8 = undefined;
@@ -9497,6 +9503,7 @@ test "a step's logged counters that won't decode end the run failed, saying why,
         .end_paced_ms = 0,
         .end_unpaced_ms = 0,
         .end_in_stretch = false,
+        .end_tokens_milli = 0,
     };
     var sb: [512]u8 = undefined;
     var out: Result = .{};
@@ -10054,6 +10061,7 @@ fn createTestRunAt(handler: *WorkflowHandler, run_id: []const u8, wf_name: []con
                 .end_paced_ms = 0,
                 .end_unpaced_ms = 0,
                 .end_in_stretch = false,
+                .end_tokens_milli = 0,
             };
             var sb: [512]u8 = undefined;
             try handler.applyDirect(.workflow_step, 0, ns_key, try runs_machine.Step.encodeInto(&sb, step), started_at, &out);
@@ -11030,6 +11038,7 @@ fn stepTestRun(handler: *WorkflowHandler, key: []const u8, wf: []const u8, rev: 
         .end_paced_ms = 0,
         .end_unpaced_ms = 0,
         .end_in_stretch = false,
+        .end_tokens_milli = 0,
     };
     const vb = testing.allocator.alloc(u8, detail.len + 1024) catch unreachable;
     defer testing.allocator.free(vb);
@@ -12519,9 +12528,11 @@ test "workflow pacing: an action's end carries no pace" {
 test "workflow pacing: a cancelled run reports its last applied bucket" {
     const p: progress_mod.Progress = .{ .paced_ms = 5_000, .unpaced_ms = 9, .in_stretch = true };
     var buf: [progress_mod.Progress.max_size]u8 = undefined;
-    const got = WorkflowHandler.endPaceOf(p.encode(&buf));
-    try testing.expectEqual(runs_machine.Back{ .paced_ms = 5_000, .unpaced_ms = 9, .in_stretch = true }, got);
-    try testing.expectEqual(runs_machine.Back{}, WorkflowHandler.endPaceOf("\x01"));
+    const got = WorkflowHandler.endPaceOf(p.encode(&buf), false);
+    try testing.expectEqual(runs_machine.Back{ .paced_ms = 5_000, .unpaced_ms = 9, .in_stretch = true, .tokens_milli = p.lap_tokens_milli }, got);
+    // Parked on its own call: its bucket is its callee's, so none comes up.
+    try testing.expectEqual(@as(u32, 0), WorkflowHandler.endPaceOf(p.encode(&buf), true).tokens_milli);
+    try testing.expectEqual(runs_machine.Back{}, WorkflowHandler.endPaceOf("\x01", false));
 }
 
 test "workflow pacing: a run that ends by a step too large to log still reports its pace" {

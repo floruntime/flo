@@ -312,7 +312,7 @@ const sections = [_]Section{
     } },
     .{ .name = "workflows", .keys = &.{
         .{ .name = "missing_action_wait_ms", .kind = .integer, .min = 0 },
-        .{ .name = "max_lap_rate", .kind = .integer, .min = pacing.DEFAULT_RATE, .max = pacing.MAX_RATE },
+        .{ .name = "max_lap_rate", .kind = .integer, .min = pacing.MIN_RATE, .max = pacing.MAX_RATE },
     } },
 };
 

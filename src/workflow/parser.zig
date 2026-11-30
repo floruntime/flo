@@ -216,9 +216,9 @@ fn parseWorkflowFromJson(allocator: Allocator, root: JsonValue, d: D) ParseError
     // every list page that reaches it.
     if (version.len > MAX_VERSION) return d.fail(ParseError.InvalidFieldType, "a version is at most {d} bytes, not {d}", .{ MAX_VERSION, version.len });
     const description = try optString(d, root, "description") orelse "";
-    // A rate may only raise the default; a server's own ceiling is checked
+    // A rate from 16 up, below the default or above it; a server's own ceiling is checked
     // where it takes the definition, never here, as this runs at apply too.
-    const lap_rate = try optAtLeast(d, root, "lap_rate", pacing.DEFAULT_RATE);
+    const lap_rate = try optAtLeast(d, root, "lap_rate", pacing.MIN_RATE);
     if (lap_rate) |r| if (r > pacing.MAX_RATE) return d.fail(ParseError.InvalidFieldType, "\"lap_rate\" must be at most {d}, not {d}", .{ pacing.MAX_RATE, r });
     const max_steps = try optAtLeast(d, root, "max_steps", 1);
 

@@ -312,10 +312,11 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // bucket and step count, so a log from before ends each run at its next
     // step. A step's call, its stored call, a child's start and its parent
     // record carry the calling run's pace, and a run's ending step, its
-    // cancel, a call's done and its stored call carry its pace back. A
-    // definition may set `lap_rate` and `max_steps`, refused at apply out of
-    // range.
-    .{ .format = 81, .segment_version = 47, .entries = 0x207e46094b2aba02 },
+    // cancel, a call's done and its stored call carry its pace back: its
+    // paced time and its bucket, which its caller takes over (a call tree
+    // shares one), and whether it reports one at all. A definition may set
+    // `lap_rate` and `max_steps`, refused at apply out of range.
+    .{ .format = 81, .segment_version = 47, .entries = 0x04f2da4c992289e3 },
 };
 
 comptime {

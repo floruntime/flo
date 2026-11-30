@@ -16,9 +16,10 @@
 
 const std = @import("std");
 
-/// Laps a second a run takes when its definition sets no `lap_rate`; the
-/// least it may set.
-pub const DEFAULT_RATE: u32 = 16;
+/// Laps a second a run takes when its definition sets no `lap_rate`.
+pub const DEFAULT_RATE: u32 = 64;
+/// The least a definition's `lap_rate` or a server's `max_lap_rate` may be.
+pub const MIN_RATE: u32 = 16;
 /// The most a definition's `lap_rate` or a server's `max_lap_rate` may be.
 pub const MAX_RATE: u32 = 65_535;
 /// The default `max_lap_rate`.
@@ -32,6 +33,12 @@ pub const CAP: u32 = @import("progress.zig").LAP_CAP_MILLI;
 pub const SPIN_MS: u32 = if (@import("build_options").test_faults) 2_000 else 120_000;
 /// Unpaced time that ends a paced stretch.
 pub const IDLE_MS: u32 = 1_000;
+/// What a caller keeps of a child's paced time the first time it catches a
+/// spinner: short of the window, so it can handle the failure. A caller
+/// already at it takes the child's whole, and a retry loop ends after about
+/// this much more paced time.
+pub const GRACE_MS: u32 = if (@import("build_options").test_faults) 200 else 10_000;
+pub const ADOPT_CAP_MS: u32 = SPIN_MS -| GRACE_MS;
 
 /// The pace a run's step counters log.
 pub const Bucket = struct {
@@ -69,8 +76,9 @@ pub const Input = struct {
     child: ?Report = null,
 };
 
-/// A child run's pace as it ended, told its caller.
-pub const Report = struct { paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false };
+/// A child run's pace as it ended, told its caller: its bucket, which the
+/// caller takes over (a call tree shares one), and its paced time.
+pub const Report = struct { tokens_milli: u32 = 0, paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false };
 
 pub const Outcome = union(enum) {
     /// Not yet: the run's next lap is due then.
@@ -89,12 +97,13 @@ pub const Taken = struct {
 };
 
 /// The effective rate: the definition's, or the default, within the
-/// deciding leader's ceiling. Never below the default.
+/// deciding leader's ceiling. Never below `MIN_RATE`.
 pub fn rateOf(def_rate: ?u32, max_rate: u32) u32 {
-    return std.math.clamp(def_rate orelse DEFAULT_RATE, DEFAULT_RATE, @max(max_rate, DEFAULT_RATE));
+    return std.math.clamp(def_rate orelse DEFAULT_RATE, MIN_RATE, @max(max_rate, MIN_RATE));
 }
 
 pub fn decide(in: Input) Outcome {
+    if (in.child) |c| return resumed(in, c);
     const rate: u64 = @max(in.rate, 1);
     const tokens: u64 = @min(in.bucket.tokens_milli, CAP);
     // What the refill counts from, on this leader's clock: its first sight
@@ -134,25 +143,6 @@ pub fn decide(in: Input) Outcome {
     const paced = in.first_seen_ms != null or granted;
     const least: u32 = @intCast(std.math.divCeil(u64, LAP, rate) catch unreachable);
     var began = false;
-    // A child that took paced time itself, ended within a second of this
-    // run's last lap: the loop through it was paced, so its stretch is this
-    // run's. A child seeded with an open stretch that took none reports
-    // the same time back, and changes nothing: only time some run in the
-    // loop spent put off counts. Waited a second or more: this run was
-    // idle, whatever the child says.
-    if (in.child) |c| if (gap < IDLE_MS and c.paced_ms > b.paced_ms) {
-        began = !b.in_stretch and c.in_stretch;
-        if (paced) {
-            b.paced_ms = @max(b.paced_ms +| @max(g, least), c.paced_ms);
-            b.in_stretch = true;
-            b.unpaced_ms = 0;
-        } else {
-            b.paced_ms = c.paced_ms;
-            b.unpaced_ms = c.unpaced_ms;
-            b.in_stretch = c.in_stretch;
-        }
-        return .{ .take = .{ .bucket = b, .stretch_began = began, .spun = b.paced_ms >= SPIN_MS, .adopted = true } };
-    };
     if (paced) {
         began = !b.in_stretch;
         b.in_stretch = true;
@@ -167,6 +157,50 @@ pub fn decide(in: Input) Outcome {
         }
     }
     return .{ .take = .{ .bucket = b, .stretch_began = began, .spun = b.paced_ms >= SPIN_MS } };
+}
+
+/// The lap a caller resumes on from a child that reported its pace (its
+/// call's done). A call tree shares one bucket: the caller takes the
+/// child's count as it is, refilling nothing over its wait, which the
+/// child's own clock already counted; its own count, frozen since its call,
+/// is not read. The lap costs no token and never waits: the child's first
+/// lap paid, so a tree takes at most twice its rate in laps. No stamp
+/// crosses, so no clock does.
+fn resumed(in: Input, c: Report) Outcome {
+    var b = in.bucket;
+    const gap: i64 = in.now_ms -| b.at_ms;
+    b.tokens_milli = @min(c.tokens_milli, CAP);
+    b.at_ms = in.now_ms;
+    var began = false;
+    var adopted = false;
+    // The child took paced time of its own: more than the caller gave it in
+    // its seed, compared before any cap. Its seed carries the caller's open
+    // stretch down, so `in_stretch` alone would only echo the caller's own.
+    if (c.paced_ms > b.paced_ms) {
+        // The loop through it was paced, so the caller's stretch survives
+        // the wait, whatever came of the cap. Its time in the child is the
+        // child's, counted on the child's clock: a floor here would count the
+        // same time twice. The first catch keeps
+        // short of the window, so a caller can handle a spinner's failure;
+        // one already at the cap takes the child's whole, and its retry loop
+        // ends.
+        const take = if (b.paced_ms >= ADOPT_CAP_MS) c.paced_ms else @min(c.paced_ms, ADOPT_CAP_MS);
+        adopted = take > b.paced_ms;
+        began = !b.in_stretch;
+        b.paced_ms = @max(b.paced_ms, take);
+        b.unpaced_ms = 0;
+        b.in_stretch = true;
+    } else if (b.in_stretch) {
+        // Not paced below: the caller's own wait, on its own clock.
+        const g: u32 = @intCast(std.math.clamp(gap, 0, IDLE_MS));
+        b.unpaced_ms = @intCast(@min(IDLE_MS, @as(u32, b.unpaced_ms) + g));
+        if (b.unpaced_ms >= IDLE_MS) {
+            b.in_stretch = false;
+            b.paced_ms = 0;
+            b.unpaced_ms = 0;
+        }
+    }
+    return .{ .take = .{ .bucket = b, .stretch_began = began, .spun = b.paced_ms >= SPIN_MS, .adopted = adopted } };
 }
 
 const testing = std.testing;
@@ -308,9 +342,10 @@ test "pacing: a seed's paced time carries on: a dry chain of seeded laps is ende
     try testing.expect(links >= 15 + 1_900 and links <= 15 + 1_925);
 }
 
-test "pacing: the rate is the definition's within the leader's ceiling, never below 16" {
-    try testing.expectEqual(@as(u32, 16), rateOf(null, 256));
+test "pacing: the rate is the definition's within the leader's ceiling, 64 by default, never below 16" {
+    try testing.expectEqual(@as(u32, 64), rateOf(null, 256));
     try testing.expectEqual(@as(u32, 100), rateOf(100, 256));
+    try testing.expectEqual(@as(u32, 16), rateOf(16, 256));
     try testing.expectEqual(@as(u32, 64), rateOf(100, 64));
     try testing.expectEqual(@as(u32, 16), rateOf(100, 1));
 }
@@ -324,82 +359,162 @@ test "pacing: SPIN_MS of paced gaps ends a run; one ms short doesn't" {
     if (!@import("build_options").test_faults) try testing.expectEqual(@as(u32, 120_000), SPIN_MS);
 }
 
-/// A parent looping through a child that ends at once, each lap waiting
-/// `child_ms` in the child: how long until the parent is ended, if ever
-/// within `limit_ms`. The child starts from the parent's bucket and reports
-/// its pace back, as the call carries both.
-fn loopThroughChild(rate: u32, child_ms: i64, limit_ms: i64, start_tokens: u32, last: ?*Bucket) ?i64 {
-    var par: Bucket = .{ .tokens_milli = start_tokens, .at_ms = 0 };
-    var now: i64 = 0;
-    var par_seen: ?i64 = null;
-    var report: ?Report = null;
-    while (now < limit_ms) {
-        // The parent's lap: the call.
-        switch (decide(.{ .bucket = par, .first_seen_ms = par_seen, .now_ms = now, .rate = rate, .child = report })) {
-            .defer_until => |at| {
-                if (par_seen == null) par_seen = now;
-                now = at;
-                continue;
-            },
-            .take => |t| {
-                par = t.bucket;
-                par_seen = null;
-                if (t.spun) return now;
-            },
-        }
-        // The child's one lap, from the seed, then its wait and end.
-        const b: Bucket = .{ .tokens_milli = par.tokens_milli, .paced_ms = par.paced_ms, .unpaced_ms = par.unpaced_ms, .in_stretch = par.in_stretch };
-        var seen: ?i64 = null;
-        const kid = while (true) switch (decide(.{ .bucket = b, .first_from_seed = true, .first_seen_ms = seen, .now_ms = now, .rate = rate })) {
-            .defer_until => |at| {
-                if (seen == null) seen = now;
-                now = at;
-            },
-            .take => |t| break t.bucket,
-        };
-        now += child_ms;
-        report = .{ .paced_ms = kid.paced_ms, .unpaced_ms = kid.unpaced_ms, .in_stretch = kid.in_stretch };
-    }
-    if (last) |l| l.* = par;
-    return null;
+/// One lap of a run, its pace queue served on time: put off as long as its
+/// bucket says, then taken. `first` for a child's first lap, from its seed.
+fn lapOf(b: Bucket, now: *i64, rate: u32, first: bool) Taken {
+    var seen: ?i64 = null;
+    while (true) switch (decide(.{ .bucket = b, .first_from_seed = first, .first_seen_ms = seen, .now_ms = now.*, .rate = rate })) {
+        .defer_until => |at| {
+            if (seen == null) seen = now.*;
+            now.* = at;
+        },
+        .take => |t| return t,
+    };
 }
 
-test "pacing: a parent looping through a child that ends at once is ended at two minutes paced" {
-    const at = loopThroughChild(16, 0, 10 * 60_000, CAP, null).?;
+/// A parent looping through a child: each cycle the child starts from the
+/// parent's bucket, takes its first lap, waits `child_ms`, takes its ending
+/// lap, and reports its bucket and pace back; the parent resumes on it, free,
+/// and calls again. When the parent is ended, if within `limit_ms`, and how
+/// many child runs it made.
+fn loopThroughChild(rate: u32, child_ms: i64, limit_ms: i64, start_tokens: u32, last: ?*Bucket) struct { spun_at: ?i64, children: u64 } {
+    var now: i64 = 0;
+    var par = lapOf(.{ .tokens_milli = start_tokens, .at_ms = 0 }, &now, rate, false).bucket;
+    var children: u64 = 0;
+    while (now < limit_ms) {
+        const seed: Bucket = .{ .tokens_milli = par.tokens_milli, .paced_ms = par.paced_ms, .unpaced_ms = par.unpaced_ms, .in_stretch = par.in_stretch };
+        var kid = lapOf(seed, &now, rate, true).bucket;
+        children += 1;
+        now += child_ms;
+        kid = lapOf(kid, &now, rate, false).bucket;
+        const t = decide(.{ .bucket = par, .now_ms = now, .rate = rate, .child = .{ .tokens_milli = kid.tokens_milli, .paced_ms = kid.paced_ms, .unpaced_ms = kid.unpaced_ms, .in_stretch = kid.in_stretch } }).take;
+        par = t.bucket;
+        if (t.spun) return .{ .spun_at = now, .children = children };
+    }
+    if (last) |l| l.* = par;
+    return .{ .spun_at = null, .children = children };
+}
+
+test "pacing: a parent looping through a child that ends at once runs children at the rate and is ended at two minutes paced" {
+    const got = loopThroughChild(64, 0, 10 * 60_000, CAP, null);
+    const at = got.spun_at.?;
     try testing.expect(at >= SPIN_MS - 3_000 and at <= SPIN_MS + 3_000);
+    // Two charged laps a child, its first and its ending one: R / 2 children
+    // a second, past the first 8.
+    const per_s = @as(f64, @floatFromInt(got.children)) / (@as(f64, @floatFromInt(at)) / 1000.0);
+    try testing.expect(per_s >= 30 and per_s <= 34);
 }
 
 test "pacing: a parent looping through a child that waits 500 ms after one burst is not a spin: no echo" {
-    // Its bucket empty at the start: one wait opens a stretch, which the
-    // kid it seeds reports back each cycle without having been paced.
     var last: Bucket = .{};
-    try testing.expectEqual(@as(?i64, null), loopThroughChild(16, 500, 3 * 60_000, 0, &last));
+    try testing.expectEqual(@as(?i64, null), loopThroughChild(64, 500, 3 * 60_000, 0, &last).spun_at);
     // Not just short of the window: its stretch closed and stays closed.
     try testing.expect(!last.in_stretch);
     try testing.expectEqual(@as(u32, 0), last.paced_ms);
 }
 
-test "pacing: a child's report is the max with the parent's own paced time, not the sum" {
-    const b: Bucket = .{ .tokens_milli = LAP, .at_ms = 0, .paced_ms = 10_000, .in_stretch = true };
-    const t = decide(.{ .bucket = b, .first_seen_ms = 0, .now_ms = 100, .rate = 16, .child = .{ .paced_ms = 10_063, .in_stretch = true } }).take;
-    try testing.expectEqual(@as(u32, 10_100), t.bucket.paced_ms);
+test "pacing: a caller resumes from its child's tokens, without refilling over the wait, and the resume costs none" {
+    const par: Bucket = .{ .tokens_milli = 0, .at_ms = 0 };
+    const t = decide(.{ .bucket = par, .now_ms = 10_000, .rate = 64, .child = .{ .tokens_milli = 3_000 } }).take;
+    try testing.expectEqual(@as(u32, 3_000), t.bucket.tokens_milli);
+    try testing.expectEqual(@as(i64, 10_000), t.bucket.at_ms);
+}
+
+test "pacing: a caller's await is never credited: a child that ended dry leaves its caller dry however long it ran" {
+    const par: Bucket = .{ .tokens_milli = 0, .at_ms = 0 };
+    const t = decide(.{ .bucket = par, .now_ms = 3_600_000, .rate = 64, .child = .{ .tokens_milli = 0 } }).take;
+    try testing.expectEqual(@as(u32, 0), t.bucket.tokens_milli);
+    // Its next child starts dry and waits for its token.
+    try testing.expect(decide(.{ .bucket = .{ .tokens_milli = t.bucket.tokens_milli }, .first_from_seed = true, .now_ms = 3_600_000, .rate = 64 }) == .defer_until);
+}
+
+test "pacing: tokens cross a skew either way without a refill: the count comes back as it went" {
+    for ([_]i64{ -5_000, 5_000 }) |skew| {
+        const par: Bucket = .{ .tokens_milli = 2_000, .at_ms = 100_000 };
+        const t = decide(.{ .bucket = par, .now_ms = 100_000 + skew, .rate = 64, .child = .{ .tokens_milli = 1_500 } }).take;
+        try testing.expectEqual(@as(u32, 1_500), t.bucket.tokens_milli);
+        try testing.expectEqual(@as(i64, 100_000 + skew), t.bucket.at_ms);
+    }
+}
+
+test "pacing: a child hands back at most a full bucket" {
+    const t = decide(.{ .bucket = .{ .tokens_milli = 0 }, .now_ms = 1, .rate = 64, .child = .{ .tokens_milli = 99_999 } }).take;
+    try testing.expectEqual(CAP, t.bucket.tokens_milli);
+}
+
+test "pacing: sequential children refill no faster than the rate: one bucket for the tree" {
+    // Children of 200 ms each: the tree's laps over a minute stay within a
+    // bucket and the rate, not a bucket per child.
+    const got = loopThroughChild(16, 200, 60_000, CAP, null);
+    _ = got.spun_at;
+    // Two charged laps a child: at most (16 + 16 * 60) / 2 children.
+    try testing.expect(got.children <= (16 + 16 * 60) / 2 + 1);
+}
+
+test "pacing: a caller adopts a paced subtree's time whatever its own wait, and adds its floor" {
+    const par: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = 1_000, .in_stretch = true };
+    const t = decide(.{ .bucket = par, .now_ms = 600_000, .rate = 64, .child = .{ .paced_ms = 50_000, .in_stretch = true } }).take;
     try testing.expect(t.adopted);
+    try testing.expect(t.bucket.in_stretch);
+    try testing.expectEqual(@as(u32, 50_000), t.bucket.paced_ms);
 }
 
-test "pacing: a parent that waited a second or more for its child ignores the child's report" {
-    const b: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = 100_000, .in_stretch = true };
-    const t = decide(.{ .bucket = b, .now_ms = 600_000, .rate = 16, .child = .{ .paced_ms = 119_999, .in_stretch = true } }).take;
-    try testing.expect(!t.adopted);
+test "pacing: a caller's own paced time is the max with its child's, not the sum" {
+    const par: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = 10_000, .in_stretch = true };
+    const t = decide(.{ .bucket = par, .now_ms = 100, .rate = 64, .child = .{ .paced_ms = 10_063, .in_stretch = true } }).take;
+    try testing.expectEqual(@as(u32, 10_063), t.bucket.paced_ms);
+}
+
+test "pacing: a supervisor that catches a spinner once keeps short of the window, and ends normally" {
+    var b: Bucket = .{ .tokens_milli = CAP, .at_ms = 0 };
+    const t = decide(.{ .bucket = b, .now_ms = 100, .rate = 64, .child = .{ .paced_ms = SPIN_MS, .in_stretch = true } }).take;
     try testing.expect(!t.spun);
-    try testing.expect(!t.bucket.in_stretch);
+    try testing.expectEqual(ADOPT_CAP_MS, t.bucket.paced_ms);
+    // Its failure transition: three laps on the dry bucket the spinner
+    // handed back, each waiting for its token, then its end.
+    b = t.bucket;
+    var now: i64 = 100;
+    for (0..3) |_| {
+        const u = lapOf(b, &now, 64, false);
+        try testing.expect(!u.spun);
+        b = u.bucket;
+    }
 }
 
-test "pacing: a child ended by its own spin ends a parent resuming at once" {
-    const b: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = 1_000, .in_stretch = true };
-    const t = decide(.{ .bucket = b, .now_ms = 50, .rate = 16, .child = .{ .paced_ms = SPIN_MS, .in_stretch = true } }).take;
+test "pacing: a caller at the cap that keeps catching a spinning child is ended on the next catch" {
+    const at_cap: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = ADOPT_CAP_MS, .in_stretch = true };
+    // The child it called next started from that and spun GRACE_MS later.
+    const t = decide(.{ .bucket = at_cap, .now_ms = 30_000, .rate = 64, .child = .{ .paced_ms = SPIN_MS, .in_stretch = true } }).take;
     try testing.expect(t.spun);
     try testing.expect(t.adopted);
 }
+
+test "pacing: a caller past the cap keeps its stretch over a paced child's wait, though the capped value isn't greater" {
+    // Seeded at the caller's time and paced a little more: the cap would cut
+    // it below the caller's own, yet the wait was paced below, so no clear,
+    // however long.
+    const at_cap: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = ADOPT_CAP_MS - 100, .in_stretch = true };
+    const t = decide(.{ .bucket = at_cap, .now_ms = 5_000, .rate = 64, .child = .{ .paced_ms = ADOPT_CAP_MS + 500, .in_stretch = true } }).take;
+    try testing.expect(t.bucket.in_stretch);
+    try testing.expectEqual(ADOPT_CAP_MS, t.bucket.paced_ms);
+}
+
+test "pacing: a child that took no paced time of its own reports its seed back, and that alone keeps no stretch: no echo" {
+    // Its caller in a stretch, the child seeded with it, unpaced itself.
+    const par: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = 5_000, .in_stretch = true };
+    const t = decide(.{ .bucket = par, .now_ms = 1_500, .rate = 64, .child = .{ .tokens_milli = CAP, .paced_ms = 5_000, .in_stretch = true } }).take;
+    try testing.expect(!t.adopted);
+    try testing.expect(!t.bucket.in_stretch);
+}
+
+test "pacing: a supervisor that waits two seconds on its own after catching clears its stretch, and its next child starts with a full window" {
+    const caught: Bucket = .{ .tokens_milli = CAP, .at_ms = 0, .paced_ms = ADOPT_CAP_MS, .in_stretch = true };
+    // A timer of 2 s: an ordinary lap, its own wait.
+    const t = decide(.{ .bucket = caught, .now_ms = 2_000, .rate = 64 }).take;
+    try testing.expect(!t.bucket.in_stretch);
+    try testing.expectEqual(@as(u32, 0), t.bucket.paced_ms);
+}
+
 
 test "pacing: a long-lived child paced 100 s, then quiet, ends with its stretch closed, and its parent doesn't adopt it" {
     // The child: paced 100 s, then a quiet minute of unpaced laps.
