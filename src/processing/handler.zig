@@ -2273,15 +2273,24 @@ pub const ProcessingHandler = struct {
     /// A page taken: its `taken` records count against the poll's
     /// `batch_size`. While the page filled its batch, or the source holds
     /// more past it, and the poll has records left, the next page is read
-    /// once this batch applies: one page a tick (`PAGES_PER_TICK`), and the
-    /// poll interval's wait once the poll's records are spent. A stream page
-    /// is whole appends, so its length says nothing of the stream's end;
-    /// the read says (`source_more`).
-    fn notePage(_: *ProcessingHandler, pipe: *PipelineState, batch: *const Batch, taken: u32, source_more: bool) void {
+    /// once this batch applies: one page a tick (`PAGES_PER_TICK`). A
+    /// stream page is whole appends, so its length says nothing of the
+    /// stream's end; the read says (`source_more`).
+    ///
+    /// A poll that spends its whole `batch_size` with the source holding
+    /// more waits the poll interval from this, its last page: a poll that
+    /// outlasts the interval would otherwise be due at once, and a backlog
+    /// would drain with no wait between polls. A poll that reaches the
+    /// source's end is due an interval from its start, as before.
+    fn notePage(self: *ProcessingHandler, pipe: *PipelineState, batch: *const Batch, taken: u32, source_more: bool) void {
         pipe.poll_left -|= taken;
         // More waits only after a page that took something: one cut before
         // its first record (short of memory) tries again at the next poll.
-        pipe.more = taken > 0 and pipe.poll_left > 0 and (batch.full or source_more);
+        // So does a page of appends none of which could be read (taken 0,
+        // the cursor past them): the safe direction, a poll's wait.
+        const left = batch.full or source_more;
+        pipe.more = taken > 0 and pipe.poll_left > 0 and left;
+        if (taken > 0 and pipe.poll_left == 0 and left) pipe.last_poll_ms = self.nowMs();
     }
 
     /// Most a read of another shard's source waits for its page before it

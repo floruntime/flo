@@ -15155,6 +15155,44 @@ test "Shard: a poll of a stream of 10-record appends reads its batch_size, a pag
     try std.testing.expectEqual(@as(u64, 260), pipe.records_in);
 }
 
+test "Shard: a poll that outlasts its interval with records left waits the interval from its last page" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    for (0..300) |_| try appendRecords(a, source, 10);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try pagingJob(&two, c, a, "long", source, "long-out", 1000);
+    // 60 records a page, a page a tick, 100 ms a tick: the poll's 1,000
+    // records take 17 ticks, 1.7 s, past the 1 s interval.
+    var ticks: usize = 0;
+    while (pipe.records_in < 1000) : (ticks += 1) {
+        try std.testing.expect(ticks < 40);
+        pageTick(&two, a);
+        PagingClock.now += 100;
+    }
+    try std.testing.expectEqual(@as(u64, 1000), pipe.records_in);
+    try std.testing.expect(ticks > 10);
+    // The last page was read 100 ms ago: no page until the interval from it.
+    for (0..8) |_| {
+        pageTick(&two, a);
+        try std.testing.expectEqual(@as(u64, 1000), pipe.records_in);
+        PagingClock.now += 100;
+    }
+    PagingClock.now += 99;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1000), pipe.records_in);
+    PagingClock.now += 1;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1060), pipe.records_in);
+}
+
 test "Shard: a poll of a stream of appends longer than a page reads past the first append" {
     var two: TwoShards = undefined;
     try two.init();
