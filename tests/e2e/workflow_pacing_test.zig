@@ -460,7 +460,7 @@ fn levelDef(buf: []u8, name: []const u8, next: []const u8, calls: usize, root: b
     var w: std.Io.Writer = .fixed(buf);
     try w.print("{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"start\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"c1\",\"failure\":\"flo.Failed\"}}}},\"steps\":{{", .{ name, next });
     for (1..calls) |i| {
-        const after: []const u8 = if (i + 1 < calls) "" else if (root) "start" else "flo.Completed";
+        const after: []const u8 = if (i + 1 < calls) "" else if (root) "c1" else "flo.Completed";
         if (i > 1) try w.writeAll(",");
         if (after.len > 0) {
             try w.print("\"c{d}\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"{s}\",\"failure\":\"flo.Failed\"}}}}", .{ i, next, after });
