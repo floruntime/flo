@@ -1189,7 +1189,6 @@ test "e2e/workflow: on many shards, a step whose action another shard owns resum
 test "e2e/workflow: on 4 shards, a run whose chosen id reads as another shard's slot is told when its action on a third shard ends" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
     defer ctx.deinit();
-    const router = @import("src").node.router;
     const run_id_mod = @import("src").node.run_id;
     const r = @import("src").node.layout.Layout.init(4).router(0);
     const wf = "cid-wf";
