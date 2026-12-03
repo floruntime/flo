@@ -15818,7 +15818,8 @@ test "Shard: a pipeline with records left whose batch is in the log, or that wai
     const c = try TestClient.open(a);
     defer _ = std.c.close(c.pair[1]);
     var yb: [128]u8 = undefined;
-    const pipe = try pacedJob(&two, c, "held", source, 1, try std.fmt.bufPrint(&yb, "  - name: out\n    queue: {{ name: {s} }}", .{q.name}));
+    // Polled as often as a source may be: a wait still doesn't wake it.
+    const pipe = try pacedJob(&two, c, "held", source, 10, try std.fmt.bufPrint(&yb, "  - name: out\n    queue: {{ name: {s} }}", .{q.name}));
     const h = a.processing_handler;
     _ = h.tickPipelines(a);
     // Its batch proposed, not yet applied: skipped, neither due nor timed.
