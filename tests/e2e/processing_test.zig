@@ -4109,3 +4109,114 @@ test "e2e/processing: a job whose batch_size is over 8192 is refused, at the job
     defer r.deinit();
     try testing.expect(r.stdoutContains("Job submitted"));
 }
+
+/// A processing request sent as bytes, not through the CLI, in namespace
+/// `ns`: its status and its answer's text (or refusal's message).
+const RawAnswer = struct {
+    status: u8,
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+    fn text(self: *const RawAnswer) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn sendRawIn(ctx: *stdx.testing.TestContext, ns: []const u8, op: src.protocol.proto.OpCode, definition: []const u8) !RawAnswer {
+    const proto = src.protocol.proto;
+    const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 11), .namespace = ns, .key = "", .value = definition, .options = "" };
+    var buf: [2048]u8 = undefined;
+    const bytes = try req.serialize(&buf);
+    const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
+    defer _ = std.c.close(fd);
+    if (std.c.write(fd, bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.ShortWrite;
+    var out: [1024]u8 = undefined;
+    var got: usize = 0;
+    for (0..300) |_| {
+        const rc = std.c.read(fd, out[got..].ptr, out.len - got);
+        if (rc > 0) got += @intCast(rc) else if (rc == 0) break;
+        if (proto.Response.parse(out[0..got])) |resp| {
+            var answer: RawAnswer = .{ .status = resp.header.status };
+            const t = if (resp.header.status == 0) resp.data else (try resp.refused()).message;
+            answer.len = @min(t.len, answer.buf.len);
+            @memcpy(answer.buf[0..answer.len], t[0..answer.len]);
+            return answer;
+        } else |_| {}
+        stdx.time.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.NoResponse;
+}
+
+// A source's poll_interval_ms is at least 10, refused below that by name
+// as a raw request; at 10, the job runs and a record appended reaches its
+// sink within a few polls, not the default second.
+test "e2e/processing: on 12 shards, a source polled every 9 ms or 0 is refused, and one polled every 10 ms delivers within tens of ms" {
+    const shards = 12;
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
+    defer ctx.deinit();
+    const ns = "poll-floor";
+    try ctx.exec(&.{ "namespace", "create", ns });
+    // The first namespace created after boot's: checked below by the job's id.
+    const id: src.node.router.NamespaceId = .of(16);
+    var sb: [32]u8 = undefined;
+    var ob: [32]u8 = undefined;
+    var source: []const u8 = "";
+    var sink: []const u8 = "";
+    var i: usize = 0;
+    while (i < 256 and sink.len == 0) : (i += 1) {
+        const s = try std.fmt.bufPrint(&sb, "floor-src-{d}", .{i});
+        const ss = pagesShardOf(shards, id, s);
+        if (ss == 0) continue;
+        var j: usize = 0;
+        while (j < 256) : (j += 1) {
+            const o = try std.fmt.bufPrint(&ob, "floor-out-{d}", .{j});
+            // The sink on the source's own shard: its writes wait for no
+            // other shard's flush, so the poll is what delivery waits on.
+            if (pagesShardOf(shards, id, o) == ss) {
+                source = s;
+                sink = o;
+                break;
+            }
+        }
+    }
+    if (sink.len == 0) return error.TooFewShards;
+
+    var yb: [512]u8 = undefined;
+    for ([_][]const u8{ "9", "0" }) |ms| {
+        const stream = try std.fmt.bufPrint(&yb, "kind: Processing\nname: floor\nsources:\n  - stream:\n      name: {s}\n      poll_interval_ms: {s}\nsinks:\n  - stream:\n      name: {s}\n", .{ source, ms, sink });
+        var a = try sendRawIn(ctx, ns, .processing_submit, stream);
+        try testing.expect(a.status != 0);
+        var want: [96]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "\"poll_interval_ms\" must be 10 to 4294967295, not {s} at sources[0].stream", .{ms}), a.text());
+        const ts = try std.fmt.bufPrint(&yb, "kind: Processing\nname: floor\nsources:\n  - ts:\n      measurement: {s}\n      field: f\n      poll_interval_ms: {s}\nsinks:\n  - stream:\n      name: {s}\n", .{ source, ms, sink });
+        a = try sendRawIn(ctx, ns, .processing_submit, ts);
+        try testing.expect(a.status != 0);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "\"poll_interval_ms\" must be 10 to 4294967295, not {s} at sources[0].ts", .{ms}), a.text());
+    }
+
+    const ok = try std.fmt.bufPrint(&yb, "kind: Processing\nname: floor\nsources:\n  - stream:\n      name: {s}\n      poll_interval_ms: 10\nsinks:\n  - stream:\n      name: {s}\n", .{ source, sink });
+    const a = try sendRawIn(ctx, ns, .processing_submit, ok);
+    try testing.expectEqual(@as(u8, 0), a.status);
+    const job_id = extractJobId(a.text()) orelse a.text();
+    const router = src.node.router.Router.init(shards, 0);
+    try testing.expectEqual(pagesShardOf(shards, id, source), router.slotToShard(src.node.run_id.extractSlot(job_id) orelse return error.NoJobId));
+
+    const N = 11;
+    var waits: [N]i64 = undefined;
+    for (0..N) |k| {
+        var rb: [16]u8 = undefined;
+        try ctx.exec(&.{ "stream", "append", source, try std.fmt.bufPrint(&rb, "r{d}", .{k}), "-n", ns });
+        const t0 = stdx.time.milliTimestamp();
+        while (try streamRecords(ctx, sink, ns) < k + 1) {
+            if (stdx.time.milliTimestamp() - t0 > 10_000) return error.NotDelivered;
+            stdx.time.sleep(2 * std.time.ns_per_ms);
+        }
+        waits[k] = stdx.time.milliTimestamp() - t0;
+    }
+    std.mem.sort(i64, &waits, {}, std.sort.asc(i64));
+    std.debug.print("poll_interval_ms 10: append to sink median {d} ms, slowest {d} ms\n", .{ waits[N / 2], waits[N - 1] });
+    try testing.expect(waits[N / 2] < POLL_FLOOR_MEDIAN_MS);
+}
+
+/// Measured: 64 ms at the median polling every 10 ms (most of it the CLI's
+/// own start), 923 ms polling every 1000 ms.
+const POLL_FLOOR_MEDIAN_MS = 300;

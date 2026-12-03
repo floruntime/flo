@@ -5,13 +5,20 @@
 //! - `$.input.customer_id` - Nested field from workflow input
 //! - `$.steps.{name}.output` - Previous step's output
 //! - `$.steps.{name}.output.email` - Nested field from step output
-//! - `$.flo.timestamp` - Current epoch timestamp
+//! - `$.flo.timestamp` - The time the caller gives `PathResolver.init`: an
+//!   entry's stamp at apply, the leader's time when it builds an entry. So
+//!   one run sees up to three numbers: a search attribute takes the start
+//!   entry's stamp (`runs_machine.zig` searchTags); a step's input takes
+//!   the leader's clock as it advances the run (`handler.zig` advanceCopy);
+//!   a step's output takes the leader's clock again as it proposes the step
+//!   (`handler.zig` proposeStep). Neither leader-side time is the step
+//!   entry's own stamp.
 //! - `$.flo.run_id` - Current run identifier
 //!
 //! # Usage
 //!
 //! ```zig
-//! var resolver = PathResolver.init(allocator, input, step_outputs, run_id);
+//! var resolver = PathResolver.init(allocator, input, step_outputs, run_id, timestamp_ms);
 //! const value = try resolver.resolve("$.steps.enrich_company.output.email");
 //! ```
 //!
@@ -45,18 +52,23 @@ pub const PathResolver = struct {
 
     const Self = @This();
 
+    /// `timestamp_ms` is what `$.flo.timestamp` resolves to. The caller
+    /// gives it, never a clock read here: a resolver run at apply must give
+    /// every replica, and every replay, the same value, so it passes its
+    /// entry's stamp; a leader building an entry passes its own time.
     pub fn init(
         allocator: Allocator,
         input: ?[]const u8,
         step_outputs: ?*const StepOutputMap,
         run_id: []const u8,
+        timestamp_ms: i64,
     ) Self {
         return .{
             .allocator = allocator,
             .input = input,
             .step_outputs = step_outputs,
             .run_id = run_id,
-            .timestamp_ms = @import("stdx").time.milliTimestamp(),
+            .timestamp_ms = timestamp_ms,
         };
     }
 
@@ -213,6 +225,7 @@ pub fn resolveInput(
     workflow_input: ?[]const u8,
     step_outputs: ?*const StepOutputMap,
     run_id: []const u8,
+    timestamp_ms: i64,
 ) ![]u8 {
     if (!json_depth.within(input_json)) return error.JsonTooDeep;
 
@@ -221,7 +234,7 @@ pub fn resolveInput(
         return try allocator.dupe(u8, input_json);
     }
 
-    var resolver = PathResolver.init(allocator, workflow_input, step_outputs, run_id);
+    var resolver = PathResolver.init(allocator, workflow_input, step_outputs, run_id, timestamp_ms);
 
     // Parse input JSON
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, input_json, .{}) catch |err| {
@@ -374,6 +387,7 @@ test "PathResolver: resolve $.input" {
     ,
         null,
         "run_abc",
+        1_700_000_000_000,
     );
 
     const result = try resolver.resolve("$.input");
@@ -393,6 +407,7 @@ test "PathResolver: resolve $.input.customer_id" {
     ,
         null,
         "run_abc",
+        1_700_000_000_000,
     );
 
     const result = try resolver.resolve("$.input.customer_id");
@@ -404,7 +419,7 @@ test "PathResolver: resolve $.input.customer_id" {
 
 test "PathResolver: resolve $.flo.run_id" {
     const allocator = std.testing.allocator;
-    var resolver = PathResolver.init(allocator, null, null, "run_xyz");
+    var resolver = PathResolver.init(allocator, null, null, "run_xyz", 1_700_000_000_000);
 
     const result = try resolver.resolve("$.flo.run_id");
     defer if (result) |r| allocator.free(r);
@@ -415,14 +430,13 @@ test "PathResolver: resolve $.flo.run_id" {
 
 test "PathResolver: resolve $.flo.timestamp" {
     const allocator = std.testing.allocator;
-    var resolver = PathResolver.init(allocator, null, null, "run_xyz");
+    var resolver = PathResolver.init(allocator, null, null, "run_xyz", 1_700_000_000_000);
 
     const result = try resolver.resolve("$.flo.timestamp");
     defer if (result) |r| allocator.free(r);
 
-    try std.testing.expect(result != null);
-    // Timestamp should be a number (no quotes)
-    try std.testing.expect(result.?[0] != '"');
+    // The time the caller gave, as a number: never a clock read here.
+    try std.testing.expectEqualStrings("1700000000000", result.?);
 }
 
 test "PathResolver: resolve $.steps.step_name.output" {
@@ -436,7 +450,7 @@ test "PathResolver: resolve $.steps.step_name.output" {
         \\{"valid": true, "score": 95}
     , "success");
 
-    var resolver = PathResolver.init(allocator, null, &outputs, "run_test");
+    var resolver = PathResolver.init(allocator, null, &outputs, "run_test", 1_700_000_000_000);
 
     const result = try resolver.resolve("$.steps.validate.output");
     defer if (result) |r| allocator.free(r);
@@ -457,7 +471,7 @@ test "PathResolver: resolve $.steps.step_name.output.field" {
         \\{"email": "test@example.com", "verified": true}
     , "success");
 
-    var resolver = PathResolver.init(allocator, null, &outputs, "run_test");
+    var resolver = PathResolver.init(allocator, null, &outputs, "run_test", 1_700_000_000_000);
 
     const result = try resolver.resolve("$.steps.enrich.output.email");
     defer if (result) |r| allocator.free(r);
@@ -480,7 +494,7 @@ test "PathResolver: resolveInput with path references" {
         \\{"step1_val": "$.steps.step1.output.value", "run": "$.flo.run_id"}
     ;
 
-    const result = try resolveInput(allocator, input, null, &outputs, "run_123");
+    const result = try resolveInput(allocator, input, null, &outputs, "run_123", 1_700_000_000_000);
     defer allocator.free(result);
 
     // The resolved JSON should have the values replaced
@@ -512,7 +526,7 @@ test "PathResolver: composed workflow output mapping" {
         \\{"order_id": "$.input.orderId", "tracking_id": "$.steps.ship_order.output.trackingId", "amount_charged": "$.steps.charge_payment.output.amount", "run_id": "$.flo.run_id"}
     ;
 
-    const result = try resolveInput(allocator, output_mapping, workflow_input, &outputs, "wfr-ABC123");
+    const result = try resolveInput(allocator, output_mapping, workflow_input, &outputs, "wfr-ABC123", 1_700_000_000_000);
     defer allocator.free(result);
 
     // Verify all fields resolved correctly
@@ -537,7 +551,7 @@ test "PathResolver: direct step output passthrough" {
         \\{"shipped": true, "trackingId": "TRK-42", "binaryRef": "s3://bucket/audio.wav"}
     , "success");
 
-    var resolver = PathResolver.init(allocator, null, &outputs, "wfr-test");
+    var resolver = PathResolver.init(allocator, null, &outputs, "wfr-test", 1_700_000_000_000);
 
     // Direct passthrough — resolves the whole step output
     const result = try resolver.resolve("$.steps.ship_order.output");
@@ -555,20 +569,20 @@ test "resolveInput: a mapping's result nests at most 128 levels" {
 
         // The whole input, as the mapping's root.
         if (n <= json_depth.MAX_DEPTH) {
-            const out = try resolveInput(allocator, "\"$.input\"", input, null, "run_test");
+            const out = try resolveInput(allocator, "\"$.input\"", input, null, "run_test", 1_700_000_000_000);
             defer allocator.free(out);
             try std.testing.expectEqualStrings(input, out);
         } else {
-            try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, "\"$.input\"", input, null, "run_test"));
+            try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, "\"$.input\"", input, null, "run_test", 1_700_000_000_000));
         }
 
         // One level inside an object: the object's level counts too.
         const inner = input[1 .. input.len - 1];
         if (n <= json_depth.MAX_DEPTH) {
-            const out = try resolveInput(allocator, "{\"x\":\"$.input\"}", inner, null, "run_test");
+            const out = try resolveInput(allocator, "{\"x\":\"$.input\"}", inner, null, "run_test", 1_700_000_000_000);
             allocator.free(out);
         } else {
-            try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, "{\"x\":\"$.input\"}", inner, null, "run_test"));
+            try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, "{\"x\":\"$.input\"}", inner, null, "run_test", 1_700_000_000_000));
         }
     }
 }
@@ -582,7 +596,7 @@ test "PathResolver: a field read from input nested past 128 levels fails" {
         const input = try std.fmt.allocPrint(allocator, "{{\"a\":{s}}}", .{arrays});
         defer allocator.free(input);
 
-        var resolver = PathResolver.init(allocator, input, null, "run_test");
+        var resolver = PathResolver.init(allocator, input, null, "run_test", 1_700_000_000_000);
         if (n <= json_depth.MAX_DEPTH) {
             const out = (try resolver.resolve("$.input.a")).?;
             defer allocator.free(out);
@@ -599,11 +613,11 @@ test "resolveInput: a mapping nested past 128 levels fails" {
     defer allocator.free(arrays);
     const mapping = try std.fmt.allocPrint(allocator, "{s}\"$.input\"{s}", .{ arrays[0..129], arrays[129..] });
     defer allocator.free(mapping);
-    try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, mapping, "1", null, "run_test"));
+    try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, mapping, "1", null, "run_test", 1_700_000_000_000));
 }
 
 test "resolveInput: a referenced integer too big for i64 comes through intact" {
-    const out = try resolveInput(std.testing.allocator, "{\"n\": \"$.input.big\", \"m\": \"$.input\"}", "{\"big\": 123456789012345678901234567890}", null, "run-1");
+    const out = try resolveInput(std.testing.allocator, "{\"n\": \"$.input.big\", \"m\": \"$.input\"}", "{\"big\": 123456789012345678901234567890}", null, "run-1", 1_700_000_000_000);
     defer std.testing.allocator.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"n\":123456789012345678901234567890") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"m\":{\"big\":123456789012345678901234567890}") != null);

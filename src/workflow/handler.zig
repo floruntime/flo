@@ -2632,6 +2632,7 @@ pub const WorkflowHandler = struct {
                             run.input_owned,
                             if (run.step_outputs) |*so| so else null,
                             run.run_id_owned,
+                            now_ms,
                         ) catch |err| switch (err) {
                             error.JsonTooDeep => {
                                 self.completeRun(shard, run_ns_key, run, .failed, "step input: " ++ json_depth.TOO_DEEP_MESSAGE, now_ms);
@@ -4221,7 +4222,7 @@ pub const WorkflowHandler = struct {
         }
         var output: ?[]const u8 = null;
         if (run.ending) |status| {
-            if (status == .completed) output = self.workflowOutput(run, ns);
+            if (status == .completed) output = self.workflowOutput(run, ns, now_ms);
         }
         defer if (output) |o| self.allocator.free(o);
 
@@ -4339,7 +4340,9 @@ pub const WorkflowHandler = struct {
     ///  1. `output: "$.steps.ship.output"` → direct path passthrough (raw bytes).
     ///  2. `output: '{"key": "$.path"}'` → JSON mapping with interpolation.
     /// If `output` is not declared, workflow output remains null.
-    fn workflowOutput(self: *WorkflowHandler, run: *RunRecord, ns: NamespaceId) ?[]const u8 {
+    /// A completed run's output, built by the leader for the step it logs:
+    /// `$.flo.timestamp` reads the leader's `now_ms`, logged with it.
+    fn workflowOutput(self: *WorkflowHandler, run: *RunRecord, ns: NamespaceId, now_ms: i64) ?[]const u8 {
         // Look up the workflow definition
         const def_ns_key = self.nsKey(ns, run.workflow_name_owned) orelse return null;
         defer self.allocator.free(def_ns_key);
@@ -4361,6 +4364,7 @@ pub const WorkflowHandler = struct {
                 run.input_owned,
                 if (run.step_outputs) |*so| so else null,
                 run.run_id_owned,
+                now_ms,
             );
             return resolver.resolve(trimmed) catch |err| {
                 log.warn("Workflow output path resolution failed for '{f}': {}", .{ client_names.escaped(trimmed), err });
@@ -4375,6 +4379,7 @@ pub const WorkflowHandler = struct {
             run.input_owned,
             if (run.step_outputs) |*so| so else null,
             run.run_id_owned,
+            now_ms,
         ) catch |err| {
             log.warn("Workflow output mapping resolution failed: {}", .{err});
             return null;
@@ -10068,6 +10073,30 @@ test "workflow replay: a start whose input nests past 128 levels applies; a sear
             try testing.expectEqualStrings("{\"a\":null}", tags);
         }
     }
+}
+
+test "workflow replay: a search attribute read from $.flo.timestamp stores the start's stamp, the same on every replica and at every replay" {
+    const allocator = testing.allocator;
+    // Two replicas, and a replay long after: each applies the same start at
+    // the same stamp, whatever its own clock says.
+    var replicas: [2]WorkflowHandler = .{ WorkflowHandler.init(allocator), WorkflowHandler.init(allocator) };
+    defer for (&replicas) |*r| r.deinit();
+    const stamp_ms: i64 = 1_234_567_890_123;
+    var seen: [2][]const u8 = undefined;
+    for (&replicas, 0..) |*h, i| {
+        createTestDef(h, testKey(.default, "wf"), "wf",
+            \\{"kind":"Workflow","name":"wf","version":"1.0.0","search_attributes":[{"name":"at","from":"$.flo.timestamp"}],
+            \\"start":{"run":"@actions/step-a","transitions":{"success":"flo.Completed","failure":"flo.Failed"}}}
+        );
+        var value: [128]u8 = undefined;
+        var key_buf: [32]u8 = undefined;
+        const ns_key = writeKey(&key_buf, .default, "r1");
+        var out: Result = .{};
+        try h.replayStart(ns_key, startValue(&value, "wf", "", ""), stamp_ms, &out);
+        seen[i] = shownOf(h, ns_key).?.search_tags_owned.?;
+    }
+    try testing.expectEqualStrings("{\"at\":1234567890123}", seen[0]);
+    try testing.expectEqualStrings(seen[0], seen[1]);
 }
 
 fn createTestRunAt(handler: *WorkflowHandler, run_id: []const u8, wf_name: []const u8, started_at: i64, status: WorkflowHandler.RunStatus) !void {
