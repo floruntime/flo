@@ -3549,7 +3549,7 @@ test "history machine: orphansOf from the owner's last row stops at the prefix's
 }
 
 test "completion: a cancel's end pace round-trips, size counts it, and a cut or a bad flag is refused" {
-    const c: Complete = .{ .status = .cancelled, .output = "{}", .event = "workflow_cancelled", .detail = "stop", .workflow = "wf", .created_ns = 9, .end = .{ .paced_ms = 119_999, .unpaced_ms = 999, .in_stretch = true } };
+    const c: Complete = .{ .status = .cancelled, .output = "{}", .event = "workflow_cancelled", .detail = "stop", .workflow = "wf", .created_ns = 9, .end = .{ .paced_ms = 119_999, .unpaced_ms = 999, .in_stretch = true, .tokens_milli = 15_000 } };
     var buf: [256]u8 = undefined;
     const bytes = c.encode(&buf).?;
     try testing.expectEqual(c.size(), bytes.len);
@@ -3562,7 +3562,8 @@ test "completion: a cancel's end pace round-trips, size counts it, and a cut or 
     @memcpy(long[0..bytes.len], bytes);
     long[bytes.len] = 0;
     try testing.expect(Complete.parse(long[0 .. bytes.len + 1]) == null);
+    // The stretch flag, before the u32 tokens.
     var bad = buf;
-    bad[bytes.len - 1] = 2;
+    bad[bytes.len - 5] = 2;
     try testing.expect(Complete.parse(bad[0..bytes.len]) == null);
 }
