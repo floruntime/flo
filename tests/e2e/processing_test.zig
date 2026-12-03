@@ -4217,6 +4217,6 @@ test "e2e/processing: on 12 shards, a source polled every 9 ms or 0 is refused, 
     try testing.expect(waits[N / 2] < POLL_FLOOR_MEDIAN_MS);
 }
 
-/// Measured: see the test's printout; the default poll (1 s) waits half a
-/// second at the median.
+/// Measured: 64 ms at the median polling every 10 ms (most of it the CLI's
+/// own start), 923 ms polling every 1000 ms.
 const POLL_FLOOR_MEDIAN_MS = 300;
