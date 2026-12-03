@@ -1824,6 +1824,7 @@ const Fixture = struct {
             .end_paced_ms = 0,
             .end_unpaced_ms = 0,
             .end_in_stretch = false,
+            .end_tokens_milli = 0,
         };
         var vb: [32 * 1024]u8 = undefined;
         return f.command(.workflow_step, view_mod.idKey(&kb, .default, run_id) catch unreachable, try Step.encodeInto(&vb, value), 1);
