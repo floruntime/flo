@@ -24165,6 +24165,7 @@ test "Shard: a leader that built its workflow caches while halted keeps what app
         .end_paced_ms = 0,
         .end_unpaced_ms = 0,
         .end_in_stretch = false,
+        .end_tokens_milli = 0,
     };
     var sb: [512]u8 = undefined;
     _ = try persistence_mod.proposeEntryIn(&shard, .workflow_step, entry_mod.Flags.NONE, .default, wf_test_key(.default, "r3"), try runs_machine.Step.encodeInto(&sb, timer));
@@ -34880,6 +34881,7 @@ fn proposeCallOf(s: *Shard, kind: action_entries.CallKind, target: []const u8, w
         .end_paced_ms = 0,
         .end_unpaced_ms = 0,
         .end_in_stretch = false,
+        .end_tokens_milli = 0,
     };
     const step_buf = try a.alloc(u8, persistence_mod.MAX_PERSIST_PAYLOAD);
     defer a.free(step_buf);

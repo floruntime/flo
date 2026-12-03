@@ -7733,7 +7733,8 @@ test "workflow duty: a child's end its timer decided, held for its parent's outb
     createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
     createTestRun(&handler, testKey(.default, "kid"), "kid", "test-wf");
     createTestRun(&handler, testKey(.default, "caller"), "caller", "test-wf");
-    // A parent waits on "kid": its end goes to the parent's slot.
+    // A parent waits on "kid": its end goes to the parent's slot. It seeds
+    // the kid a full bucket, so the kid's laps aren't paced.
     {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -7742,7 +7743,7 @@ test "workflow duty: a child's end its timer decided, held for its parent's outb
         view.strict = false;
         var kb: [64]u8 = undefined;
         const k = try contract_view.idKey(&kb, .default, "kid");
-        try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "test-wf", .version = "", .input = "", .state = .started, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false } });
+        try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "test-wf", .version = "", .input = "", .state = .started, .pace_tokens = pacing.CAP, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false } });
         try view.commit();
     }
     // Its wait times out to its end.

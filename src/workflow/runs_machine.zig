@@ -2636,7 +2636,7 @@ test "workflow runs machine: a step's call is recorded and its start sent with i
     try testing.expect(r.refused() != null);
     // Its run ends: then the step taking it applies.
     var db: [ae.Done.max_size]u8 = undefined;
-    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false }));
+    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false }));
     try testing.expect((try f.step("r1", .{ .rev = 1, .settles = "a1" })).refused() == null);
     try testing.expectEqual(Wait.none, f.get("r1").?.wait);
     // Its record went with it.
@@ -2654,7 +2654,7 @@ test "workflow runs machine: a call settled refused stays refused when its run's
     var rb: [ae.Reply.max_size]u8 = undefined;
     _ = try f.answer(.call_reply, try ae.Reply.encodeInto(&rb, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .answer = .skipped, .why = "repaired" }));
     var db: [ae.Done.max_size]u8 = undefined;
-    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false }));
+    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false }));
     const c = calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1").?;
     try testing.expectEqual(calls_mod.State.refused, c.state);
     try testing.expectEqualStrings("repaired", c.outcome);
@@ -2677,7 +2677,7 @@ test "workflow runs machine: what arrives late for a deleted run is refused or c
     var rb: [ae.Reply.max_size]u8 = undefined;
     _ = try f.answer(.call_reply, try ae.Reply.encodeInto(&rb, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .answer = .started, .why = "" }));
     var db: [ae.Done.max_size]u8 = undefined;
-    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false }));
+    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false }));
     // A step, a signal or a completion: not found.
     try testing.expectEqual(Status.not_found, (try f.step("r1", .{ .rev = 1 })).refused().?.status);
     try testing.expectEqual(Status.not_found, (try f.complete("r1", completeValue(&vb, .cancelled, "wf"), 6)).refused().?.status);
