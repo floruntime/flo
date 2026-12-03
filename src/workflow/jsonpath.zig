@@ -6,7 +6,13 @@
 //! - `$.steps.{name}.output` - Previous step's output
 //! - `$.steps.{name}.output.email` - Nested field from step output
 //! - `$.flo.timestamp` - The time the caller gives `PathResolver.init`: an
-//!   entry's stamp at apply, the leader's time when it builds an entry
+//!   entry's stamp at apply, the leader's time when it builds an entry. So
+//!   one run sees up to three numbers: a search attribute takes the start
+//!   entry's stamp (`runs_machine.zig` searchTags); a step's input takes
+//!   the leader's clock as it advances the run (`handler.zig` advanceCopy);
+//!   a step's output takes the leader's clock again as it proposes the step
+//!   (`handler.zig` proposeStep). Neither leader-side time is the step
+//!   entry's own stamp.
 //! - `$.flo.run_id` - Current run identifier
 //!
 //! # Usage
