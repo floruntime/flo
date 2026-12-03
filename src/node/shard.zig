@@ -15155,6 +15155,50 @@ test "Shard: a poll of a stream of 10-record appends reads its batch_size, a pag
     try std.testing.expectEqual(@as(u64, 260), pipe.records_in);
 }
 
+test "Shard: a source polled every 10 ms, the least it may set, reads a new record 10 ms after its last poll and not before" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    try appendRecords(a, source, 3);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var ybuf: [512]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: fast
+        \\sources:
+        \\  - name: src
+        \\    stream: {{ name: {s}, poll_interval_ms: 10 }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: fast-out }}
+    , .{source});
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = a.processing_handler.pipelines.valueIterator();
+    const pipe = pit.next() orelse return error.NoPipeline;
+    // The source's own setting is what the loop polls by.
+    try std.testing.expectEqual(@as(u32, 10), pipe.src_poll_ms);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    try appendRecords(a, source, 1);
+    two.settle();
+    PagingClock.now += 9;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    // Due at 10 ms: the loop's sleep ends there, not at its idle 100 ms.
+    try std.testing.expectEqual(@as(?i64, a.processing_handler.nowMs() + 1), a.processing_handler.nextWork(a, a.processing_handler.nowMs()).deadline_ms);
+    PagingClock.now += 1;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 4), pipe.records_in);
+}
+
 test "Shard: a poll that outlasts its interval with records left waits the interval from its last page" {
     var two: TwoShards = undefined;
     try two.init();
@@ -15774,7 +15818,8 @@ test "Shard: a pipeline with records left whose batch is in the log, or that wai
     const c = try TestClient.open(a);
     defer _ = std.c.close(c.pair[1]);
     var yb: [128]u8 = undefined;
-    const pipe = try pacedJob(&two, c, "held", source, 1, try std.fmt.bufPrint(&yb, "  - name: out\n    queue: {{ name: {s} }}", .{q.name}));
+    // Polled as often as a source may be: a wait still doesn't wake it.
+    const pipe = try pacedJob(&two, c, "held", source, 10, try std.fmt.bufPrint(&yb, "  - name: out\n    queue: {{ name: {s} }}", .{q.name}));
     const h = a.processing_handler;
     _ = h.tickPipelines(a);
     // Its batch proposed, not yet applied: skipped, neither due nor timed.

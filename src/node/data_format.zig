@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 80;
+pub const CURRENT: u32 = 81;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -308,6 +308,10 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // `MAX_BATCH_SIZE`), at the job and at each source: a submit logged with
     // more no longer parses where it applies.
     .{ .format = 80, .segment_version = 46, .entries = 0x22549741993449b0 },
+    // A processing source's `poll_interval_ms` is at least 10
+    // (`processing/parser.zig` `MIN_POLL_INTERVAL_MS`): a submit logged with
+    // less no longer parses where it applies.
+    .{ .format = 81, .segment_version = 46, .entries = 0x22549741993449b0 },
 };
 
 comptime {
