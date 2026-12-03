@@ -4844,3 +4844,65 @@ test "e2e/workflow/runs-delete: on 12 shards, in a namespace of its own, a workf
     try stdx.testing.assertFailed(bad);
     try stdx.testing.assertContains(bad, "give exactly one of --older-than");
 }
+
+/// The digits of run `run`'s Created stamp (ms), from `workflow status`.
+fn createdMs(ctx: *stdx.testing.TestContext, run: []const u8, ns: []const u8, out: []u8) ![]const u8 {
+    var st = try ctx.cli.run(&.{ "workflow", "status", run, "-n", ns });
+    defer st.deinit();
+    const at = std.mem.indexOf(u8, st.stdout, "Created:") orelse return error.NoCreated;
+    var rest = std.mem.trimStart(u8, st.stdout[at + "Created:".len ..], " ");
+    var n: usize = 0;
+    while (n < rest.len and std.ascii.isDigit(rest[n])) n += 1;
+    if (n == 0) return error.NoCreated;
+    @memcpy(out[0..n], rest[0..n]);
+    return out[0..n];
+}
+
+/// Whether a list-runs search for `query` in `ns` finds run `run`.
+fn searchFinds(ctx: *stdx.testing.TestContext, query: []const u8, run: []const u8, ns: []const u8) !bool {
+    var r = try ctx.cli.run(&.{ "workflow", "list-runs", "--search", query, "-n", ns });
+    defer r.deinit();
+    return r.stdoutContains(run);
+}
+
+// A search attribute from $.flo.timestamp holds the start entry's time:
+// the run's Created stamp, which a search finds, and still finds after a
+// restart replays the log (a clock read at apply would give the replay's
+// time instead).
+test "e2e/workflow: on 12 shards, a search attribute from $.flo.timestamp is the start's stamp, the same after a restart replays it" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 12 } });
+    defer ctx.deinit();
+    const ns = "tag-stamp";
+    try ctx.exec(&.{ "namespace", "create", ns });
+    const def =
+        \\kind: Workflow
+        \\name: tagged
+        \\version: "1.0.0"
+        \\search_attributes:
+        \\  - name: at
+        \\    from: $.flo.timestamp
+        \\start:
+        \\  wait_for_signal:
+        \\    type: never-arrives
+        \\    timeout_ms: 600000
+        \\  transitions:
+        \\    success: flo.Completed
+        \\    timeout: flo.Failed
+    ;
+    const path = try writeTempYaml(testing.allocator, def, "tagged.yaml");
+    defer cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", ns });
+    const runs = [_][]const u8{ "tag-r1", "tag-r2", "tag-r3" };
+    var bufs: [runs.len][24]u8 = undefined;
+    var stamps: [runs.len][]const u8 = undefined;
+    for (runs, 0..) |run, i| {
+        try ctx.exec(&.{ "workflow", "start", "tagged", "{}", "--run-id", run, "-n", ns });
+        stamps[i] = try createdMs(ctx, run, ns, &bufs[i]);
+        try testing.expect(try searchFinds(ctx, stamps[i], run, ns));
+        // Apart in time, so a replay's clock can't land on a stamp.
+        stdx.time.sleep(20 * std.time.ns_per_ms);
+    }
+    stdx.time.sleep(1100 * std.time.ns_per_ms);
+    try ctx.restartServer();
+    for (runs, stamps) |run, stamp| try testing.expect(try searchFinds(ctx, stamp, run, ns));
+}
