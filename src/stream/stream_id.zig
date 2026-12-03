@@ -26,11 +26,10 @@
 //! ```zig
 //! var gen = StreamIdGenerator.init();
 //!
-//! // Generate IDs (monotonically increasing)
-//! const id1 = gen.next();  // 1703350800000-0
-//! const id2 = gen.next();  // 1703350800000-1 (same ms)
-//! // ... time passes ...
-//! const id3 = gen.next();  // 1703350801000-0 (new ms)
+//! // Generate IDs (monotonically increasing), at the entry's time
+//! const id1 = gen.nextAt(1703350800000);  // 1703350800000-0
+//! const id2 = gen.nextAt(1703350800000);  // 1703350800000-1 (same ms)
+//! const id3 = gen.nextAt(1703350801000);  // 1703350801000-0 (new ms)
 //!
 //! // Parse from string
 //! const parsed = try StreamID.parse("1703350800000-5");
@@ -244,20 +243,6 @@ pub const StreamIdGenerator = struct {
         };
     }
 
-    /// Generate next StreamID using the current wall clock.
-    ///
-    /// Guarantees:
-    /// - Monotonically increasing (never generates duplicate or lower ID)
-    /// - Clock skew safe (if clock goes backward, uses previous timestamp + seq)
-    ///
-    /// NOTE: durable apply paths must use `nextAt` with the originating UAL
-    /// entry's timestamp instead, so replay reproduces identical StreamIDs and
-    /// a persisted consumer-group cursor still matches. Reading the wall clock
-    /// here would renumber records on restart.
-    pub fn next(self: *StreamIdGenerator) StreamID {
-        return self.nextAt(@as(u64, @intCast(@import("stdx").time.milliTimestamp())));
-    }
-
     /// Generate the next StreamID anchored to an explicit timestamp (the UAL
     /// entry's `header.timestamp_ns`, in ms). Deterministic across replay:
     /// applying the same entries in index order reproduces identical IDs, so a
@@ -299,11 +284,6 @@ pub const StreamIdGenerator = struct {
 
     /// First and last ID produced by a batch allocation.
     pub const Batch = struct { first: StreamID, last: StreamID };
-
-    /// Generate multiple IDs atomically (for batch appends)
-    pub fn nextBatch(self: *StreamIdGenerator, count: usize) !Batch {
-        return self.nextBatchAt(@as(u64, @intCast(@import("stdx").time.milliTimestamp())), count);
-    }
 
     /// Batch variant of `nextAt` — anchors the batch to an explicit timestamp
     /// for deterministic replay.
@@ -415,9 +395,9 @@ test "StreamID.format" {
 test "StreamIdGenerator monotonic" {
     var gen = StreamIdGenerator.init();
 
-    const id1 = gen.next();
-    const id2 = gen.next();
-    const id3 = gen.next();
+    const id1 = gen.nextAt(1000);
+    const id2 = gen.nextAt(1000);
+    const id3 = gen.nextAt(999);
 
     // Each ID should be greater than the previous
     try std.testing.expect(id1.lessThan(id2));
@@ -454,13 +434,13 @@ test "StreamIdGenerator nextAt is deterministic across replay" {
 test "StreamIdGenerator batch" {
     var gen = StreamIdGenerator.init();
 
-    const batch = try gen.nextBatch(5);
+    const batch = try gen.nextBatchAt(1000, 5);
 
     try std.testing.expectEqual(batch.first.timestamp_ms, batch.last.timestamp_ms);
     try std.testing.expectEqual(batch.first.sequence + 4, batch.last.sequence);
 
     // Next single ID should be after batch
-    const next_single = gen.next();
+    const next_single = gen.nextAt(1000);
     try std.testing.expect(batch.last.lessThan(next_single));
 }
 
@@ -468,8 +448,8 @@ test "StreamIdGenerator recovery" {
     const saved_id = StreamID{ .timestamp_ms = 1703350800000, .sequence = 100 };
     var gen = StreamIdGenerator.initFrom(saved_id);
 
-    const next_id = gen.next();
+    const next_id = gen.nextAt(1);
 
-    // Should be after the saved ID
+    // Should be after the saved ID, though its time is earlier
     try std.testing.expect(saved_id.lessThan(next_id));
 }

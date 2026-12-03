@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 81;
+pub const CURRENT: u32 = 82;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -312,6 +312,10 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // (`processing/parser.zig` `MIN_POLL_INTERVAL_MS`): a submit logged with
     // less no longer parses where it applies.
     .{ .format = 81, .segment_version = 46, .entries = 0x22549741993449b0 },
+    // A workflow search attribute read from `$.flo.timestamp` is the start
+    // entry's stamp, no longer the applying node's clock: a run started
+    // before applies with other tags.
+    .{ .format = 82, .segment_version = 46, .entries = 0x22549741993449b0 },
 };
 
 comptime {

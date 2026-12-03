@@ -34,8 +34,9 @@ fn yamlOf(comptime version: []const u8) []const u8 {
 }
 
 // The last is longer: under a memory share, a replace by it grows, and
-// may be refused.
-const YAMLS = [_][]const u8{ yamlOf(VERSIONS[0]), yamlOf(VERSIONS[1]), yamlOf(VERSIONS[2]) ++ "# " ++ @as([256]u8, @splat('x')) ++ "\n" };
+// may be refused. The second tags its runs with the start's time and an
+// input field: a tag read at apply must be the same on every replica.
+const YAMLS = [_][]const u8{ yamlOf(VERSIONS[0]), yamlOf(VERSIONS[1]) ++ "search_attributes:\n  - name: at\n    from: $.flo.timestamp\n  - name: k\n    from: $.input.k\n", yamlOf(VERSIONS[2]) ++ "# " ++ @as([256]u8, @splat('x')) ++ "\n" };
 
 pub const WorkflowDefs = struct {
     store: store_mod.Store,

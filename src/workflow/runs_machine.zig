@@ -1017,7 +1017,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
         .has_output = 0,
         .output = "",
         .output_truncated = false,
-        .search_tags = if (def) |d| try searchTags(arena, d.yaml, s.input, n.run) else "",
+        .search_tags = if (def) |d| try searchTags(arena, d.yaml, s.input, n.run, stamp_ms) else "",
         .hist_next = 0,
         .hist_flushed = 0,
         .hist_pending = "",
@@ -1622,7 +1622,10 @@ fn skipped(view: *View, e: *const Entry, why: []const u8) ApplyError!void {
 /// The run's search attributes, from its definition and its input:
 /// `{"name":value,...}`, a value null where its path resolves to nothing.
 /// Empty when the definition names none.
-fn searchTags(arena: std.mem.Allocator, yaml: []const u8, input: []const u8, run_id: []const u8) error{OutOfMemory}![]const u8 {
+/// A run's search tags, as its start applies. `stamp_ms` is the start
+/// entry's stamp, what `$.flo.timestamp` reads: the same on every replica
+/// and at every replay, as nothing an apply stores may come from a clock.
+fn searchTags(arena: std.mem.Allocator, yaml: []const u8, input: []const u8, run_id: []const u8, stamp_ms: i64) error{OutOfMemory}![]const u8 {
     var def = parser.parseWorkflow(arena, yaml, null) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // Its create parsed it here already.
@@ -1630,7 +1633,7 @@ fn searchTags(arena: std.mem.Allocator, yaml: []const u8, input: []const u8, run
     };
     defer def.deinit(arena);
     if (def.search_attributes.len == 0) return "";
-    var resolver = jsonpath.PathResolver.init(arena, input, null, run_id);
+    var resolver = jsonpath.PathResolver.init(arena, input, null, run_id, stamp_ms);
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     w.writeByte('{') catch return error.OutOfMemory;
