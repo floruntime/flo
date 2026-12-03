@@ -874,6 +874,9 @@ pub const Shard = struct {
     /// step's call that runStepping applied: the next tick sends it rather
     /// than sleep first. Recomputed at every tick's end.
     channel_behind: bool = false,
+    /// This shard's directory was open to other users at boot and was made
+    /// owner-only (`runtime.tightenDataDir`).
+    data_dir_tightened: bool = false,
     /// A processing pipeline reads at the next tick: it mustn't sleep
     /// first. Set apart from `more_work`, which the step passes assign
     /// outright after the producers ran; recomputed at every tick's end.
@@ -1225,6 +1228,7 @@ pub const Shard = struct {
         var boot_damage: ?silent_loss.Damage = null;
         var boot_halt: ?Halt = null;
         var marker: apply_marker.Marker = .{};
+        var dir_tightened = false;
         errdefer marker.close();
         var skips: repair.Skips = .{};
         errdefer skips.deinit(allocator);
@@ -1260,6 +1264,8 @@ pub const Shard = struct {
                 log.err("shard {d}: cannot create or sync {s}: {s}", .{ shard_id, shard_dir, @errorName(err) });
                 return err;
             };
+            // Owner-only, as the root is (`runtime.tightenDataDir`).
+            dir_tightened = @import("runtime.zig").tightenDataDir(shard_dir) > 0;
 
             marker = apply_marker.Marker.open(shard_dir, shard_id) catch |err| m: {
                 // Opened empty, a crash it records would be lost: a resource
@@ -1559,6 +1565,7 @@ pub const Shard = struct {
             .last_result = .{},
             .wake_workers = false,
             .more_work = false,
+            .data_dir_tightened = dir_tightened,
             .run_id_gen = .{ .shard = @intCast(shard_id) },
             .metrics_registry = null,
         };

@@ -54,6 +54,11 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     // One root for every allocation, std's `Io` included: left to std, the
     // `Io` would take a `SafeAllocator` whatever `main` chose, and the two
     // would share buffers.
+    // Whatever this process creates, by any path, is its owner's alone
+    // unless a call names looser permissions: the data directory holds every
+    // namespace's data and the node's settings. The admin socket, made in
+    // the data directory by default, is the owner's too.
+    _ = std.c.umask(0o077);
     const gpa = build_info.gpa();
     defer build_info.deinit();
 

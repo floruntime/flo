@@ -431,3 +431,77 @@ test "e2e/data-dir: a wipe cut short leaves a directory the server refuses, nami
     defer allocator.free(empty);
     try testing.expectEqualStrings("flo.lock", empty);
 }
+
+/// A path's permission bits, or null when it isn't there.
+fn modeAt(path: []const u8) ?u32 {
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const meta = (stdx.fs.statMeta(&buf) catch return null) orelse return null;
+    return meta.mode & 0o777;
+}
+
+fn chmodPath(path: []const u8, mode: std.c.mode_t) !void {
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    if (std.c.chmod(&buf, mode) != 0) return error.ChmodFailed;
+}
+
+/// The mode `path` (under the data directory) has, which must be `want`.
+fn expectMode(data_dir: []const u8, sub: []const u8, want: u32) !void {
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const p = if (sub.len == 0) data_dir else try std.fmt.bufPrint(&b, "{s}/{s}", .{ data_dir, sub });
+    const got = modeAt(p) orelse {
+        std.debug.print("{s} is missing\n", .{p});
+        return error.Missing;
+    };
+    if (got != want) std.debug.print("{s}: mode {o}, want {o}\n", .{ p, got, want });
+    try testing.expectEqual(want, got);
+}
+
+// A data directory holds every namespace's data and the node's settings:
+// nothing another local user runs may read it. A fresh one is owner-only
+// throughout; one opened to others (an older build, or by hand) is made
+// owner-only again at boot, and /status says how many it had to change.
+test "e2e/data-dir: a fresh data directory is owner-only throughout, and one opened to others is made so again at boot, counted in /status" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 2, .metrics_enabled = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "kv", "set", "k", "v" });
+    // Past the periodic flush, so a segment is on disk.
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    const dd = ctx.getDataDir();
+    for ([_][]const u8{ "", "00000", "00001", "00000/segs" }) |d| try expectMode(dd, d, 0o700);
+    for ([_][]const u8{ "FORMAT", "SYSTEM", "flo.lock", "00000/HARDSTATE", "00000/apply.marker" }) |f| try expectMode(dd, f, 0o600);
+    {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        const segs = try std.fmt.bufPrint(&sb, "{s}/00000/segs", .{dd});
+        const dir = try stdx.fs.openDir(segs, .{ .iterate = true });
+        defer stdx.fs.closeDir(dir);
+        var it = dir.iterate();
+        var n: usize = 0;
+        while (try it.next(stdx.io.instance())) |e| {
+            if (!std.mem.endsWith(u8, e.name, ".flseg")) continue;
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            try testing.expectEqual(@as(?u32, 0o600), modeAt(try std.fmt.bufPrint(&pb, "{s}/{s}", .{ segs, e.name })));
+            n += 1;
+        }
+        try testing.expect(n > 0);
+    }
+
+    // Opened to others while it runs, then restarted: tightened, and said.
+    try chmodPath(dd, 0o755);
+    var b0: [std.fs.max_path_bytes]u8 = undefined;
+    try chmodPath(try std.fmt.bufPrint(&b0, "{s}/00000", .{dd}), 0o755);
+    try ctx.restartServer();
+    try expectMode(dd, "", 0o700);
+    try expectMode(dd, "00000", 0o700);
+    var metrics = try ctx.createMetricsHttp();
+    defer metrics.deinit();
+    var resp = try metrics.get("/status");
+    defer resp.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, resp.body, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 2), parsed.value.object.get("data_dir_tightened").?.integer);
+}
