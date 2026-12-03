@@ -118,6 +118,18 @@ fn optInt(d: D, obj: JsonValue, key: []const u8) ParseError!?i64 {
 /// page before the next.
 pub const MAX_BATCH_SIZE: u32 = 8192;
 
+/// The least a source's `poll_interval_ms` may be: how often a poll may
+/// start, and with nothing new to read, how often an idle source is read
+/// again.
+pub const MIN_POLL_INTERVAL_MS: u32 = 10;
+
+/// A source's `poll_interval_ms`: `MIN_POLL_INTERVAL_MS` or more.
+fn optPollInterval(d: D, obj: JsonValue) ParseError!?u32 {
+    const v = try optInt(d, obj, "poll_interval_ms") orelse return null;
+    if (v < MIN_POLL_INTERVAL_MS or v > std.math.maxInt(u32)) return d.fail(ParseError.InvalidFormat, "\"poll_interval_ms\" must be {d} to {d}, not {d}", .{ MIN_POLL_INTERVAL_MS, std.math.maxInt(u32), v });
+    return @intCast(v);
+}
+
 /// `batch_size`, at the job or a source: 1 to `MAX_BATCH_SIZE`.
 fn optBatchSize(d: D, obj: JsonValue) ParseError!?u32 {
     const v = try optInt(d, obj, "batch_size") orelse return null;
@@ -645,7 +657,7 @@ fn appendTsSource(
     const ns = try optString(d, ts_obj, "namespace") orelse default_namespace;
     const field = try optString(d, ts_obj, "field") orelse "";
     const bs = try optBatchSize(d, ts_obj) orelse default_batch_size;
-    const poll_ms = try optPositive(u32, d, ts_obj, "poll_interval_ms", ParseError.InvalidFormat) orelse 1000;
+    const poll_ms = try optPollInterval(d, ts_obj) orelse 1000;
     const lateness_ms: u32 = if (try optInt(d, ts_obj, "lateness_ms")) |v| blk: {
         if (v < 0 or v > MAX_LATENESS_MS) return d.fail(ParseError.InvalidFormat, "\"lateness_ms\" must be 0 to {d}, not {d}", .{ MAX_LATENESS_MS, v });
         break :blk @intCast(v);
@@ -690,7 +702,7 @@ fn appendStreamSource(
     const stream_name = try reqString(d, stream_obj, "name", ParseError.MissingSourceStream);
     const ns = try optString(d, stream_obj, "namespace") orelse default_namespace;
     const bs = try optBatchSize(d, stream_obj) orelse default_batch_size;
-    const poll_ms = try optPositive(u32, d, stream_obj, "poll_interval_ms", ParseError.InvalidFormat) orelse 1000;
+    const poll_ms = try optPollInterval(d, stream_obj) orelse 1000;
 
     // A stream source reads every partition, so `all` is the one value.
     if (stream_obj.object.get("partitions")) |v| {
@@ -892,6 +904,32 @@ fn parseMatch(allocator: Allocator, d: D, item: JsonValue) ParseError!?[]const [
 // =============================================================================
 // Tests
 // =============================================================================
+
+test "parser: a source's poll_interval_ms is at least MIN_POLL_INTERVAL_MS, at a stream source and a TS source" {
+    const allocator = std.testing.allocator;
+    var buf: [512]u8 = undefined;
+    for ([_]struct { []const u8, ?u32 }{ .{ "", 1000 }, .{ "poll_interval_ms: 10", 10 }, .{ "poll_interval_ms: 9", null }, .{ "poll_interval_ms: 0", null }, .{ "poll_interval_ms: -1", null } }) |c| {
+        for ([_][]const u8{
+            "kind: Processing\nname: j\nsources:\n  - stream:\n      name: s\n      ",
+            "kind: Processing\nname: j\nsources:\n  - ts:\n      measurement: m\n      field: f\n      ",
+        }) |head| {
+            const text = try std.mem.concat(allocator, u8, &.{ head, c[0], "\nsinks:\n  - stream:\n      name: o\n" });
+            defer allocator.free(text);
+            if (parseJobDefinition(allocator, text, null)) |d| {
+                var def = d;
+                defer def.deinit(allocator);
+                try std.testing.expectEqual(c[1].?, def.sources.items[0].ts_poll_interval_ms);
+            } else |err| {
+                try std.testing.expect(c[1] == null);
+                try std.testing.expectEqual(ParseError.InvalidFormat, err);
+            }
+        }
+    }
+    // Not a job's key: a job has no poll of its own.
+    const top = try std.fmt.bufPrint(&buf, "kind: Processing\nname: j\npoll_interval_ms: 10\nsources:\n  - stream:\n      name: s\nsinks:\n  - stream:\n      name: o\n", .{});
+    try std.testing.expectError(ParseError.UnknownKey, parseJobDefinition(allocator, top, null));
+    try std.testing.expectEqual(@as(u32, 10), MIN_POLL_INTERVAL_MS);
+}
 
 test "parser: a job's batch_size, and each source's, is 1 to MAX_BATCH_SIZE" {
     const allocator = std.testing.allocator;
