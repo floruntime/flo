@@ -12566,6 +12566,26 @@ test "workflow pacing: an action's end carries no pace" {
     try testing.expectEqual(@as(u32, 0), call.back_tokens_milli);
 }
 
+test "workflow pacing: a caller resuming from an action keeps its own bucket, not a zero count" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    const rid = f.pending(key).?;
+    var was: [64]u8 = undefined;
+    @memcpy(was[0..rid.len], rid);
+    completeTestAction(&f.shard, was[0..rid.len]);
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    // An action reports nothing: read as a report of 0, the resume would
+    // leave its caller dry.
+    const run = f.handler.inspect(key).?;
+    try testing.expect(run.pace.tokens_milli >= pacing.CAP - 3 * pacing.LAP);
+}
+
 test "workflow pacing: a cancelled run reports its last applied bucket" {
     const p: progress_mod.Progress = .{ .paced_ms = 5_000, .unpaced_ms = 9, .in_stretch = true };
     var buf: [progress_mod.Progress.max_size]u8 = undefined;
