@@ -626,7 +626,7 @@ test "e2e/namespace: on 12 shards, in a namespace of its own and off shard 0, a 
     try expectBound(ctx, ns, shards, floor);
 
     const src = @import("src");
-    const router = src.node.router.Router.init(shards, 0);
+    const router = src.node.layout.Layout.init(shards).router(0);
     const id = src.namespace_table.FIRST_ALLOCATED;
     const shardOf = struct {
         fn f(r: src.node.router.Router, ns_id: src.node.router.NamespaceId, name: []const u8) u16 {
@@ -716,7 +716,7 @@ test "e2e/namespace: on 12 shards, in a namespace of its own and off shard 0, a 
 /// The 12-shard router's shard for `name` in the first namespace created.
 fn shardIn(name: []const u8) u16 {
     const src = @import("src");
-    const router = src.node.router.Router.init(12, 0);
+    const router = src.node.layout.Layout.init(12).router(0);
     return switch (router.route(src.node.router.routeNsKey(src.namespace_table.FIRST_ALLOCATED, name))) {
         .local => 0,
         .shard => |sh| sh.shard_id,

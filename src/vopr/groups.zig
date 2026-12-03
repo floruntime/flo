@@ -531,6 +531,12 @@ pub const GroupChannel = struct {
                 try o.sentOn(c.g, b, lane, seq, std.hash.Wyhash.hash(0, out.v.payload), e.header.index, probeTarget(out.v.payload));
             }
         };
+        // A message refused as moved went to a group that doesn't hold its
+        // slot, or past the epoch it holds it at. Nothing moves a slot here,
+        // so only a sender's bug sends one.
+        if (etype == .channel_inbound or etype == .channel_unpark) for (c.store.messages.items) |msg| {
+            if (msg.sender_bug == .moved) o.fail(@intCast(msg.from), c.g, msg.seq, "a message was refused as moved: sent to a group that doesn't hold its slot, or past its epoch");
+        };
         // What reached its target: a message applied on arrival, or one an
         // unpark applied from parking.
         if (etype == .channel_inbound or etype == .channel_unpark) for (c.store.messages.items) |msg| {

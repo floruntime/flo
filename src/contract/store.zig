@@ -60,8 +60,9 @@ pub const Applying = struct { from: u16, seq: u64, lane: @import("channels.zig")
 
 /// Why a message was refused as its sender's bug.
 pub const SenderBug = enum(u8) {
-    /// For a slot this group doesn't own.
-    wrong_slot,
+    /// For a slot this group doesn't hold, or sent at a layout epoch past
+    /// the one this group holds it at.
+    moved,
     /// A payload its machine says can't apply (`Machine.malformed`), or
     /// naming a namespace no namespace could have (`Machine.namespace`).
     bad_payload,
