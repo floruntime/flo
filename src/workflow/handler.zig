@@ -12699,3 +12699,62 @@ test "workflow pacing: a caller whose resume from its child ends it carries the 
     try testing.expectEqual(@as(u32, 5_000), st.end_paced_ms);
     try testing.expect(st.end_in_stretch);
 }
+
+test "workflow pacing: a caller ending on its resume that crosses the window on the adopt ends as its transition says, carrying the adopted bucket" {
+    var f: PacingFixture = undefined;
+    try f.init(test_parent_json, "par-wf");
+    defer f.deinit();
+    registerTestAction(&f.shard, "step-a");
+    createTestDef(&f.handler, testKey(.default, "kid-wf"), "kid-wf", test_kid_json);
+    const key = testKey(.default, "par");
+    createTestRun(&f.handler, key, "par", "par-wf");
+    // The parent already at the cap: its next catch takes the child's whole.
+    {
+        const r = f.handler.takeRun(&f.shard, key).?;
+        f.handler.advanceCopy(&f.shard, key, r);
+        // After its lap, which would reset a pace planted before it.
+        r.pace.paced_ms = pacing.ADOPT_CAP_MS;
+        r.pace.in_stretch = true;
+        _ = f.handler.commitRun(&f.shard, key);
+    }
+    settleTest(&f.shard);
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    const kid = (f.handler.inspect(key).?.*).pending_action_run_id_owned.?;
+    var kb: [KEY_PREFIX + 64]u8 = undefined;
+    const kid_key = writeKey(&kb, .default, kid);
+    f.handler.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    {
+        // The kid ends failed at its window, its bucket dry.
+        const r = f.handler.takeRun(&f.shard, kid_key).?;
+        r.pace.tokens_milli = 0;
+        r.pace.paced_ms = pacing.SPIN_MS + 50;
+        r.pace.in_stretch = true;
+        r.lap_decided = true;
+        f.handler.completeRun(&f.shard, kid_key, r, .failed, "spun", 0);
+        _ = f.handler.commitRun(&f.shard, kid_key);
+    }
+    settleTest(&f.shard);
+    // The parent's failure transition ends it on this resume, and the adopt
+    // crosses its window: it ends as its transition says, and its end
+    // carries the bucket it took over, not its own from before its call.
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    const run = f.handler.inspect(key).?;
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, run.status);
+    const raft = f.shard.raft_node;
+    var i = raft.log.lastIndex();
+    const st = while (i > 0) : (i -= 1) {
+        const e = raft.log.getEntry(i) orelse continue;
+        if (e.header.entry_type != @backingInt(entry_mod.EntryType.workflow_step)) continue;
+        const cmd = e.commandPayload() orelse continue;
+        if (!std.mem.eql(u8, cmd.key, key)) continue;
+        var diag: wire_schema.Diagnostic = .{};
+        break try runs_machine.Step.decodeAll(cmd.value, &diag);
+    } else return error.NoEndingStep;
+    try testing.expect(st.ends != 0);
+    try testing.expectEqual(@as(u32, 0), st.end_tokens_milli);
+    try testing.expect(st.end_paced_ms >= pacing.SPIN_MS);
+    try testing.expect(st.end_in_stretch);
+}

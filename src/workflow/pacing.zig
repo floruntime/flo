@@ -205,6 +205,10 @@ fn resumed(in: Input, c: Report) Outcome {
 
 const testing = std.testing;
 
+/// Bounds the test loops below by laps as well as time: a broken rule that
+/// stops time advancing fails its test instead of hanging it.
+const MOST_LAPS: u64 = 2_000_000;
+
 /// Laps `rate` a second, each deferral served `late_ms` after its due;
 /// how long until the run is ended, and after how many laps.
 fn spinsAfter(rate: u32, late_ms: i64, limit_ms: i64) ?struct { ms: i64, laps: u64 } {
@@ -212,7 +216,8 @@ fn spinsAfter(rate: u32, late_ms: i64, limit_ms: i64) ?struct { ms: i64, laps: u
     var now: i64 = 0;
     var seen: ?i64 = null;
     var laps: u64 = 0;
-    while (now < limit_ms) {
+    var steps: u64 = 0;
+    while (now < limit_ms and steps < MOST_LAPS) : (steps += 1) {
         switch (decide(.{ .bucket = b, .first_seen_ms = seen, .now_ms = now, .rate = rate })) {
             .defer_until => |at| {
                 if (seen == null) seen = now;
@@ -244,7 +249,7 @@ test "pacing: at 256 laps/s with every wait served 100 ms late, the run is still
 test "pacing: a run idle an hour takes 16 laps at once, then waits" {
     var b: Bucket = .{ .tokens_milli = 0, .at_ms = 0 };
     var n: u32 = 0;
-    while (true) : (n += 1) switch (decide(.{ .bucket = b, .now_ms = 3_600_000, .rate = 16 })) {
+    while (n < 1000) : (n += 1) switch (decide(.{ .bucket = b, .now_ms = 3_600_000, .rate = 16 })) {
         .take => |t| b = t.bucket,
         .defer_until => break,
     };
@@ -365,13 +370,18 @@ test "pacing: SPIN_MS of paced gaps ends a run; one ms short doesn't" {
 /// bucket says, then taken. `first` for a child's first lap, from its seed.
 fn lapOf(b: Bucket, now: *i64, rate: u32, first: bool) Taken {
     var seen: ?i64 = null;
-    while (true) switch (decide(.{ .bucket = b, .first_from_seed = first, .first_seen_ms = seen, .now_ms = now.*, .rate = rate })) {
-        .defer_until => |at| {
-            if (seen == null) seen = now.*;
-            now.* = at;
-        },
-        .take => |t| return t,
-    };
+    var waits: u32 = 0;
+    while (true) : (waits += 1) {
+        // A due time that never comes is a broken rule, not a wait.
+        if (waits > 1000) @panic("lapOf: deferred 1000 times");
+        switch (decide(.{ .bucket = b, .first_from_seed = first, .first_seen_ms = seen, .now_ms = now.*, .rate = rate })) {
+            .defer_until => |at| {
+                if (seen == null) seen = now.*;
+                now.* = at;
+            },
+            .take => |t| return t,
+        }
+    }
 }
 
 /// A parent looping through a child: each cycle the child starts from the
@@ -389,7 +399,7 @@ fn loopFrom(start: Bucket, rate: u32, child_ms: i64, limit_ms: i64, last: ?*Buck
     var now: i64 = 0;
     var par = lapOf(start, &now, rate, false).bucket;
     var children: u64 = 0;
-    while (now < limit_ms) {
+    while (now < limit_ms and children < MOST_LAPS) {
         const seed: Bucket = .{ .tokens_milli = par.tokens_milli, .paced_ms = par.paced_ms, .unpaced_ms = par.unpaced_ms, .in_stretch = par.in_stretch };
         var kid = lapOf(seed, &now, rate, true).bucket;
         children += 1;
@@ -572,10 +582,11 @@ test "pacing: with 100 ms between a paced lap and an unpaced one, a paced lap cl
 fn catchingLoop(rate: u32, limit_ms: i64) ?i64 {
     var now: i64 = 0;
     var sup = lapOf(.{ .tokens_milli = CAP, .at_ms = 0 }, &now, rate, false).bucket;
-    while (now < limit_ms) {
+    var laps: u64 = 0;
+    while (now < limit_ms and laps < MOST_LAPS) {
         // The child: from the seed, lapping until its own window ends it.
         var kid = lapOf(.{ .tokens_milli = sup.tokens_milli, .paced_ms = sup.paced_ms, .unpaced_ms = sup.unpaced_ms, .in_stretch = sup.in_stretch }, &now, rate, true);
-        while (!kid.spun and now < limit_ms) kid = lapOf(kid.bucket, &now, rate, false);
+        while (!kid.spun and now < limit_ms and laps < MOST_LAPS) : (laps += 1) kid = lapOf(kid.bucket, &now, rate, false);
         // The supervisor catches it, free, and calls again.
         const t = decide(.{ .bucket = sup, .now_ms = now, .rate = rate, .child = .{ .tokens_milli = kid.bucket.tokens_milli, .paced_ms = kid.bucket.paced_ms, .unpaced_ms = kid.bucket.unpaced_ms, .in_stretch = kid.bucket.in_stretch } }).take;
         sup = t.bucket;
