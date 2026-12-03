@@ -3690,6 +3690,15 @@ pub const WorkflowHandler = struct {
     }
 
     /// Resume a workflow run once its step's call has settled.
+    /// What a settled call reports to its caller's next lap: only a child
+    /// workflow's end that its leader marked as reporting. Either check alone
+    /// holds today; both stay, so a new call kind or a new way to settle one
+    /// never infers a report from the values.
+    fn reportOf(kind: ae.CallKind, c: calls_mod.Call.Value) ?pacing.Report {
+        if (kind != .workflow or c.state != .done or !c.back_reported) return null;
+        return .{ .tokens_milli = c.back_tokens_milli, .paced_ms = c.back_paced_ms, .unpaced_ms = c.back_unpaced_ms, .in_stretch = c.back_in_stretch };
+    }
+
     fn resumeFromAction(self: *WorkflowHandler, shard: *Shard, run_ns_key: []const u8, now_ms: i64) void {
         const run = self.runs.getPtr(run_ns_key) orelse return;
         const action_rid = run.pending_action_run_id_owned orelse return;
@@ -3724,13 +3733,12 @@ pub const WorkflowHandler = struct {
         // gives "{}".
         const child = run.pending_call_kind == .workflow;
         // A child run's end tells this run's next lap how its pace ended.
-        // Only a done carries one; an action's is zero.
-        if (child and settled != .lost and settled != .no_action and settled != .refused) {
-            const c = call.?;
-            // Only an end that reports one: never inferred from its values.
-            if (c.back_reported) run.child_report = .{ .tokens_milli = c.back_tokens_milli, .paced_ms = c.back_paced_ms, .unpaced_ms = c.back_unpaced_ms, .in_stretch = c.back_in_stretch };
-            if (run.child_report_from_owned) |old| self.allocator.free(old);
-            run.child_report_from_owned = self.allocator.dupe(u8, action_rid) catch null;
+        if (call) |c| {
+            if (reportOf(run.pending_call_kind, c)) |r| {
+                run.child_report = r;
+                if (run.child_report_from_owned) |old| self.allocator.free(old);
+                run.child_report_from_owned = self.allocator.dupe(u8, action_rid) catch null;
+            }
         }
         const outcome: []const u8 = switch (settled) {
             .completed => blk: {
@@ -12584,6 +12592,50 @@ test "workflow pacing: a caller resuming from an action keeps its own bucket, no
     // leave its caller dry.
     const run = f.handler.inspect(key).?;
     try testing.expect(run.pace.tokens_milli >= pacing.CAP - 3 * pacing.LAP);
+}
+
+test "workflow pacing: only a child workflow's done that its leader marked reporting reports, each check alone" {
+    const reported: calls_mod.Call.Value = .{ .kind = .workflow, .caller_run = "p", .caller_workflow = "wf", .step = "s", .target = "kid", .version = "", .input = "{}", .can_wait = true, .state = .done, .attempts = 1, .first_ns = 0, .last_ns = 0, .status = 0, .outcome = "", .result = "", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false, .back_paced_ms = 5_000, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 2_000, .back_reported = true };
+    try testing.expectEqual(pacing.Report{ .tokens_milli = 2_000, .paced_ms = 5_000 }, WorkflowHandler.reportOf(.workflow, reported).?);
+    // A child's done not marked: the caller keeps its own bucket, whatever
+    // the values say.
+    var unmarked = reported;
+    unmarked.back_reported = false;
+    try testing.expect(WorkflowHandler.reportOf(.workflow, unmarked) == null);
+    // Marked, but an action's call: no leader builds one (an action's end
+    // is never marked), and the kind alone still refuses it.
+    try testing.expect(WorkflowHandler.reportOf(.action, reported) == null);
+    // Not a done.
+    var refused = reported;
+    refused.state = .refused;
+    try testing.expect(WorkflowHandler.reportOf(.workflow, refused) == null);
+}
+
+test "workflow pacing: a cancel's logged end carries the run's applied bucket" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const key = testKey(.default, "r");
+    createTestRun(&f.handler, key, "r", "loop");
+    {
+        const r = f.handler.takeRun(&f.shard, key).?;
+        f.handler.advanceCopy(&f.shard, key, r);
+        r.pace.paced_ms = 7_000;
+        r.pace.in_stretch = true;
+        _ = f.handler.commitRun(&f.shard, key);
+    }
+    settleTest(&f.shard);
+    var conn = try Connection.init(testing.allocator, -1, 0, 0);
+    defer conn.deinit();
+    try testing.expect(f.handler.handleCancel(&f.shard, &conn, makeRequest(.workflow_cancel, "r", "")) != null);
+    // Its call's clear follows it in the log.
+    var i = f.shard.raft_node.log.lastIndex();
+    const c = while (i > 0) : (i -= 1) {
+        const e = f.shard.raft_node.log.getEntry(i) orelse continue;
+        if (e.header.entry_type == @backingInt(entry_mod.EntryType.workflow_complete)) break runs_machine.Complete.parse(e.commandPayload().?.value).?;
+    } else return error.NoCancel;
+    try testing.expectEqual(@as(u32, 7_000), c.end.paced_ms);
+    try testing.expect(c.end.in_stretch);
 }
 
 test "workflow pacing: a cancelled run reports its last applied bucket" {
