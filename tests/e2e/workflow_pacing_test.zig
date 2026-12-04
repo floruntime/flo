@@ -97,17 +97,11 @@ fn paceRequired() bool {
     return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
-/// The samples not required to reach their rate, even on CI. The first
-/// three lap through a call: on a debug server such a lap stalls about
-/// 100 ms after each lap put off, its call waiting on the loop's idle sleep
-/// to be sent, so the run may lap under its rate. The last crosses shards:
-/// its lap waits on the sending shard's async flush, about a second, before
-/// its message goes (2 laps in 3 s), so it can't reach 64 a second until
-/// that flush waits less.
+/// The samples not required to reach their rate, even on CI. A lap that
+/// crosses shards waits on the sending shard's async flush, about a second,
+/// before its message goes (2 laps in 3 s), so it can't reach 64 a second
+/// until that flush waits less.
 const NOT_REQUIRED = [_][]const u8{
-    "held run through its kid",
-    "self-calling chain",
-    "call tree, runs started under the root",
     "worker-less spin, target on another shard",
 };
 
@@ -194,7 +188,8 @@ fn everyLapPaced(stamps: []const i64, rate: usize) bool {
 }
 
 /// The end of a run at its rate, at the window; and, if every lap was put
-/// off, about when the window's length says.
+/// off, about when the window's length says. Under `paceRequired` every lap
+/// must have been put off.
 fn endsAtWindow(ctx: *stdx.testing.TestContext, run: []const u8, lap_event: []const u8, rate: usize) !void {
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", run, "-n", NS }, "failed", END_WAIT_MS));
     var sb: [4096]i64 = undefined;
@@ -205,6 +200,7 @@ fn endsAtWindow(ctx: *stdx.testing.TestContext, run: []const u8, lap_event: []co
         try testing.expect(wall >= WINDOW_MS - WINDOW_MS / 4 and wall <= WINDOW_WALL_MAX_MS);
     } else {
         std.debug.print("{s}: not every lap put off (a lap slower than its pace on its own), window ended {d} ms after it opened: its length NOT asserted\n", .{ run, wall });
+        if (paceRequired()) return error.TooSlowToPace;
     }
 }
 
@@ -640,7 +636,10 @@ test "e2e/workflow_pacing: a five-level call tree shares one bucket: its runs st
     }
     try testing.expect(started >= 16);
     try testing.expect(started <= 16 + 16 * 2 + 8);
-    if (!try reachedPace("call tree, runs started under the root", started, atRate(16, 16, 1500), true)) return;
+    // Most of its runs are leaves, and a leaf spends two laps, its first
+    // and its call's answer (a missing workflow reports no pace, so it isn't
+    // the free resume): at its rate, runs start at about half of it.
+    if (!try reachedPace("call tree, runs started under the root", started, atRate(8, 8, 1500), true)) return;
     // Paced, its time reaches the window, and the root ends.
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "root", "-n", NS }, "failed", TREE_END_WAIT_MS));
     try testing.expect(try eventsOf(ctx, "root", "steps_paced") >= 1);
