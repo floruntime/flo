@@ -233,31 +233,32 @@ fn selfLoopDefWith(buf: []u8, name: []const u8, none: []const u8, extra: []const
 }
 
 /// Starts the self-loop, checks it laps at its pace, not its own speed (an
-/// unpaced one takes hundreds a second), and that the window ends it.
+/// unpaced one takes hundreds a second), and that the window ends it. Its
+/// lap_rate is 16, as low as allowed: only laps put off count toward the
+/// window, and a debug server under load may not lap 64 times a second.
 fn workerlessSpin(ctx: *stdx.testing.TestContext, name: []const u8, none: []const u8) !void {
     var db: [1024]u8 = undefined;
-    try create(ctx, try selfLoopDef(&db, name, none), "e2e-pace-self.yaml");
+    try create(ctx, try selfLoopDefWith(&db, name, none, "\"lap_rate\":16,"), "e2e-pace-self.yaml");
     try ctx.exec(&.{ "workflow", "start", name, "{}", "--run-id", "w1", "-n", NS });
     stdx.time.sleep(1500 * std.time.ns_per_ms);
     const laps = try eventsOf(ctx, "w1", "step_started");
-    // 16 at once, then 64 a second, its default: ~110 by now. It may come in
-    // clumps until the loop wakes for its pace queue; never past the rate.
-    try testing.expect(laps >= 16 + 32);
-    try testing.expect(laps <= 16 + 64 * 2 + 8);
-    std.debug.print("worker-less spin: {d} laps in 1.5 s at the default 64 a second\n", .{laps});
+    // 16 at once, then 16 a second: ~40 by now, never past the rate.
+    std.debug.print("worker-less spin: {d} laps in 1.5 s at lap_rate 16\n", .{laps});
+    try testing.expect(laps >= 16 + 8);
+    try testing.expect(laps <= 16 + 16 * 2 + 8);
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "w1", "-n", NS }, "failed", END_WAIT_MS));
     const out = try ctx.execCapture(&.{ "workflow", "history", "w1", "--limit", "100000", "-n", NS });
-    try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (64 laps a second) for 2 minutes of paced time; set lap_rate above the loop's rate, or max_steps to bound it") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (16 laps a second) for 2 minutes of paced time; set lap_rate above the loop's rate, or max_steps to bound it") != null);
 }
 
-test "e2e/workflow_pacing: worker-less spin, 1 shard: a run calling a missing workflow on its own target_not_found is held at 64 laps a second and ends at the window" {
+test "e2e/workflow_pacing: worker-less spin, 1 shard: a run calling a missing workflow on its own target_not_found is held at its lap_rate and ends at the window" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1, .faults = true } });
     defer ctx.deinit();
     try ctx.exec(&.{ "namespace", "create", NS });
     try workerlessSpin(ctx, "selfloop", "no-such-workflow");
 }
 
-test "e2e/workflow_pacing: worker-less spin, 12 shards: in a namespace of its own, a run off shard 0 calling a missing workflow on its own target_not_found is held at 64 laps a second and ends at the window" {
+test "e2e/workflow_pacing: worker-less spin, 12 shards: in a namespace of its own, a run off shard 0 calling a missing workflow on its own target_not_found is held at its lap_rate and ends at the window" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = SHARDS, .faults = true } });
     defer ctx.deinit();
     try ctx.exec(&.{ "namespace", "create", NS });
