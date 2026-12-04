@@ -78,7 +78,8 @@ check() {
     [ -z "$only" ] || [ "$only" = "$plant" ] || continue
     seen=1
     started=$SECONDS
-    got=$(run "$VOPR" --scenario-in="$SEEDS/$f" --plant="$plant")
+    # A scenario doesn't record --groups: the row's flag brings it.
+    got=$(run "$VOPR" --scenario-in="$SEEDS/$f" --plant="$plant" $(groups_of "$flag"))
     if [ "$got" = "$want" ] && grep -qaE -- "$says" "$WORK/run.log"; then
       echo "ok    $f, $plant: $got ($((SECONDS - started)) s)"
     else
@@ -108,6 +109,9 @@ scenario() {
   done
 }
 
+# The --groups=N of a row's slice flag, which a replay needs too.
+groups_of() { [[ "$1" == --groups=* ]] && echo "$1"; return 0; }
+
 record() {
   local file=$1 iterations=${2:-200} first=${3:-1} row plant flag values want says seed got
   row=$(rows | awk -F'\t' -v f="$file" '$1 == f') || true
@@ -117,9 +121,9 @@ record() {
   build || return 1
   for seed in $(seq "$first" $((first + iterations - 1))); do
     scenario "$seed" "$flag" "$values"
-    got=$(run "$VOPR" --scenario-in="$WORK/try.json" --plant="$plant")
+    got=$(run "$VOPR" --scenario-in="$WORK/try.json" --plant="$plant" $(groups_of "$flag"))
     [ "$got" = "$want" ] && grep -qaE -- "$says" "$WORK/run.log" || continue
-    got=$(run "$VOPR" --scenario-in="$WORK/try.json")
+    got=$(run "$VOPR" --scenario-in="$WORK/try.json" $(groups_of "$flag"))
     if [ "$got" != ok ]; then
       echo "seed $seed fails without the undo too ($got): a bug of its own"; continue
     fi

@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 83;
+pub const CURRENT: u32 = 84;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -316,6 +316,11 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // entry's stamp, no longer the applying node's clock: a run started
     // before applies with other tags.
     .{ .format = 82, .segment_version = 46, .entries = 0x22549741993449b0 },
+    // A channel message stamped past the layout epoch its receiver holds the
+    // slot at is refused where it applies (`contract/channels.zig`), and a
+    // message for a slot its receiver doesn't hold is refused with new text:
+    // a log of messages applied before may apply differently.
+    .{ .format = 83, .segment_version = 46, .entries = 0x22549741993449b0 },
     // A run's steps are paced: its step counters (version 4) log its
     // bucket and step count, so a log from before ends each run at its next
     // step. A step's call, its stored call, a child's start and its parent
@@ -324,7 +329,7 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // paced time and its bucket, which its caller takes over (a call tree
     // shares one), and whether it reports one at all. A definition may set
     // `lap_rate` and `max_steps`, refused at apply out of range.
-    .{ .format = 83, .segment_version = 47, .entries = 0x04f2da4c992289e3 },
+    .{ .format = 84, .segment_version = 47, .entries = 0x04f2da4c992289e3 },
 };
 
 comptime {

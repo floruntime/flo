@@ -553,7 +553,9 @@ jobs:
           seeds=(src/vopr/seeds/*.json)
           [ ${#seeds[@]} -gt 0 ] || { echo "::error::no regression seeds found"; exit 1; }
           for seed in "${seeds[@]}"; do
-            timeout 300 ./zig-out/bin/vopr --scenario-in="$seed" > /tmp/seed.log 2>&1 || {
+            # A scenario doesn't record --groups: the seed's undos row brings it.
+            groups=$(awk -F'\t' -v f="$(basename "$seed")" '$1 == f && $3 ~ /^--groups=/ { print $3 }' src/vopr/seeds/undos.tsv)
+            timeout 300 ./zig-out/bin/vopr --scenario-in="$seed" $groups > /tmp/seed.log 2>&1 || {
               tail -40 /tmp/seed.log; echo "::error::$seed failed"; exit 1; }
           done
         timeout-minutes: 15

@@ -1546,7 +1546,7 @@ test "e2e/action/status: a completed run's named outcome is shown" {
 /// server's router places an action or a stream by its name.
 fn shardOfName(shards: u16, id: @import("src").node.router.NamespaceId, name: []const u8) u16 {
     const router = @import("src").node.router;
-    return switch (router.Router.init(shards, 0).route(router.routeNsKey(id, name))) {
+    return switch (@import("src").node.layout.Layout.init(shards).router(0).route(router.routeNsKey(id, name))) {
         .local => 0,
         .shard => |s| s.shard_id,
     };
@@ -1602,7 +1602,7 @@ test "e2e/action/routing: on 12 shards, in a namespace of its own, runs of actio
         // The run is on the shard its id's slot names, the action's, and not 0.
         {
             const slot = @import("src").node.run_id.extractSlot(run) orelse return error.TestFailed;
-            const at = @import("src").node.router.Router.init(shards, 0).slotToShard(slot);
+            const at = @import("src").node.layout.Layout.init(shards).router(0).slotToShard(slot);
             try testing.expect(at != 0);
             try testing.expectEqual(shardOfName(shards, first, action), at);
         }
@@ -1700,7 +1700,7 @@ test "e2e/action/runs-delete: on 12 shards, in a namespace of its own, an action
         // The run is on the shard its id's slot names, the action's, and not
         // 0: a wrong guess at the namespace's id fails here.
         const slot = @import("src").node.run_id.extractSlot(r) orelse return error.TestFailed;
-        const at = @import("src").node.router.Router.init(shards, 0).slotToShard(slot);
+        const at = @import("src").node.layout.Layout.init(shards).router(0).slotToShard(slot);
         try testing.expect(at != 0);
         try testing.expectEqual(shardOfName(shards, first, action), at);
     }

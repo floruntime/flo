@@ -3538,7 +3538,7 @@ test "e2e/processing: on 4 shards, queue sinks at their cap lose nothing: their 
     } });
     defer ctx.deinit();
     // Every submit runs on shard 0, and its job there.
-    const router = src.node.router.Router.init(4, 0);
+    const router = src.node.layout.Layout.init(4).router(0);
     const shardOf = struct {
         fn f(r: src.node.router.Router, key: []const u8) u16 {
             return r.hashToShard(src.node.router.routeNsKey(.default, key));
@@ -3652,7 +3652,7 @@ const STRESS_CLIENT = 4;
 
 /// A name of the form `prefix{n}` that the default namespace puts on `shard` of 4.
 fn nameOn(buf: []u8, prefix: []const u8, shard: u16) ![]const u8 {
-    const router = src.node.router.Router.init(4, 0);
+    const router = src.node.layout.Layout.init(4).router(0);
     var n: usize = 0;
     while (true) : (n += 1) {
         const name = try std.fmt.bufPrint(buf, "{s}{d}", .{ prefix, n });
@@ -3845,7 +3845,7 @@ test "e2e/processing: on 4 shards, a job reads a stream and a measurement other 
 test "e2e/processing: on 4 shards, a job lives on its source's shard, runs there, and is stopped and removed by its id" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
     defer ctx.deinit();
-    const router = src.node.router.Router.init(4, 0);
+    const router = src.node.layout.Layout.init(4).router(0);
     // A source on each shard but 0, as stream ops route it.
     for ([_]u16{ 1, 2, 3 }) |home| {
         var sbuf: [24]u8 = undefined;
@@ -3885,7 +3885,7 @@ test "e2e/processing/routing: on 12 shards, in a namespace of its own, jobs home
     // rather than testing shard 0.
     const router = @import("src").node.router;
     const first: router.NamespaceId = .of(16);
-    const r = router.Router.init(shards, 0);
+    const r = @import("src").node.layout.Layout.init(shards).router(0);
 
     var found: usize = 0;
     var used: [shards]bool = @splat(false);
@@ -3966,7 +3966,7 @@ test "e2e/processing/routing: on 12 shards, in a namespace of its own, jobs home
 /// The shard `name` routes to among `shards`, in namespace `id`.
 fn pagesShardOf(shards: u16, id: src.node.router.NamespaceId, name: []const u8) u16 {
     const router = src.node.router;
-    return switch (router.Router.init(shards, 0).route(router.routeNsKey(id, name))) {
+    return switch (@import("src").node.layout.Layout.init(shards).router(0).route(router.routeNsKey(id, name))) {
         .local => 0,
         .shard => |s| s.shard_id,
     };
@@ -4053,7 +4053,7 @@ test "e2e/processing: on 12 shards, a source of 500-record appends drains at its
     const path = try writeTempYaml(testing.allocator, job, "poll-pages.yaml");
     defer cleanupTempFile(testing.allocator, path);
     const job_id = extractJobId(try ctx.execCapture(&.{ "processing", "submit", path, "-n", ns })) orelse return error.NoJobId;
-    const router = src.node.router.Router.init(shards, 0);
+    const router = src.node.layout.Layout.init(shards).router(0);
     try testing.expectEqual(job_shard, router.slotToShard(src.node.run_id.extractSlot(job_id).?));
 
     const t0 = stdx.time.milliTimestamp();
@@ -4197,7 +4197,7 @@ test "e2e/processing: on 12 shards, a source polled every 9 ms or 0 is refused, 
     const a = try sendRawIn(ctx, ns, .processing_submit, ok);
     try testing.expectEqual(@as(u8, 0), a.status);
     const job_id = extractJobId(a.text()) orelse a.text();
-    const router = src.node.router.Router.init(shards, 0);
+    const router = src.node.layout.Layout.init(shards).router(0);
     try testing.expectEqual(pagesShardOf(shards, id, source), router.slotToShard(src.node.run_id.extractSlot(job_id) orelse return error.NoJobId));
 
     const N = 11;

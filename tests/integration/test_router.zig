@@ -7,7 +7,7 @@ const RouteTarget = src.node.router.RouteTarget;
 
 test "integration: router distributes keys across shards" {
     const shard_count: u16 = 4;
-    const router = Router.init(shard_count, 0);
+    const router = src.node.layout.Layout.init(shard_count).router(0);
 
     // Route 10000 random-ish keys and count per-shard distribution
     var per_shard = @as([4]usize, @splat(0));
@@ -38,19 +38,19 @@ test "integration: router distributes keys across shards" {
     }
     try testing.expectEqual(@as(usize, 10000), total);
 
-    // Verify the ownership invariant: slot % shard_count == shard_id
+    // Every key lands on its slot's owner
     for (0..100) |i| {
         const key = std.fmt.bufPrint(&key_buf, "verify-key-{d}", .{i}) catch unreachable;
         const target = router.routeKey(key);
         switch (target) {
-            .local => try testing.expectEqual(@as(u32, 0), src.node.router.keySlot(key) % shard_count),
-            .shard => |t| try testing.expectEqual(@as(u32, t.shard_id), src.node.router.keySlot(key) % shard_count),
+            .local => try testing.expectEqual(@as(u32, 0), src.node.layout.owner(shard_count, src.node.router.keySlot(key))),
+            .shard => |t| try testing.expectEqual(@as(u32, t.shard_id), src.node.layout.owner(shard_count, src.node.router.keySlot(key))),
         }
     }
 }
 
 test "integration: router same key always routes same" {
-    const router = Router.init(4, 0);
+    const router = src.node.layout.Layout.init(4).router(0);
 
     const test_key = "consistent-routing-test-key";
 

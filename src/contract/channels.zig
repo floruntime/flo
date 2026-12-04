@@ -41,6 +41,8 @@ const delivery = @import("delivery.zig");
 const persistence = @import("../storage/persistence.zig");
 const entry_mod = @import("../storage/ual/entry.zig");
 const node_router = @import("../node/router.zig");
+const node_layout = @import("../node/layout.zig");
+const slots_own = @import("slots_own.zig");
 const store_mod = @import("store.zig");
 const plant = @import("../plant.zig");
 const ns_table = @import("../namespace/table.zig");
@@ -142,7 +144,7 @@ pub const NsBytes = Record(&.{
 
 pub const OutNsFam = view_mod.Family(54, "channel.out_ns", .shard, Stored(NsBytes));
 
-pub const families = [_]machine_mod.FamilyInfo{ machine_mod.info(OutFam), machine_mod.info(MetaFam), machine_mod.info(InFam), machine_mod.info(ParkFam), machine_mod.info(OutNsFam) };
+pub const families = [_]machine_mod.FamilyInfo{ machine_mod.info(OutFam), machine_mod.info(MetaFam), machine_mod.info(InFam), machine_mod.info(ParkFam), machine_mod.info(OutNsFam), machine_mod.info(slots_own.Fam) };
 
 /// Per-namespace outbox keys live under a namespace of their own, so a trim
 /// can declare the range of one peer's.
@@ -504,20 +506,49 @@ pub fn tooMuchSent(sends: []const view_mod.Send) ?[]const u8 {
     return null;
 }
 
-/// The group that owns `slot`, as the node's router says.
+/// The group that owns `slot`, from this group's own `Place`: apply reads
+/// its group count from there, never the node's routing view, which can
+/// lag on one replica. The callers check `place.count` is nonzero.
 pub fn ownerOf(place: view_mod.Place, slot: u16) u16 {
-    return node_router.Router.init(place.count, place.group).slotToShard(slot);
+    return node_layout.owner(place.count, slot);
+}
+
+/// Why an apply's sends wait, or null: one is for a slot this group has
+/// frozen (a move under way), which gets no seq. Checked where the apply has
+/// an answer to give, before `writeSends`.
+pub fn frozenSend(view: *View) ApplyError!?[]const u8 {
+    const place = view.place orelse return null;
+    if (place.count == 0) return null;
+    for (view.sends.items) |s| {
+        if (s.slot >= node_router.SLOTS) continue;
+        if ((try slots_own.of(view, place, s.slot)).frozen) return "unavailable: a slot this sends to is moving; try again";
+    }
+    return null;
 }
 
 /// The view's sends into the outbox, under the sending entry's `index`.
+/// Each message's seq is assigned here, at apply, so every replica decides
+/// the same way from its log; each is stamped with the slot's layout epoch
+/// as this group holds it.
 pub fn writeSends(view: *View, index: u64) ApplyError!void {
     const place = view.place orelse return error.Halt;
     if (place.count == 0) return error.Halt;
     for (view.sends.items) |s| {
         // A slot past the table is a Flo bug in the sender.
         if (s.slot >= node_router.SLOTS) return error.Halt;
-        const to = ownerOf(place, s.slot);
+        const own = try slots_own.of(view, place, s.slot);
+        // A frozen slot's send gets no seq. Where the apply has an answer,
+        // `frozenSend` refused it first; a send that reaches here frozen
+        // has no one to tell, and nothing freezes a slot yet.
+        if (own.frozen) return error.Halt;
         const lane = Lane.of(s.flags);
+        const owner_ = ownerOf(place, s.slot);
+        // VOPR's planted bug `route_to_non_owner`: a send goes to the group
+        // after its slot's owner.
+        const to = if (plant.is(.route_to_non_owner) and lane != .history and place.count > 1)
+            (if (owner_ + 1 < place.count) owner_ + 1 else 0)
+        else
+            owner_;
         // History stays on its own group, and never parks: a history
         // message to another, or one that is also a sink's, is a Flo bug.
         if (lane == .history and (to != place.group or s.flags & entry_mod.Flags.SINK != 0)) return error.Halt;
@@ -525,16 +556,20 @@ pub fn writeSends(view: *View, index: u64) ApplyError!void {
         const meta_key = chanKey(&mk, to, lane);
         var meta: Meta.Value = if (try view.getOwn(MetaFam, meta_key)) |m| m.v else .{ .next_seq = 1, .acked = 0, .bytes = 0 };
         var ok: [OUT_KEY]u8 = undefined;
-        try view.putOwn(OutFam, outKey(&ok, to, lane, meta.next_seq), .{ .v = .{
-            .slot = s.slot,
-            .entry_type = s.entry_type,
-            .layout_epoch = 0,
-            .flags = s.flags,
-            .origin_kind = @backingInt(s.origin.kind),
-            .origin_ns = s.origin.ns.int(),
-            .sent_at = index,
-            .payload = s.payload,
-        } });
+        try view.putOwn(OutFam, outKey(&ok, to, lane, meta.next_seq), .{
+            .v = .{
+                .slot = s.slot,
+                .entry_type = s.entry_type,
+                // VOPR's planted bug `stamp_high_epoch`: a send claims an epoch
+                // past the one its group holds the slot at.
+                .layout_epoch = if (plant.is(.stamp_high_epoch) and lane != .history) own.epoch + 1 else own.epoch,
+                .flags = s.flags,
+                .origin_kind = @backingInt(s.origin.kind),
+                .origin_ns = s.origin.ns.int(),
+                .sent_at = index,
+                .payload = s.payload,
+            },
+        });
         meta.next_seq += 1;
         meta.bytes += s.payload.len;
         try view.putOwn(MetaFam, meta_key, .{ .v = meta });
@@ -790,6 +825,9 @@ pub fn Channels(comptime targets: []const machine_mod.Machine) type {
             store.applying = null;
             const skip = store.inbound_skip;
             const place = view.place orelse return error.Halt;
+            // A group count of none is a Flo bug in this node's setup, as in
+            // `writeSends`: no slot could be owned.
+            if (place.count == 0) return error.Halt;
             // Only a leader makes these, from its own outbox's frames: one that
             // doesn't decode is a Flo bug.
             const p = ce.Inbound.decodeAll(e.payload, &diag) catch return error.Halt;
@@ -839,11 +877,14 @@ pub fn Channels(comptime targets: []const machine_mod.Machine) type {
                 defer view.message = null;
                 var r = Result.start(&as);
                 var bug: ?store_mod.SenderBug = null;
-                // A message for a slot this group doesn't own was sent to
-                // the wrong group: refused, never applied over another's state.
-                if (m.slot >= node_router.SLOTS or ownerOf(place, m.slot) != place.group) {
-                    r.refuse(.bad_request, .malformed, "bad request: a message for a slot this group doesn't own");
-                    bug = .wrong_slot;
+                // A message for a slot this group doesn't hold, or sent at a
+                // layout epoch past the one it holds the slot at, is refused:
+                // never applied over another's state. Refused, never trapped:
+                // a sender holding the cluster secret can make one.
+                const own: ?slots_own.Own = if (m.slot < node_router.SLOTS) try slots_own.of(view, place, @intCast(m.slot)) else null;
+                if (own == null or !own.?.owned or m.layout_epoch > own.?.epoch) {
+                    r.refuse(.bad_request, .malformed, "bad request: a message for a slot that has moved, or was never this group's");
+                    bug = .moved;
                 } else if (if (owner) |o| (if (o.malformed) |f| f(&as) else null) else null) |why| {
                     // Its payload can't apply: built wrong.
                     r.refuse(.bad_request, .malformed, why);
@@ -877,6 +918,7 @@ pub fn Channels(comptime targets: []const machine_mod.Machine) type {
                     // Its sends are held to an apply's limits on their own,
                     // and leave with it.
                     if (r.refused() == null) if (tooMuchSent(view.sends.items[mark.sends..])) |why| r.refuse(.bad_request, .malformed, why);
+                    if (r.refused() == null) if (try frozenSend(view)) |why| r.refuse(.unavailable, .shard_busy, why);
                 }
                 if (r.refused() != null) try view.rollback(mark) else try writeSends(view, e.header.index);
                 // Landed or refused, after any rollback: taken either way.
@@ -961,6 +1003,7 @@ pub fn Channels(comptime targets: []const machine_mod.Machine) type {
                     break;
                 };
                 if (r.refused() == null) if (tooMuchSent(view.sends.items[mark.sends..])) |why| r.refuse(.bad_request, .malformed, why);
+                if (r.refused() == null) if (try frozenSend(view)) |why| r.refuse(.unavailable, .shard_busy, why);
                 if (r.refused() != null) try view.rollback(mark) else try writeSends(view, e.header.index);
                 try view.delete(ParkFam, key);
                 try addParked(view, target, -1, -@as(i64, @intCast(u.payload.len)), e.header.timestamp_ns);
@@ -1275,6 +1318,16 @@ const Group = struct {
 
     fn read(g: *Group) ReadView {
         return .{ .store = &g.store };
+    }
+
+    /// Gives `slot` a `slots.own` row, as a move would.
+    fn setOwn(g: *Group, slot: u16, epoch: u32, state: slots_own.State) !void {
+        _ = g.scratch.reset(.retain_capacity);
+        var keys = view_mod.KeySet.init(g.scratch.allocator());
+        var view = View.init(&g.store, g.scratch.allocator(), &keys);
+        var kb: [2]u8 = undefined;
+        try view.putOwn(slots_own.Fam, slots_own.key(&kb, slot), .{ .v = .{ .epoch = epoch, .state = @backingInt(state) } });
+        try view.commit();
     }
 
     fn outRecord(g: *Group, to: u16, seq: u64) ?Out.Value {
@@ -1818,7 +1871,61 @@ test "channels: a message for a slot its receiver doesn't own is refused, and ta
     try testing.expect(b.got("message-one-0001") != null);
     try testing.expect(b.got("message-two-0002") == null);
     try testing.expect(b.store.messages.items[1].result.refused() != null);
-    try testing.expectEqual(@as(?store_mod.SenderBug, .wrong_slot), b.store.messages.items[1].sender_bug);
+    try testing.expectEqual(@as(?store_mod.SenderBug, .moved), b.store.messages.items[1].sender_bug);
+    // The same inbound again is a duplicate: skipped before the ownership
+    // check, so not counted a second time.
+    _ = try b.run(&Probed.machine, .channel_inbound, try inboundFrom(&a, 0, 1, 1, 2, &buf));
+    try testing.expectEqual(@as(u64, 2), inOf(b.read(), 0, .sink).?.applied);
+    for (b.store.messages.items) |m| try testing.expect(m.sender_bug == null);
+}
+
+test "channels: a message stamped past its receiver's epoch for the slot is refused as moved; at the same epoch it applies" {
+    var a = Group.init(0, 2);
+    defer a.deinit();
+    var b = Group.init(1, 2);
+    defer b.deinit();
+    // a holds slot 1 at epoch 1 in its own view, so it stamps 1; b holds
+    // it at 0 (no row).
+    try a.setOwn(1, 1, .owned);
+    try a.probeTo(1, "message-one-0001");
+    try testing.expectEqual(@as(u32, 1), a.outRecord(1, 1).?.layout_epoch);
+    var buf: [8192]u8 = undefined;
+    _ = try b.run(&Probed.machine, .channel_inbound, try inboundFrom(&a, 0, 1, 1, 1, &buf));
+    try testing.expectEqual(@as(u64, 1), inOf(b.read(), 0, .sink).?.applied);
+    try testing.expect(b.got("message-one-0001") == null);
+    try testing.expectEqual(@as(?store_mod.SenderBug, .moved), b.store.messages.items[0].sender_bug);
+    // b at epoch 1 too: the next one applies.
+    try b.setOwn(1, 1, .owned);
+    try a.probeTo(1, "message-two-0002");
+    _ = try b.run(&Probed.machine, .channel_inbound, try inboundFrom(&a, 0, 1, 2, 1, &buf));
+    try testing.expect(b.got("message-two-0002") != null);
+    try testing.expectEqual(@as(?store_mod.SenderBug, null), b.store.messages.items[0].sender_bug);
+}
+
+test "channels: a send is stamped with the epoch its sender holds the slot at, whoever owns it" {
+    var a = Group.init(0, 2);
+    defer a.deinit();
+    // Slot 3 is group 1's; a's view of it says epoch 3. Slot 5 has no row.
+    try a.setOwn(3, 3, .owned);
+    try a.probeTo(3, "message-one-0001");
+    try a.probeTo(5, "message-two-0002");
+    try testing.expectEqual(@as(u32, 3), a.outRecord(1, 1).?.layout_epoch);
+    try testing.expectEqual(@as(u32, 0), a.outRecord(1, 2).?.layout_epoch);
+}
+
+test "channels: a send for a frozen slot is refused with its apply, and takes no seq" {
+    var a = Group.init(0, 2);
+    defer a.deinit();
+    try a.setOwn(1, 0, .frozen);
+    const bytes = try ce.Probe.encodeInto(&a.buf, .{ .slot = 1, .body = "message-one-0001" });
+    const r = try a.run(&probe.machine, .channel_probe, bytes);
+    const refused = r.refused().?;
+    try testing.expectEqualStrings("unavailable: a slot this sends to is moving; try again", refused.refusal.message);
+    try testing.expectEqual(@as(u64, 1), metaOf(a.read(), 1, .sink).next_seq);
+    try testing.expect(a.outRecord(1, 1) == null);
+    // Another slot's send isn't held by it.
+    try a.probeTo(3, "message-two-0002");
+    try testing.expectEqual(@as(u64, 2), metaOf(a.read(), 1, .sink).next_seq);
 }
 
 test "channels: a message applies with the flags its send gave it, not its inbound's" {

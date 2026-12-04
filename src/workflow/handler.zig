@@ -6592,7 +6592,7 @@ fn createTestShard(actions: *ActionsHandler) !Shard {
     try raft_node.bootstrap();
     shard.raft_node = raft_node;
     shard.raft_network = null;
-    shard.router = router.Router.init(1, 0);
+    shard.router = @import("../node/layout.zig").Layout.init(1).router(0);
     shard.run_id_gen = .{};
     shard.waiter_pool = try waiter_pool_mod.WaiterPool.init(std.testing.allocator);
     // The one applier needs a partition to append to (whose store holds
