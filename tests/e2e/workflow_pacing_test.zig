@@ -704,13 +704,14 @@ test "e2e/workflow_pacing: default rate: a timer loop that sets no lap_rate is h
     try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (64 laps a second) for 2 minutes of paced time") != null);
 }
 
-test "e2e/workflow_pacing: a 1 ms signal wait times out in a few ms, not on the shard's idle wake" {
+test "e2e/workflow_pacing: a 5 ms signal wait times out in a few ms, not on the shard's idle wake" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1 } });
     defer ctx.deinit();
     try ctx.exec(&.{ "namespace", "create", NS });
     var db: [1024]u8 = undefined;
-    // Ten waits, all inside the first 16 laps: none is put off.
-    try create(ctx, try waitLoopDef(&db, "blink", 1, "\"max_steps\":10,"), "e2e-pace-blink.yaml");
+    // Ten waits, all inside the first 16 laps: none is put off. Longer
+    // than a debug server's tick, so the loop must sleep to it.
+    try create(ctx, try waitLoopDef(&db, "blink", 5, "\"max_steps\":10,"), "e2e-pace-blink.yaml");
     try ctx.exec(&.{ "workflow", "start", "blink", "{}", "--run-id", "b1", "-n", NS });
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "b1", "-n", NS }, "failed", END_WAIT_MS));
     var sb: [64]i64 = undefined;
@@ -718,10 +719,10 @@ test "e2e/workflow_pacing: a 1 ms signal wait times out in a few ms, not on the 
     try testing.expect(stamps.len >= 8);
     var gb: [64]i64 = undefined;
     const gap = medianGap(stamps, 0, &gb);
-    std.debug.print("1 ms wait: median {d} ms between timeouts\n", .{gap});
+    std.debug.print("5 ms wait: median {d} ms between timeouts\n", .{gap});
     // On the shard's 100 ms idle wake it was about 100; a debug server's
     // lap costs about 12 ms of its own.
-    try testing.expect(gap >= 1 and gap <= 40);
+    try testing.expect(gap >= 5 and gap <= 40);
 }
 
 test "e2e/workflow_pacing: a timer loop whose wait is shorter than its pace's lap is paced and ends at the window" {
@@ -753,4 +754,67 @@ test "e2e/workflow_pacing: a timer loop whose wait is longer than its pace's lap
     defer st.deinit();
     try testing.expect(st.stdoutContains("waiting") or st.stdoutContains("running"));
     try testing.expect(!st.stdoutContains("failed"));
+}
+
+test "e2e/workflow_pacing: a child ended by a step too large to log, under a parent that calls it again, ends failed each time and its parent goes on at its pace" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1 } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    try ctx.exec(&.{ "action", "register", "big", "-n", NS });
+    // An action result an answer may carry, but not the step that takes it
+    // with the step's other fields: that step can't be logged.
+    try create(ctx,
+        \\{"kind":"Workflow","name":"bigkid","version":"1.0.0","lap_rate":16,
+        \\"start":{"run":"@actions/big","transitions":{"success":"flo.Completed","failure":"flo.Failed"}}}
+    , "e2e-pace-bigkid.yaml");
+    var db: [1024]u8 = undefined;
+    try create(ctx, try loopDef(&db, "bigpar", "bigkid", "\"lap_rate\":16,"), "e2e-pace-bigpar.yaml");
+    try ctx.exec(&.{ "workflow", "start", "bigpar", "{}", "--run-id", "bp1", "-n", NS });
+    const result = try testing.allocator.alloc(u8, 63_000);
+    defer testing.allocator.free(result);
+    @memset(result, 'a');
+    @memcpy(result[0..6], "{\"x\":\"");
+    @memcpy(result[result.len - 2 ..], "\"}");
+    const cycles = 3;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", "bigkid", "--limit", "100", "-n", NS });
+        if (std.mem.count(u8, listed, "failed") >= cycles) break;
+        if (i > cycles * 4) return error.TooManyTasks;
+        var taken = try ctx.cli.run(&.{ "worker", "await", "big", "--worker-id", "w", "--block", "5000", "-n", NS });
+        defer taken.deinit();
+        const start = std.mem.indexOf(u8, taken.stdout, "Task: ") orelse {
+            std.debug.print("no task at {d}: {s}\n{s}\n", .{ i, taken.stdout, try ctx.execCapture(&.{ "workflow", "history", "bp1", "--limit", "100", "-n", NS }) });
+            return error.NoTask;
+        };
+        const line = taken.stdout[start + 6 ..];
+        const id = line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len];
+        var done = try ctx.cli.run(&.{ "worker", "complete", id, "--worker-id", "w", "--result", result, "-n", NS });
+        defer done.deinit();
+        try testing.expectEqual(@as(u8, 0), done.exit_code);
+    }
+    // Each kid ended too large, and the parent called the next.
+    var lb: [8][64]u8 = undefined;
+    var seen: [8][]const u8 = undefined;
+    var n: usize = 0;
+    const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", "bigkid", "--limit", "100", "-n", NS });
+    var lines = std.mem.splitScalar(u8, listed, '\n');
+    while (lines.next()) |l| {
+        if (std.mem.indexOf(u8, l, "failed") == null or n == seen.len) continue;
+        var cols = std.mem.tokenizeScalar(u8, l, ' ');
+        const id = cols.next() orelse continue;
+        @memcpy(lb[n][0..id.len], id);
+        seen[n] = lb[n][0..id.len];
+        n += 1;
+    }
+    for (seen[0..n]) |k| {
+        const out = try ctx.execCapture(&.{ "workflow", "history", k, "--limit", "1000", "-n", NS });
+        try testing.expect(std.mem.indexOf(u8, out, "step record too large to log") != null);
+    }
+    // The parent goes on: waiting on its next kid, never past its pace.
+    const laps = try eventsOf(ctx, "bp1", "step_started");
+    try testing.expect(laps >= cycles and laps <= 16 + cycles + 8);
+    var st = try ctx.cli.run(&.{ "workflow", "status", "bp1", "-n", NS });
+    defer st.deinit();
+    try testing.expect(st.stdoutContains("waiting") or st.stdoutContains("running"));
 }
