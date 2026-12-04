@@ -232,6 +232,9 @@ pub const ProcessingHandler = struct {
         /// reports against (`lateEdge`), as last read.
         late_points: u64 = 0,
         stream_cursor_ts: u64, // Stream source: last StreamID timestamp_ms read
+        /// Stream source: the creation stamp of the stream its read cursor
+        /// is in (`sinks_machine.At.made`).
+        stream_made: u64 = 0,
         stream_cursor_seq: u64, // Stream source: last StreamID sequence read
         last_poll_ms: i64, // last time this pipeline was ticked
 
@@ -2077,9 +2080,22 @@ pub const ProcessingHandler = struct {
     /// Where it reads next.
     fn readAt(pipe: *const PipelineState) sinks_machine.At {
         return switch (pipe.source_kind) {
-            .stream => .{ .a = pipe.stream_cursor_ts, .b = pipe.stream_cursor_seq },
+            .stream => .{ .made = pipe.stream_made, .a = pipe.stream_cursor_ts, .b = pipe.stream_cursor_seq },
             .ts => .{ .a = pipe.ts_cursor.ns, .b = pipe.ts_cursor.ual },
         };
+    }
+
+    /// A stream source's stream as it is now, made at `made`. One made
+    /// since its cursor was read (deleted and made again) is read from its
+    /// start: its records can number below the old cursor. The read is
+    /// then ahead of the logged cursor, which its next batch moves into
+    /// the new stream. True if it moved the read.
+    fn meetStream(self: *ProcessingHandler, shard: *Shard, pipe: *PipelineState, made: u64) bool {
+        if (pipe.source_kind != .stream or made == pipe.stream_made) return false;
+        self.rewindTo(pipe, .{ .made = made });
+        pipe.ahead = true;
+        pipe.ahead_term = shard.raft_node.current_term;
+        return true;
     }
 
     /// The latest time a TS source's read reaches, on the shard holding
@@ -2192,6 +2208,8 @@ pub const ProcessingHandler = struct {
         pipe.page_limit = limit;
         const owner = self.sinkOwner(shard, pipe.src_namespace, pipe.src_stream);
         if (owner != shard.id) return self.askSource(pipeline_key, pipe, shard, owner, limit);
+        if (shard.stream_handler.madeAt(shard.namespaceId(pipe.src_namespace), pipe.src_stream)) |made|
+            _ = self.meetStream(shard, pipe, made);
         const cursor = StreamID{ .timestamp_ms = pipe.stream_cursor_ts, .sequence = pipe.stream_cursor_seq };
         const result = shard.stream_handler.readPayloadsForStream(pipe.src_stream, pipe.src_namespace, cursor, limit);
         defer result.deinit(shard.stream_handler.allocator);
@@ -2444,6 +2462,8 @@ pub const ProcessingHandler = struct {
         switch (pipe.source_kind) {
             .stream => {
                 if (page.kind != .stream) return;
+                // Read in a stream made since: asked again, from its start.
+                if (self.meetStream(shard, pipe, page.made_ns)) return;
                 const recs = shard.allocator.alloc(source_page.Page.Record, page.count) catch return;
                 defer shard.allocator.free(recs);
                 const got = page.records(recs) orelse return;
@@ -2619,7 +2639,7 @@ pub const ProcessingHandler = struct {
     fn proposeBatch(self: *ProcessingHandler, shard: *Shard, ns: NamespaceId, pipeline_key: []const u8, pipe: *PipelineState, batch: *Batch, to: sinks_machine.At) void {
         const term = shard.raft_node.current_term;
         const read = readAt(pipe);
-        const moved = to.a != pipe.from.a or to.b != pipe.from.b;
+        const moved = to.made != pipe.from.made or to.a != pipe.from.a or to.b != pipe.from.b;
         if (batch.n == 0 and !moved) return;
         const now = self.mono_ms();
         const records = pipe.unlogged_records +| batch.records;
@@ -2632,8 +2652,10 @@ pub const ProcessingHandler = struct {
         const entry = pe.SinkBatch.encodeInto(self.entry_buf, .{
             .ns = ns.int(),
             .pipeline = pipeline_key,
+            .from_made = pipe.from.made,
             .from_a = pipe.from.a,
             .from_b = pipe.from.b,
+            .to_made = to.made,
             .to_a = to.a,
             .to_b = to.b,
             .records = records,
@@ -2675,6 +2697,7 @@ pub const ProcessingHandler = struct {
         pipe.carry_bytes = 0;
         switch (pipe.source_kind) {
             .stream => {
+                pipe.stream_made = at.made;
                 pipe.stream_cursor_ts = at.a;
                 pipe.stream_cursor_seq = at.b;
             },
