@@ -34550,7 +34550,7 @@ test "Shard: a run's timer or paced lap sets the loop's sleep, on the workflow c
     try std.testing.expectEqual(@as(u32, 1), Shard.sleepMs(null, t0, .none, -1_000_000));
 }
 
-test "Shard: a due timer and paced lap wake only a ready, online, unhalted leader with its caches built: a halted one sleeps its idle wait and holds the duty" {
+test "Shard: a due timer and paced lap wake only a ready, online, unhalted leader with its caches built: a halted one sleeps its idle wait and holds the duty, an offline one waits too" {
     var t: AsyncAlone = undefined;
     try t.init();
     defer t.deinit();
@@ -34582,6 +34582,11 @@ test "Shard: a due timer and paced lap wake only a ready, online, unhalted leade
     r.role = .follower;
     try std.testing.expectEqual(@as(?i64, null), wf.nextStepDueInMs(sh));
     r.role = .leader;
+    // Offline: its applier stopped.
+    sh.offline = silent_loss.Damage.init(.applier_failed, "test", .{});
+    try std.testing.expectEqual(@as(?i64, null), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    sh.offline = null;
     try std.testing.expectEqual(@as(?i64, -5), wf.nextStepDueInMs(sh));
 }
 
