@@ -34539,6 +34539,19 @@ test "Shard: a run's timer or paced lap sets the loop's sleep, on the workflow c
     try pushStep(wf, .paced, -1_000_000);
     try std.testing.expectEqual(@as(u32, 1), sh.loopTimeoutMs(false));
     try std.testing.expectEqual(unslept, sh.processing_unslept_ticks);
+    // A logged time at either extreme: saturated, never a trap.
+    clearSteps(wf);
+    try wf.timers.push(wf.allocator, .{ .at_ms = std.math.minInt(i64), .ns_key = try wf.allocator.dupe(u8, "run") });
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 1), sh.loopTimeoutMs(false));
+    clearSteps(wf);
+    try wf.paced.push(wf.allocator, .{ .at_ms = std.math.maxInt(i64), .ns_key = try wf.allocator.dupe(u8, "run") });
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64) - wf.test_now_ms.?), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    wf.test_now_ms = std.math.minInt(i64) + 1;
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    wf.test_now_ms = 5_000_000_000_000;
     // Taken: the loop goes back to the idle wait.
     clearSteps(wf);
     try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));

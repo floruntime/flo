@@ -1591,7 +1591,9 @@ pub const WorkflowHandler = struct {
         var at: ?i64 = null;
         if (self.timers.peek()) |t| at = t.at_ms;
         if (self.paced.peek()) |p| at = if (at) |a| @min(a, p.at_ms) else p.at_ms;
-        return (at orelse return null) - self.nowMs();
+        // Saturating: a timer's time is a logged value, and arithmetic on one
+        // must never trap.
+        return (at orelse return null) -| self.nowMs();
     }
 
     fn clearPaced(self: *WorkflowHandler) void {
@@ -3554,7 +3556,9 @@ pub const WorkflowHandler = struct {
                 self.armTimer(ns_key, now_ms +| UNLOGGED_RECHECK_MS);
                 continue;
             }) orelse continue;
-            switch (timerDue(r, now_ms)) {
+            const due = timerDue(r, now_ms);
+            if (due != .none) if (shard.metrics_registry) |m| m.workflow.recordTimerFired();
+            switch (due) {
                 .none => {},
                 // Re-invoke the current step's action.
                 .poll => {

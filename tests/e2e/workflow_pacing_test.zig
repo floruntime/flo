@@ -101,7 +101,9 @@ fn paceRequired() bool {
 /// three lap through a call: on a debug server such a lap stalls about
 /// 100 ms after each lap put off, its call waiting on the loop's idle sleep
 /// to be sent, so the run may lap under its rate. The last crosses shards:
-/// its lap also waits on the sending shard's flush before its message goes.
+/// its lap waits on the sending shard's async flush, about a second, before
+/// its message goes (2 laps in 3 s), so it can't reach 64 a second until
+/// that flush waits less.
 const NOT_REQUIRED = [_][]const u8{
     "held run through its kid",
     "self-calling chain",
@@ -252,6 +254,7 @@ test "e2e/workflow_pacing: a run held at its pace for the window ends failed, sa
     stdx.time.sleep(1500 * std.time.ns_per_ms);
     // A cycle at a time (see the 12-shard loop): 8 at once, then 8 a second.
     const laps = try eventsOf(ctx, "s1", "step_started");
+    try testing.expect(laps >= 8);
     try testing.expect(laps <= 8 + 8 * 2 + 8);
     if (!try reachedPace("held run through its kid", laps, atRate(8, 8, 1500), true)) return;
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "s1", "-n", NS }, "failed", END_WAIT_MS));
@@ -279,6 +282,7 @@ test "e2e/workflow_pacing: a workflow that calls itself grows its chain at its p
     // Its links share one bucket: 16 at once, then 16 a second.
     const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", name, "--limit", "1000", "-n", NS });
     const runs = std.mem.count(u8, listed, name) -| 1;
+    try testing.expect(runs >= 16);
     try testing.expect(runs <= 16 + 16 * 2 + 8);
     if (!try reachedPace("self-calling chain", runs, atRate(16, 16, 1500), true)) return;
     // At the window its newest link fails, and each failure fails its
@@ -364,7 +368,9 @@ fn workerlessSpin(ctx: *stdx.testing.TestContext, name: []const u8, none: []cons
     try ctx.exec(&.{ "workflow", "start", name, "{}", "--run-id", "w1", "-n", NS });
     stdx.time.sleep(1500 * std.time.ns_per_ms);
     const laps = try eventsOf(ctx, "w1", "step_started");
-    // 16 at once, then `r` a second: never past the rate.
+    // 16 at once, then `r` a second: never past the rate, and at least
+    // the burst and some.
+    try testing.expect(laps >= 16 + 8);
     try testing.expect(laps <= 16 + r * 3 / 2 + 8);
     var wb: [64]u8 = undefined;
     if (!try reachedPace(try std.fmt.bufPrint(&wb, "worker-less spin at {d} a second", .{r}), laps, atRate(16, r, 1500), true)) return;
@@ -420,6 +426,8 @@ test "e2e/workflow_pacing: worker-less spin, 12 shards, target on another shard:
     const laps = try eventsOf(ctx, "f1", "step_started");
     // Never past its pace, however fast a cross-shard lap is.
     try testing.expect(laps <= 16 + 64 * 3 + 8);
+    // At least a lap back: each waits on the async flush, about a second.
+    try testing.expect(laps >= 2);
     var wb: [96]u8 = undefined;
     if (!try reachedPace(try std.fmt.bufPrint(&wb, "worker-less spin, target on another shard (run on shard {d}, target on {d})", .{ shardOf(name), shardOf(none) }), laps, atRate(16, 64, 3000), true)) return;
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "f1", "-n", NS }, "failed", END_WAIT_MS));
@@ -630,6 +638,7 @@ test "e2e/workflow_pacing: a five-level call tree shares one bucket: its runs st
         const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", wf, "--limit", "1000", "-n", NS });
         started += std.mem.count(u8, listed, wf) -| 1;
     }
+    try testing.expect(started >= 16);
     try testing.expect(started <= 16 + 16 * 2 + 8);
     if (!try reachedPace("call tree, runs started under the root", started, atRate(16, 16, 1500), true)) return;
     // Paced, its time reaches the window, and the root ends.
@@ -820,4 +829,34 @@ test "e2e/workflow_pacing: a child ended by a step too large to log, under a par
     var st = try ctx.cli.run(&.{ "workflow", "status", "bp1", "-n", NS });
     defer st.deinit();
     try testing.expect(st.stdoutContains("waiting") or st.stdoutContains("running"));
+}
+
+/// Counter `name`'s value on the server's /metrics.
+fn counterOf(ctx: *stdx.testing.TestContext, name: []const u8) !u64 {
+    var http = try ctx.createMetricsHttp();
+    defer http.deinit();
+    var resp = try http.get("/metrics");
+    defer resp.deinit();
+    try testing.expectEqual(@as(u16, 200), resp.status);
+    var lb: [128]u8 = undefined;
+    const line = try std.fmt.bufPrint(&lb, "\n{s} ", .{name});
+    const at = std.mem.indexOf(u8, resp.body, line) orelse return error.NoSuchCounter;
+    const rest = resp.body[at + line.len ..];
+    return std.fmt.parseInt(u64, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], 10);
+}
+
+test "e2e/workflow_pacing: /metrics counts the loop turns a run's timer or paced lap cut short and the timers that fired: none idle, both under a 1 ms timer loop" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1, .metrics_enabled = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    stdx.time.sleep(500 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u64, 0), try counterOf(ctx, "flo_workflow_step_deadline_wakes_total"));
+    try testing.expectEqual(@as(u64, 0), try counterOf(ctx, "flo_workflow_timers_fired_total"));
+    const laps = try timerLoop(ctx, "tickm", 1, 16);
+    const wakes = try counterOf(ctx, "flo_workflow_step_deadline_wakes_total");
+    const fired = try counterOf(ctx, "flo_workflow_timers_fired_total");
+    std.debug.print("1 ms timer loop at 16 a second: {d} laps, {d} deadline wakes, {d} timers fired\n", .{ laps, wakes, fired });
+    try testing.expect(wakes > 0);
+    // Each timeout after the first lap is a timer that fired.
+    try testing.expect(fired + 1 >= laps);
 }
