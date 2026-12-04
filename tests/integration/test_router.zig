@@ -43,8 +43,8 @@ test "integration: router distributes keys across shards" {
         const key = std.fmt.bufPrint(&key_buf, "verify-key-{d}", .{i}) catch unreachable;
         const target = router.routeKey(key);
         switch (target) {
-            .local => try testing.expectEqual(@as(u32, 0), src.node.layout.owner(shard_count, src.node.router.keySlot(key))),
-            .shard => |t| try testing.expectEqual(@as(u32, t.shard_id), src.node.layout.owner(shard_count, src.node.router.keySlot(key))),
+            .local => try testing.expectEqual(@as(u32, 0), src.node.layout.Layout.forTest(shard_count).groupOfSlot(src.node.router.keySlot(key))),
+            .shard => |t| try testing.expectEqual(@as(u32, t.shard_id), src.node.layout.Layout.forTest(shard_count).groupOfSlot(src.node.router.keySlot(key))),
         }
     }
 }

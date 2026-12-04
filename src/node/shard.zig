@@ -12875,7 +12875,7 @@ test "Shard: routing and apply take each slot's owner from the same count, and t
         try std.testing.expectEqual(s.layout, s.processing_handler.layout.?);
         var slot: u32 = 0;
         while (slot < @import("router.zig").SLOTS) : (slot += 1) {
-            try std.testing.expectEqual(@import("layout.zig").owner(place.count, slot), s.router.slotToShard(slot));
+            try std.testing.expectEqual(@import("layout.zig").ownerIn(place, slot), s.router.slotToShard(slot));
         }
     }
 }

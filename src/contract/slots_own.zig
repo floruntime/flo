@@ -51,5 +51,5 @@ pub fn of(view: *View, place: view_mod.Place, slot: u16) ApplyError!Own {
         const state = std.enums.fromInt(State, r.v.state) orelse return error.Halt;
         return .{ .owned = state == .owned or state == .frozen, .frozen = state == .frozen, .epoch = r.v.epoch };
     }
-    return .{ .owned = node_layout.owner(place.count, slot) == place.group, .frozen = false, .epoch = 0 };
+    return .{ .owned = node_layout.ownerIn(place, slot) == place.group, .frozen = false, .epoch = 0 };
 }

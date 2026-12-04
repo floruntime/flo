@@ -220,9 +220,11 @@ fn moduleTimeIn(code: []const u8, module: []const u8) bool {
 
 /// A routing-view name `code` holds, if any. Apply must not read the
 /// node's view: it lags differently on each replica, so a message's owner
-/// is decided from the group's own `Place` (`layout.owner(place.count, slot)`).
+/// is decided from the group's own `Place` (`layout.ownerIn(place, slot)`).
+/// What keeps apply off the view is that it's handed only its `View`; these
+/// names are the backstop for a pointer that reaches the view anyway.
 fn routingViewIn(code: []const u8) ?[]const u8 {
-    const names = [_][]const u8{ "Layout", "Router", "slotToShard", "hashToShard", ".router(", ".router." };
+    const names = [_][]const u8{ "Layout", "Router", "slotToShard", "hashToShard", ".router(", ".router.", ".layout.", "groupOfSlot" };
     for (names) |n| if (scan.wordIndex(code, n) != null) return n;
     return null;
 }
@@ -268,14 +270,18 @@ test "an apply module may take a slot's owner from its Place, never from the rou
     defer arena.deinit();
     const aa = arena.allocator();
     const caught = [_][]const u8{
-        "const to = node_layout.Layout.init(place.count).ownerOf(slot);\n",
+        "const to = node_layout.Layout.init(place.count).groupOfSlot(slot);\n",
         "const r = node_router.Router.init(place.count, place.group);\n",
         "const to = view.shard.router.slotToShard(slot);\n",
         "const to = l.router(0).hashToShard(h);\n",
+        "const to = view.shard.layout.groupOfSlot(slot);\n",
+        "const to = handler.layout.?.groupOfSlot(slot);\n",
+        "const f = lay.groupOfSlot;\n",
     };
     for (caught) |c| try std.testing.expect(routingViewIn(try codeOf(aa, c)) != null);
     const passed = [_][]const u8{
-        "const to = node_layout.owner(place.count, slot);\n",
+        "const to = node_layout.ownerIn(place, slot);\n",
+        "const t = machine_mod.ownerOf(targets, et);\n",
         "m.layout_epoch = own.epoch;\n",
         "var p = ProjectionRouter.init();\n",
         "// a Router would be wrong here\n",

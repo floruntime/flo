@@ -446,7 +446,7 @@ pub const ProcessingHandler = struct {
     /// for stream/kv/queue/ts commands. Sinks resolve through this so a write
     /// lands on the shard a subsequent read will query.
     fn peerShardId(self: *const ProcessingHandler, namespace: []const u8, key: []const u8) u16 {
-        return self.layout.?.ownerOf(router.slot(router.routeNsKey(self.namespaceIdOf(namespace), key)));
+        return self.layout.?.groupOfSlot(router.slot(router.routeNsKey(self.namespaceIdOf(namespace), key)));
     }
 
     /// The id of namespace `namespace` (empty is "default") as the node's

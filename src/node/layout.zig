@@ -12,6 +12,7 @@ const std = @import("std");
 const router_mod = @import("router.zig");
 const stdx = @import("stdx");
 const scan = @import("../source_scan.zig");
+const Place = @import("../contract/view.zig").Place;
 
 pub const SLOTS = router_mod.SLOTS;
 
@@ -24,11 +25,24 @@ comptime {
     std.debug.assert(SLOTS <= MAX_GROUPS);
 }
 
-/// The group that owns `slot` among `groups`. `groups` is at least 1:
-/// every caller holds a count checked at boot (`Layout.init`) or a
-/// `Place` whose count apply has checked.
-pub fn owner(groups: u16, slot: u32) u16 {
+/// The group that owns `slot` among `groups`. Not public: a caller passing
+/// a count of its own would route by it, so each caller reaches it through
+/// what holds the count (a layout, the router it built, apply's `Place`).
+fn owner(groups: u16, slot: u32) u16 {
     return @intCast(slot % groups);
+}
+
+/// The group that owns `slot`, by apply's own `Place` (the guard holds this
+/// to `contract/`). `place.count` is at least 1: apply checks it.
+pub fn ownerIn(place: Place, slot: u32) u16 {
+    return owner(place.count, slot);
+}
+
+/// The shard that owns `slot`, by a router's count: the router's own
+/// `slotToShard`. A router is built only by a layout, so its count is the
+/// layout's.
+pub fn routerOwner(r: router_mod.Router, slot: u32) u16 {
+    return owner(r.shard_count, slot);
 }
 
 /// The slot `group` owns in the block of `groups` slots that holds `near`:
@@ -56,7 +70,7 @@ pub const Layout = struct {
         return init(groups);
     }
 
-    pub fn ownerOf(self: Layout, slot: u32) u16 {
+    pub fn groupOfSlot(self: Layout, slot: u32) u16 {
         return owner(self.groups, slot);
     }
 
@@ -73,8 +87,8 @@ test "layout: a slot's owner is its slot mod the group count, for every slot, th
         const r = l.router(0);
         var s: u32 = 0;
         while (s < SLOTS) : (s += 1) {
-            try std.testing.expectEqual(@as(u16, @intCast(s % g)), l.ownerOf(s));
-            try std.testing.expectEqual(l.ownerOf(s), r.slotToShard(s));
+            try std.testing.expectEqual(@as(u16, @intCast(s % g)), l.groupOfSlot(s));
+            try std.testing.expectEqual(l.groupOfSlot(s), r.slotToShard(s));
         }
     }
 }
@@ -134,19 +148,45 @@ fn routesAroundLayout(a: std.mem.Allocator, path: []const u8, text: []const u8, 
     }
     // The owner rule itself.
     if (is_layout) return null;
-    if (is_router) return modulo(try scan.blankLiterals(a, try scan.codeOf(a, text)), true);
+    const code = try scan.blankLiterals(a, try scan.codeOf(a, text));
+    if (is_router) return modulo(code, true);
     if (scan.wordIndex(all, "Router.init(") != null) return "Router.init(; take the router from the layout";
     if (std.mem.indexOf(u8, all, ".local_shard_id") != null) return "a Router built field by field";
-    return modulo(try scan.blankLiterals(a, try scan.codeOf(a, text)), false);
+    if (builtLayout(a, all)) |why| return why;
+    // Apply's owner is by its `Place`, in `contract/` only: elsewhere a
+    // `Place` of any count would route by it. Tests may compare against it.
+    if (!std.mem.startsWith(u8, path, "src/contract/") and scan.wordIndex(code, "ownerIn") != null) return "ownerIn outside contract/; routing takes the owner from the shard's layout";
+    if (scan.wordIndex(all, "routerOwner") != null) return "routerOwner outside the router; take the router from the layout";
+    return modulo(code, false);
 }
 
-/// Count names that a slot or hash taken modulo would be routing by.
+/// Why `all` builds a layout other than through `init`, or null: a
+/// `Layout{` literal, `.groups =` in a file that names `Layout`, or an
+/// anonymous literal stored straight into a `layout` field.
+fn builtLayout(a: std.mem.Allocator, all: []const u8) ?[]const u8 {
+    if (std.mem.indexOf(u8, all, "Layout{") != null) return "a Layout literal; the shard's comes from Layout.init, a test's from Layout.forTest";
+    const tight = withoutSpace(a, all) catch return "out of memory";
+    if (scan.wordIndex(all, "Layout") != null and std.mem.indexOf(u8, tight, ".groups=") != null) return ".groups = in a file that names Layout; a layout comes from Layout.init";
+    if (std.mem.indexOf(u8, tight, "layout=.{") != null or std.mem.indexOf(u8, tight, "layout=&.{") != null) return "an anonymous literal stored as a layout";
+    return null;
+}
+
+fn withoutSpace(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |c| if (!std.ascii.isWhitespace(c)) try out.append(a, c);
+    return out.items;
+}
+
+/// The count names a slot or hash taken modulo is checked against outside
+/// the router: the names the tree's routing code has used for a group
+/// count. A count under another name passes; see the guard's tests.
 const count_names = [_][]const u8{ "shard_count", "peer_shard_count", "shards", "groups", "count", "n", "g", "G" };
 
-/// A modulo in `code` that routes by slot: anything taken modulo a group
-/// count, as `%`, `%=`, `@mod` or `@rem`. In the router only `% SLOTS` (a
-/// hash to its slot) is allowed. The acceptor's round-robin spreads
-/// connections; it doesn't route by slot.
+/// A modulo in `code` that routes by slot: `%`, `%=`, `@mod` or `@rem` by
+/// one of `count_names`, read as the last name inside the operand, so a
+/// cast or parenthesis around the count doesn't hide it. In the router
+/// only `% SLOTS` (a hash to its slot) is allowed. The acceptor's
+/// round-robin spreads connections; it doesn't route by slot.
 fn modulo(code: []const u8, is_router: bool) ?[]const u8 {
     var i: usize = 0;
     while (i < code.len) : (i += 1) {
@@ -188,19 +228,47 @@ fn modulo(code: []const u8, is_router: bool) ?[]const u8 {
     return null;
 }
 
-/// The operand starting at `at`: an identifier chain after spaces.
+/// The operand starting at `at`, after spaces: a parenthesized or builtin
+/// call's whole argument list (`(n)`, `@as(u32, n)`), else a name chain
+/// with any call or index on it.
 fn operandAfter(code: []const u8, at: usize) []const u8 {
     var start = at;
     while (start < code.len and code[start] == ' ') start += 1;
     var end = start;
-    while (end < code.len and (scan.isIdent(code[end]) or code[end] == '.')) end += 1;
+    if (end < code.len and code[end] == '@') end += 1;
+    while (end < code.len) {
+        if (scan.isIdent(code[end]) or code[end] == '.') {
+            end += 1;
+        } else if (code[end] == '(' or code[end] == '[') {
+            end = closing(code, end) orelse return code[start..code.len];
+        } else break;
+    }
     return code[start..end];
 }
 
-/// The last name in a chain: `count` of `place.count`.
+/// Just past the bracket that closes the one at `open`, or null.
+fn closing(code: []const u8, open: usize) ?usize {
+    var depth: usize = 0;
+    var i = open;
+    while (i < code.len) : (i += 1) switch (code[i]) {
+        '(', '[' => depth += 1,
+        ')', ']' => {
+            depth -= 1;
+            if (depth == 0) return i + 1;
+        },
+        else => {},
+    };
+    return null;
+}
+
+/// The last name inside an operand: `count` of `place.count`, of
+/// `@as(u32, place.count)` and of `(count)`.
 fn lastName(operand: []const u8) []const u8 {
-    const t = std.mem.trimEnd(u8, operand, ")");
-    return if (std.mem.lastIndexOfScalar(u8, t, '.')) |d| t[d + 1 ..] else t;
+    var end = operand.len;
+    while (end > 0 and !scan.isIdent(operand[end - 1])) end -= 1;
+    var start = end;
+    while (start > 0 and scan.isIdent(operand[start - 1])) start -= 1;
+    return operand[start..end];
 }
 
 test "layout: the routing scan catches each way around the layout and passes what isn't routing" {
@@ -220,6 +288,17 @@ test "layout: the routing scan catches each way around the layout and passes wha
         "const r: Router = .{ .shard_count = 4, .local_shard_id = 0 };\n",
         "const r = Router.init(4, 0);\n",
         "const l = Layout.init(4);\n",
+        "const o = slot % @as(u32, self.peer_shard_count);\n",
+        "const o = slot % (n);\n",
+        "const o = @mod(slot, @as(u32, count));\n",
+        "const o = @rem(slot, @intCast(place.count));\n",
+        "const l = Layout{ .groups = n };\n",
+        "const l: Layout = .{ .groups = n };\n",
+        "fn l(n: u16) Layout {\n    return .{ .groups = n };\n}\n",
+        "h.layout = &.{ .groups = n };\n",
+        "const o = layout.ownerIn(.{ .group = 0, .count = n }, slot);\n",
+        "const f = layout.ownerIn;\n",
+        "const o = layout.routerOwner(r, slot);\n",
     };
     for (caught) |c| try std.testing.expect(try routesAroundLayout(a, "src/x.zig", c, &inits) != null);
     const passed = [_][]const u8{
@@ -230,12 +309,16 @@ test "layout: the routing scan catches each way around the layout and passes wha
         "log(\"100% of n\", .{});\n",
         "// slot % n\n",
         "test \"t\" {\n    const l = Layout.forTest(4);\n    _ = l;\n}\n",
+        "const at = (head + 1) % @as(u32, QUEUE_CAPACITY);\n",
+        "self.groups = 3;\n",
     };
     for (passed) |c| try std.testing.expect(try routesAroundLayout(a, "src/x.zig", c, &inits) == null);
     // A test in tests/ may build a layout to route by; the boot one only
     // the shard.
     try std.testing.expect(try routesAroundLayout(a, "tests/e2e/x.zig", "const l = Layout.forTest(4);\n", &inits) == null);
     try std.testing.expect(try routesAroundLayout(a, "tests/e2e/x.zig", "const l = Layout.init(4);\n", &inits) != null);
+    // Apply takes its owner by its Place.
+    try std.testing.expect(try routesAroundLayout(a, "src/contract/x.zig", "return node_layout.ownerIn(place, slot);\n", &inits) == null);
     // The router takes nothing modulo but SLOTS.
     try std.testing.expect(try routesAroundLayout(a, "src/node/router.zig", "return @intCast(s % self.shard_count);\n", &inits) != null);
     try std.testing.expect(try routesAroundLayout(a, "src/node/router.zig", "return @intCast(hash % SLOTS);\n", &inits) == null);
@@ -266,5 +349,5 @@ test "layout: the owner table and where keys land are unchanged" {
         .{ 2, "user:1", 2 }, .{ 7, "stream/events", 11 }, .{ 300, "k", 9 },
     };
     const l = Layout.forTest(12);
-    for (keys) |k| try std.testing.expectEqual(k[2], l.ownerOf(router_mod.slot(router_mod.routeNsKey(NsId.of(k[0]), k[1]))));
+    for (keys) |k| try std.testing.expectEqual(k[2], l.groupOfSlot(router_mod.slot(router_mod.routeNsKey(NsId.of(k[0]), k[1]))));
 }
