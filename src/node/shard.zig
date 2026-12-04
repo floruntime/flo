@@ -866,6 +866,10 @@ pub const Shard = struct {
     /// cap with work left, or resumed connections proposed writes the next
     /// pump sends. Only a leader sets it; nothing clears it on a follower.
     more_work: bool,
+    /// A channel record committed after this tick's channel scan, as a
+    /// step's call that runStepping applied: the next tick sends it rather
+    /// than sleep first. Recomputed at every tick's end.
+    channel_behind: bool = false,
     /// A processing pipeline reads at the next tick: it mustn't sleep
     /// first. Set apart from `more_work`, which the step passes assign
     /// outright after the producers ran; recomputed at every tick's end.
@@ -7593,6 +7597,7 @@ pub const Shard = struct {
         if (leads or holds) self.runStepping();
 
         self.settleConnections();
+        self.noteChannelBehind(leads or holds);
         // Last, after everything this tick applied: what the pipelines do
         // next decides how long the next tick may sleep. Only a leader's,
         // not halted, run; every tick, so it clears the tick it's done.
@@ -7600,6 +7605,20 @@ pub const Shard = struct {
         // stepped down is cleared by the next tick.
         self.notePipelinesNext(leads);
         return events.len;
+    }
+
+    /// Whether the next tick's channel scan has something this one's
+    /// didn't see, under the gate `tickChannels` runs under (a follower
+    /// never scans, so its applies are nothing to wake for) and past its
+    /// early return: with no channel record and no live pressure it scans
+    /// nothing, so there's nothing to send.
+    fn noteChannelBehind(self: *Shard, scans: bool) void {
+        self.channel_behind = false;
+        if (!scans) return;
+        const st = &self.defaultPartition().store;
+        const fams = &st.families;
+        if (fams[channels_mod.OutFam.ID].count == 0 and fams[channels_mod.InFam.ID].count == 0 and fams[channels_mod.ParkFam.ID].count == 0 and !self.channel.pressured(nowMs())) return;
+        self.channel_behind = self.channel.behind(.{ .store = st });
     }
 
     fn notePipelinesNext(self: *Shard, leads: bool) void {
@@ -7614,7 +7633,7 @@ pub const Shard = struct {
     /// How long the next tick may sleep: 0 while there's work (counted
     /// when a due pipeline is all of it), else `sleepMs`.
     fn loopTimeoutMs(self: *Shard, slicing: bool) u32 {
-        const others = self.more_work or self.apply_behind or slicing or self.resume_fds.items.len > 0 or self.quotaWalkDue();
+        const others = self.more_work or self.apply_behind or self.channel_behind or slicing or self.resume_fds.items.len > 0 or self.quotaWalkDue();
         if (others) return 0;
         if (self.producers_due) {
             self.processing_unslept_ticks += 1;
@@ -34987,6 +35006,119 @@ test "Shard: a step's call of an action on another shard is answered there, and 
     _ = try proposeAction(a, .step_call_clear, action_entries.CallClear.Value{ .ns = ns_table.DEFAULT.int(), .slot = calls_machine.callerSlot(.default, n.workflow), .run = rid });
     two.settle();
     try std.testing.expect(callIn(a, n.workflow, rid) == null);
+}
+
+/// A call from shard 0 to an action on shard 1, applied on shard 0 with
+/// no channel scan after it, as runStepping applies a step's call.
+fn callAppliedUnscanned(two: *TwoShards, rb: *[run_id_mod.MAX_ID_LEN]u8) !void {
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const a = &two.shards[0];
+    var ab: [16]u8 = undefined;
+    var wb: [16]u8 = undefined;
+    const n = try callNames(two, 1, 0, &ab, &wb);
+    const rid = a.run_id_gen.next(.action, node_router.nsKeySlot(.default, n.action), a.raft_node.current_term, rb);
+    _ = try proposeAction(&two.shards[1], .action_register, testRegister(n.action));
+    two.settle();
+    // Each shard's scan has seen everything up to here.
+    for (&two.shards) |*s| s.tickChannels();
+    two.settle();
+    for (&two.shards) |*s| s.tickChannels();
+    try proposeCall(a, n.action, n.workflow, rid, false);
+    _ = a.applyCommitted();
+}
+
+test "Shard: a call applied after its tick's channel scan is sent at the next tick, not after the idle sleep, and once sent nothing keeps the loop up" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    var rb: [run_id_mod.MAX_ID_LEN]u8 = undefined;
+    try callAppliedUnscanned(&two, &rb);
+    a.more_work = false;
+    // Its quota walk would keep the loop up too: out of the way.
+    a.quota_propose_refused = true;
+    // A follower never scans: nothing for it to wake for.
+    a.noteChannelBehind(false);
+    try std.testing.expect(!a.channel_behind);
+    // The leader's next tick doesn't sleep: the call waits in its outbox.
+    a.noteChannelBehind(true);
+    try std.testing.expect(a.channel_behind);
+    try std.testing.expectEqual(@as(u32, 0), a.loopTimeoutMs(false));
+    // That tick's scan sends it, and the loop may sleep again.
+    const before = b.mailbox.inbox.pending();
+    a.tickChannels();
+    try std.testing.expect(b.mailbox.inbox.pending() > before);
+    a.noteChannelBehind(true);
+    try std.testing.expect(!a.channel_behind);
+    try std.testing.expect(a.loopTimeoutMs(false) > 0);
+    // A shard whose channels hold nothing (a sender's last message acked
+    // and trimmed, nothing ever received) stops its scans early, so the
+    // trim's commit is never seen: that mustn't keep an idle shard up.
+    const one = &two.shards[1];
+    const fams = &one.defaultPartition().store.families;
+    for ([_]usize{ channels_mod.OutFam.ID, channels_mod.InFam.ID, channels_mod.ParkFam.ID }) |id| try std.testing.expectEqual(@as(usize, 0), fams[id].count);
+    one.channel.seen.out +%= 1;
+    try std.testing.expect(one.channel.behind(.{ .store = &one.defaultPartition().store }));
+    one.noteChannelBehind(true);
+    try std.testing.expect(!one.channel_behind);
+}
+
+test "Shard: a follower holding channel records doesn't keep its loop up for them, through a whole tick" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    var rb: [run_id_mod.MAX_ID_LEN]u8 = undefined;
+    try callAppliedUnscanned(&two, &rb);
+    // Its outbox holds the call's message, committed after its last scan.
+    const fams = &a.defaultPartition().store.families;
+    try std.testing.expect(fams[channels_mod.OutFam.ID].count > 0);
+    try std.testing.expect(a.channel.behind(.{ .store = &a.defaultPartition().store }));
+    // A follower never scans its channels, so nothing it applies is work
+    // for the next tick: a tick that asked as a leader would spin for good.
+    a.raft_node.role = .follower;
+    _ = try a.tick(0);
+    try std.testing.expect(!a.channel_behind);
+    a.more_work = false;
+    a.apply_behind = false;
+    a.quota_propose_refused = true;
+    try std.testing.expect(a.loopTimeoutMs(false) > 0);
+}
+
+test "Shard: a call its scan can't send yet, its entry not yet on disk, doesn't keep the loop up" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer std.testing.allocator.free(data_dir);
+    var two: TwoShards = undefined;
+    try two.initAt(data_dir);
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    var rb: [run_id_mod.MAX_ID_LEN]u8 = undefined;
+    try callAppliedUnscanned(&two, &rb);
+    a.more_work = false;
+    // Its quota walk would keep the loop up too: out of the way.
+    a.quota_propose_refused = true;
+    // Under async_flush nothing is on disk until a flush: the scan holds it.
+    try std.testing.expect(a.channelDurable() < a.raft_node.last_applied);
+    a.noteChannelBehind(true);
+    try std.testing.expect(a.channel_behind);
+    const before = b.mailbox.inbox.pending();
+    a.tickChannels();
+    try std.testing.expectEqual(before, b.mailbox.inbox.pending());
+    // Seen and unsendable is not work: the loop sleeps, every tick after.
+    for (0..3) |_| {
+        a.noteChannelBehind(true);
+        try std.testing.expect(!a.channel_behind);
+        try std.testing.expect(a.loopTimeoutMs(false) > 0);
+        a.tickChannels();
+    }
+    // Flushed, its next scan sends it.
+    try a.flushSegmentToDisk();
+    a.tickChannels();
+    try std.testing.expect(b.mailbox.inbox.pending() > before);
 }
 
 test "Shard: a step's call whose start a repair skipped is refused, saying so, and its action never runs" {
