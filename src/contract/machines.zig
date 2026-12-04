@@ -150,15 +150,21 @@ test "no file outside the allowed ones names a clock" {
             }
             if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
             for (clock_allowed) |ok| if (allowedPath(path, ok[0])) continue :files;
+            var is_machine = false;
             for (machine_files) |f| {
-                if (std.mem.eql(u8, f[1], path)) machines_seen += 1;
+                if (std.mem.eql(u8, f[1], path)) is_machine = true;
             }
+            if (is_machine) machines_seen += 1;
             seen += 1;
             const code = try codeOf(a, try stdx.fs.readFileAlloc(a, path, 64 << 20));
             if (clockIn(code)) |c| {
                 std.debug.print("{s} names a clock ({s}): an apply must take its time from the entry's stamp\n", .{ path, c });
                 return error.ClockNamedUnderApply;
             }
+            if (is_machine) if (clockWrapperIn(code)) |c| {
+                std.debug.print("{s} names a clock wrapper ({s}): an apply must take its time from the entry's stamp\n", .{ path, c });
+                return error.ClockNamedUnderApply;
+            };
         }
     }
     // The walk saw the tree, every machine's file among it.
@@ -173,14 +179,45 @@ fn allowedPath(path: []const u8, ok: []const u8) bool {
 /// The clock name `code` holds, if any. `stdx.time` holds only clocks and
 /// `sleep`, so naming the module is naming a clock, but for a sleep.
 fn clockIn(code: []const u8) ?[]const u8 {
-    const names = [_][]const u8{ "milliTimestamp", "nanoTimestamp", "microTimestamp", "monotonicMs", "monotonicNs", "clock_gettime", "Instant", "time.Timer", "time.timestamp", "Io.Clock", "Timestamp.now" };
+    const names = [_][]const u8{ "milliTimestamp", "nanoTimestamp", "microTimestamp", "monotonicMs", "monotonicNs", "clock_gettime", "gettimeofday", "mach_absolute_time", "Instant", "time.Timer", "time.timestamp", "Io.Clock", "Timestamp.now" };
     for (names) |n| if (std.mem.indexOf(u8, code, n) != null) return n;
-    for ([_][]const u8{ "stdx.time", "\"stdx\").time" }) |m| {
-        var from: usize = 0;
-        while (std.mem.indexOfPos(u8, code, from, m)) |at| : (from = at + 1) {
-            if (!std.mem.startsWith(u8, code[at + m.len ..], ".sleep(")) return m;
-        }
+    if (moduleTimeIn(code, "stdx.time") or moduleTimeIn(code, "\"stdx\").time")) return "stdx.time";
+    // The module bound to a name first: `const s = @import("stdx");` then
+    // `s.time`.
+    const import = "= @import(\"stdx\")";
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, code, from, import)) |at| : (from = at + 1) {
+        const line_start = if (std.mem.lastIndexOfScalar(u8, code[0..at], '\n')) |nl| nl + 1 else 0;
+        const decl = std.mem.trim(u8, code[line_start..at], " \t");
+        const name_start = (std.mem.lastIndexOfScalar(u8, decl, ' ') orelse continue) + 1;
+        const name = std.mem.trimEnd(u8, decl[name_start..], ":");
+        if (name.len == 0 or std.mem.eql(u8, name, "stdx")) continue;
+        var buf: [64]u8 = undefined;
+        const field = std.fmt.bufPrint(&buf, "{s}.time", .{name}) catch continue;
+        if (moduleTimeIn(code, field)) return "stdx.time";
     }
+    return null;
+}
+
+/// Whether `code` names `module` (the stdx time module, however it's
+/// reached) other than for a sleep, with no identifier character before it.
+fn moduleTimeIn(code: []const u8, module: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, code, from, module)) |at| : (from = at + 1) {
+        if (at > 0 and (std.ascii.isAlphanumeric(code[at - 1]) or code[at - 1] == '_')) continue;
+        const after = code[at + module.len ..];
+        if (after.len > 0 and (std.ascii.isAlphanumeric(after[0]) or after[0] == '_')) continue;
+        if (!std.mem.startsWith(u8, after, ".sleep(")) return true;
+    }
+    return false;
+}
+
+/// A clock wrapper `code` names, if any: the allowlisted files' clocks,
+/// reached through a type or a function that hides the read. Checked in
+/// machine files only, where none of them has a reason to be.
+fn clockWrapperIn(code: []const u8) ?[]const u8 {
+    const names = [_][]const u8{ "nowMs", ".now(", "WallClock", "ReadClock", "read_clock", "wall_clock_ms", "mono_ms", "calculateDelay" };
+    for (names) |n| if (std.mem.indexOf(u8, code, n) != null) return n;
     return null;
 }
 
@@ -201,7 +238,10 @@ fn codeOf(a: std.mem.Allocator, text: []const u8) ![]const u8 {
             try out.appendSlice(a, text[i..end]);
             i = end;
         } else if (std.mem.startsWith(u8, text[i..], "test ") and (i == 0 or text[i - 1] == '\n')) {
-            i = blockEnd(text, std.mem.indexOfScalarPos(u8, text, i, '{') orelse text.len);
+            // The name first, so a brace in it isn't taken for the body's.
+            var at = i + "test ".len;
+            if (at < text.len and text[at] == '"') at = literalEnd(text, at);
+            i = blockEnd(text, std.mem.indexOfScalarPos(u8, text, at, '{') orelse text.len);
         } else {
             try out.append(a, text[i]);
             i += 1;
@@ -254,4 +294,16 @@ test "the clock scan skips comments, tests and strings, and catches an alias or 
     try std.testing.expect(clockIn(try codeOf(aa, "_ = stdx.time.timestamp();\n")) != null);
     try std.testing.expect(clockIn(try codeOf(aa, "var t = try std.time.Timer.start();\n")) != null);
     try std.testing.expect(clockIn(try codeOf(aa, "stdx.time.sleep(1);\n")) == null);
+    // A brace in a test's name doesn't hide what follows the test.
+    try std.testing.expect(clockIn(try codeOf(aa, "test \"a {{ in the name\" {\n}\nconst wall = stdx.time.milliTimestamp;\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "test \"a } in the name\" {\n    _ = milliTimestamp();\n}\n")) == null);
+    // The module bound to a name first.
+    try std.testing.expect(clockIn(try codeOf(aa, "const s = @import(\"stdx\");\nconst t = s.time;\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "const s = @import(\"stdx\");\nfn f() void {\n    s.time.sleep(1);\n}\n")) == null);
+    try std.testing.expect(clockIn(try codeOf(aa, "const s = @import(\"stdx\");\nconst x = s.timeout;\n")) == null);
+    try std.testing.expect(clockIn(try codeOf(aa, "_ = std.c.gettimeofday(&tv, null);\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "_ = mach_absolute_time();\n")) != null);
+    // A wrapper, in a machine file.
+    try std.testing.expect(clockWrapperIn(try codeOf(aa, "const t = (@import(\"../raft/node.zig\").WallClock{}).read();\n")) != null);
+    try std.testing.expect(clockWrapperIn(try codeOf(aa, "const t = self.now();\n")) != null);
 }
