@@ -1577,6 +1577,23 @@ pub const WorkflowHandler = struct {
         return n;
     }
 
+    /// How long until the stepping duty has a timer or a paced run to take,
+    /// as a span on this handler's clock, the one both heaps' times are
+    /// on; at or below 0 when one is due. Null when the duty wouldn't take
+    /// it: only a ready leader's built caches are popped, and a halted
+    /// shard holds the duty (`leaderReady` is already false when halted;
+    /// the check says so outright). The earliest entry may be stale, a
+    /// deferral replaced or a wait the run moved past: it wakes the loop
+    /// once and is dropped when it pops.
+    pub fn nextStepDueInMs(self: *const WorkflowHandler, shard: *const Shard) ?i64 {
+        if (!shard.raft_node.leaderReady() or shard.offline != null or shard.halted != null) return null;
+        if (!self.caches_built) return null;
+        var at: ?i64 = null;
+        if (self.timers.peek()) |t| at = t.at_ms;
+        if (self.paced.peek()) |p| at = if (at) |a| @min(a, p.at_ms) else p.at_ms;
+        return (at orelse return null) - self.nowMs();
+    }
+
     fn clearPaced(self: *WorkflowHandler) void {
         while (self.paced.pop()) |t| self.allocator.free(t.ns_key);
         var it = self.paced_runs.keyIterator();
