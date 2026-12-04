@@ -9,6 +9,10 @@ const std = @import("std");
 
 pub const Plant = enum {
     none,
+    /// A channel send goes to the group after its slot's owner.
+    route_to_non_owner,
+    /// A channel send is stamped one layout epoch past its group's.
+    stamp_high_epoch,
     /// The Raft log has no source below its ring.
     no_catch_up,
     /// A follower commits up to its own last index, not the last the RPC verified.

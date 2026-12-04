@@ -77,3 +77,5 @@ workflow-history-skip-untaken.json	history_skip_untaken	--workflows	-	workflow_r
 workflow-quota-reserve-omits-step.json	quota_reserve_omits_step	--workflows	-	workflow_run_rule	grew past what their reserves held
 workflow-runs-bulk-bound.json	runs_bulk_ignores_bound	--workflows --bulk-deletes	-	workflow_run_rule	a run the ledger holds is gone
 actions-bulk-bound.json	runs_bulk_ignores_bound	--actions --bulk-deletes	-	action_rule	a bulk delete took a run its own delete wouldn.t
+channel-route-to-non-owner.json	route_to_non_owner	--groups=4	-	crash	refused as moved
+channel-stamp-high-epoch.json	stamp_high_epoch	--groups=4	-	crash	refused as moved

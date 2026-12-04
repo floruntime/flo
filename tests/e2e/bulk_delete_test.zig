@@ -274,7 +274,7 @@ test "e2e/workflow/cluster: four concurrent runs-delete of one workflow, sent to
 /// The shard `name` routes to among `shards`, in namespace `id`.
 fn shardOfName(shards: u16, id: @import("src").node.router.NamespaceId, name: []const u8) u16 {
     const router = @import("src").node.router;
-    return switch (router.Router.init(shards, 0).route(router.routeNsKey(id, name))) {
+    return switch (@import("src").node.layout.Layout.init(shards).router(0).route(router.routeNsKey(id, name))) {
         .local => 0,
         .shard => |s| s.shard_id,
     };

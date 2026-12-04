@@ -104,9 +104,13 @@ pub const CHARGED = [_]u16{
 /// The families the pool is not charged for: the node's own state, and a
 /// workflow run's history, which is bounded on disk instead.
 pub const EXEMPT = [_]u16{
+    // slots.own: at most a row per slot, bounded by the slot table
+    6,
     // settings: policy, node, budget, bind
-    50, 51,
-    52, 68,
+    50,
+    51,
+    52,
+    68,
     // channels: in (one record per sender group)
     57,
     // history.wf: a workflow run's history rows, bounded on disk instead
