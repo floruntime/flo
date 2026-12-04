@@ -38,6 +38,8 @@
   "processing_percent": 0,
   "workflow_percent": 51,
   "kv_reap_percent": 0,
+  "bulk_delete_percent": 0,
+  "quota_percent": 2,
   "memory_share": 0,
   "stream_config_percent": 0,
   "namespace_creates": false,

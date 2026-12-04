@@ -70,9 +70,9 @@ pub const Router = struct {
 
     // ─── Core routing ────────────────────────────────────────────────────
 
-    /// Map a slot to the shard that owns it.
+    /// Map a slot to the shard that owns it: the layout's owner.
     pub fn slotToShard(self: Router, s: u32) u16 {
-        return @intCast(s % self.shard_count);
+        return @import("layout.zig").owner(self.shard_count, s);
     }
 
     /// Full route: hash → slot → local-or-forward decision (single-node).

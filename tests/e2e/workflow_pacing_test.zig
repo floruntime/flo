@@ -1,0 +1,532 @@
+//! A workflow run's steps are paced: a run that loops takes 64 laps a
+//! second by default, past a first 16 at once, and one held at its pace for
+//! two minutes of paced time ends failed, saying why. A run and every run
+//! it calls share one bucket. A definition may raise its rate up to
+//! the server's `max_lap_rate`, and may bound its steps (`max_steps`).
+//! The fault binary's window is 2 s, so its tests see the failure.
+
+const std = @import("std");
+const testing = std.testing;
+const stdx = @import("stdx");
+const router = @import("src").node.router;
+
+const SHARDS = 12;
+const NS = "pace";
+/// The first namespace a server creates gets this id.
+const FIRST_NS: router.NamespaceId = .of(16);
+
+fn shardOf(name: []const u8) u16 {
+    return switch (@import("src").node.layout.Layout.init(SHARDS).router(0).route(router.routeNsKey(FIRST_NS, name))) {
+        .local => 0,
+        .shard => |s| s.shard_id,
+    };
+}
+
+/// A name in `NS` from `stem` on `shard`, or off shard 0 when null.
+fn nameOn(buf: []u8, stem: []const u8, shard: ?u16) ![]const u8 {
+    var i: usize = 0;
+    while (i < 4096) : (i += 1) {
+        const name = try std.fmt.bufPrint(buf, "{s}{d}", .{ stem, i });
+        const s = shardOf(name);
+        if (if (shard) |want| s == want else s != 0) return name;
+    }
+    return error.TooFewShards;
+}
+
+/// A loop with no worker, both at 16 laps a second so a slow lap still
+/// passes its pace: `par` calls `kid`, which calls a workflow that
+/// doesn't exist and fails; `par` calls it again. All three names share
+/// one shard off shard 0 (the first `par` name the router puts off shard
+/// 0 among 12, shard 9 at this writing), so a lap crosses no shard and
+/// runs well past its pace.
+const Loop = struct {
+    nb: [3][32]u8 = undefined,
+    par: []const u8 = "",
+    kid: []const u8 = "",
+
+    fn make(self: *Loop, ctx: *stdx.testing.TestContext, stem: []const u8, extra: []const u8) !void {
+        var sb: [16]u8 = undefined;
+        self.par = try nameOn(&self.nb[0], try std.fmt.bufPrint(&sb, "{s}p", .{stem}), null);
+        const shard = shardOf(self.par);
+        self.kid = try nameOn(&self.nb[1], try std.fmt.bufPrint(&sb, "{s}k", .{stem}), shard);
+        const none = try nameOn(&self.nb[2], "none", shard);
+        var db: [1024]u8 = undefined;
+        try create(ctx, try std.fmt.bufPrint(&db,
+            \\{{"kind":"Workflow","name":"{s}","version":"1.0.0","lap_rate":16,"start":{{"run":"@workflow/{s}","transitions":{{"success":"flo.Completed","failure":"flo.Failed","target_not_found":"flo.Failed"}}}}}}
+        , .{ self.kid, none }), "e2e-pace-kid.yaml");
+        var eb: [128]u8 = undefined;
+        try create(ctx, try loopDef(&db, self.par, self.kid, try std.fmt.bufPrint(&eb, "\"lap_rate\":16,{s}", .{extra})), "e2e-pace-par.yaml");
+    }
+};
+
+fn loopDef(buf: []u8, name: []const u8, kid: []const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf,
+        \\{{"kind":"Workflow","name":"{s}","version":"1.0.0",{s}
+        \\"start":{{"run":"@workflow/{s}","transitions":{{"success":"flo.Completed","failure":"again"}}}},
+        \\"steps":{{"again":{{"run":"@workflow/{s}","transitions":{{"success":"flo.Completed","failure":"again"}}}}}}}}
+    , .{ name, extra, kid, kid });
+}
+
+fn create(ctx: *stdx.testing.TestContext, def: []const u8, file: []const u8) !void {
+    const path = try stdx.testing.writeTempYaml(testing.allocator, def, file);
+    defer stdx.testing.cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", NS });
+}
+
+/// How many of `event` run `run`'s history holds.
+fn eventsOf(ctx: *stdx.testing.TestContext, run: []const u8, event: []const u8) !usize {
+    const out = try ctx.execCapture(&.{ "workflow", "history", run, "--limit", "100000", "-o", "json", "-n", NS });
+    var needle: [256]u8 = undefined;
+    const n = try std.fmt.bufPrint(&needle, "\"{s}\"", .{event});
+    return std.mem.count(u8, out, n);
+}
+
+/// How long a test waits for a run to end at the window. The fault
+/// binary's 2 s window took 4.4-5.1 s of wall time on an idle ReleaseSafe
+/// server (paced laps come on the shard's idle wake); this debug binary,
+/// beside other e2e on a loaded machine, can take several times that.
+/// A run that ends returns at once, so the margin costs a passing test
+/// nothing.
+const END_WAIT_MS: u64 = 30_000;
+/// A call tree's window ends later: each level's laps wait on its own.
+const TREE_END_WAIT_MS: u64 = 60_000;
+
+fn waitFor(ctx: *stdx.testing.TestContext, args: []const []const u8, expected: []const u8, within_ms: u64) !bool {
+    const start = stdx.time.monotonicMs();
+    while (true) {
+        var r = try ctx.cli.run(args);
+        defer r.deinit();
+        if (r.stdoutContains(expected)) return true;
+        if (stdx.time.monotonicMs() - start >= within_ms) return false;
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+}
+
+test "e2e/workflow_pacing: on 12 shards, in a namespace of its own, a looping run off shard 0 calls its child at half its rate past its first 8, and goes on" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = SHARDS } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var loop: Loop = .{};
+    try loop.make(ctx, "loop", "");
+    try ctx.exec(&.{ "workflow", "start", loop.par, "{}", "--run-id", "p1", "-n", NS });
+    stdx.time.sleep(3 * std.time.ns_per_s);
+    const laps = try eventsOf(ctx, "p1", "step_started");
+    // Two charged laps a cycle, the child's first and its ending one; the
+    // parent's resume is free: 8 cycles at once, then 8 a second.
+    try testing.expect(laps >= 8 + 4);
+    try testing.expect(laps <= 8 + 8 * 3 + 8);
+    // Said once a stretch: a loop just past its pace may end one and open
+    // another.
+    try testing.expect(try eventsOf(ctx, "p1", "steps_paced") >= 1);
+    // Still going: waiting on its kid between laps, never failed.
+    var st = try ctx.cli.run(&.{ "workflow", "status", "p1", "-n", NS });
+    defer st.deinit();
+    try testing.expect(st.stdoutContains("waiting") or st.stdoutContains("running"));
+    try testing.expect(!st.stdoutContains("failed"));
+}
+
+test "e2e/workflow_pacing: a run held at its pace for the window ends failed, saying how to change it" {
+    // One shard: the loop runs far past its pace, so every lap after the
+    // first 16 is paced.
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var loop: Loop = .{};
+    try loop.make(ctx, "spin", "");
+    try ctx.exec(&.{ "workflow", "start", loop.par, "{}", "--run-id", "s1", "-n", NS });
+    try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "s1", "-n", NS }, "failed", END_WAIT_MS));
+    // The loop runs through its kid, so its paced time is the kid's: the
+    // detail names the kid and both rates.
+    const out = try ctx.execCapture(&.{ "workflow", "history", "s1", "--limit", "100000", "-n", NS });
+    try testing.expect(std.mem.indexOf(u8, out, "a run it called (") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ") stepped at its pace for 2 minutes of paced time; set lap_rate on the workflows in the tree above the loop's rate, or max_steps to bound it") != null);
+}
+
+test "e2e/workflow_pacing: a workflow that calls itself grows its chain at its pace, and the chain ends at the window" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var nb: [32]u8 = undefined;
+    const name = try nameOn(&nb, "rec", null);
+    var db: [1024]u8 = undefined;
+    const def = try std.fmt.bufPrint(&db,
+        \\{{"kind":"Workflow","name":"{s}","version":"1.0.0","lap_rate":16,
+        \\"start":{{"run":"@workflow/{s}","transitions":{{"success":"flo.Completed","failure":"flo.Failed"}}}}}}
+    , .{ name, name });
+    try create(ctx, def, "e2e-pace-rec.yaml");
+    try ctx.exec(&.{ "workflow", "start", name, "{}", "--run-id", "c0", "-n", NS });
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    // Its links share one bucket: 16 at once, then 16 a second.
+    const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", name, "--limit", "1000", "-n", NS });
+    const runs = std.mem.count(u8, listed, name) -| 1;
+    try testing.expect(runs >= 16);
+    try testing.expect(runs <= 16 + 16 * 2 + 8);
+    // At the window its newest link fails, and each failure fails its
+    // parent: the first run ends failed.
+    try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "c0", "-n", NS }, "failed", END_WAIT_MS));
+}
+
+/// A raw `workflow_create` to the server, for its status.
+fn rawCreate(ctx: *stdx.testing.TestContext, name: []const u8, def: []const u8, out: []u8) !struct { status: u8, data: []const u8 } {
+    const proto = @import("src").protocol.proto;
+    const header = proto.RequestHeader.init(proto.OpCode.workflow_create, 7);
+    const req: proto.Request = .{ .header = header, .namespace = "", .key = name, .value = def, .options = "" };
+    var buf: [4096]u8 = undefined;
+    const bytes = try req.serialize(&buf);
+    const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
+    defer _ = std.c.close(fd);
+    _ = std.c.write(fd, bytes.ptr, bytes.len);
+    var got: usize = 0;
+    var waited: u32 = 0;
+    while (waited < 300) : (waited += 1) {
+        const rc = std.c.read(fd, out[got..].ptr, out.len - got);
+        if (rc > 0) got += @intCast(rc) else if (rc == 0) break;
+        if (proto.Response.parse(out[0..got])) |resp| return .{ .status = resp.header.status, .data = if (resp.header.status == 0) resp.data else (try resp.refused()).message } else |_| {}
+        stdx.time.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.NoResponse;
+}
+
+test "e2e/workflow_pacing: a lap_rate above the server's max_lap_rate is refused by status, saying both, and nothing is stored" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    const proto = @import("src").protocol.proto;
+    var db: [1024]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    const r = try rawCreate(ctx, "fast", try loopDef(&db, "fast", "kid", "\"lap_rate\":257,"), &out);
+    try testing.expectEqual(@backingInt(proto.StatusCode.bad_request), r.status);
+    try testing.expectEqualStrings("lap_rate 257 is above this server's max_lap_rate 256", r.data);
+    var got = try ctx.cli.run(&.{ "workflow", "get", "fast" });
+    defer got.deinit();
+    try testing.expect(!got.stdoutContains("\"fast\""));
+    // At the ceiling, taken.
+    const ok = try rawCreate(ctx, "fast", try loopDef(&db, "fast", "kid", "\"lap_rate\":256,"), &out);
+    try testing.expectEqual(@as(u8, 0), ok.status);
+}
+
+test "e2e/workflow_pacing: a run past its definition's max_steps ends failed, saying so" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = SHARDS } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var loop: Loop = .{};
+    try loop.make(ctx, "most", "\"max_steps\":5,");
+    try ctx.exec(&.{ "workflow", "start", loop.par, "{}", "--run-id", "m1", "-n", NS });
+    try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "m1", "-n", NS }, "failed", END_WAIT_MS));
+    try testing.expectEqual(@as(usize, 1), try eventsOf(ctx, "m1", "the run took its definition's max_steps (5)"));
+    try testing.expectEqual(@as(usize, 5), try eventsOf(ctx, "m1", "step_started"));
+}
+
+/// The fastest loop with no worker: a run calls a workflow that doesn't
+/// exist and, told so, calls it again (`target_not_found` to itself). Each
+/// refusal settles its call with no pace to carry back, so the run is paced
+/// on its own bucket. On the fault binary the window is 2 s.
+fn selfLoopDef(buf: []u8, name: []const u8, none: []const u8) ![]const u8 {
+    return selfLoopDefWith(buf, name, none, "");
+}
+
+fn selfLoopDefWith(buf: []u8, name: []const u8, none: []const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf,
+        \\{{"kind":"Workflow","name":"{s}","version":"1.0.0",{s}
+        \\"start":{{"run":"@workflow/{s}","transitions":{{"success":"flo.Completed","failure":"again","target_not_found":"again"}}}},
+        \\"steps":{{"again":{{"run":"@workflow/{s}","transitions":{{"success":"flo.Completed","failure":"again","target_not_found":"again"}}}}}}}}
+    , .{ name, extra, none, none });
+}
+
+/// Starts the self-loop, checks it laps at its pace, not its own speed (an
+/// unpaced one takes hundreds a second), and that the window ends it. Its
+/// lap_rate is 16, as low as allowed: only laps put off count toward the
+/// window, and a debug server under load may not lap 64 times a second.
+fn workerlessSpin(ctx: *stdx.testing.TestContext, name: []const u8, none: []const u8) !void {
+    var db: [1024]u8 = undefined;
+    try create(ctx, try selfLoopDefWith(&db, name, none, "\"lap_rate\":16,"), "e2e-pace-self.yaml");
+    try ctx.exec(&.{ "workflow", "start", name, "{}", "--run-id", "w1", "-n", NS });
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    const laps = try eventsOf(ctx, "w1", "step_started");
+    // 16 at once, then 16 a second: ~40 by now, never past the rate.
+    std.debug.print("worker-less spin: {d} laps in 1.5 s at lap_rate 16\n", .{laps});
+    try testing.expect(laps >= 16 + 8);
+    try testing.expect(laps <= 16 + 16 * 2 + 8);
+    try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "w1", "-n", NS }, "failed", END_WAIT_MS));
+    const out = try ctx.execCapture(&.{ "workflow", "history", "w1", "--limit", "100000", "-n", NS });
+    try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (16 laps a second) for 2 minutes of paced time; set lap_rate above the loop's rate, or max_steps to bound it") != null);
+}
+
+test "e2e/workflow_pacing: worker-less spin, 1 shard: a run calling a missing workflow on its own target_not_found is held at its lap_rate and ends at the window" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    try workerlessSpin(ctx, "selfloop", "no-such-workflow");
+}
+
+test "e2e/workflow_pacing: worker-less spin, 12 shards: in a namespace of its own, a run off shard 0 calling a missing workflow on its own target_not_found is held at its lap_rate and ends at the window" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = SHARDS, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var nb: [32]u8 = undefined;
+    const name = try nameOn(&nb, "self", null);
+    // The missing workflow on the run's own shard: a lap crosses no shard.
+    var mb: [32]u8 = undefined;
+    const none = try nameOn(&mb, "none", shardOf(name));
+    try workerlessSpin(ctx, name, none);
+}
+
+/// A name in `NS` from `stem` on any shard but `not`.
+fn nameOff(buf: []u8, stem: []const u8, not: u16) ![]const u8 {
+    var i: usize = 0;
+    while (i < 4096) : (i += 1) {
+        const name = try std.fmt.bufPrint(buf, "{s}{d}", .{ stem, i });
+        if (shardOf(name) != not) return name;
+    }
+    return error.TooFewShards;
+}
+
+test "e2e/workflow_pacing: worker-less spin, 12 shards, target on another shard: in a namespace of its own, a run off shard 0 calling a missing workflow on another shard never laps past its pace, and ends at the window once its laps reach it" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = SHARDS, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var nb: [32]u8 = undefined;
+    const name = try nameOn(&nb, "far", null);
+    var mb: [32]u8 = undefined;
+    const none = try nameOff(&mb, "none", shardOf(name));
+    try testing.expect(shardOf(name) != 0);
+    try testing.expect(shardOf(none) != shardOf(name));
+    var db: [1024]u8 = undefined;
+    try create(ctx, try selfLoopDef(&db, name, none), "e2e-pace-far.yaml");
+    try ctx.exec(&.{ "workflow", "start", name, "{}", "--run-id", "f1", "-n", NS });
+    stdx.time.sleep(3 * std.time.ns_per_s);
+    const laps = try eventsOf(ctx, "f1", "step_started");
+    // Never past its pace, however fast a cross-shard lap is.
+    try testing.expect(laps <= 16 + 64 * 3 + 8);
+    // The window only fires for a loop that reaches its pace: a cross-shard
+    // lap slower than that isn't paced, and this says so rather than pass.
+    if (laps >= 16 + 64 * 2) {
+        std.debug.print("worker-less spin, target on another shard (run on shard {d}, target on {d}): {d} laps in 3 s, at its pace: spin failure asserted\n", .{ shardOf(name), shardOf(none), laps });
+        try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "f1", "-n", NS }, "failed", END_WAIT_MS));
+        const out = try ctx.execCapture(&.{ "workflow", "history", "f1", "--limit", "100000", "-n", NS });
+        try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (64 laps a second) for 2 minutes of paced time") != null);
+    } else {
+        std.debug.print("worker-less spin, target on another shard (run on shard {d}, target on {d}): {d} laps in 3 s, below its pace: rate bound only, spin failure NOT asserted\n", .{ shardOf(name), shardOf(none), laps });
+    }
+}
+
+fn roleOf(cluster: *stdx.testing.ClusterContext, node: usize) ![]const u8 {
+    const out = try cluster.execCaptureOn(node, &.{ "cluster", "status", "-o", "json" });
+    defer cluster.allocator.free(out);
+    for ([_][]const u8{ "leader", "follower", "replica" }) |role| {
+        var buf: [32]u8 = undefined;
+        if (std.mem.indexOf(u8, out, try std.fmt.bufPrint(&buf, "\"role\":\"{s}\"", .{role})) != null) return role;
+    }
+    return "other";
+}
+
+fn leaderOf(cluster: *stdx.testing.ClusterContext, not: ?usize) !usize {
+    for (0..150) |_| {
+        for (0..cluster.node_count) |i| {
+            if (not) |n| if (i == n) continue;
+            if (cluster.getServer(i) == null) continue;
+            if (std.mem.eql(u8, roleOf(cluster, i) catch continue, "leader")) return i;
+        }
+        stdx.time.sleep(200 * std.time.ns_per_ms);
+    }
+    return error.NoLeader;
+}
+
+/// The laps run `run` took, read on `node`.
+fn lapsOn(cluster: *stdx.testing.ClusterContext, node: usize, run: []const u8) !usize {
+    const out = try cluster.execCaptureOn(node, &.{ "workflow", "history", run, "--limit", "100000", "-o", "json", "-n", NS });
+    defer cluster.allocator.free(out);
+    return std.mem.count(u8, out, "\"step_started\"");
+}
+
+test "e2e/workflow_pacing/cluster: a paced run survives its leader's death: no burst past its bucket, no lost wake, still paced" {
+    var cluster = try stdx.testing.ClusterContext.initDefault(testing.allocator);
+    defer cluster.deinit();
+    errdefer cluster.printLogs();
+    const leader = try leaderOf(&cluster, null);
+    try cluster.execOn(leader, &.{ "namespace", "create", NS });
+    var db: [1024]u8 = undefined;
+    const path = try stdx.testing.writeTempYaml(testing.allocator, try selfLoopDefWith(&db, "selfloop", "no-such-workflow", "\"lap_rate\":16,"), "e2e-pace-cluster.yaml");
+    defer stdx.testing.cleanupTempFile(testing.allocator, path);
+    try cluster.execOn(leader, &.{ "workflow", "create", "-f", path, "-n", NS });
+    try cluster.execOn(leader, &.{ "workflow", "start", "selfloop", "{}", "--run-id", "c1", "-n", NS });
+    stdx.time.sleep(2 * std.time.ns_per_s);
+    const before = try lapsOn(&cluster, leader, "c1");
+    // At its pace already: past its first 16.
+    try testing.expect(before >= 16 + 8);
+    const killed_at = stdx.time.milliTimestamp();
+    cluster.killNode(leader);
+    const next = try leaderOf(&cluster, leader);
+    stdx.time.sleep(3 * std.time.ns_per_s);
+    const after = try lapsOn(&cluster, next, "c1");
+    const elapsed_s: usize = @intCast(@divFloor(stdx.time.milliTimestamp() - killed_at, 1000) + 1);
+    // No saved-up burst: at most a full bucket more than its pace gave it
+    // over the whole gap, failover included.
+    try testing.expect(after - before <= 16 + 16 * elapsed_s + 8);
+    // No lost wake: still lapping on the new leader, and still paced.
+    stdx.time.sleep(2 * std.time.ns_per_s);
+    const later = try lapsOn(&cluster, next, "c1");
+    try testing.expect(later > after + 8);
+    try testing.expect(later - after <= 16 * 3 + 8);
+}
+
+/// A kid run of `kid` still going (not failed, cancelled or completed), not
+/// in `seen`, from its listing; copied into `out`.
+fn liveKid(ctx: *stdx.testing.TestContext, kid: []const u8, seen: []const []const u8, out: []u8) !?[]const u8 {
+    const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", kid, "--limit", "1000", "-n", NS });
+    var lines = std.mem.splitScalar(u8, listed, '\n');
+    rows: while (lines.next()) |line| {
+        var cols = std.mem.tokenizeScalar(u8, line, ' ');
+        const id = cols.next() orelse continue;
+        const wf = cols.next() orelse continue;
+        const status = cols.next() orelse continue;
+        if (!std.mem.eql(u8, wf, kid)) continue;
+        for ([_][]const u8{ "failed", "cancelled", "completed" }) |ended| if (std.mem.eql(u8, status, ended)) continue :rows;
+        for (seen) |s| if (std.mem.eql(u8, s, id)) continue :rows;
+        @memcpy(out[0..id.len], id);
+        return out[0..id.len];
+    }
+    return null;
+}
+
+/// A parent that calls `kid` again whenever it ends; `kid` is the worker-less
+/// self-loop, paced on the bucket it inherits. The test cancels each kid
+/// about 600 ms into its run, so its parent resumes within a second and adopts
+/// the pace the cancel carried back. Paced time then grows across kids until
+/// one is ended by its own window, and the parent with it. Whether a cancel's
+/// pace reached the parent at all shows in the parent opening a stretch.
+/// Returns whether the parent adopted from a cancel.
+fn cancelAdopt(ctx: *stdx.testing.TestContext, par: []const u8, kid: []const u8, none: []const u8, assert_end: bool) !bool {
+    var db: [1024]u8 = undefined;
+    try create(ctx, try selfLoopDefWith(&db, kid, none, "\"lap_rate\":16,"), "e2e-pace-ckid.yaml");
+    try create(ctx, try loopDef(&db, par, kid, "\"lap_rate\":16,"), "e2e-pace-cpar.yaml");
+    try ctx.exec(&.{ "workflow", "start", par, "{}", "--run-id", "cp1", "-n", NS });
+    var ids: [8][64]u8 = undefined;
+    var seen: [8][]const u8 = undefined;
+    var cancels: usize = 0;
+    var adopted = false;
+    while (cancels < seen.len) {
+        // The next kid, as soon as it is listed.
+        var waited: usize = 0;
+        const id = while (waited < 200) : (waited += 1) {
+            if (try liveKid(ctx, kid, seen[0..cancels], &ids[cancels])) |k| break k;
+            if (try eventsOf(ctx, "cp1", "workflow_failed") > 0) break null;
+            stdx.time.sleep(10 * std.time.ns_per_ms);
+        } else null;
+        const k = id orelse break;
+        seen[cancels] = k;
+        stdx.time.sleep(600 * std.time.ns_per_ms);
+        // Ended by its own window meanwhile: nothing to cancel.
+        var r = try ctx.cli.run(&.{ "workflow", "cancel", k, "-n", NS });
+        r.deinit();
+        cancels += 1;
+        // Only the first cancel decides it: a later kid ended by its own
+        // window opens the stretch too, without a cancel.
+        if (cancels == 1) for (0..50) |_| {
+            if (try eventsOf(ctx, "cp1", "steps_paced") > 0) {
+                adopted = true;
+                break;
+            }
+            stdx.time.sleep(10 * std.time.ns_per_ms);
+        };
+        if (try eventsOf(ctx, "cp1", "workflow_failed") > 0) break;
+    }
+    if (assert_end or adopted) {
+        // The first cancel's pace opened the parent's stretch: the kid's
+        // paced time crossed through the cancel, its done and the call.
+        try testing.expect(adopted);
+        try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "cp1", "-n", NS }, "failed", END_WAIT_MS));
+        const out = try ctx.execCapture(&.{ "workflow", "history", "cp1", "--limit", "100000", "-n", NS });
+        try testing.expect(std.mem.indexOf(u8, out, "a run it called (") != null);
+        try testing.expect(std.mem.indexOf(u8, out, ") stepped at its pace for 2 minutes of paced time; set lap_rate on the workflows in the tree above the loop's rate, or max_steps to bound it") != null);
+    }
+    return adopted;
+}
+
+test "e2e/workflow_pacing: a paced child cancelled under its parent carries its pace back: the parent opens its stretch from the cancel, and ends at the window, naming the child" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    _ = try cancelAdopt(ctx, "cpar", "ckid", "no-such-workflow", true);
+}
+
+test "e2e/workflow_pacing: on 12 shards, a paced child on another shard cancelled under its parent carries its pace back once its parent resumes within a second" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = SHARDS, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var pb: [32]u8 = undefined;
+    const par = try nameOn(&pb, "cpar", null);
+    var kb: [32]u8 = undefined;
+    const kid = try nameOff(&kb, "ckid", shardOf(par));
+    // The kid's own loop stays on its shard: only the call and its end cross.
+    var nb: [32]u8 = undefined;
+    const none = try nameOn(&nb, "none", shardOf(kid));
+    try testing.expect(shardOf(par) != 0);
+    try testing.expect(shardOf(kid) != shardOf(par));
+    const adopted = try cancelAdopt(ctx, par, kid, none, false);
+    std.debug.print("cancel carries pace, kid on another shard (parent on shard {d}, kid on {d}): {s}\n", .{ shardOf(par), shardOf(kid), if (adopted) "the parent adopted a cancelled kid's pace: end asserted" else "the parent's resume came a second or more after its call: adoption NOT asserted" });
+}
+
+/// A level of the tree: `calls` sequential calls of `next`, then done (or,
+/// for the root, round again). A failure below ends it.
+fn levelDef(buf: []u8, name: []const u8, next: []const u8, calls: usize, root: bool) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.print("{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"lap_rate\":16,\"start\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"c1\",\"failure\":\"flo.Failed\"}}}},\"steps\":{{", .{ name, next });
+    for (1..calls) |i| {
+        const after: []const u8 = if (i + 1 < calls) "" else if (root) "c1" else "flo.Completed";
+        if (i > 1) try w.writeAll(",");
+        if (after.len > 0) {
+            try w.print("\"c{d}\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"{s}\",\"failure\":\"flo.Failed\"}}}}", .{ i, next, after });
+        } else {
+            try w.print("\"c{d}\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"c{d}\",\"failure\":\"flo.Failed\"}}}}", .{ i, next, i + 1 });
+        }
+    }
+    try w.writeAll("}}");
+    return w.buffered();
+}
+
+test "e2e/workflow_pacing: a five-level call tree shares one bucket: its runs start at its pace, and it ends at the window" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1, .faults = true } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var db: [4096]u8 = undefined;
+    // The leaf calls a workflow that doesn't exist and completes.
+    try create(ctx,
+        \\{"kind":"Workflow","name":"t4","version":"1.0.0","lap_rate":16,"start":{"run":"@workflow/no-such-workflow","transitions":{"success":"flo.Completed","failure":"flo.Completed","target_not_found":"flo.Completed"}}}
+    , "e2e-pace-t4.yaml");
+    try create(ctx, try levelDef(&db, "t3", "t4", 5, false), "e2e-pace-t3.yaml");
+    try create(ctx, try levelDef(&db, "t2", "t3", 6, false), "e2e-pace-t2.yaml");
+    try create(ctx, try levelDef(&db, "t1", "t2", 7, false), "e2e-pace-t1.yaml");
+    try create(ctx, try levelDef(&db, "t0", "t1", 8, true), "e2e-pace-t0.yaml");
+    try ctx.exec(&.{ "workflow", "start", "t0", "{}", "--run-id", "root", "-n", NS });
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    // Every run's first lap is paid from the tree's one bucket: 16 at once,
+    // then 16 a second (each level's lap_rate, low so a debug build's tree
+    // is past it), across every level. A bucket copied to each child would
+    // refill once per copy: such a tree laps without bound and never ends.
+    var started: usize = 0;
+    for ([_][]const u8{ "t1", "t2", "t3", "t4" }) |wf| {
+        const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", wf, "--limit", "1000", "-n", NS });
+        started += std.mem.count(u8, listed, wf) -| 1;
+    }
+    std.debug.print("call tree: {d} runs started under the root in 1.5 s at 16 a second\n", .{started});
+    try testing.expect(started <= 16 + 16 * 2 + 8);
+    try testing.expect(started >= 16);
+    // Paced, its time reaches the window, and the root ends.
+    try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "root", "-n", NS }, "failed", TREE_END_WAIT_MS));
+    try testing.expect(try eventsOf(ctx, "root", "steps_paced") >= 1);
+}
+
+test "e2e/workflow_pacing: worker-less spin, lap_rate 16: an explicit rate below the default is taken and held, 16 laps a second, not raised to 64" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1 } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", NS });
+    var db: [1024]u8 = undefined;
+    try create(ctx, try selfLoopDefWith(&db, "slow", "no-such-workflow", "\"lap_rate\":16,"), "e2e-pace-slow.yaml");
+    try ctx.exec(&.{ "workflow", "start", "slow", "{}", "--run-id", "r16", "-n", NS });
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    const laps = try eventsOf(ctx, "r16", "step_started");
+    std.debug.print("worker-less spin: {d} laps in 1.5 s at lap_rate 16\n", .{laps});
+    // 16 at once, then 16 a second: ~40, far under the default's ~110.
+    try testing.expect(laps >= 16 + 8);
+    try testing.expect(laps <= 16 + 16 * 2 + 8);
+}

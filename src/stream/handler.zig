@@ -1410,6 +1410,12 @@ pub const StreamHandler = struct {
         /// The StreamID each payload came from, parallel to `payloads`.
         ids: []const StreamID,
         last_id: StreamID,
+        /// The stream holds appends past `last_id` this read could have
+        /// taken but didn't: cut at its record or answer budget. False at
+        /// the stream's end, and when the read stopped before an append
+        /// being read back from disk (the next poll resumes there, so the
+        /// read isn't asked again each tick).
+        more: bool = false,
 
         pub fn deinit(self: PayloadRead, allocator: Allocator) void {
             allocator.free(self.payloads);
@@ -1440,6 +1446,8 @@ pub const StreamHandler = struct {
         const n = stream_mod.wholeEntriesWithin(rec_buf[0..read_n], capped);
 
         var last_id = after_id;
+        // Fewer appends than the buffer had room for is the stream's end.
+        var more = n < read_n or read_n == capped;
         self.beginRead();
         self.disk_window.stream = stream_key;
         // The payloads are good until the shard's next tick lands disk reads,
@@ -1450,7 +1458,10 @@ pub const StreamHandler = struct {
             const result = self.getPayloadAndTier(rec);
             // Being read from disk: stop before it, and the next poll, once
             // the read is back, resumes there.
-            if (result == null and self.held != .no) break;
+            if (result == null and self.held != .no) {
+                more = false;
+                break;
+            }
             var it = if (result) |p| stream_mod.BatchIterator.init(p.payload) catch null else null;
             if (it == null) self.noteUnreadable(rec);
             if (it) |*batch| {
@@ -1475,7 +1486,7 @@ pub const StreamHandler = struct {
         };
         @memcpy(out, results[0..count]);
         @memcpy(ids, result_ids[0..count]);
-        return .{ .payloads = out, .ids = ids, .last_id = last_id };
+        return .{ .payloads = out, .ids = ids, .last_id = last_id, .more = more };
     }
 
     /// A record's batch blob by its locator (`ual_index`, `part`): from the

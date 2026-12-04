@@ -253,6 +253,13 @@ pub const Step = Record(&.{
     // The run's incarnation, its start's stamp: a step decided for one
     // that was deleted, its id started again since, applies to nothing.
     .{ .name = "created_ns", .T = Int(u64) },
+    // When it ends the run, the run's pace as it ended (`workflow/pacing.zig`):
+    // told its caller, if it was called. Durations, no stamp; zero otherwise.
+    .{ .name = "end_paced_ms", .T = Int(u32) },
+    .{ .name = "end_unpaced_ms", .T = Int(u16) },
+    .{ .name = "end_in_stretch", .T = schema.Bool },
+    // Its bucket as it ended, which its caller takes over.
+    .{ .name = "end_tokens_milli", .T = Int(u32) },
 });
 
 pub const HistRec = hp.HistRec;
@@ -301,6 +308,13 @@ pub const Parent = Record(&.{
     .{ .name = "version", .T = ae.Version },
     .{ .name = "input", .T = Bytes(ae.MAX_INPUT) },
     .{ .name = "state", .T = schema.Enum(ParentState) },
+    // The calling run's pace after the lap that called (`workflow/pacing.zig`
+    // Seed): a child starts from it. Stored as the call
+    // logged it.
+    .{ .name = "pace_tokens", .T = Int(u32) },
+    .{ .name = "pace_paced_ms", .T = Int(u32) },
+    .{ .name = "pace_unpaced_ms", .T = Int(u16) },
+    .{ .name = "pace_in_stretch", .T = schema.Bool },
 });
 
 pub const Parents = view_mod.Family(26, "workflow.parents", .id, Stored(Parent));
@@ -608,6 +622,8 @@ pub const Complete = struct {
     workflow: []const u8,
     /// The run's incarnation, as the cancel read it.
     created_ns: u64,
+    /// Its pace as it ended, as its leader read it: told its caller.
+    end: Back = .{},
 
     pub fn parse(value: []const u8) ?Complete {
         var c: Cursor = .{ .bytes = value };
@@ -620,8 +636,18 @@ pub const Complete = struct {
         const detail = c.take(c.int(u16) orelse return null) orelse return null;
         const workflow = c.take(c.int(u16) orelse return null) orelse return null;
         const created_ns = c.int(u64) orelse return null;
+        const end: Back = .{
+            .paced_ms = c.int(u32) orelse return null,
+            .unpaced_ms = c.int(u16) orelse return null,
+            .in_stretch = switch ((c.take(1) orelse return null)[0]) {
+                0 => false,
+                1 => true,
+                else => return null,
+            },
+            .tokens_milli = c.int(u32) orelse return null,
+        };
         if (c.off != value.len) return null;
-        return .{ .status = status, .output = output, .event = event, .detail = detail, .workflow = workflow, .created_ns = created_ns };
+        return .{ .status = status, .output = output, .event = event, .detail = detail, .workflow = workflow, .created_ns = created_ns, .end = end };
     }
 
     /// Its encoding into `buf`, or null when it doesn't fit.
@@ -638,11 +664,16 @@ pub const Complete = struct {
             w.writeAll(part) catch return null;
         }
         w.writeInt(u64, c.created_ns, .little) catch return null;
+        w.writeInt(u32, c.end.paced_ms, .little) catch return null;
+        w.writeInt(u16, c.end.unpaced_ms, .little) catch return null;
+        w.writeByte(@intFromBool(c.end.in_stretch)) catch return null;
+        w.writeInt(u32, c.end.tokens_milli, .little) catch return null;
         return w.buffered();
     }
 
     pub fn size(c: Complete) usize {
-        return 2 + (if (c.output) |o| 4 + o.len else 0) + 6 + c.event.len + c.detail.len + c.workflow.len + 8;
+        // ... created_ns, then its end pace: u32, u16, bool, u32.
+        return 2 + (if (c.output) |o| 4 + o.len else 0) + 6 + c.event.len + c.detail.len + c.workflow.len + 8 + 11;
     }
 };
 
@@ -1017,7 +1048,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
         .has_output = 0,
         .output = "",
         .output_truncated = false,
-        .search_tags = if (def) |d| try searchTags(arena, d.yaml, s.input, n.run) else "",
+        .search_tags = if (def) |d| try searchTags(arena, d.yaml, s.input, n.run, stamp_ms) else "",
         .hist_next = 0,
         .hist_flushed = 0,
         .hist_pending = "",
@@ -1374,7 +1405,7 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
     run.wait_timeout_to = st.wait_timeout_to;
     run.progress = st.progress;
     run.status = @backingInt(if (st.wait == .none) RunStatus.running else RunStatus.waiting);
-    if (ends) |status| return endRun(view, n, cmd.key, &run, status, if (st.has_output) st.output else null, stamp_ms);
+    if (ends) |status| return endRun(view, n, cmd.key, &run, status, if (st.has_output) st.output else null, .{ .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch, .tokens_milli = st.end_tokens_milli }, stamp_ms);
     try view.put(RunFam, cmd.key, .{ .v = run });
 }
 
@@ -1399,7 +1430,7 @@ fn applyComplete(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms:
     // so only an entry no ready leader sends gets here.
     if (c.detail.len > MAX_COMPLETE_DETAIL or c.event.len > MAX_NAME) return out.refuse(.bad_request, .malformed, "bad request: a completion's event or detail past its bound");
     try appendHist(view, n, &run, c.event, c.detail, stamp_ms);
-    return endRun(view, n, cmd.key, &run, c.status, c.output, stamp_ms);
+    return endRun(view, n, cmd.key, &run, c.status, c.output, c.end, stamp_ms);
 }
 
 /// An ended run deleted: its summary, any rows under it and its
@@ -1498,9 +1529,14 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     out.putInt(u32, left.left);
 }
 
+/// A run's pace as it ended, told its caller: its bucket, which the caller
+/// takes over, and its paced time, as its leader logged them with the entry
+/// that ended it. Never a stamp.
+pub const Back = struct { paced_ms: u32 = 0, unpaced_ms: u16 = 0, in_stretch: bool = false, tokens_milli: u32 = 0 };
+
 /// `run` ended `status` at `stamp_ms`: no longer counted among its
 /// workflow's, and a child's parent hears how, its record gone.
-fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: RunStatus, output: ?[]const u8, stamp_ms: i64) ApplyError!void {
+fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: RunStatus, output: ?[]const u8, back: Back, stamp_ms: i64) ApplyError!void {
     const arena = view.arena;
     // What it reserved at its start: the same names, so the same figure.
     if (!plant.is(.quota_end_keeps_reserve)) try hq.lower(hq.WorkflowReserved, view, n.ns, reserveOf(run.workflow, n.run));
@@ -1542,6 +1578,12 @@ fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: R
         .status = ended.status,
         .outcome = "",
         .result = ended.output,
+        .back_paced_ms = back.paced_ms,
+        .back_unpaced_ms = back.unpaced_ms,
+        .back_in_stretch = back.in_stretch,
+        .back_tokens_milli = back.tokens_milli,
+        // A workflow run's end: its caller takes over this bucket.
+        .back_reported = true,
     }) catch return error.Halt;
     try view.send(.user(n.ns), p.v.parent_slot, @backingInt(EntryType.call_done), bytes);
     try view.delete(Parents, k);
@@ -1580,6 +1622,10 @@ fn applyParent(view: *View, e: *const Entry, n: Named) ApplyError!void {
                 .version = p.version,
                 .input = p.input,
                 .state = .pending,
+                .pace_tokens = p.pace_tokens,
+                .pace_paced_ms = p.pace_paced_ms,
+                .pace_unpaced_ms = p.pace_unpaced_ms,
+                .pace_in_stretch = p.pace_in_stretch,
             } });
             if (gate.overSince(view, mark)) |o| {
                 try view.rollback(mark);
@@ -1622,7 +1668,10 @@ fn skipped(view: *View, e: *const Entry, why: []const u8) ApplyError!void {
 /// The run's search attributes, from its definition and its input:
 /// `{"name":value,...}`, a value null where its path resolves to nothing.
 /// Empty when the definition names none.
-fn searchTags(arena: std.mem.Allocator, yaml: []const u8, input: []const u8, run_id: []const u8) error{OutOfMemory}![]const u8 {
+/// A run's search tags, as its start applies. `stamp_ms` is the start
+/// entry's stamp, what `$.flo.timestamp` reads: the same on every replica
+/// and at every replay, as nothing an apply stores may come from a clock.
+fn searchTags(arena: std.mem.Allocator, yaml: []const u8, input: []const u8, run_id: []const u8, stamp_ms: i64) error{OutOfMemory}![]const u8 {
     var def = parser.parseWorkflow(arena, yaml, null) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // Its create parsed it here already.
@@ -1630,7 +1679,7 @@ fn searchTags(arena: std.mem.Allocator, yaml: []const u8, input: []const u8, run
     };
     defer def.deinit(arena);
     if (def.search_attributes.len == 0) return "";
-    var resolver = jsonpath.PathResolver.init(arena, input, null, run_id);
+    var resolver = jsonpath.PathResolver.init(arena, input, null, run_id, stamp_ms);
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     w.writeByte('{') catch return error.OutOfMemory;
@@ -1775,6 +1824,10 @@ const Fixture = struct {
             .output = if (spec.ends != null) "out" else "",
             .call = spec.call,
             .takes = .{ .bytes = tw.written(), .count = @intCast(spec.takes.len) },
+            .end_paced_ms = 0,
+            .end_unpaced_ms = 0,
+            .end_in_stretch = false,
+            .end_tokens_milli = 0,
         };
         var vb: [32 * 1024]u8 = undefined;
         return f.command(.workflow_step, view_mod.idKey(&kb, .default, run_id) catch unreachable, try Step.encodeInto(&vb, value), 1);
@@ -2232,7 +2285,7 @@ test "workflow runs machine: every kind of start indexes its run, and none that 
     try testing.expect(try indexed(&f, "wf", 6, "e1"));
     // A child's, from its parent's record.
     var csb: [ae.ChildStart.max_size]u8 = undefined;
-    _ = try f.answer(.child_start, try ae.ChildStart.encodeInto(&csb, .{ .ns = NamespaceId.default.int(), .parent_slot = 3, .parent_run = "p0", .parent_workflow = "pwf", .workflow = "wf", .version = "", .run = "c1", .input = "{}" }));
+    _ = try f.answer(.child_start, try ae.ChildStart.encodeInto(&csb, .{ .ns = NamespaceId.default.int(), .parent_slot = 3, .parent_run = "p0", .parent_workflow = "pwf", .workflow = "wf", .version = "", .run = "c1", .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false }));
     try testing.expect((try f.start("c1", "wf", "child_started", "", 7)).refused() == null);
     try testing.expect(try indexed(&f, "wf", 7, "c1"));
     // A child with no parent record creates nothing, and indexes nothing.
@@ -2564,7 +2617,7 @@ test "workflow runs machine: a step's call is recorded and its start sent with i
     defer f.deinit();
     _ = try f.start("r1", "wf", "workflow_started", "", 1);
     var cb: [ae.Call.max_size]u8 = undefined;
-    const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false });
+    const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     const sent = f.store.families[channels.OutFam.ID].count;
     try testing.expect((try f.step("r1", .{ .rev = 0, .wait = .call, .wait_on = "a1", .call = call })).refused() == null);
     const slot = calls_mod.callerSlot(.default, "wf");
@@ -2586,7 +2639,7 @@ test "workflow runs machine: a step's call is recorded and its start sent with i
     try testing.expect(r.refused() != null);
     // Its run ends: then the step taking it applies.
     var db: [ae.Done.max_size]u8 = undefined;
-    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}" }));
+    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false }));
     try testing.expect((try f.step("r1", .{ .rev = 1, .settles = "a1" })).refused() == null);
     try testing.expectEqual(Wait.none, f.get("r1").?.wait);
     // Its record went with it.
@@ -2598,13 +2651,13 @@ test "workflow runs machine: a call settled refused stays refused when its run's
     defer f.deinit();
     _ = try f.start("r1", "wf", "workflow_started", "", 1);
     var cb: [ae.Call.max_size]u8 = undefined;
-    const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false });
+    const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     _ = try f.step("r1", .{ .rev = 0, .wait = .call, .wait_on = "a1", .call = call });
     const slot = calls_mod.callerSlot(.default, "wf");
     var rb: [ae.Reply.max_size]u8 = undefined;
     _ = try f.answer(.call_reply, try ae.Reply.encodeInto(&rb, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .answer = .skipped, .why = "repaired" }));
     var db: [ae.Done.max_size]u8 = undefined;
-    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}" }));
+    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false }));
     const c = calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1").?;
     try testing.expectEqual(calls_mod.State.refused, c.state);
     try testing.expectEqualStrings("repaired", c.outcome);
@@ -2617,7 +2670,7 @@ test "workflow runs machine: what arrives late for a deleted run is refused or c
     const Status = @import("../protocol/proto.zig").StatusCode;
     _ = try f.start("r1", "wf", "workflow_started", "", 1);
     var cb: [ae.Call.max_size]u8 = undefined;
-    const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false });
+    const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     _ = try f.step("r1", .{ .rev = 0, .wait = .call, .wait_on = "a1", .call = call });
     var vb: [512]u8 = undefined;
     _ = try f.complete("r1", completeValue(&vb, .cancelled, "wf"), 5);
@@ -2627,7 +2680,7 @@ test "workflow runs machine: what arrives late for a deleted run is refused or c
     var rb: [ae.Reply.max_size]u8 = undefined;
     _ = try f.answer(.call_reply, try ae.Reply.encodeInto(&rb, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .answer = .started, .why = "" }));
     var db: [ae.Done.max_size]u8 = undefined;
-    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}" }));
+    _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "{}", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false }));
     // A step, a signal or a completion: not found.
     try testing.expectEqual(Status.not_found, (try f.step("r1", .{ .rev = 1 })).refused().?.status);
     try testing.expectEqual(Status.not_found, (try f.complete("r1", completeValue(&vb, .cancelled, "wf"), 6)).refused().?.status);
@@ -2647,7 +2700,7 @@ test "workflow runs machine: what arrives late for a deleted run is refused or c
     // A child, ended and deleted: its start's late refusal finds no parent
     // record, and changes nothing.
     var csb: [ae.ChildStart.max_size]u8 = undefined;
-    _ = try f.answer(.child_start, try ae.ChildStart.encodeInto(&csb, .{ .ns = NamespaceId.default.int(), .parent_slot = 3, .parent_run = "p0", .parent_workflow = "pwf", .workflow = "wf", .version = "", .run = "c1", .input = "{}" }));
+    _ = try f.answer(.child_start, try ae.ChildStart.encodeInto(&csb, .{ .ns = NamespaceId.default.int(), .parent_slot = 3, .parent_run = "p0", .parent_workflow = "pwf", .workflow = "wf", .version = "", .run = "c1", .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false }));
     // Its leader starts it from the record.
     try testing.expect((try f.start("c1", "wf", "child_started", "", 6)).refused() == null);
     try testing.expect(f.get("c1") != null);
@@ -2666,7 +2719,7 @@ test "workflow runs machine: a repair skip leaves a call held over its callee's 
         defer f.deinit();
         _ = try f.start("r1", "wf", "workflow_started", "", 1);
         var cb: [ae.Call.max_size]u8 = undefined;
-        const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false });
+        const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
         _ = try f.step("r1", .{ .rev = 0, .wait = .call, .wait_on = "a1", .call = call });
         const slot = calls_mod.callerSlot(.default, "wf");
         var rb: [ae.Reply.max_size]u8 = undefined;
@@ -2722,7 +2775,7 @@ test "workflow runs machine: a disabled workflow refuses a client or schedule st
 
     // A parent's call for child "kid": its record, then its start.
     var cb: [ae.ChildStart.max_size]u8 = undefined;
-    const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = "wf", .version = "", .run = "kid", .input = "{}" });
+    const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = "wf", .version = "", .run = "kid", .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     f.index += 1;
     const ce = entry_mod.buildEntry(.child_start, entry_mod.Flags.NONE, 1, f.index, 0, cs);
     try testing.expect((try Fixture.run(&machine, &f, &ce)).refused() == null);
@@ -3063,7 +3116,7 @@ test "workflow runs machine: a child's start for a workflow named longer than a 
     @memset(&name, 'k');
     var cb: [ae.ChildStart.max_size]u8 = undefined;
     for ([_][]const u8{ &name, name[0..he.MAX_OWNER] }, [_][]const u8{ "kid1", "kid2" }) |wf, kid| {
-        const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = wf, .version = "", .run = kid, .input = "{}" });
+        const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = wf, .version = "", .run = kid, .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
         f.index += 1;
         const ce = entry_mod.buildEntry(.child_start, entry_mod.Flags.NONE, 1, f.index, 0, cs);
         const before = f.store.families[channels.OutFam.ID].count;
@@ -3094,7 +3147,7 @@ test "workflow runs machine: a step's call of an action named longer than an act
     const slot = calls_mod.callerSlot(.default, "wf");
     for ([_][]const u8{ name[0..ae.MAX_ACTION_NAME], &name }, [_][]const u8{ "r1", "r2" }, [_][]const u8{ "a1", "a2" }) |target, run, callee| {
         _ = try f.start(run, "wf", "workflow_started", "", 1);
-        const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = run, .caller_workflow = "wf", .step = "s", .target = target, .version = "", .run = callee, .input = "{}", .can_wait = false });
+        const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = run, .caller_workflow = "wf", .step = "s", .target = target, .version = "", .run = callee, .input = "{}", .can_wait = false, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
         const sent = f.store.families[channels.OutFam.ID].count;
         try testing.expect((try f.step(run, .{ .rev = 0, .wait = .call, .wait_on = callee, .call = call })).refused() == null);
         const c = calls_mod.callOf(.{ .store = &f.store }, .default, slot, callee).?;
@@ -3150,7 +3203,7 @@ test "workflow runs machine: a child's start past its shard's share is answered 
     var f = Fixture.init();
     defer f.deinit();
     var cb: [ae.ChildStart.max_size]u8 = undefined;
-    const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = "kid", .version = "", .run = "kid1", .input = "{}" });
+    const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = "kid", .version = "", .run = "kid1", .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     try settings.bindForTest(&f.store, pool.useOf(&f.store));
     f.index += 1;
     var e = entry_mod.buildEntry(.child_start, entry_mod.Flags.NONE, 1, f.index, 0, cs);
@@ -3177,7 +3230,7 @@ test "workflow runs machine: a child's start past its shard's share is answered 
 /// A parent's call for child `kid` of workflow "wf", recorded on this shard.
 fn askChild(f: *Fixture, kid: []const u8) !void {
     var cb: [ae.ChildStart.max_size]u8 = undefined;
-    const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = "wf", .version = "", .run = kid, .input = "{}" });
+    const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = "wf", .version = "", .run = kid, .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     f.index += 1;
     const e = entry_mod.buildEntry(.child_start, entry_mod.Flags.NONE, 1, f.index, 0, cs);
     try testing.expect((try Fixture.run(&machine, f, &e)).refused() == null);
@@ -3269,7 +3322,7 @@ test "workflow runs machine: a child's start at its namespace's quota is answere
     var f = Fixture.init();
     defer f.deinit();
     var cb: [ae.ChildStart.max_size]u8 = undefined;
-    const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = "kid", .version = "", .run = "kid1", .input = "{}" });
+    const cs = try ae.ChildStart.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .parent_slot = 7, .parent_run = "par", .parent_workflow = "pwf", .workflow = "kid", .version = "", .run = "kid1", .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     f.index += 1;
     var e = entry_mod.buildEntry(.child_start, entry_mod.Flags.NONE, 1, f.index, 0, cs);
     try testing.expect((try Fixture.run(&machine, &f, &e)).refused() == null);
@@ -3497,4 +3550,24 @@ test "history machine: orphansOf from the owner's last row stops at the prefix's
     const after = try he_machine.orphansOf(read, a, .workflow, .default, "wf", &key_tail, &.{}, bulk.Skip{ .before_ms = 100 });
     try testing.expect(!after.capped);
     try testing.expectEqual(@as(u32, 0), after.left);
+}
+
+test "completion: a cancel's end pace round-trips, size counts it, and a cut or a bad flag is refused" {
+    const c: Complete = .{ .status = .cancelled, .output = "{}", .event = "workflow_cancelled", .detail = "stop", .workflow = "wf", .created_ns = 9, .end = .{ .paced_ms = 119_999, .unpaced_ms = 999, .in_stretch = true, .tokens_milli = 15_000 } };
+    var buf: [256]u8 = undefined;
+    const bytes = c.encode(&buf).?;
+    try testing.expectEqual(c.size(), bytes.len);
+    const got = Complete.parse(bytes).?;
+    try testing.expectEqual(c.end, got.end);
+    try testing.expectEqual(@as(u64, 9), got.created_ns);
+    for (0..bytes.len) |n| try testing.expect(Complete.parse(bytes[0..n]) == null);
+    // One byte past its end is refused too.
+    var long: [257]u8 = undefined;
+    @memcpy(long[0..bytes.len], bytes);
+    long[bytes.len] = 0;
+    try testing.expect(Complete.parse(long[0 .. bytes.len + 1]) == null);
+    // The stretch flag, before the u32 tokens.
+    var bad = buf;
+    bad[bytes.len - 5] = 2;
+    try testing.expect(Complete.parse(bad[0..bytes.len]) == null);
 }

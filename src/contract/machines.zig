@@ -2,7 +2,9 @@
 //! encode. An entry type a machine here owns is applied by it alone; the
 //! rest are the Raft replica's (`raft_config`) or apply nothing.
 
+const std = @import("std");
 const machine = @import("machine.zig");
+const stdx = @import("stdx");
 
 /// The machines a message from another group may be for.
 const targets = [_]machine.Machine{
@@ -37,4 +39,271 @@ const test_only = machine.Machine{
 
 comptime {
     machine.check(&(list ++ [_]machine.Machine{test_only}));
+}
+
+/// Each machine's file, by the machine's name: the guard below must see
+/// every machine, so a machine added to `list` without a row here fails to
+/// compile.
+const machine_files = [_]struct { []const u8, []const u8 }{
+    .{ "kv", "src/kv/machine.zig" },
+    .{ "actions", "src/actions/machine.zig" },
+    .{ "workflow runs", "src/workflow/runs_machine.zig" },
+    .{ "queues", "src/queue/machine.zig" },
+    .{ "groups", "src/stream/group_machine.zig" },
+    .{ "streams", "src/stream/machine.zig" },
+    .{ "history", "src/stream/history_machine.zig" },
+    .{ "settings", "src/settings/machine.zig" },
+    .{ "time series", "src/ts/machine.zig" },
+    .{ "channels", "src/contract/channels.zig" },
+    .{ "processing", "src/processing/sinks_machine.zig" },
+    .{ "namespaces", "src/namespace/machine.zig" },
+    .{ "workflow definitions", "src/workflow/defs_machine.zig" },
+};
+
+comptime {
+    if (machine_files.len != list.len) @compileError("machines: a machine in `list` has no row in `machine_files`");
+    for (list) |m| {
+        for (machine_files) |f| {
+            if (std.mem.eql(u8, f[0], m.name)) break;
+        } else @compileError("machines: machine '" ++ m.name ++ "' has no row in `machine_files`");
+    }
+}
+
+/// Files whose code reads a clock, and why no apply runs that read. Every
+/// other file under `src/` is scanned, so a new file is guarded by
+/// default. A path ending in `/` covers its directory.
+const clock_allowed = [_]struct { []const u8, []const u8 }{
+    .{ "src/stdx/time.zig", "the clocks themselves" },
+    .{ "src/contract/machines.zig", "this guard: it names the clocks it looks for" },
+    .{ "src/stdx/log.zig", "a log line's time: logs store nothing an apply reads" },
+    .{ "src/stdx/log/field.zig", "a log line's time" },
+    .{ "src/stdx/testing/", "the e2e harness" },
+    .{ "src/cli/", "the client binary: no server apply runs it" },
+    .{ "src/vopr/", "the simulator: its clock drives the simulated nodes, outside apply" },
+    .{ "src/node/dashboard/", "the console: it reads and reports, never applies" },
+    .{ "src/auth/", "console login sessions, outside the log" },
+    .{ "src/util/http/serve.zig", "HTTP request timeouts" },
+    .{ "src/util/async.zig", "a completion's time, for the async client API" },
+    .{ "src/metrics/registry.zig", "metric times, exported, never applied" },
+    .{ "src/raft/node.zig", "the wall clock a leader stamps an entry with at propose: apply reads the stamp" },
+    .{ "src/raft/network.zig", "peer link timeouts" },
+    .{ "src/storage/durable_log.zig", "fsync timing and pacing: nothing stored depends on it" },
+    .{ "src/node/shard.zig", "the event loop's ticks, timeouts and pacing; apply's one read (nowMs in applyOne) only rate-limits the loss log and stores nothing" },
+    .{ "src/node/run_id.zig", "a run id is minted by the leader at propose and travels in the entry" },
+    .{ "src/node/offline.zig", "offline repair stamps the entry it writes, as a leader does" },
+    .{ "src/node/manifest.zig", "the data directory's creation time, written at init" },
+    .{ "src/node/connection.zig", "client connection idle times" },
+    .{ "src/node/health.zig", "health probe timing" },
+    .{ "src/node/reactor.zig", "the event loop's waits" },
+    .{ "src/node/runtime.zig", "node start-up and the loop's timing" },
+    .{ "src/node/task_scheduler.zig", "periodic task timing" },
+    .{ "src/node/waiter_pool.zig", "a blocked request's deadline" },
+    .{ "src/kv/handler.zig", "a request's deadline, before propose" },
+    .{ "src/kv/state.zig", "a read's expiry clock: apply judges expiry by the entry's stamp" },
+    .{ "src/kv/txn.zig", "a transaction's id and idle time, at the edge" },
+    .{ "src/namespace/handler.zig", "leader-side timing, before propose" },
+    .{ "src/actions/handler.zig", "leader-side timing, before propose" },
+    .{ "src/queue/handler.zig", "leader-side timing, before propose" },
+    .{ "src/stream/handler.zig", "leader- and read-side timing" },
+    .{ "src/stream/group_handler.zig", "leader- and read-side timing" },
+    .{ "src/stream/disk_reads.zig", "read-side timing" },
+    .{ "src/ts/handler.zig", "leader- and read-side timing" },
+    .{ "src/worker/handler.zig", "worker liveness, at the edge" },
+    .{ "src/workflow/handler.zig", "the leader's step driver, before propose" },
+    .{ "src/workflow/definition.zig", "the poll backoff's jitter (PollConfig.calculateDelay), only the leader's handler calls it" },
+    .{ "src/processing/handler.zig", "the leader's pipeline driver, before propose" },
+};
+
+// What an apply stores must be the same on every replica and at every
+// replay. The structural guarantee: an apply sees only its View, its entry
+// and its Result, and none of them carries a clock; a time comes from the
+// entry's stamp. This scan is the backstop for a clock read some other way:
+// every file under `src/` but `clock_allowed` must name no clock outside its
+// tests and comments. Names are matched bare, so an alias or a defaulted
+// clock field is caught as well as a call. Runs from the repo root (the
+// unit step's cwd).
+test "no file outside the allowed ones names a clock" {
+    for (machine_files) |f| for (clock_allowed) |ok| {
+        if (allowedPath(f[1], ok[0])) {
+            std.debug.print("machine file {s} is allowed a clock\n", .{f[1]});
+            return error.MachineAllowedAClock;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var stack: std.ArrayList([]const u8) = .empty;
+    try stack.append(a, "src");
+    var seen: usize = 0;
+    var machines_seen: usize = 0;
+    var i: usize = 0;
+    while (i < stack.items.len) : (i += 1) {
+        const dir_path = stack.items[i];
+        var dir = try stdx.fs.openDir(dir_path, .{ .iterate = true });
+        defer stdx.fs.closeDir(dir);
+        var it = dir.iterate();
+        files: while (try it.next(stdx.io.instance())) |entry| {
+            const path = try std.fs.path.join(a, &.{ dir_path, entry.name });
+            if (entry.kind == .directory) {
+                try stack.append(a, path);
+                continue;
+            }
+            if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+            for (clock_allowed) |ok| if (allowedPath(path, ok[0])) continue :files;
+            var is_machine = false;
+            for (machine_files) |f| {
+                if (std.mem.eql(u8, f[1], path)) is_machine = true;
+            }
+            if (is_machine) machines_seen += 1;
+            seen += 1;
+            const code = try codeOf(a, try stdx.fs.readFileAlloc(a, path, 64 << 20));
+            if (clockIn(code)) |c| {
+                std.debug.print("{s} names a clock ({s}): an apply must take its time from the entry's stamp\n", .{ path, c });
+                return error.ClockNamedUnderApply;
+            }
+            if (is_machine) if (clockWrapperIn(code)) |c| {
+                std.debug.print("{s} names a clock wrapper ({s}): an apply must take its time from the entry's stamp\n", .{ path, c });
+                return error.ClockNamedUnderApply;
+            };
+        }
+    }
+    // The walk saw the tree, every machine's file among it.
+    try std.testing.expect(seen > 100);
+    try std.testing.expectEqual(machine_files.len, machines_seen);
+}
+
+fn allowedPath(path: []const u8, ok: []const u8) bool {
+    return if (std.mem.endsWith(u8, ok, "/")) std.mem.startsWith(u8, path, ok) else std.mem.eql(u8, path, ok);
+}
+
+/// The clock name `code` holds, if any. `stdx.time` holds only clocks and
+/// `sleep`, so naming the module is naming a clock, but for a sleep.
+fn clockIn(code: []const u8) ?[]const u8 {
+    const names = [_][]const u8{ "milliTimestamp", "nanoTimestamp", "microTimestamp", "monotonicMs", "monotonicNs", "clock_gettime", "gettimeofday", "mach_absolute_time", "Instant", "time.Timer", "time.timestamp", "Io.Clock", "Timestamp.now" };
+    for (names) |n| if (std.mem.indexOf(u8, code, n) != null) return n;
+    if (moduleTimeIn(code, "stdx.time") or moduleTimeIn(code, "\"stdx\").time")) return "stdx.time";
+    // The module bound to a name first: `const s = @import("stdx");` then
+    // `s.time`.
+    const import = "= @import(\"stdx\")";
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, code, from, import)) |at| : (from = at + 1) {
+        const line_start = if (std.mem.lastIndexOfScalar(u8, code[0..at], '\n')) |nl| nl + 1 else 0;
+        const decl = std.mem.trim(u8, code[line_start..at], " \t");
+        const name_start = (std.mem.lastIndexOfScalar(u8, decl, ' ') orelse continue) + 1;
+        const name = std.mem.trimEnd(u8, decl[name_start..], ":");
+        if (name.len == 0 or std.mem.eql(u8, name, "stdx")) continue;
+        var buf: [64]u8 = undefined;
+        const field = std.fmt.bufPrint(&buf, "{s}.time", .{name}) catch continue;
+        if (moduleTimeIn(code, field)) return "stdx.time";
+    }
+    return null;
+}
+
+/// Whether `code` names `module` (the stdx time module, however it's
+/// reached) other than for a sleep, with no identifier character before it.
+fn moduleTimeIn(code: []const u8, module: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, code, from, module)) |at| : (from = at + 1) {
+        if (at > 0 and (std.ascii.isAlphanumeric(code[at - 1]) or code[at - 1] == '_')) continue;
+        const after = code[at + module.len ..];
+        if (after.len > 0 and (std.ascii.isAlphanumeric(after[0]) or after[0] == '_')) continue;
+        if (!std.mem.startsWith(u8, after, ".sleep(")) return true;
+    }
+    return false;
+}
+
+/// A clock wrapper `code` names, if any: the allowlisted files' clocks,
+/// reached through a type or a function that hides the read. Checked in
+/// machine files only, where none of them has a reason to be.
+fn clockWrapperIn(code: []const u8) ?[]const u8 {
+    const names = [_][]const u8{ "nowMs", ".now(", "WallClock", "ReadClock", "read_clock", "wall_clock_ms", "mono_ms", "calculateDelay" };
+    for (names) |n| if (std.mem.indexOf(u8, code, n) != null) return n;
+    return null;
+}
+
+/// `text` without its comments and its `test` blocks: what runs outside
+/// tests. String literals are kept, so a brace or `//` in one doesn't cut.
+fn codeOf(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.mem.startsWith(u8, text[i..], "//")) {
+            i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        } else if (std.mem.startsWith(u8, text[i..], "\\\\")) {
+            const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+            try out.appendSlice(a, text[i..end]);
+            i = end;
+        } else if (text[i] == '"' or text[i] == '\'') {
+            const end = literalEnd(text, i);
+            try out.appendSlice(a, text[i..end]);
+            i = end;
+        } else if (std.mem.startsWith(u8, text[i..], "test ") and (i == 0 or text[i - 1] == '\n')) {
+            // The name first, so a brace in it isn't taken for the body's.
+            var at = i + "test ".len;
+            if (at < text.len and text[at] == '"') at = literalEnd(text, at);
+            i = blockEnd(text, std.mem.indexOfScalarPos(u8, text, at, '{') orelse text.len);
+        } else {
+            try out.append(a, text[i]);
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
+/// Just past the string or character literal opening at `i`.
+fn literalEnd(text: []const u8, i: usize) usize {
+    const q = text[i];
+    var j = i + 1;
+    while (j < text.len and text[j] != q and text[j] != '\n') : (j += 1) {
+        if (text[j] == '\\') j += 1;
+    }
+    return @min(j + 1, text.len);
+}
+
+/// Just past the brace that closes the one at `open`.
+fn blockEnd(text: []const u8, open: usize) usize {
+    var depth: usize = 0;
+    var j = open;
+    while (j < text.len) {
+        if (std.mem.startsWith(u8, text[j..], "//") or std.mem.startsWith(u8, text[j..], "\\\\")) {
+            j = std.mem.indexOfScalarPos(u8, text, j, '\n') orelse text.len;
+        } else if (text[j] == '"' or text[j] == '\'') {
+            j = literalEnd(text, j);
+        } else {
+            if (text[j] == '{') depth += 1;
+            if (text[j] == '}') {
+                depth -= 1;
+                if (depth == 0) return j + 1;
+            }
+            j += 1;
+        }
+    }
+    return text.len;
+}
+
+test "the clock scan skips comments, tests and strings, and catches an alias or a defaulted clock" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    try std.testing.expect(clockIn(try codeOf(aa, "// milliTimestamp\nconst x = 1;\n")) == null);
+    try std.testing.expect(clockIn(try codeOf(aa, "const s = \"{\";\ntest \"t\" {\n    _ = milliTimestamp();\n    const b = \"}\";\n}\nconst y = 2;\n")) == null);
+    try std.testing.expect(clockIn(try codeOf(aa, "test \"t\" {\n}\nconst wall = stdx.time.milliTimestamp;\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "now: *const fn () i64 = stdx.time.milliTimestamp,\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "const t = @import(\"stdx\").time;\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "_ = stdx.time.timestamp();\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "var t = try std.time.Timer.start();\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "stdx.time.sleep(1);\n")) == null);
+    // A brace in a test's name doesn't hide what follows the test.
+    try std.testing.expect(clockIn(try codeOf(aa, "test \"a {{ in the name\" {\n}\nconst wall = stdx.time.milliTimestamp;\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "test \"a } in the name\" {\n    _ = milliTimestamp();\n}\n")) == null);
+    // The module bound to a name first.
+    try std.testing.expect(clockIn(try codeOf(aa, "const s = @import(\"stdx\");\nconst t = s.time;\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "const s = @import(\"stdx\");\nfn f() void {\n    s.time.sleep(1);\n}\n")) == null);
+    try std.testing.expect(clockIn(try codeOf(aa, "const s = @import(\"stdx\");\nconst x = s.timeout;\n")) == null);
+    try std.testing.expect(clockIn(try codeOf(aa, "_ = std.c.gettimeofday(&tv, null);\n")) != null);
+    try std.testing.expect(clockIn(try codeOf(aa, "_ = mach_absolute_time();\n")) != null);
+    // A wrapper, in a machine file.
+    try std.testing.expect(clockWrapperIn(try codeOf(aa, "const t = (@import(\"../raft/node.zig\").WallClock{}).read();\n")) != null);
+    try std.testing.expect(clockWrapperIn(try codeOf(aa, "const t = self.now();\n")) != null);
 }

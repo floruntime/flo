@@ -131,6 +131,8 @@ pub const RuntimeConfig = struct {
     worker_remove_after_ms: u64 = 600_000,
     /// How long a workflow step waits for its action to be registered.
     missing_action_wait_ms: u64 = 600_000,
+    /// The most laps a second a workflow definition may ask for.
+    max_lap_rate: u32 = @import("../workflow/pacing.zig").DEFAULT_MAX_RATE,
 
     // =========================================================================
     // Port Derivation Methods
@@ -806,6 +808,7 @@ pub const Runtime = struct {
             shards[i].queue_handler.caps = self.config.queue_caps;
             shards[i].worker_handler.remove_after_ms = self.config.worker_remove_after_ms;
             shards[i].actions_handler.missing_action_wait_ms = self.config.missing_action_wait_ms;
+            shards[i].workflow_handler.max_lap_rate = self.config.max_lap_rate;
             shards[i].registerBackgroundTasks();
             shards[i].wireHandlerShardPtrs();
             shards[i].applyDeferredTail();

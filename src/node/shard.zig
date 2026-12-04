@@ -1446,7 +1446,7 @@ pub const Shard = struct {
             .gathers = gathers,
             .dispatcher = dispatcher,
             .connections = .{},
-            .router = Router.init(shard_count, shard_id),
+            .router = @import("layout.zig").Layout.init(shard_count).router(shard_id),
             .channel = channel,
             // Everything replay put in the log came from disk.
             .flushed_index = raft_node.log.lastIndex(),
@@ -7683,6 +7683,8 @@ pub const Shard = struct {
         // single node what a pass proposes applies at once, so a child
         // started in one pass takes its first step in the next rather
         // than a tick later.
+        // Runs whose pace is due come back first, so this pass steps them.
+        _ = self.workflow_handler.popPaced(self);
         var pass: u8 = 0;
         self.more_work = true;
         while (pass < STEP_PASSES) : (pass += 1) {
@@ -15083,6 +15085,362 @@ fn sinkJob(two: *TwoShards, c: TestClient, source: []const u8, sinks: []const u8
     return pit.next().?;
 }
 
+/// Appends `n` records to `stream` on `a` as one append, as a client's
+/// append of several records logs it.
+fn appendRecords(a: *Shard, stream: []const u8, n: u32) !void {
+    var batch: std.ArrayList(u8) = .empty;
+    defer batch.deinit(std.testing.allocator);
+    var cb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &cb, n, .little);
+    try batch.appendSlice(std.testing.allocator, &cb);
+    for (0..n) |i| {
+        var rb: [16]u8 = undefined;
+        const r = try std.fmt.bufPrint(&rb, "r{d}", .{i});
+        var lb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &lb, @intCast(r.len), .little);
+        try batch.appendSlice(std.testing.allocator, &lb);
+        try batch.appendSlice(std.testing.allocator, r);
+        try batch.appendSlice(std.testing.allocator, &.{ 0, 0 });
+    }
+    const value = try stream_mod.encodeAppendValue(std.testing.allocator, 0, batch.items);
+    defer std.testing.allocator.free(value);
+    _ = try persistence_mod.proposeEntry(a, .stream_append, entry_mod.Flags.NONE, "default", stream, value);
+}
+
+/// A job of one stream source and a stream sink, at `batch_size`.
+fn pagingJob(two: *TwoShards, c: TestClient, on: *Shard, name: []const u8, source: []const u8, sink: []const u8, batch_size: u32) !*ProcessingHandler.PipelineState {
+    var ybuf: [1024]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: {s}
+        \\batch_size: {d}
+        \\sources:
+        \\  - name: src
+        \\    stream: {{ name: {s} }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: {s} }}
+    , .{ name, batch_size, source, sink });
+    on.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = on.processing_handler.pipelines.valueIterator();
+    while (pit.next()) |pipe| if (std.mem.eql(u8, pipe.src_stream, source)) return pipe;
+    return error.NoPipeline;
+}
+
+/// The processing handler's clock in these tests.
+const PagingClock = struct {
+    var now: u64 = 1_000_000;
+    fn read() u64 {
+        return now;
+    }
+};
+
+/// One tick of `on`'s pipelines at the test clock, its batches applied.
+fn pageTick(two: *TwoShards, on: *Shard) void {
+    _ = on.processing_handler.tickPipelines(on);
+    two.settle();
+}
+
+test "Shard: a poll of a stream of 10-record appends reads its batch_size, a page a tick, then waits the poll interval" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    for (0..40) |_| try appendRecords(a, source, 10);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try pagingJob(&two, c, a, "tens", source, "tens-out", 200);
+    try std.testing.expectEqual(@as(u32, 1000), pipe.src_poll_ms);
+    // Each tick reads one page, whole appends within 64 records: 60, 60,
+    // 60, then the poll's last 20. A page 60 long is not the stream's end.
+    const want = [_]u64{ 60, 120, 180, 200 };
+    for (want) |w| {
+        pageTick(&two, a);
+        try std.testing.expectEqual(w, pipe.records_in);
+    }
+    // The poll's records are spent: nothing more until the poll interval.
+    for (0..5) |_| pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+    try std.testing.expect(!a.processing_handler.nextWork(a, a.processing_handler.nowMs()).due);
+    PagingClock.now += 999;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+    PagingClock.now += 1;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 260), pipe.records_in);
+}
+
+test "Shard: a source polled every 10 ms, the least it may set, reads a new record 10 ms after its last poll and not before" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    try appendRecords(a, source, 3);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var ybuf: [512]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: fast
+        \\sources:
+        \\  - name: src
+        \\    stream: {{ name: {s}, poll_interval_ms: 10 }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: fast-out }}
+    , .{source});
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = a.processing_handler.pipelines.valueIterator();
+    const pipe = pit.next() orelse return error.NoPipeline;
+    // The source's own setting is what the loop polls by.
+    try std.testing.expectEqual(@as(u32, 10), pipe.src_poll_ms);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    try appendRecords(a, source, 1);
+    two.settle();
+    PagingClock.now += 9;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    // Due at 10 ms: the loop's sleep ends there, not at its idle 100 ms.
+    try std.testing.expectEqual(@as(?i64, a.processing_handler.nowMs() + 1), a.processing_handler.nextWork(a, a.processing_handler.nowMs()).deadline_ms);
+    PagingClock.now += 1;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 4), pipe.records_in);
+}
+
+test "Shard: a poll that outlasts its interval with records left waits the interval from its last page" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    for (0..300) |_| try appendRecords(a, source, 10);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try pagingJob(&two, c, a, "long", source, "long-out", 1000);
+    // 60 records a page, a page a tick, 100 ms a tick: the poll's 1,000
+    // records take 17 ticks, 1.7 s, past the 1 s interval.
+    var ticks: usize = 0;
+    while (pipe.records_in < 1000) : (ticks += 1) {
+        try std.testing.expect(ticks < 40);
+        pageTick(&two, a);
+        PagingClock.now += 100;
+    }
+    try std.testing.expectEqual(@as(u64, 1000), pipe.records_in);
+    try std.testing.expect(ticks > 10);
+    // The last page was read 100 ms ago: no page until the interval from it.
+    for (0..8) |_| {
+        pageTick(&two, a);
+        try std.testing.expectEqual(@as(u64, 1000), pipe.records_in);
+        PagingClock.now += 100;
+    }
+    PagingClock.now += 99;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1000), pipe.records_in);
+    PagingClock.now += 1;
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1060), pipe.records_in);
+}
+
+/// A job reading TS measurement `m` on shard 0 at `batch_size`, its filter
+/// dropping every point: its batches never fill, so only the source's
+/// pages say whether a poll goes on.
+fn tsFilteredJob(two: *TwoShards, c: TestClient, m: []const u8, batch_size: u32) !*ProcessingHandler.PipelineState {
+    const a = &two.shards[0];
+    var ybuf: [640]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: ts-pages
+        \\batch_size: {d}
+        \\sources:
+        \\  - name: src
+        \\    ts: {{ measurement: {s}, field: value, lateness_ms: 0 }}
+        \\operators:
+        \\  - name: none
+        \\    type: filter
+        \\    condition: value_contains:never-in-a-record
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: ts-pages-out }}
+    , .{ batch_size, m });
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = a.processing_handler.pipelines.valueIterator();
+    return pit.next() orelse error.NoPipeline;
+}
+
+test "Shard: a TS poll reads past a full page of points, and stops at a short one" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var mbuf: [16]u8 = undefined;
+    const m = try keyOn(a, .default, 0, &mbuf);
+    const POINTS = 1200;
+    for (0..POINTS) |i| try tsPut(a, m, @floatFromInt(i), 1_000_000 + @as(u64, @intCast(i)), "");
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try tsFilteredJob(&two, c, m, 2000);
+    // 512 points a page: a full page goes on, the 176-point one is the end.
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 512), pipe.records_in);
+    try std.testing.expect(pipe.more);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1024), pipe.records_in);
+    try std.testing.expect(pipe.more);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, POINTS), pipe.records_in);
+    try std.testing.expect(!pipe.more);
+}
+
+test "Shard: a poll of a stream of appends longer than a page reads past the first append" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    for (0..4) |_| try appendRecords(a, source, 500);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try pagingJob(&two, c, a, "fives", source, "fives-out", 1000);
+    var ticks: usize = 0;
+    while (ticks < 64) : (ticks += 1) {
+        const before = pipe.records_in;
+        pageTick(&two, a);
+        // At most a page a tick: a batch's sends, and the record it carries
+        // to lead the next (counted as read when it is carried).
+        try std.testing.expect(pipe.records_in - before <= channels_mod.MAX_SENDS + 1);
+        if (pipe.records_in == before) break;
+    }
+    // The poll went on past the first append's last, short, page.
+    try std.testing.expect(pipe.records_in >= 1000);
+    try std.testing.expect(pipe.records_in <= 1000 + channels_mod.MAX_SENDS + 1);
+}
+
+test "Shard: a poll that reaches the stream's end stops there, and nothing keeps the loop up for it" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    try appendRecords(a, source, 3);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try pagingJob(&two, c, a, "few", source, "few-out", 100);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    try std.testing.expect(!pipe.more);
+    try std.testing.expect(!a.processing_handler.nextWork(a, a.processing_handler.nowMs()).due);
+}
+
+test "Shard: two jobs reading long sources on one shard each read a page every tick" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var b1: [16]u8 = undefined;
+    const s1 = try keyOn(a, .default, 0, &b1);
+    var b2: [24]u8 = undefined;
+    const s2 = blk: {
+        var i: usize = 0;
+        while (i < 4096) : (i += 1) {
+            const k = try std.fmt.bufPrint(&b2, "second-{d}", .{i});
+            if (!std.mem.eql(u8, k, s1) and a.processing_handler.sinkOwner(a, "default", k) == 0) break :blk k;
+        }
+        return error.NoKey;
+    };
+    for (0..16) |_| {
+        try appendRecords(a, s1, 64);
+        try appendRecords(a, s2, 64);
+    }
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const p1 = try pagingJob(&two, c, a, "one", s1, "one-out", 1024);
+    const p2 = try pagingJob(&two, c, a, "two", s2, "two-out", 1024);
+    for (1..9) |t| {
+        pageTick(&two, a);
+        // Neither drains its source in a tick, and neither waits on the other.
+        try std.testing.expectEqual(@as(u64, 64 * t), p1.records_in);
+        try std.testing.expectEqual(@as(u64, 64 * t), p2.records_in);
+    }
+}
+
+test "Shard: a poll of another shard's stream of 10-record appends reads its batch_size, past each page the owner sends" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    a.processing_handler.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(b, .default, 1, &sbuf);
+    for (0..40) |_| try appendRecords(b, source, 10);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    // The job's home is its first source's shard: its second is read from b.
+    var hbuf: [16]u8 = undefined;
+    const home = try keyOn(a, .default, 0, &hbuf);
+    try appendRecords(a, home, 1);
+    two.settle();
+    var ybuf: [1024]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: remote
+        \\batch_size: 200
+        \\sources:
+        \\  - name: home
+        \\    stream: {{ name: {s} }}
+        \\  - name: far
+        \\    stream: {{ name: {s} }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: remote-out }}
+    , .{ home, source });
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    const pipe = blk: {
+        var pit = a.processing_handler.pipelines.valueIterator();
+        while (pit.next()) |p| if (std.mem.eql(u8, p.src_stream, source)) break :blk p;
+        return error.NoPipeline;
+    };
+    var ticks: usize = 0;
+    while (ticks < 32 and pipe.records_in < 200) : (ticks += 1) pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+    for (0..5) |_| pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+}
+
 test "Shard: a pipeline's writes to another shard's queue that fills park there, and every record lands once, in order, as it drains" {
     var two: TwoShards = undefined;
     try two.init();
@@ -15481,7 +15839,8 @@ test "Shard: a pipeline with records left whose batch is in the log, or that wai
     const c = try TestClient.open(a);
     defer _ = std.c.close(c.pair[1]);
     var yb: [128]u8 = undefined;
-    const pipe = try pacedJob(&two, c, "held", source, 1, try std.fmt.bufPrint(&yb, "  - name: out\n    queue: {{ name: {s} }}", .{q.name}));
+    // Polled as often as a source may be: a wait still doesn't wake it.
+    const pipe = try pacedJob(&two, c, "held", source, 10, try std.fmt.bufPrint(&yb, "  - name: out\n    queue: {{ name: {s} }}", .{q.name}));
     const h = a.processing_handler;
     _ = h.tickPipelines(a);
     // Its batch proposed, not yet applied: skipped, neither due nor timed.
@@ -21435,6 +21794,19 @@ test "Shard: a group answer tells a record on its way back from disk from one it
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, body[24..28], .little));
 }
 
+test "Shard: a pipeline's read that stops before an append being read back from disk says the stream holds no more" {
+    var c: ColdStream = undefined;
+    try c.init(.async_flush, 60, 0, 10);
+    defer c.deinit();
+    // The first append is past the hot ring and the warm store: the read
+    // stops before it, and the next poll resumes there once it's back. Its
+    // buffer was full (10 of 60), so only the stop says no more.
+    const r = c.shard.stream_handler.readPayloadsForStream("s", "default", StreamID.MIN, 10);
+    defer r.deinit(c.shard.stream_handler.allocator);
+    try std.testing.expectEqual(@as(usize, 0), r.payloads.len);
+    try std.testing.expect(!r.more);
+}
+
 test "Shard: a cold group read delivers only what its reply carries" {
     var c: ColdStream = undefined;
     try c.init(.async_flush, 60, 0, 10);
@@ -23854,6 +24226,10 @@ test "Shard: a leader that built its workflow caches while halted keeps what app
         .has_output = false,
         .output = "",
         .call = "",
+        .end_paced_ms = 0,
+        .end_unpaced_ms = 0,
+        .end_in_stretch = false,
+        .end_tokens_milli = 0,
     };
     var sb: [512]u8 = undefined;
     _ = try persistence_mod.proposeEntryIn(&shard, .workflow_step, entry_mod.Flags.NONE, .default, wf_test_key(.default, "r3"), try runs_machine.Step.encodeInto(&sb, timer));
@@ -33376,7 +33752,7 @@ test "Shard: a channel message refused as its sender's bug is counted by sender 
     const e = entry_mod.buildEntry(.channel_inbound, 0, b.raft_node.current_term, b.raft_node.last_applied + 1, 1, inbound);
     var out = persistence_mod.Result.start(&e);
     try std.testing.expect(b.applyEntry(&e, &out));
-    try std.testing.expectEqual(@as(u64, 1), b.channel.sender_bugs[0][@backingInt(contract_store.SenderBug.wrong_slot)]);
+    try std.testing.expectEqual(@as(u64, 1), b.channel.sender_bugs[0][@backingInt(contract_store.SenderBug.moved)]);
     try std.testing.expectEqual(@as(u64, 0), b.channel.sender_bugs[0][@backingInt(contract_store.SenderBug.bad_payload)]);
     try std.testing.expectEqual(@as(u64, 1), channels_mod.inOf(.{ .store = &b.defaultPartition().store }, 0, .main).?.applied);
 }
@@ -34541,7 +34917,7 @@ fn proposeCallOf(s: *Shard, kind: action_entries.CallKind, target: []const u8, w
 
     const call_buf = try a.alloc(u8, action_entries.Call.max_size);
     defer a.free(call_buf);
-    const call = try action_entries.Call.encodeInto(call_buf, .{ .ns = ns_table.DEFAULT.int(), .kind = kind, .caller_run = caller, .caller_workflow = workflow, .step = "s", .target = target, .version = "", .run = run, .input = "{}", .can_wait = can_wait });
+    const call = try action_entries.Call.encodeInto(call_buf, .{ .ns = ns_table.DEFAULT.int(), .kind = kind, .caller_run = caller, .caller_workflow = workflow, .step = "s", .target = target, .version = "", .run = run, .input = "{}", .can_wait = can_wait, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     const runs_machine = @import("../workflow/runs_machine.zig");
     // Applied, so the step names the run's incarnation.
     _ = s.applyCommitted();
@@ -34566,6 +34942,10 @@ fn proposeCallOf(s: *Shard, kind: action_entries.CallKind, target: []const u8, w
         .has_output = false,
         .output = "",
         .call = call,
+        .end_paced_ms = 0,
+        .end_unpaced_ms = 0,
+        .end_in_stretch = false,
+        .end_tokens_milli = 0,
     };
     const step_buf = try a.alloc(u8, persistence_mod.MAX_PERSIST_PAYLOAD);
     defer a.free(step_buf);
@@ -35508,7 +35888,7 @@ test "Shard: a child's end waits while its own parent's outbox is full, and anot
     const far = try workflowOn(&two, 0, "pa", &p0);
     const near = try workflowOn(&two, 1, "pb", &p1);
     for ([_][]const u8{ far, near }, [_][]const u8{ "kid-far", "kid-near" }) |parent_wf, kid| {
-        _ = try proposeAction(b, .child_start, action_entries.ChildStart.Value{ .ns = ns_table.DEFAULT.int(), .parent_slot = calls_machine.callerSlot(.default, parent_wf), .parent_run = "p-run", .parent_workflow = parent_wf, .workflow = kid_wf, .version = "", .run = kid, .input = "{}" });
+        _ = try proposeAction(b, .child_start, action_entries.ChildStart.Value{ .ns = ns_table.DEFAULT.int(), .parent_slot = calls_machine.callerSlot(.default, parent_wf), .parent_run = "p-run", .parent_workflow = parent_wf, .workflow = kid_wf, .version = "", .run = kid, .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     }
     two.settle();
     b.workflow_handler.checkPendingActions(b);
@@ -35599,7 +35979,7 @@ test "Shard: a second caller's start of a child run another caller started is an
     const kid_wf = try workflowOn(&two, 1, "kid", &kb);
     const parent_wf = try workflowOn(&two, 0, "par", &pb);
     for ([_][]const u8{ "first-run", "second-run" }) |parent_run| {
-        _ = try proposeAction(b, .child_start, action_entries.ChildStart.Value{ .ns = ns_table.DEFAULT.int(), .parent_slot = calls_machine.callerSlot(.default, parent_wf), .parent_run = parent_run, .parent_workflow = parent_wf, .workflow = kid_wf, .version = "", .run = "kid-same", .input = "{}" });
+        _ = try proposeAction(b, .child_start, action_entries.ChildStart.Value{ .ns = ns_table.DEFAULT.int(), .parent_slot = calls_machine.callerSlot(.default, parent_wf), .parent_run = parent_run, .parent_workflow = parent_wf, .workflow = kid_wf, .version = "", .run = "kid-same", .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     }
     two.settle();
     try std.testing.expectEqualStrings("first-run", @import("../workflow/runs_machine.zig").parentOf(.{ .store = &b.defaultPartition().store }, .default, "kid-same").?.parent_run);

@@ -86,6 +86,19 @@ pub const Call = Record(&.{
     .{ .name = "status", .T = Int(u8) },
     .{ .name = "outcome", .T = ae.Outcome },
     .{ .name = "result", .T = Bytes(action_ops.MAX_OUTPUT) },
+    // The calling run's pace after the lap that called (`workflow/pacing.zig`
+    // Seed): a child starts from it. For an action, unread.
+    .{ .name = "pace_tokens", .T = Int(u32) },
+    .{ .name = "pace_paced_ms", .T = Int(u32) },
+    .{ .name = "pace_unpaced_ms", .T = Int(u16) },
+    .{ .name = "pace_in_stretch", .T = schema.Bool },
+    // Once done: the child run's pace as it ended (`ae.Done`), for its
+    // caller's next lap. Zero for an action's run, and for one not done.
+    .{ .name = "back_paced_ms", .T = Int(u32) },
+    .{ .name = "back_unpaced_ms", .T = Int(u16) },
+    .{ .name = "back_in_stretch", .T = schema.Bool },
+    .{ .name = "back_tokens_milli", .T = Int(u32) },
+    .{ .name = "back_reported", .T = schema.Bool },
 });
 
 pub const Calls = view_mod.Family(25, "step.calls", .id, delivery.Stored(Call));
@@ -219,6 +232,10 @@ fn sendStart(view: *View, ns: NamespaceId, slot: u16, run: []const u8, c: Call.V
                 .version = c.version,
                 .run = run,
                 .input = c.input,
+                .pace_tokens = c.pace_tokens,
+                .pace_paced_ms = c.pace_paced_ms,
+                .pace_unpaced_ms = c.pace_unpaced_ms,
+                .pace_in_stretch = c.pace_in_stretch,
             }) catch return error.Halt;
             try view.send(.user(ns), to, @backingInt(EntryType.child_start), start);
         },
@@ -255,6 +272,15 @@ pub fn record(view: *View, p: ae.Call.Value, stamp: u64) ApplyError!void {
         .status = 0,
         .outcome = "",
         .result = "",
+        .pace_tokens = p.pace_tokens,
+        .pace_paced_ms = p.pace_paced_ms,
+        .pace_unpaced_ms = p.pace_unpaced_ms,
+        .pace_in_stretch = p.pace_in_stretch,
+        .back_paced_ms = 0,
+        .back_unpaced_ms = 0,
+        .back_in_stretch = false,
+        .back_tokens_milli = 0,
+        .back_reported = false,
     };
     // One that can't start is recorded refused, saying why, and its step
     // fails as for any refused call.
@@ -334,6 +360,11 @@ pub fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             c.status = @backingInt(p.status);
             c.outcome = p.outcome;
             c.result = p.result;
+            c.back_paced_ms = p.back_paced_ms;
+            c.back_unpaced_ms = p.back_unpaced_ms;
+            c.back_in_stretch = p.back_in_stretch;
+            c.back_tokens_milli = p.back_tokens_milli;
+            c.back_reported = p.back_reported;
             c.last_ns = stamp;
             try view.put(Calls, k, .{ .v = c });
         },

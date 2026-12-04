@@ -3538,7 +3538,7 @@ test "e2e/processing: on 4 shards, queue sinks at their cap lose nothing: their 
     } });
     defer ctx.deinit();
     // Every submit runs on shard 0, and its job there.
-    const router = src.node.router.Router.init(4, 0);
+    const router = src.node.layout.Layout.init(4).router(0);
     const shardOf = struct {
         fn f(r: src.node.router.Router, key: []const u8) u16 {
             return r.hashToShard(src.node.router.routeNsKey(.default, key));
@@ -3652,7 +3652,7 @@ const STRESS_CLIENT = 4;
 
 /// A name of the form `prefix{n}` that the default namespace puts on `shard` of 4.
 fn nameOn(buf: []u8, prefix: []const u8, shard: u16) ![]const u8 {
-    const router = src.node.router.Router.init(4, 0);
+    const router = src.node.layout.Layout.init(4).router(0);
     var n: usize = 0;
     while (true) : (n += 1) {
         const name = try std.fmt.bufPrint(buf, "{s}{d}", .{ prefix, n });
@@ -3845,7 +3845,7 @@ test "e2e/processing: on 4 shards, a job reads a stream and a measurement other 
 test "e2e/processing: on 4 shards, a job lives on its source's shard, runs there, and is stopped and removed by its id" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
     defer ctx.deinit();
-    const router = src.node.router.Router.init(4, 0);
+    const router = src.node.layout.Layout.init(4).router(0);
     // A source on each shard but 0, as stream ops route it.
     for ([_]u16{ 1, 2, 3 }) |home| {
         var sbuf: [24]u8 = undefined;
@@ -3885,7 +3885,7 @@ test "e2e/processing/routing: on 12 shards, in a namespace of its own, jobs home
     // rather than testing shard 0.
     const router = @import("src").node.router;
     const first: router.NamespaceId = .of(16);
-    const r = router.Router.init(shards, 0);
+    const r = @import("src").node.layout.Layout.init(shards).router(0);
 
     var found: usize = 0;
     var used: [shards]bool = @splat(false);
@@ -3962,3 +3962,261 @@ test "e2e/processing/routing: on 12 shards, in a namespace of its own, jobs home
         }
     }
 }
+
+/// The shard `name` routes to among `shards`, in namespace `id`.
+fn pagesShardOf(shards: u16, id: src.node.router.NamespaceId, name: []const u8) u16 {
+    const router = src.node.router;
+    return switch (@import("src").node.layout.Layout.init(shards).router(0).route(router.routeNsKey(id, name))) {
+        .local => 0,
+        .shard => |s| s.shard_id,
+    };
+}
+
+/// The records `stream` holds, from `stream info`.
+fn streamRecords(ctx: *stdx.testing.TestContext, stream: []const u8, ns: []const u8) !u64 {
+    var r = try ctx.cli.run(&.{ "stream", "info", stream, "-n", ns });
+    defer r.deinit();
+    const at = std.mem.indexOf(u8, r.stdout, "Records: ") orelse return 0;
+    const rest = r.stdout[at + "Records: ".len ..];
+    const end = std.mem.indexOfAny(u8, rest, " \r\n") orelse rest.len;
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch 0;
+}
+
+// A poll reads its batch_size even when the source's appends hold several
+// records each: a page of whole appends shorter than a page's records is
+// not the stream's end. 16,000 records in 500-record appends at batch_size
+// 8192 take two polls; before, a poll stopped at each append's last page,
+// 500 records a second, about 32 s for them. Meanwhile a client's reads in
+// another namespace, on the job's own shard, are timed.
+test "e2e/processing: on 12 shards, a source of 500-record appends drains at its batch_size a poll, and a read on the job's shard in another namespace stays quick" {
+    const shards = 12;
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
+    defer ctx.deinit();
+    // Namespace ids are allocated in order from 16: the bystander's first,
+    // the job's next. The job's id says where the server homed it, checked
+    // below, so a wrong guess fails rather than testing other shards.
+    const by_ns = "poll-bystander";
+    const ns = "poll-pages";
+    try ctx.exec(&.{ "namespace", "create", by_ns });
+    try ctx.exec(&.{ "namespace", "create", ns });
+    const by_id: src.node.router.NamespaceId = .of(16);
+    const id: src.node.router.NamespaceId = .of(17);
+    var sb: [32]u8 = undefined;
+    var ob: [32]u8 = undefined;
+    var kb: [32]u8 = undefined;
+    var source: []const u8 = "";
+    var sink: []const u8 = "";
+    var i: usize = 0;
+    while (i < 256 and sink.len == 0) : (i += 1) {
+        const s = try std.fmt.bufPrint(&sb, "pages-src-{d}", .{i});
+        if (pagesShardOf(shards, id, s) == 0) continue;
+        var j: usize = 0;
+        while (j < 256) : (j += 1) {
+            const o = try std.fmt.bufPrint(&ob, "pages-out-{d}", .{j});
+            const os = pagesShardOf(shards, id, o);
+            if (os != 0 and os != pagesShardOf(shards, id, s)) {
+                source = s;
+                sink = o;
+                break;
+            }
+        }
+    }
+    if (sink.len == 0) return error.TooFewShards;
+    const job_shard = pagesShardOf(shards, id, source);
+    const key = blk: {
+        var k: usize = 0;
+        while (k < 4096) : (k += 1) {
+            const name = try std.fmt.bufPrint(&kb, "by-{d}", .{k});
+            if (pagesShardOf(shards, by_id, name) == job_shard) break :blk name;
+        }
+        return error.TooFewShards;
+    };
+    try ctx.exec(&.{ "kv", "set", key, "v", "-n", by_ns });
+
+    const APPENDS = 32;
+    const PER = 500;
+    var args: [5 + PER][]const u8 = undefined;
+    var recs: [PER][16]u8 = undefined;
+    for (0..APPENDS) |a| {
+        args[0] = "stream";
+        args[1] = "append";
+        args[2] = source;
+        for (0..PER) |k| args[3 + k] = try std.fmt.bufPrint(&recs[k], "r{d}-{d}", .{ a, k });
+        args[3 + PER] = "-n";
+        args[4 + PER] = ns;
+        try ctx.exec(&args);
+    }
+    try testing.expectEqual(@as(u64, APPENDS * PER), try streamRecords(ctx, source, ns));
+
+    var yb: [512]u8 = undefined;
+    const job = try std.fmt.bufPrint(&yb, "kind: Processing\nname: pages\nnamespace: {s}\nbatch_size: 8192\nsources:\n  - stream:\n      name: {s}\nsinks:\n  - stream:\n      name: {s}\n", .{ ns, source, sink });
+    const path = try writeTempYaml(testing.allocator, job, "poll-pages.yaml");
+    defer cleanupTempFile(testing.allocator, path);
+    const job_id = extractJobId(try ctx.execCapture(&.{ "processing", "submit", path, "-n", ns })) orelse return error.NoJobId;
+    const router = src.node.layout.Layout.init(shards).router(0);
+    try testing.expectEqual(job_shard, router.slotToShard(src.node.run_id.extractSlot(job_id).?));
+
+    const t0 = stdx.time.milliTimestamp();
+    var reads: [1024]i64 = undefined;
+    var nreads: usize = 0;
+    var got: u64 = 0;
+    while (got < APPENDS * PER and stdx.time.milliTimestamp() - t0 < 30_000) {
+        const r0 = stdx.time.milliTimestamp();
+        var r = try ctx.cli.run(&.{ "kv", "get", key, "-n", by_ns });
+        r.deinit();
+        if (nreads < reads.len) {
+            reads[nreads] = stdx.time.milliTimestamp() - r0;
+            nreads += 1;
+        }
+        got = try streamRecords(ctx, sink, ns);
+    }
+    const took = stdx.time.milliTimestamp() - t0;
+    try testing.expect(nreads > 4);
+    std.mem.sort(i64, reads[0..nreads], {}, std.sort.asc(i64));
+    const median_read_ms = reads[nreads / 2];
+    std.debug.print("16000 records in 500-record appends drained in {d} ms; {d} bystander gets on shard {d}: median {d} ms, slowest {d} ms\n", .{ took, nreads, job_shard, median_read_ms, reads[nreads - 1] });
+    try testing.expectEqual(@as(u64, APPENDS * PER), got);
+    try testing.expect(took < 10_000);
+    try testing.expect(median_read_ms < BYSTANDER_MEDIAN_MS);
+}
+
+/// A bystander get's median during the drain: measured 67-71 ms against
+/// ~62 ms idle (the CLI's own start is most of it), the slowest 144-157 ms.
+/// About 3.5 times the measured median, as a loaded machine stretches
+/// every read.
+const BYSTANDER_MEDIAN_MS = 250;
+
+test "e2e/processing: a job whose batch_size is over 8192 is refused, at the job and at a source" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", "poll-cap" });
+    for ([_][]const u8{
+        "kind: Processing\nname: cap\nnamespace: poll-cap\nbatch_size: 8193\nsources:\n  - stream:\n      name: s\nsinks:\n  - stream:\n      name: o\n",
+        "kind: Processing\nname: cap\nnamespace: poll-cap\nsources:\n  - stream:\n      name: s\n      batch_size: 8193\nsinks:\n  - stream:\n      name: o\n",
+    }) |job| {
+        const path = try writeTempYaml(testing.allocator, job, "poll-cap.yaml");
+        defer cleanupTempFile(testing.allocator, path);
+        var r = try ctx.cli.run(&.{ "processing", "submit", path, "-n", "poll-cap" });
+        defer r.deinit();
+        try testing.expect(r.stdoutContains("\"batch_size\" must be 1 to 8192, not 8193") or r.stderrContains("\"batch_size\" must be 1 to 8192, not 8193"));
+        try testing.expect(!r.stdoutContains("Job submitted"));
+    }
+    // At the cap, it runs.
+    const ok = "kind: Processing\nname: cap\nnamespace: poll-cap\nbatch_size: 8192\nsources:\n  - stream:\n      name: s\nsinks:\n  - stream:\n      name: o\n";
+    const path = try writeTempYaml(testing.allocator, ok, "poll-cap-ok.yaml");
+    defer cleanupTempFile(testing.allocator, path);
+    var r = try ctx.cli.run(&.{ "processing", "submit", path, "-n", "poll-cap" });
+    defer r.deinit();
+    try testing.expect(r.stdoutContains("Job submitted"));
+}
+
+/// A processing request sent as bytes, not through the CLI, in namespace
+/// `ns`: its status and its answer's text (or refusal's message).
+const RawAnswer = struct {
+    status: u8,
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+    fn text(self: *const RawAnswer) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn sendRawIn(ctx: *stdx.testing.TestContext, ns: []const u8, op: src.protocol.proto.OpCode, definition: []const u8) !RawAnswer {
+    const proto = src.protocol.proto;
+    const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 11), .namespace = ns, .key = "", .value = definition, .options = "" };
+    var buf: [2048]u8 = undefined;
+    const bytes = try req.serialize(&buf);
+    const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
+    defer _ = std.c.close(fd);
+    if (std.c.write(fd, bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.ShortWrite;
+    var out: [1024]u8 = undefined;
+    var got: usize = 0;
+    for (0..300) |_| {
+        const rc = std.c.read(fd, out[got..].ptr, out.len - got);
+        if (rc > 0) got += @intCast(rc) else if (rc == 0) break;
+        if (proto.Response.parse(out[0..got])) |resp| {
+            var answer: RawAnswer = .{ .status = resp.header.status };
+            const t = if (resp.header.status == 0) resp.data else (try resp.refused()).message;
+            answer.len = @min(t.len, answer.buf.len);
+            @memcpy(answer.buf[0..answer.len], t[0..answer.len]);
+            return answer;
+        } else |_| {}
+        stdx.time.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.NoResponse;
+}
+
+// A source's poll_interval_ms is at least 10, refused below that by name
+// as a raw request; at 10, the job runs and a record appended reaches its
+// sink within a few polls, not the default second.
+test "e2e/processing: on 12 shards, a source polled every 9 ms or 0 is refused, and one polled every 10 ms delivers within tens of ms" {
+    const shards = 12;
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
+    defer ctx.deinit();
+    const ns = "poll-floor";
+    try ctx.exec(&.{ "namespace", "create", ns });
+    // The first namespace created after boot's: checked below by the job's id.
+    const id: src.node.router.NamespaceId = .of(16);
+    var sb: [32]u8 = undefined;
+    var ob: [32]u8 = undefined;
+    var source: []const u8 = "";
+    var sink: []const u8 = "";
+    var i: usize = 0;
+    while (i < 256 and sink.len == 0) : (i += 1) {
+        const s = try std.fmt.bufPrint(&sb, "floor-src-{d}", .{i});
+        const ss = pagesShardOf(shards, id, s);
+        if (ss == 0) continue;
+        var j: usize = 0;
+        while (j < 256) : (j += 1) {
+            const o = try std.fmt.bufPrint(&ob, "floor-out-{d}", .{j});
+            // The sink on the source's own shard: its writes wait for no
+            // other shard's flush, so the poll is what delivery waits on.
+            if (pagesShardOf(shards, id, o) == ss) {
+                source = s;
+                sink = o;
+                break;
+            }
+        }
+    }
+    if (sink.len == 0) return error.TooFewShards;
+
+    var yb: [512]u8 = undefined;
+    for ([_][]const u8{ "9", "0" }) |ms| {
+        const stream = try std.fmt.bufPrint(&yb, "kind: Processing\nname: floor\nsources:\n  - stream:\n      name: {s}\n      poll_interval_ms: {s}\nsinks:\n  - stream:\n      name: {s}\n", .{ source, ms, sink });
+        var a = try sendRawIn(ctx, ns, .processing_submit, stream);
+        try testing.expect(a.status != 0);
+        var want: [96]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "\"poll_interval_ms\" must be 10 to 4294967295, not {s} at sources[0].stream", .{ms}), a.text());
+        const ts = try std.fmt.bufPrint(&yb, "kind: Processing\nname: floor\nsources:\n  - ts:\n      measurement: {s}\n      field: f\n      poll_interval_ms: {s}\nsinks:\n  - stream:\n      name: {s}\n", .{ source, ms, sink });
+        a = try sendRawIn(ctx, ns, .processing_submit, ts);
+        try testing.expect(a.status != 0);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "\"poll_interval_ms\" must be 10 to 4294967295, not {s} at sources[0].ts", .{ms}), a.text());
+    }
+
+    const ok = try std.fmt.bufPrint(&yb, "kind: Processing\nname: floor\nsources:\n  - stream:\n      name: {s}\n      poll_interval_ms: 10\nsinks:\n  - stream:\n      name: {s}\n", .{ source, sink });
+    const a = try sendRawIn(ctx, ns, .processing_submit, ok);
+    try testing.expectEqual(@as(u8, 0), a.status);
+    const job_id = extractJobId(a.text()) orelse a.text();
+    const router = src.node.layout.Layout.init(shards).router(0);
+    try testing.expectEqual(pagesShardOf(shards, id, source), router.slotToShard(src.node.run_id.extractSlot(job_id) orelse return error.NoJobId));
+
+    const N = 11;
+    var waits: [N]i64 = undefined;
+    for (0..N) |k| {
+        var rb: [16]u8 = undefined;
+        try ctx.exec(&.{ "stream", "append", source, try std.fmt.bufPrint(&rb, "r{d}", .{k}), "-n", ns });
+        const t0 = stdx.time.milliTimestamp();
+        while (try streamRecords(ctx, sink, ns) < k + 1) {
+            if (stdx.time.milliTimestamp() - t0 > 10_000) return error.NotDelivered;
+            stdx.time.sleep(2 * std.time.ns_per_ms);
+        }
+        waits[k] = stdx.time.milliTimestamp() - t0;
+    }
+    std.mem.sort(i64, &waits, {}, std.sort.asc(i64));
+    std.debug.print("poll_interval_ms 10: append to sink median {d} ms, slowest {d} ms\n", .{ waits[N / 2], waits[N - 1] });
+    try testing.expect(waits[N / 2] < POLL_FLOOR_MEDIAN_MS);
+}
+
+/// Measured: 64 ms at the median polling every 10 ms (most of it the CLI's
+/// own start), 923 ms polling every 1000 ms.
+const POLL_FLOOR_MEDIAN_MS = 300;

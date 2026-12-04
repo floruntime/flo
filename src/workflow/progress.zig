@@ -8,14 +8,19 @@
 //!  [waiting_for_room:u8][call_unregistered_noted:u8][call_over_budget_noted:u8]
 //!  [call_over_quota_noted:u8]
 //!  [call_retry_at_ms:i64][call_retry_index:u64]
+//!  [lap_tokens_milli:u32][lap_at_ms:i64][paced_ms:u32][unpaced_ms:u16]
+//!  [in_stretch:u8][steps_taken:u64]
 //!  [plan_executor_idx:u8][plan_executor_natural_idx:u8]
 //!  [plan_executor_retry_count:u32][plan_order_len:u8][plan_order:u8 * len]`,
-//! little-endian. Empty is a run with none taken yet.
+//! little-endian. Empty is a run with none taken yet: a full bucket.
 
 const std = @import("std");
 const plan_types = @import("plan_types.zig");
 
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
+
+/// The most laps a run's bucket holds, in thousandths of a lap.
+pub const LAP_CAP_MILLI: u32 = 16_000;
 
 pub const Progress = struct {
     /// Retries taken of the current step.
@@ -36,6 +41,18 @@ pub const Progress = struct {
     /// last time it was.
     call_retry_at_ms: i64 = 0,
     call_retry_index: u64 = 0,
+    /// The run's pace (`pacing.zig`): laps left in its bucket, in
+    /// thousandths, and when its leader took the last one.
+    lap_tokens_milli: u32 = LAP_CAP_MILLI,
+    lap_at_ms: i64 = 0,
+    /// Its current paced stretch: the paced time in it, the unpaced time
+    /// since its last paced lap, and whether one is open.
+    paced_ms: u32 = 0,
+    unpaced_ms: u16 = 0,
+    in_stretch: bool = false,
+    /// Steps taken over the run's life, against its definition's
+    /// `max_steps`.
+    steps_taken: u64 = 0,
     /// A plan's pass: where it is in its executor order, the executor's
     /// own index, its retries, and the order itself (`plan_order_len` 0:
     /// not started).
@@ -45,7 +62,7 @@ pub const Progress = struct {
     plan_order: [plan_types.MAX_PLAN_EXECUTORS]u8 = @splat(0),
     plan_order_len: u8 = 0,
 
-    pub const max_size = 1 + 4 + 4 + 1 + 1 + 1 + 1 + 8 + 8 + 1 + 1 + 4 + 1 + plan_types.MAX_PLAN_EXECUTORS;
+    pub const max_size = 1 + 4 + 4 + 1 + 1 + 1 + 1 + 8 + 8 + 4 + 8 + 4 + 2 + 1 + 8 + 1 + 1 + 4 + 1 + plan_types.MAX_PLAN_EXECUTORS;
 
     pub fn encode(p: *const Progress, buf: *[max_size]u8) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
@@ -58,6 +75,12 @@ pub const Progress = struct {
         w.writeByte(@intFromBool(p.call_over_quota_noted)) catch unreachable;
         w.writeInt(i64, p.call_retry_at_ms, .little) catch unreachable;
         w.writeInt(u64, p.call_retry_index, .little) catch unreachable;
+        w.writeInt(u32, p.lap_tokens_milli, .little) catch unreachable;
+        w.writeInt(i64, p.lap_at_ms, .little) catch unreachable;
+        w.writeInt(u32, p.paced_ms, .little) catch unreachable;
+        w.writeInt(u16, p.unpaced_ms, .little) catch unreachable;
+        w.writeByte(@intFromBool(p.in_stretch)) catch unreachable;
+        w.writeInt(u64, p.steps_taken, .little) catch unreachable;
         w.writeByte(p.plan_executor_idx) catch unreachable;
         w.writeByte(p.plan_executor_natural_idx) catch unreachable;
         w.writeInt(u32, p.plan_executor_retry_count, .little) catch unreachable;
@@ -84,6 +107,12 @@ pub const Progress = struct {
         p.call_over_quota_noted = (r.takeByte() catch return error.Malformed) != 0;
         p.call_retry_at_ms = r.takeInt(i64, .little) catch return error.Malformed;
         p.call_retry_index = r.takeInt(u64, .little) catch return error.Malformed;
+        p.lap_tokens_milli = r.takeInt(u32, .little) catch return error.Malformed;
+        p.lap_at_ms = r.takeInt(i64, .little) catch return error.Malformed;
+        p.paced_ms = r.takeInt(u32, .little) catch return error.Malformed;
+        p.unpaced_ms = r.takeInt(u16, .little) catch return error.Malformed;
+        p.in_stretch = (r.takeByte() catch return error.Malformed) != 0;
+        p.steps_taken = r.takeInt(u64, .little) catch return error.Malformed;
         p.plan_executor_idx = r.takeByte() catch return error.Malformed;
         p.plan_executor_natural_idx = r.takeByte() catch return error.Malformed;
         p.plan_executor_retry_count = r.takeInt(u32, .little) catch return error.Malformed;
@@ -123,6 +152,12 @@ test "progress: every counter a step decides on round-trips through its logged b
         .plan_executor_idx = 2,
         .plan_executor_natural_idx = 4,
         .plan_executor_retry_count = 9,
+        .lap_tokens_milli = 1_234,
+        .lap_at_ms = -7,
+        .paced_ms = 119_999,
+        .unpaced_ms = 999,
+        .in_stretch = true,
+        .steps_taken = 1 << 50,
         .plan_order_len = 5,
     };
     for (0..5) |i| p.plan_order[i] = @intCast(4 - i);
@@ -135,8 +170,10 @@ test "progress: every counter a step decides on round-trips through its logged b
             try testing.expectEqualSlices(u8, p.plan_order[0..p.plan_order_len], got.plan_order[0..got.plan_order_len]);
         } else try testing.expectEqual(@field(p, name), @field(got, name));
     }
-    // None yet: zero counters.
-    try testing.expectEqual(@as(u32, 0), (try Progress.decode("")).retry_count);
+    // None yet: zero counters and a full bucket, the same as the default.
+    const none = try Progress.decode("");
+    inline for (@typeInfo(Progress).@"struct".field_names) |name| try testing.expectEqual(@field(Progress{}, name), @field(none, name));
+    try testing.expectEqual(LAP_CAP_MILLI, none.lap_tokens_milli);
 }
 
 test "progress: another version, a cut, or trailing bytes are refused, never read" {

@@ -784,7 +784,8 @@ fn tellCaller(view: *View, ns: NamespaceId, run_id: []const u8, run: Run.Value, 
     };
     const done = run.status == .completed;
     const buf = view.arena.alloc(u8, ae.Done.max_size) catch return error.OutOfMemory;
-    const bytes = ae.Done.encodeInto(buf, .{ .ns = ns.int(), .slot = calls.callerSlot(ns, workflow), .run = run_id, .status = status, .outcome = if (done) run.outcome else "", .result = if (done) result else "" }) catch return error.Halt;
+    // An action's run has no pace: a worker's report ends it.
+    const bytes = ae.Done.encodeInto(buf, .{ .ns = ns.int(), .slot = calls.callerSlot(ns, workflow), .run = run_id, .status = status, .outcome = if (done) run.outcome else "", .result = if (done) result else "", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false }) catch return error.Halt;
     try view.send(.user(ns), calls.callerSlot(ns, workflow), @backingInt(EntryType.call_done), bytes);
 }
 
