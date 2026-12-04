@@ -97,16 +97,31 @@ fn paceRequired() bool {
     return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
+/// The samples not required to reach their rate, even on CI. The first
+/// three lap through a call: on a debug server such a lap stalls about
+/// 100 ms after each lap put off, its call waiting on the loop's idle sleep
+/// to be sent, so the run may lap under its rate. The last crosses shards:
+/// its lap also waits on the sending shard's flush before its message goes.
+const NOT_REQUIRED = [_][]const u8{
+    "held run through its kid",
+    "self-calling chain",
+    "call tree, runs started under the root",
+    "worker-less spin, target on another shard",
+};
+
 /// The split every end-at-window test takes. Only laps put off count
 /// toward the window, so a run slower than its rate never reaches it: its
 /// caller asserts the ceiling first, always, then asserts the end only if
 /// the sample shows the run at its rate (`got` of `want`). Says which
-/// branch ran. Where `required`, the slow branch fails under
-/// `paceRequired`.
+/// branch ran. Where `required`, and `what` isn't in `NOT_REQUIRED`, the
+/// slow branch fails under `paceRequired`.
 fn reachedPace(what: []const u8, got: usize, want: usize, required: bool) !bool {
     const reached = got >= want;
-    std.debug.print("{s}: {d} in the sample, {d} at its rate: {s}\n", .{ what, got, want, if (reached) "at its rate, end asserted" else "below its rate, end NOT asserted" });
-    if (!reached and required and paceRequired()) return error.TooSlowToPace;
+    const exempt = for (NOT_REQUIRED) |n| {
+        if (std.mem.startsWith(u8, what, n)) break true;
+    } else false;
+    std.debug.print("{s}: {d} in the sample, {d} at its rate: {s}{s}\n", .{ what, got, want, if (reached) "at its rate, end asserted" else "below its rate, end NOT asserted", if (exempt) " (not required)" else "" });
+    if (!reached and required and !exempt and paceRequired()) return error.TooSlowToPace;
     return reached;
 }
 
@@ -238,10 +253,7 @@ test "e2e/workflow_pacing: a run held at its pace for the window ends failed, sa
     // A cycle at a time (see the 12-shard loop): 8 at once, then 8 a second.
     const laps = try eventsOf(ctx, "s1", "step_started");
     try testing.expect(laps <= 8 + 8 * 2 + 8);
-    // Not required on CI yet: on a debug server a lap through a call stalls
-    // about 100 ms after each lap put off, its call waiting on the loop's
-    // idle sleep to be sent, so a tree may lap under its rate.
-    if (!try reachedPace("held run through its kid", laps, atRate(8, 8, 1500), false)) return;
+    if (!try reachedPace("held run through its kid", laps, atRate(8, 8, 1500), true)) return;
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "s1", "-n", NS }, "failed", END_WAIT_MS));
     // The loop runs through its kid, so its paced time is the kid's: the
     // detail names the kid and both rates.
@@ -268,10 +280,7 @@ test "e2e/workflow_pacing: a workflow that calls itself grows its chain at its p
     const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "-w", name, "--limit", "1000", "-n", NS });
     const runs = std.mem.count(u8, listed, name) -| 1;
     try testing.expect(runs <= 16 + 16 * 2 + 8);
-    // Not required on CI yet: on a debug server a lap through a call stalls
-    // about 100 ms after each lap put off, its call waiting on the loop's
-    // idle sleep to be sent, so a tree may lap under its rate.
-    if (!try reachedPace("self-calling chain", runs, atRate(16, 16, 1500), false)) return;
+    if (!try reachedPace("self-calling chain", runs, atRate(16, 16, 1500), true)) return;
     // At the window its newest link fails, and each failure fails its
     // parent: the first run ends failed.
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "c0", "-n", NS }, "failed", END_WAIT_MS));
@@ -411,11 +420,8 @@ test "e2e/workflow_pacing: worker-less spin, 12 shards, target on another shard:
     const laps = try eventsOf(ctx, "f1", "step_started");
     // Never past its pace, however fast a cross-shard lap is.
     try testing.expect(laps <= 16 + 64 * 3 + 8);
-    // Not required on CI: a lap that crosses shards waits on the sender's
-    // idle sleep and on the flush before its message goes, so it laps
-    // under 64 a second wherever the runner is.
     var wb: [96]u8 = undefined;
-    if (!try reachedPace(try std.fmt.bufPrint(&wb, "worker-less spin, target on another shard (run on shard {d}, target on {d})", .{ shardOf(name), shardOf(none) }), laps, atRate(16, 64, 3000), false)) return;
+    if (!try reachedPace(try std.fmt.bufPrint(&wb, "worker-less spin, target on another shard (run on shard {d}, target on {d})", .{ shardOf(name), shardOf(none) }), laps, atRate(16, 64, 3000), true)) return;
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "f1", "-n", NS }, "failed", END_WAIT_MS));
     const out = try ctx.execCapture(&.{ "workflow", "history", "f1", "--limit", "100000", "-n", NS });
     try testing.expect(std.mem.indexOf(u8, out, "the run stepped at its pace (64 laps a second) for 2 minutes of paced time") != null);
@@ -625,10 +631,7 @@ test "e2e/workflow_pacing: a five-level call tree shares one bucket: its runs st
         started += std.mem.count(u8, listed, wf) -| 1;
     }
     try testing.expect(started <= 16 + 16 * 2 + 8);
-    // Not required on CI yet: on a debug server a lap through a call stalls
-    // about 100 ms after each lap put off, its call waiting on the loop's
-    // idle sleep to be sent, so a tree may lap under its rate.
-    if (!try reachedPace("call tree, runs started under the root", started, atRate(16, 16, 1500), false)) return;
+    if (!try reachedPace("call tree, runs started under the root", started, atRate(16, 16, 1500), true)) return;
     // Paced, its time reaches the window, and the root ends.
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "root", "-n", NS }, "failed", TREE_END_WAIT_MS));
     try testing.expect(try eventsOf(ctx, "root", "steps_paced") >= 1);
