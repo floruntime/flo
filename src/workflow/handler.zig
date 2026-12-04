@@ -3690,7 +3690,6 @@ pub const WorkflowHandler = struct {
         run.wait_timeout_target_owned = null;
     }
 
-    /// Resume a workflow run once its step's call has settled.
     /// What a settled call reports to its caller's next lap: only a child
     /// workflow's end that its leader marked as reporting. Either check alone
     /// holds today; both stay, so a new call kind or a new way to settle one
@@ -3700,6 +3699,7 @@ pub const WorkflowHandler = struct {
         return .{ .tokens_milli = c.back_tokens_milli, .paced_ms = c.back_paced_ms, .unpaced_ms = c.back_unpaced_ms, .in_stretch = c.back_in_stretch };
     }
 
+    /// Resume a workflow run once its step's call has settled.
     fn resumeFromAction(self: *WorkflowHandler, shard: *Shard, run_ns_key: []const u8, now_ms: i64) void {
         const run = self.runs.getPtr(run_ns_key) orelse return;
         const action_rid = run.pending_action_run_id_owned orelse return;

@@ -68,7 +68,11 @@ pub const WorkflowsConfig = struct {
     missing_action_wait_ms: u64 = 600_000,
     /// The most laps a second a definition's `lap_rate` may give its runs,
     /// on the node leading the run's shard: a definition asking for more
-    /// is refused here, and one stored before is held to it.
+    /// is refused here, and one stored before is held to it. A definition
+    /// that sets no rate gets the default (64) held to this, so below 64 an
+    /// unset one runs at this rate while one that spells out 64 is refused:
+    /// only a rate asked for is refused. Set it the same on every node,
+    /// since whichever node leads a run's shard paces it.
     max_lap_rate: u32 = pacing.DEFAULT_MAX_RATE,
 };
 
@@ -805,8 +809,9 @@ pub fn generateDefaultConfig() []const u8 {
     \\# told the action isn't there, doubling to a minute. 0 fails it at once.
     \\# missing_action_wait_ms = 600000
     \\# The most laps a second (passes between waits) a workflow definition's
-    \\# lap_rate may give its runs, 16 to 65535. Runs take 16 a second unless
-    \\# their definition asks for more.
+    \\# lap_rate may give its runs, 16 to 65535. Runs take 64 a second (or this,
+    \\# if lower) unless their definition sets lap_rate; one asking for more
+    \\# than this is refused. Set it the same on every node.
     \\# max_lap_rate = 256
     \\
     \\[kv]
