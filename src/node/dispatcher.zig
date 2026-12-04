@@ -387,6 +387,29 @@ fn makeRequest(opcode: proto.OpCode) proto.Request {
     };
 }
 
+test "Dispatcher: a hand-coded op goes to the leader exactly when its class writes" {
+    // Routing and authorization must agree: an op classed as a write that
+    // ran on a follower would answer from a stale copy, and one routed as
+    // a write but classed as a read would let a reader key write.
+    @setEvalBranchQuota(100_000);
+    const op_class = @import("../protocol/op_class.zig");
+    // Removed ops: refused by name wherever they arrive.
+    const removed = [_]proto.OpCode{ .stream_group_join, .stream_group_leave, .stream_group_claim, .stream_group_configure_sweeper };
+    inline for (@typeInfo(proto.OpCode).@"enum".field_names) |name| {
+        const op = @field(proto.OpCode, name);
+        const code = @backingInt(op);
+        if (comptime table.isOp(code)) continue;
+        if (comptime std.mem.indexOfScalar(proto.OpCode, &removed, op) != null) continue;
+        const class = op_class.of(code).?.class;
+        const writes = class == .write or class == .admin;
+        std.testing.expectEqual(writes, opWrites(op)) catch |err| {
+            std.debug.print("op {s}: classed {s}, opWrites says {}\n", .{ name, @tagName(class), opWrites(op) });
+            return err;
+        };
+        if (opReadsAtLeader(op)) try std.testing.expectEqual(op_class.Class.read, class);
+    }
+}
+
 test "Dispatcher: a job's status is read at its leader, which alone knows what its pipelines wait for" {
     try std.testing.expect(opReadsAtLeader(.processing_status));
     try std.testing.expect(!opWrites(.processing_status));
