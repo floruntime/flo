@@ -145,8 +145,8 @@ const count_names = [_][]const u8{ "shard_count", "peer_shard_count", "shards", 
 
 /// A modulo in `code` that routes by slot: anything taken modulo a group
 /// count, as `%`, `%=`, `@mod` or `@rem`. In the router only `% SLOTS` (a
-/// hash to its slot) is allowed. The acceptor's round-robin spreads connections; it
-/// doesn't route by slot.
+/// hash to its slot) is allowed. The acceptor's round-robin spreads
+/// connections; it doesn't route by slot.
 fn modulo(code: []const u8, is_router: bool) ?[]const u8 {
     var i: usize = 0;
     while (i < code.len) : (i += 1) {
@@ -158,11 +158,26 @@ fn modulo(code: []const u8, is_router: bool) ?[]const u8 {
             if (r < code.len and code[r] == '=') r += 1;
             rhs = operandAfter(code, r);
         } else if (std.mem.startsWith(u8, code[i..], "@mod(") or std.mem.startsWith(u8, code[i..], "@rem(")) {
-            const open = i + 5;
-            const close = std.mem.indexOfScalarPos(u8, code, open, ')') orelse continue;
-            const comma = std.mem.indexOfScalarPos(u8, code, open, ',') orelse continue;
-            if (comma > close) continue;
-            rhs = std.mem.trim(u8, code[comma + 1 .. close], " ");
+            // The second argument at the call's own depth: either may be a
+            // call itself.
+            var depth: usize = 0;
+            var comma: ?usize = null;
+            var close: ?usize = null;
+            var j = i + 5;
+            while (j < code.len and close == null) : (j += 1) switch (code[j]) {
+                '(', '[' => depth += 1,
+                ')', ']' => if (depth == 0) {
+                    close = j;
+                } else {
+                    depth -= 1;
+                },
+                ',' => if (depth == 0 and comma == null) {
+                    comma = j;
+                },
+                else => {},
+            };
+            const c = comma orelse continue;
+            rhs = std.mem.trim(u8, code[c + 1 .. close orelse continue], " ");
         } else continue;
         const line = scan.lineAround(code, i);
         if (std.mem.indexOf(u8, line, "rr_counter % self.shard_count") != null) continue;
@@ -195,6 +210,7 @@ test "layout: the routing scan catches each way around the layout and passes wha
     var inits: usize = 0;
     const caught = [_][]const u8{
         "const o = @mod(slot, count);\n",
+        "const o = @mod(router.slot(routeNsKey(id(ns), key)), self.peer_shard_count);\n",
         "const o = @rem(m.slot, place.count);\n",
         "const o = slot % n;\n",
         "const o = h % r.shard_count;\n",
