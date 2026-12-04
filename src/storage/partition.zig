@@ -1,7 +1,7 @@
 //! Partition — owns a UAL and its projections
 //!
 //! Each Partition represents one Raft group's data. The Shard owns
-//! multiple Partitions (those where `partition_id % shard_count == shard_id`).
+//! multiple Partitions (those whose slots `node/layout.zig` gives this shard).
 //!
 //! Data flow:
 //!   propose(entry) → UAL.append → ProjectionRouter.apply → advance applied_index

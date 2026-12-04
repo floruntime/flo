@@ -940,7 +940,7 @@ pub const ShardMetrics = struct {
     /// time, past each lateness edge, since it started.
     ts_late: [TS_LATE_EDGES.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
     /// Channel messages refused here as their sender's bug, by reason
-    /// (`contract.store.SenderBug`): wrong slot, bad payload, wrong origin.
+    /// (`contract.store.SenderBug`): moved, bad payload, wrong origin.
     channel_sender_bugs: [SENDER_BUGS]Atomic(u64) = @splat(Atomic(u64).init(0)),
     /// A sink's channel messages refused here for good by their target,
     /// by reason, summed over the shards that sent them.

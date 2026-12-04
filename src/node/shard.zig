@@ -1442,7 +1442,7 @@ pub const Shard = struct {
             .gathers = gathers,
             .dispatcher = dispatcher,
             .connections = .{},
-            .router = Router.init(shard_count, shard_id),
+            .router = @import("layout.zig").Layout.init(shard_count).router(shard_id),
             .channel = channel,
             // Everything replay put in the log came from disk.
             .flushed_index = raft_node.log.lastIndex(),
@@ -33727,7 +33727,7 @@ test "Shard: a channel message refused as its sender's bug is counted by sender 
     const e = entry_mod.buildEntry(.channel_inbound, 0, b.raft_node.current_term, b.raft_node.last_applied + 1, 1, inbound);
     var out = persistence_mod.Result.start(&e);
     try std.testing.expect(b.applyEntry(&e, &out));
-    try std.testing.expectEqual(@as(u64, 1), b.channel.sender_bugs[0][@backingInt(contract_store.SenderBug.wrong_slot)]);
+    try std.testing.expectEqual(@as(u64, 1), b.channel.sender_bugs[0][@backingInt(contract_store.SenderBug.moved)]);
     try std.testing.expectEqual(@as(u64, 0), b.channel.sender_bugs[0][@backingInt(contract_store.SenderBug.bad_payload)]);
     try std.testing.expectEqual(@as(u64, 1), channels_mod.inOf(.{ .store = &b.defaultPartition().store }, 0, .main).?.applied);
 }

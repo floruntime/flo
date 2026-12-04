@@ -443,7 +443,7 @@ pub const ProcessingHandler = struct {
     /// for stream/kv/queue/ts commands. Sinks resolve through this so a write
     /// lands on the shard a subsequent read will query.
     fn peerShardId(self: *const ProcessingHandler, namespace: []const u8, key: []const u8) u16 {
-        const r = router.Router.init(self.peer_shard_count, self.own_shard);
+        const r = @import("../node/layout.zig").Layout.init(self.peer_shard_count).router(self.own_shard);
         return r.hashToShard(router.routeNsKey(self.namespaceIdOf(namespace), key));
     }
 

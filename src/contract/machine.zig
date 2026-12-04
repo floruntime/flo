@@ -205,6 +205,7 @@ fn applyStaged(m: *const Machine, store: *store_mod.Store, scratch: *std.heap.Ar
     // same commit, under this entry's index.
     if (view.sends.items.len > 0) {
         if (channels.tooMuchSent(view.sends.items)) |why| return out.refuse(.bad_request, .malformed, why);
+        if (try channels.frozenSend(&view)) |why| return out.refuse(.unavailable, .shard_busy, why);
         try channels.writeSends(&view, e.header.index);
     }
     // Past its shard's share, a client's write is refused, sends and all:
