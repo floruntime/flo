@@ -317,9 +317,10 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // before applies with other tags.
     .{ .format = 82, .segment_version = 46, .entries = 0x22549741993449b0 },
     // A channel message stamped past the layout epoch its receiver holds the
-    // slot at is refused where it applies (`contract/channels.zig`), and a
-    // message for a slot its receiver doesn't hold is refused with new text:
-    // a log of messages applied before may apply differently.
+    // slot at is refused where it applies (`contract/channels.zig`): a log of
+    // messages applied before may apply differently. A message for a slot its
+    // receiver doesn't hold was refused before too; only its refusal's text
+    // and its count's reason changed, and neither is stored.
     .{ .format = 83, .segment_version = 46, .entries = 0x22549741993449b0 },
 };
 

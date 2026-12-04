@@ -149,6 +149,9 @@ pub const ProcessingHandler = struct {
     pipelines: std.StringHashMap(PipelineState),
 
     peer_shard_count: u16 = 1,
+    /// The shard's layout, which sinks route by. Set with the shard; a
+    /// handler that routes to a peer has one.
+    layout: ?*const @import("../node/layout.zig").Layout = null,
     /// The node's namespace table, wired by the shard: a sink routes by its
     /// namespace's id, as the dispatcher does.
     ns_table: ?*const @import("../namespace/table.zig").Table = null,
@@ -443,8 +446,7 @@ pub const ProcessingHandler = struct {
     /// for stream/kv/queue/ts commands. Sinks resolve through this so a write
     /// lands on the shard a subsequent read will query.
     fn peerShardId(self: *const ProcessingHandler, namespace: []const u8, key: []const u8) u16 {
-        const r = @import("../node/layout.zig").Layout.init(self.peer_shard_count).router(self.own_shard);
-        return r.hashToShard(router.routeNsKey(self.namespaceIdOf(namespace), key));
+        return self.layout.?.ownerOf(router.slot(router.routeNsKey(self.namespaceIdOf(namespace), key)));
     }
 
     /// The id of namespace `namespace` (empty is "default") as the node's
@@ -3271,6 +3273,8 @@ test "processing: a sink's shard is its target's, any for a KV sink, and its own
     h.own_shard = 1;
     try std.testing.expectEqual(@as(?u16, 1), h.sinkShard(.{ .kind = .kv }));
     h.peer_shard_count = 4;
+    const four = @import("../node/layout.zig").Layout.forTest(4);
+    h.layout = &four;
     try std.testing.expectEqual(@as(?u16, null), h.sinkShard(.{ .kind = .kv }));
     try std.testing.expectEqual(@as(?u16, h.peerShardId("default", "cpu")), h.sinkShard(.{ .kind = .ts, .namespace = "default", .measurement = "cpu" }));
     const snk: ProcessingHandler.SinkConfig = .{ .kind = .stream, .target = "out", .namespace = "default" };
@@ -3965,6 +3969,8 @@ test "ProcessingHandler: kv_lookup reads its own shard's KV, whatever the key ha
     var handler = ProcessingHandler.init(allocator);
     defer handler.deinit();
     handler.peer_shard_count = 2;
+    const two_groups = @import("../node/layout.zig").Layout.forTest(2);
+    handler.layout = &two_groups;
     handler.local_kv = &h0;
 
     // A key whose hash names shard 1, written here.
@@ -4007,6 +4013,8 @@ test "ProcessingHandler: replicas of different shard counts store the same statu
     two.init(std.testing.allocator);
     defer two.deinit();
     two.h.peer_shard_count = 2;
+    const two_groups = @import("../node/layout.zig").Layout.forTest(2);
+    two.h.layout = &two_groups;
     for ([_]*JobsTest{ &one, &two }) |t| {
         const out = try t.submit("job-1", .running, lookup_yaml, 1);
         // Stored and running on both: the entry is all either read.

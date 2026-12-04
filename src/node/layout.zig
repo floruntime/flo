@@ -11,6 +11,7 @@
 const std = @import("std");
 const router_mod = @import("router.zig");
 const stdx = @import("stdx");
+const scan = @import("../source_scan.zig");
 
 pub const SLOTS = router_mod.SLOTS;
 
@@ -30,13 +31,29 @@ pub fn owner(groups: u16, slot: u32) u16 {
     return @intCast(slot % groups);
 }
 
-/// A node's layout as routing sees it.
+/// The slot `group` owns in the block of `groups` slots that holds `near`:
+/// for a test or the simulator that wants a slot of a given owner.
+pub fn slotOwnedBy(groups: u16, near: u32, group: u16) u32 {
+    return near - near % groups + group;
+}
+
+/// A node's layout as routing sees it. A shard builds its one instance at
+/// boot (`init`), and everything that routes for it reads that instance,
+/// so a layout that changes changes for all of them at once.
 pub const Layout = struct {
     groups: u16,
 
+    /// The shard's own, once, at boot. The guard below holds it to that.
     pub fn init(groups: u16) Layout {
         std.debug.assert(groups >= 1 and groups <= SLOTS);
         return .{ .groups = groups };
+    }
+
+    /// A layout for a test to route by. It doesn't compile outside a test
+    /// build, so no running node routes by one.
+    pub fn forTest(groups: u16) Layout {
+        if (!@import("builtin").is_test) @compileError("Layout.forTest is for tests; a node routes by its shard's layout");
+        return init(groups);
     }
 
     pub fn ownerOf(self: Layout, slot: u32) u16 {
@@ -52,7 +69,7 @@ pub const Layout = struct {
 
 test "layout: a slot's owner is its slot mod the group count, for every slot, the same as the router's" {
     for ([_]u16{ 1, 2, 3, 8, 12, 16, 4096 }) |g| {
-        const l = Layout.init(g);
+        const l = Layout.forTest(g);
         const r = l.router(0);
         var s: u32 = 0;
         while (s < SLOTS) : (s += 1) {
@@ -62,63 +79,151 @@ test "layout: a slot's owner is its slot mod the group count, for every slot, th
     }
 }
 
-// Every path that routes by slot must read the owner from here, or slots
-// can't move: a caller that builds its own router or takes a count modulo
-// keeps the initial layout after a move. Runs from the repo root (the unit
-// step's cwd). The acceptor's round-robin spreads connections, it doesn't
-// route by slot.
-test "layout: nothing outside the layout view builds a router or routes by slot mod a count" {
+// Every path that routes by slot must read the owner from the shard's one
+// layout, or slots can't move: a caller that builds its own layout or
+// router, or takes a slot or hash modulo a count, keeps the initial layout
+// after a move. Runs from the repo root (the unit step's cwd).
+test "layout: only the shard builds a layout, nothing builds a router, nothing routes by a modulo" {
     const roots = [_][]const u8{ "src", "tests", "bench" };
-    const own = [_][]const u8{ "src/node/layout.zig", "src/node/router.zig" };
-    const banned = [_][]const u8{ "Router.init(", "% shard_count", "% self.shard_count", "% self.peer_shard_count", "%shard_count" };
-    const allowed_lines = [_][]const u8{"rr_counter % self.shard_count"};
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var stack: std.ArrayList([]const u8) = .empty;
     for (roots) |r| try stack.append(a, r);
     var seen: usize = 0;
+    var inits: usize = 0;
     var i: usize = 0;
     while (i < stack.items.len) : (i += 1) {
         const dir_path = stack.items[i];
         var dir = try stdx.fs.openDir(dir_path, .{ .iterate = true });
         defer stdx.fs.closeDir(dir);
         var it = dir.iterate();
-        files: while (try it.next(stdx.io.instance())) |entry| {
+        while (try it.next(stdx.io.instance())) |entry| {
             const path = try std.fs.path.join(a, &.{ dir_path, entry.name });
             if (entry.kind == .directory) {
                 try stack.append(a, path);
                 continue;
             }
             if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
-            for (own) |o| if (std.mem.eql(u8, path, o)) continue :files;
-            const text = try stdx.fs.readFileAlloc(a, path, 64 << 20);
             seen += 1;
-            var lines = std.mem.splitScalar(u8, text, '\n');
-            var n: usize = 0;
-            lines: while (lines.next()) |line| {
-                n += 1;
-                for (allowed_lines) |ok| if (std.mem.indexOf(u8, line, ok) != null) continue :lines;
-                for (banned) |b| if (wordAt(line, b)) {
-                    std.debug.print("{s}:{d} routes around the layout view ({s})\n", .{ path, n, b });
-                    return error.RoutesAroundLayout;
-                };
+            const text = try stdx.fs.readFileAlloc(a, path, 64 << 20);
+            if (try routesAroundLayout(a, path, text, &inits)) |why| {
+                std.debug.print("{s} routes around the shard's layout: {s}\n", .{ path, why });
+                return error.RoutesAroundLayout;
             }
         }
     }
-    // The walk saw the tree, not an empty directory.
+    // The walk saw the tree, not an empty directory, and the shard's one
+    // layout is built where it should be.
     try std.testing.expect(seen > 100);
+    try std.testing.expectEqual(@as(usize, 1), inits);
 }
 
-/// Whether `word` is in `line` with no identifier character just before it.
-fn wordAt(line: []const u8, word: []const u8) bool {
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, line, from, word)) |at| : (from = at + 1) {
-        if (at == 0) return true;
-        const c = line[at - 1];
-        if (!std.ascii.isAlphanumeric(c) and c != '_') return true;
+/// Why `text` (the file at `path`) routes around the shard's layout, or
+/// null. Counts its `Layout.init(` calls into `inits`.
+fn routesAroundLayout(a: std.mem.Allocator, path: []const u8, text: []const u8, inits: *usize) !?[]const u8 {
+    const is_layout = std.mem.eql(u8, path, "src/node/layout.zig");
+    const is_router = std.mem.eql(u8, path, "src/node/router.zig");
+    // Tests included: a test that builds the boot layout tests nothing
+    // the shard does.
+    const all = try scan.blankLiterals(a, try scan.withoutComments(a, text));
+    const n = scan.count(all, "Layout.init(");
+    if (n > 0) {
+        if (!std.mem.eql(u8, path, "src/node/shard.zig")) return "Layout.init( outside the shard; a test takes Layout.forTest(";
+        inits.* += n;
     }
-    return false;
+    // The owner rule itself.
+    if (is_layout) return null;
+    if (is_router) return modulo(try scan.blankLiterals(a, try scan.codeOf(a, text)), true);
+    if (scan.wordIndex(all, "Router.init(") != null) return "Router.init(; take the router from the layout";
+    if (std.mem.indexOf(u8, all, ".local_shard_id") != null) return "a Router built field by field";
+    return modulo(try scan.blankLiterals(a, try scan.codeOf(a, text)), false);
+}
+
+/// Count names that a slot or hash taken modulo would be routing by.
+const count_names = [_][]const u8{ "shard_count", "peer_shard_count", "shards", "groups", "count", "n", "g", "G" };
+
+/// A modulo in `code` that routes by slot: anything taken modulo a group
+/// count, as `%`, `%=`, `@mod` or `@rem`. In the router only `% SLOTS` (a
+/// hash to its slot) is allowed. The acceptor's round-robin spreads connections; it
+/// doesn't route by slot.
+fn modulo(code: []const u8, is_router: bool) ?[]const u8 {
+    var i: usize = 0;
+    while (i < code.len) : (i += 1) {
+        var rhs: []const u8 = undefined;
+        if (code[i] == '%') {
+            // `+%`, `-%`, `*%` (and `+%=`) wrap; they aren't a modulo.
+            if (i > 0 and (code[i - 1] == '+' or code[i - 1] == '-' or code[i - 1] == '*')) continue;
+            var r = i + 1;
+            if (r < code.len and code[r] == '=') r += 1;
+            rhs = operandAfter(code, r);
+        } else if (std.mem.startsWith(u8, code[i..], "@mod(") or std.mem.startsWith(u8, code[i..], "@rem(")) {
+            const open = i + 5;
+            const close = std.mem.indexOfScalarPos(u8, code, open, ')') orelse continue;
+            const comma = std.mem.indexOfScalarPos(u8, code, open, ',') orelse continue;
+            if (comma > close) continue;
+            rhs = std.mem.trim(u8, code[comma + 1 .. close], " ");
+        } else continue;
+        const line = scan.lineAround(code, i);
+        if (std.mem.indexOf(u8, line, "rr_counter % self.shard_count") != null) continue;
+        if (std.mem.eql(u8, lastName(rhs), "SLOTS")) continue;
+        if (is_router) return line;
+        for (count_names) |c| if (std.mem.eql(u8, lastName(rhs), c)) return line;
+    }
+    return null;
+}
+
+/// The operand starting at `at`: an identifier chain after spaces.
+fn operandAfter(code: []const u8, at: usize) []const u8 {
+    var start = at;
+    while (start < code.len and code[start] == ' ') start += 1;
+    var end = start;
+    while (end < code.len and (scan.isIdent(code[end]) or code[end] == '.')) end += 1;
+    return code[start..end];
+}
+
+/// The last name in a chain: `count` of `place.count`.
+fn lastName(operand: []const u8) []const u8 {
+    const t = std.mem.trimEnd(u8, operand, ")");
+    return if (std.mem.lastIndexOfScalar(u8, t, '.')) |d| t[d + 1 ..] else t;
+}
+
+test "layout: the routing scan catches each way around the layout and passes what isn't routing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var inits: usize = 0;
+    const caught = [_][]const u8{
+        "const o = @mod(slot, count);\n",
+        "const o = @rem(m.slot, place.count);\n",
+        "const o = slot % n;\n",
+        "const o = h % r.shard_count;\n",
+        "const o: u16 = @intCast(s.slot % place.count);\n",
+        "const o = hashKey(k) % groups;\n",
+        "x %= self.shard_count;\n",
+        "const r: Router = .{ .shard_count = 4, .local_shard_id = 0 };\n",
+        "const r = Router.init(4, 0);\n",
+        "const l = Layout.init(4);\n",
+    };
+    for (caught) |c| try std.testing.expect(try routesAroundLayout(a, "src/x.zig", c, &inits) != null);
+    const passed = [_][]const u8{
+        "const s = hash % SLOTS;\n",
+        "const t = self.rr_counter % self.shard_count;\n",
+        "i +%= 1; const w = a *% b;\n",
+        "const at = (head + len) % QUEUE_CAPACITY;\n",
+        "log(\"100% of n\", .{});\n",
+        "// slot % n\n",
+        "test \"t\" {\n    const l = Layout.forTest(4);\n    _ = l;\n}\n",
+    };
+    for (passed) |c| try std.testing.expect(try routesAroundLayout(a, "src/x.zig", c, &inits) == null);
+    // A test in tests/ may build a layout to route by; the boot one only
+    // the shard.
+    try std.testing.expect(try routesAroundLayout(a, "tests/e2e/x.zig", "const l = Layout.forTest(4);\n", &inits) == null);
+    try std.testing.expect(try routesAroundLayout(a, "tests/e2e/x.zig", "const l = Layout.init(4);\n", &inits) != null);
+    // The router takes nothing modulo but SLOTS.
+    try std.testing.expect(try routesAroundLayout(a, "src/node/router.zig", "return @intCast(s % self.shard_count);\n", &inits) != null);
+    try std.testing.expect(try routesAroundLayout(a, "src/node/router.zig", "return @intCast(hash % SLOTS);\n", &inits) == null);
+    try std.testing.expectEqual(@as(usize, 0), inits);
 }
 
 // Pinned from the routing before any of it read this file: a change to the
@@ -144,6 +249,6 @@ test "layout: the owner table and where keys land are unchanged" {
         .{ 1, "user:1", 4 }, .{ 1, "order-17", 1 },       .{ 1, "{tag}a", 2 },
         .{ 2, "user:1", 2 }, .{ 7, "stream/events", 11 }, .{ 300, "k", 9 },
     };
-    const l = Layout.init(12);
+    const l = Layout.forTest(12);
     for (keys) |k| try std.testing.expectEqual(k[2], l.ownerOf(router_mod.slot(router_mod.routeNsKey(NsId.of(k[0]), k[1]))));
 }

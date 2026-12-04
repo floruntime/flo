@@ -5,6 +5,8 @@
 const std = @import("std");
 const machine = @import("machine.zig");
 const stdx = @import("stdx");
+const scan = @import("../source_scan.zig");
+const codeOf = scan.codeOf;
 
 /// The machines a message from another group may be for.
 const targets = [_]machine.Machine{
@@ -165,6 +167,10 @@ test "no file outside the allowed ones names a clock" {
                 std.debug.print("{s} names a clock wrapper ({s}): an apply must take its time from the entry's stamp\n", .{ path, c });
                 return error.ClockNamedUnderApply;
             };
+            if (is_machine or std.mem.startsWith(u8, path, "src/contract/")) if (routingViewIn(code)) |r| {
+                std.debug.print("{s} names the routing view ({s}): apply takes a slot's owner from its Place, never from a node's view\n", .{ path, r });
+                return error.RoutingViewUnderApply;
+            };
         }
     }
     // The walk saw the tree, every machine's file among it.
@@ -212,6 +218,15 @@ fn moduleTimeIn(code: []const u8, module: []const u8) bool {
     return false;
 }
 
+/// A routing-view name `code` holds, if any. Apply must not read the
+/// node's view: it lags differently on each replica, so a message's owner
+/// is decided from the group's own `Place` (`layout.owner(place.count, slot)`).
+fn routingViewIn(code: []const u8) ?[]const u8 {
+    const names = [_][]const u8{ "Layout", "Router", "slotToShard", "hashToShard", ".router(", ".router." };
+    for (names) |n| if (scan.wordIndex(code, n) != null) return n;
+    return null;
+}
+
 /// A clock wrapper `code` names, if any: the allowlisted files' clocks,
 /// reached through a type or a function that hides the read. Checked in
 /// machine files only, where none of them has a reason to be.
@@ -219,66 +234,6 @@ fn clockWrapperIn(code: []const u8) ?[]const u8 {
     const names = [_][]const u8{ "nowMs", ".now(", "WallClock", "ReadClock", "read_clock", "wall_clock_ms", "mono_ms", "calculateDelay" };
     for (names) |n| if (std.mem.indexOf(u8, code, n) != null) return n;
     return null;
-}
-
-/// `text` without its comments and its `test` blocks: what runs outside
-/// tests. String literals are kept, so a brace or `//` in one doesn't cut.
-fn codeOf(a: std.mem.Allocator, text: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (std.mem.startsWith(u8, text[i..], "//")) {
-            i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
-        } else if (std.mem.startsWith(u8, text[i..], "\\\\")) {
-            const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
-            try out.appendSlice(a, text[i..end]);
-            i = end;
-        } else if (text[i] == '"' or text[i] == '\'') {
-            const end = literalEnd(text, i);
-            try out.appendSlice(a, text[i..end]);
-            i = end;
-        } else if (std.mem.startsWith(u8, text[i..], "test ") and (i == 0 or text[i - 1] == '\n')) {
-            // The name first, so a brace in it isn't taken for the body's.
-            var at = i + "test ".len;
-            if (at < text.len and text[at] == '"') at = literalEnd(text, at);
-            i = blockEnd(text, std.mem.indexOfScalarPos(u8, text, at, '{') orelse text.len);
-        } else {
-            try out.append(a, text[i]);
-            i += 1;
-        }
-    }
-    return out.items;
-}
-
-/// Just past the string or character literal opening at `i`.
-fn literalEnd(text: []const u8, i: usize) usize {
-    const q = text[i];
-    var j = i + 1;
-    while (j < text.len and text[j] != q and text[j] != '\n') : (j += 1) {
-        if (text[j] == '\\') j += 1;
-    }
-    return @min(j + 1, text.len);
-}
-
-/// Just past the brace that closes the one at `open`.
-fn blockEnd(text: []const u8, open: usize) usize {
-    var depth: usize = 0;
-    var j = open;
-    while (j < text.len) {
-        if (std.mem.startsWith(u8, text[j..], "//") or std.mem.startsWith(u8, text[j..], "\\\\")) {
-            j = std.mem.indexOfScalarPos(u8, text, j, '\n') orelse text.len;
-        } else if (text[j] == '"' or text[j] == '\'') {
-            j = literalEnd(text, j);
-        } else {
-            if (text[j] == '{') depth += 1;
-            if (text[j] == '}') {
-                depth -= 1;
-                if (depth == 0) return j + 1;
-            }
-            j += 1;
-        }
-    }
-    return text.len;
 }
 
 test "the clock scan skips comments, tests and strings, and catches an alias or a defaulted clock" {
@@ -306,4 +261,24 @@ test "the clock scan skips comments, tests and strings, and catches an alias or 
     // A wrapper, in a machine file.
     try std.testing.expect(clockWrapperIn(try codeOf(aa, "const t = (@import(\"../raft/node.zig\").WallClock{}).read();\n")) != null);
     try std.testing.expect(clockWrapperIn(try codeOf(aa, "const t = self.now();\n")) != null);
+}
+
+test "an apply module may take a slot's owner from its Place, never from the routing view" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const caught = [_][]const u8{
+        "const to = node_layout.Layout.init(place.count).ownerOf(slot);\n",
+        "const r = node_router.Router.init(place.count, place.group);\n",
+        "const to = view.shard.router.slotToShard(slot);\n",
+        "const to = l.router(0).hashToShard(h);\n",
+    };
+    for (caught) |c| try std.testing.expect(routingViewIn(try codeOf(aa, c)) != null);
+    const passed = [_][]const u8{
+        "const to = node_layout.owner(place.count, slot);\n",
+        "m.layout_epoch = own.epoch;\n",
+        "var p = ProjectionRouter.init();\n",
+        "// a Router would be wrong here\n",
+    };
+    for (passed) |c| try std.testing.expect(routingViewIn(try codeOf(aa, c)) == null);
 }

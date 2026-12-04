@@ -7,7 +7,7 @@ const RouteTarget = src.node.router.RouteTarget;
 
 test "integration: router distributes keys across shards" {
     const shard_count: u16 = 4;
-    const router = src.node.layout.Layout.init(shard_count).router(0);
+    const router = src.node.layout.Layout.forTest(shard_count).router(0);
 
     // Route 10000 random-ish keys and count per-shard distribution
     var per_shard = @as([4]usize, @splat(0));
@@ -50,7 +50,7 @@ test "integration: router distributes keys across shards" {
 }
 
 test "integration: router same key always routes same" {
-    const router = src.node.layout.Layout.init(4).router(0);
+    const router = src.node.layout.Layout.forTest(4).router(0);
 
     const test_key = "consistent-routing-test-key";
 
