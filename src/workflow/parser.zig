@@ -21,6 +21,7 @@ const Allocator = mem.Allocator;
 
 const definition = @import("definition.zig");
 const plan_types = @import("plan_types.zig");
+const pacing = @import("pacing.zig");
 const types = @import("types.zig");
 const yaml_to_json = @import("../util/yaml_to_json.zig");
 const definition_diag = @import("../util/definition_diag.zig");
@@ -201,9 +202,9 @@ pub fn parseWorkflow(allocator: Allocator, content: []const u8, diag: ?*Diagnost
 fn parseWorkflowFromJson(allocator: Allocator, root: JsonValue, d: D) ParseError!WorkflowDefinition {
     if (root != .object) return d.fail(ParseError.InvalidFormat, "a workflow definition must be a map, not {s}", .{kindName(root)});
     try checkKeys(d, root, &.{
-        "kind",   "name",  "version", "description", "idempotency", "search_attributes",
-        "plans",  "start", "steps",   "terminals",   "schedule",    "trigger",
-        "output",
+        "kind",   "name",     "version",   "description", "idempotency", "search_attributes",
+        "plans",  "start",    "steps",     "terminals",   "schedule",    "trigger",
+        "output", "lap_rate", "max_steps",
     });
 
     const kind = try reqString(d, root, "kind");
@@ -215,6 +216,11 @@ fn parseWorkflowFromJson(allocator: Allocator, root: JsonValue, d: D) ParseError
     // every list page that reaches it.
     if (version.len > MAX_VERSION) return d.fail(ParseError.InvalidFieldType, "a version is at most {d} bytes, not {d}", .{ MAX_VERSION, version.len });
     const description = try optString(d, root, "description") orelse "";
+    // A rate from 16 up, below the default or above it; a server's own ceiling is checked
+    // where it takes the definition, never here, as this runs at apply too.
+    const lap_rate = try optAtLeast(d, root, "lap_rate", pacing.MIN_RATE);
+    if (lap_rate) |r| if (r > pacing.MAX_RATE) return d.fail(ParseError.InvalidFieldType, "\"lap_rate\" must be at most {d}, not {d}", .{ pacing.MAX_RATE, r });
+    const max_steps = try optAtLeast(d, root, "max_steps", 1);
 
     const idempotency = try oneOf(IdempotencyMode, d, "idempotency", try optString(d, root, "idempotency") orelse "none", &.{
         .{ "none", .none }, .{ "optional", .optional }, .{ "required", .required },
@@ -290,6 +296,8 @@ fn parseWorkflowFromJson(allocator: Allocator, root: JsonValue, d: D) ParseError
         .schedule = schedule,
         .trigger = trigger,
         .output = output_expr,
+        .lap_rate = if (lap_rate) |r| @intCast(r) else null,
+        .max_steps = if (max_steps) |m| @intCast(m) else null,
     };
 }
 
@@ -1304,4 +1312,18 @@ test "parseWorkflow: a version longer than a list entry holds is refused" {
             try testing.expectEqual(len, def.version.len);
         } else try testing.expectError(ParseError.InvalidFieldType, parseWorkflow(allocator, json, &diag));
     }
+}
+
+test "parser: lap_rate and max_steps out of range are refused by name; in range they are kept" {
+    try expectRefused(wrap("", "\"lap_rate\": 15,"), ParseError.InvalidFieldType, "\"lap_rate\" must be at least 16, not 15 at the top level");
+    try expectRefused(wrap("", "\"lap_rate\": 65536,"), ParseError.InvalidFieldType, "\"lap_rate\" must be at most 65535, not 65536 at the top level");
+    try expectRefused(wrap("", "\"max_steps\": 0,"), ParseError.InvalidFieldType, "\"max_steps\" must be at least 1, not 0 at the top level");
+    var def = try parseWorkflow(std.testing.allocator, wrap("", "\"lap_rate\": 65535, \"max_steps\": 5,"), null);
+    defer def.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, 65535), def.lap_rate);
+    try std.testing.expectEqual(@as(?u64, 5), def.max_steps);
+    var none = try parseWorkflow(std.testing.allocator, wrap("", ""), null);
+    defer none.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, null), none.lap_rate);
+    try std.testing.expectEqual(@as(?u64, null), none.max_steps);
 }
