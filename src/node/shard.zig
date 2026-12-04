@@ -7678,6 +7678,8 @@ pub const Shard = struct {
         // single node what a pass proposes applies at once, so a child
         // started in one pass takes its first step in the next rather
         // than a tick later.
+        // Runs whose pace is due come back first, so this pass steps them.
+        _ = self.workflow_handler.popPaced(self);
         var pass: u8 = 0;
         self.more_work = true;
         while (pass < STEP_PASSES) : (pass += 1) {
@@ -24238,6 +24240,10 @@ test "Shard: a leader that built its workflow caches while halted keeps what app
         .has_output = false,
         .output = "",
         .call = "",
+        .end_paced_ms = 0,
+        .end_unpaced_ms = 0,
+        .end_in_stretch = false,
+        .end_tokens_milli = 0,
     };
     var sb: [512]u8 = undefined;
     _ = try persistence_mod.proposeEntryIn(&shard, .workflow_step, entry_mod.Flags.NONE, .default, wf_test_key(.default, "r3"), try runs_machine.Step.encodeInto(&sb, timer));
@@ -34925,7 +34931,7 @@ fn proposeCallOf(s: *Shard, kind: action_entries.CallKind, target: []const u8, w
 
     const call_buf = try a.alloc(u8, action_entries.Call.max_size);
     defer a.free(call_buf);
-    const call = try action_entries.Call.encodeInto(call_buf, .{ .ns = ns_table.DEFAULT.int(), .kind = kind, .caller_run = caller, .caller_workflow = workflow, .step = "s", .target = target, .version = "", .run = run, .input = "{}", .can_wait = can_wait });
+    const call = try action_entries.Call.encodeInto(call_buf, .{ .ns = ns_table.DEFAULT.int(), .kind = kind, .caller_run = caller, .caller_workflow = workflow, .step = "s", .target = target, .version = "", .run = run, .input = "{}", .can_wait = can_wait, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     const runs_machine = @import("../workflow/runs_machine.zig");
     // Applied, so the step names the run's incarnation.
     _ = s.applyCommitted();
@@ -34950,6 +34956,10 @@ fn proposeCallOf(s: *Shard, kind: action_entries.CallKind, target: []const u8, w
         .has_output = false,
         .output = "",
         .call = call,
+        .end_paced_ms = 0,
+        .end_unpaced_ms = 0,
+        .end_in_stretch = false,
+        .end_tokens_milli = 0,
     };
     const step_buf = try a.alloc(u8, persistence_mod.MAX_PERSIST_PAYLOAD);
     defer a.free(step_buf);
@@ -35779,7 +35789,7 @@ test "Shard: a child's end waits while its own parent's outbox is full, and anot
     const far = try workflowOn(&two, 0, "pa", &p0);
     const near = try workflowOn(&two, 1, "pb", &p1);
     for ([_][]const u8{ far, near }, [_][]const u8{ "kid-far", "kid-near" }) |parent_wf, kid| {
-        _ = try proposeAction(b, .child_start, action_entries.ChildStart.Value{ .ns = ns_table.DEFAULT.int(), .parent_slot = calls_machine.callerSlot(.default, parent_wf), .parent_run = "p-run", .parent_workflow = parent_wf, .workflow = kid_wf, .version = "", .run = kid, .input = "{}" });
+        _ = try proposeAction(b, .child_start, action_entries.ChildStart.Value{ .ns = ns_table.DEFAULT.int(), .parent_slot = calls_machine.callerSlot(.default, parent_wf), .parent_run = "p-run", .parent_workflow = parent_wf, .workflow = kid_wf, .version = "", .run = kid, .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     }
     two.settle();
     b.workflow_handler.checkPendingActions(b);
@@ -35870,7 +35880,7 @@ test "Shard: a second caller's start of a child run another caller started is an
     const kid_wf = try workflowOn(&two, 1, "kid", &kb);
     const parent_wf = try workflowOn(&two, 0, "par", &pb);
     for ([_][]const u8{ "first-run", "second-run" }) |parent_run| {
-        _ = try proposeAction(b, .child_start, action_entries.ChildStart.Value{ .ns = ns_table.DEFAULT.int(), .parent_slot = calls_machine.callerSlot(.default, parent_wf), .parent_run = parent_run, .parent_workflow = parent_wf, .workflow = kid_wf, .version = "", .run = "kid-same", .input = "{}" });
+        _ = try proposeAction(b, .child_start, action_entries.ChildStart.Value{ .ns = ns_table.DEFAULT.int(), .parent_slot = calls_machine.callerSlot(.default, parent_wf), .parent_run = parent_run, .parent_workflow = parent_wf, .workflow = kid_wf, .version = "", .run = "kid-same", .input = "{}", .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
     }
     two.settle();
     try std.testing.expectEqualStrings("first-run", @import("../workflow/runs_machine.zig").parentOf(.{ .store = &b.defaultPartition().store }, .default, "kid-same").?.parent_run);

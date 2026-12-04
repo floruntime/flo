@@ -4,6 +4,7 @@
 const std = @import("std");
 const limits = @import("../protocol/limits.zig");
 const qe = @import("../protocol/queue_entries.zig");
+const pacing = @import("../workflow/pacing.zig");
 const log = @import("stdx").log;
 const Allocator = std.mem.Allocator;
 const toml = @import("toml.zig");
@@ -65,6 +66,14 @@ pub const WorkflowsConfig = struct {
     /// leading the workflow's shard, which asks again 5 s after the answer,
     /// doubling to a minute; 0 fails it at once.
     missing_action_wait_ms: u64 = 600_000,
+    /// The most laps a second a definition's `lap_rate` may give its runs,
+    /// on the node leading the run's shard: a definition asking for more
+    /// is refused here, and one stored before is held to it. A definition
+    /// that sets no rate gets the default (64) held to this, so below 64 an
+    /// unset one runs at this rate while one that spells out 64 is refused:
+    /// only a rate asked for is refused. Set it the same on every node,
+    /// since whichever node leads a run's shard paces it.
+    max_lap_rate: u32 = pacing.DEFAULT_MAX_RATE,
 };
 
 /// KV limits an operator sets.
@@ -214,6 +223,7 @@ pub const ServerConfig = struct {
             .worker_heartbeat_timeout_ms = self.workers.heartbeat_timeout_ms,
             .worker_remove_after_ms = self.workers.remove_after_ms,
             .missing_action_wait_ms = self.workflows.missing_action_wait_ms,
+            .max_lap_rate = self.workflows.max_lap_rate,
             .max_txn_ops = self.kv.max_txn_ops,
             .max_txn_bytes = self.kv.max_txn_bytes,
             .queue_caps = .{ .max_messages = self.queues.max_messages, .max_bytes = self.queues.max_bytes, .shard_held_bytes = self.queues.shard_held_bytes },
@@ -306,6 +316,7 @@ const sections = [_]Section{
     } },
     .{ .name = "workflows", .keys = &.{
         .{ .name = "missing_action_wait_ms", .kind = .integer, .min = 0 },
+        .{ .name = "max_lap_rate", .kind = .integer, .min = pacing.MIN_RATE, .max = pacing.MAX_RATE },
     } },
 };
 
@@ -548,6 +559,7 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
 
     if (table.getTable("workflows")) |w| {
         if (w.getInt("missing_action_wait_ms")) |t| config.workflows.missing_action_wait_ms = @intCast(t);
+        if (w.getInt("max_lap_rate")) |r| config.workflows.max_lap_rate = @intCast(r);
     }
 
     if (table.getTable("admin")) |a| {
@@ -796,6 +808,11 @@ pub fn generateDefaultConfig() []const u8 {
     \\# it takes its target_not_found outcome. It asks again 5 s after it is
     \\# told the action isn't there, doubling to a minute. 0 fails it at once.
     \\# missing_action_wait_ms = 600000
+    \\# The most laps a second (passes between waits) a workflow definition's
+    \\# lap_rate may give its runs, 16 to 65535. Runs take 64 a second (or this,
+    \\# if lower) unless their definition sets lap_rate; one asking for more
+    \\# than this is refused. Set it the same on every node.
+    \\# max_lap_rate = 256
     \\
     \\[kv]
     \\# What one transaction may hold: ops, 1 to 256, and key and value bytes,
@@ -1030,6 +1047,33 @@ test "config: [workflows] missing_action_wait_ms reaches the runtime config, and
     var defaults = ServerConfig.init(allocator);
     defer defaults.deinit();
     try std.testing.expectEqual(@as(u64, 600_000), defaults.toRuntimeConfig().missing_action_wait_ms);
+}
+
+test "config: [workflows] max_lap_rate reaches the runtime config and defaults to 256; below 16 or past 65535 is refused" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+    for ([_][]const u8{ "[workflows]\nmax_lap_rate = 1000\n", "[workflows]\nmax_lap_rate = 15\n", "[workflows]\nmax_lap_rate = 65536\n" }, 0..) |text, i| {
+        const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+        try @import("stdx").fs.writeAll(f, text);
+        @import("stdx").fs.closeFile(f);
+        if (i == 0) {
+            var set = try load(allocator, path);
+            defer set.deinit();
+            try std.testing.expectEqual(@as(u32, 1000), set.toRuntimeConfig().max_lap_rate);
+        } else if (load(allocator, path)) |s| {
+            var set = s;
+            set.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+    var defaults = ServerConfig.init(allocator);
+    defer defaults.deinit();
+    try std.testing.expectEqual(@as(u32, 256), defaults.toRuntimeConfig().max_lap_rate);
 }
 
 test "config: [queues] caps reach the runtime config" {
