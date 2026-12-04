@@ -2089,9 +2089,15 @@ pub const ProcessingHandler = struct {
     /// since its cursor was read (deleted and made again) is read from its
     /// start: its records can number below the old cursor. The read is
     /// then ahead of the logged cursor, which its next batch moves into
-    /// the new stream. True if it moved the read.
+    /// the new stream. True if it moved the read. A read still at the
+    /// start has nothing to undo, so it only takes the stream's `made`:
+    /// a new pipeline's cursor names no stream yet.
     fn meetStream(self: *ProcessingHandler, shard: *Shard, pipe: *PipelineState, made: u64) bool {
         if (pipe.source_kind != .stream or made == pipe.stream_made) return false;
+        if (pipe.stream_cursor_ts == 0 and pipe.stream_cursor_seq == 0) {
+            pipe.stream_made = made;
+            return false;
+        }
         self.rewindTo(pipe, .{ .made = made });
         pipe.ahead = true;
         pipe.ahead_term = shard.raft_node.current_term;
