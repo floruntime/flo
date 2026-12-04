@@ -598,6 +598,15 @@ pub const Driver = struct {
         self.seen = seen;
     }
 
+    /// A channel record committed since the last scan (`tick`), which
+    /// that scan didn't see: a message written, an ack or a trim applied.
+    /// The next tick has work only then; a message the scan saw and
+    /// couldn't send (not durable yet, a full window or ring) isn't new,
+    /// so a loop sleeping on this can't spin on it.
+    pub fn behind(self: *const Driver, read: ReadView) bool {
+        return !std.meta.eql(seenOf(read), self.seen);
+    }
+
     /// Nothing outstanding with `b` either way: every message sent is
     /// acked durably and trimmed, and every one received is told durably.
     /// Durable progress is only waited on when something isn't, so a
