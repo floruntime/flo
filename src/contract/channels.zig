@@ -515,6 +515,12 @@ fn ownerOf(place: view_mod.Place, slot: u16) u16 {
     return node_layout.ownerIn(place, slot);
 }
 
+/// `ownerOf` by a `Place` a test makes up.
+pub fn ownerOfForTest(place: view_mod.Place, slot: u16) u16 {
+    if (!@import("builtin").is_test) @compileError("channels.ownerOfForTest is for tests; apply takes its owner by its own Place");
+    return ownerOf(place, slot);
+}
+
 /// Why an apply's sends wait, or null: one is for a slot this group has
 /// frozen (a move under way), which gets no seq. Checked where the apply has
 /// an answer to give, before `writeSends`.
