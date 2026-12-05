@@ -136,7 +136,7 @@ const Sim = struct {
     /// A history probe from `g` to a slot of its own: on its history lane.
     fn historyFrom(self: *Sim, g: *Group, slot_hint: u16) !void {
         const count: u16 = @intCast(self.groups.len);
-        const slot = slot_hint - slot_hint % count + g.id;
+        const slot: u16 = @intCast(@import("../node/layout.zig").slotOwnedBy(count, slot_hint, g.id));
         var body: [16]u8 = undefined;
         _ = bodyOf(&body, g.id, g.sent, true);
         g.sent += 1;

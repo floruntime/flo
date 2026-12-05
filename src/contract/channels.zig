@@ -510,7 +510,7 @@ pub fn tooMuchSent(sends: []const view_mod.Send) ?[]const u8 {
 /// its group count from there, never the node's routing view, which can
 /// lag on one replica. The callers check `place.count` is nonzero.
 pub fn ownerOf(place: view_mod.Place, slot: u16) u16 {
-    return node_layout.owner(place.count, slot);
+    return node_layout.ownerIn(place, slot);
 }
 
 /// Why an apply's sends wait, or null: one is for a slot this group has

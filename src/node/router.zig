@@ -72,7 +72,7 @@ pub const Router = struct {
 
     /// Map a slot to the shard that owns it: the layout's owner.
     pub fn slotToShard(self: Router, s: u32) u16 {
-        return @import("layout.zig").owner(self.shard_count, s);
+        return @import("layout.zig").routerOwner(self, s);
     }
 
     /// Full route: hash → slot → local-or-forward decision (single-node).
