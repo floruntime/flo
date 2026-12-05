@@ -217,6 +217,9 @@ jobs:
           SHARD: ${{ matrix.shard }}
           # The e2e runner appends each test's time here (tests/e2e/helpers/test_runner.zig).
           FLO_TEST_TIMES: ${{ runner.temp }}/shard/test-times.tsv
+          # Pacing e2e fail, rather than skip their end-at-window check, when a
+          # run they sample laps under its rate (tests/e2e/workflow_pacing_test.zig).
+          FLO_E2E_REQUIRE_PACE: "1"
           OUT: ${{ runner.temp }}/shard
         run: |
           set +e -o pipefail
