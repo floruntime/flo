@@ -27593,6 +27593,68 @@ test "Shard: a pipeline whose source stream is deleted and made again reads the 
     }
 }
 
+test "Shard: a new pipeline's first page from another shard is read, not dropped as from a stream made since" {
+    // A new pipeline's cursor names no stream, and a page from another
+    // shard says when its stream was made: the two differ on the first
+    // page, which is still read from the start.
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    // The job lives with its first source, on shard 0; the one read here
+    // is its second, on shard 1.
+    var hbuf: [16]u8 = undefined;
+    const home = try keyOn(a, .default, 0, &hbuf);
+    var sbuf: [16]u8 = undefined;
+    const source = for (0..1000) |i| {
+        const k = try std.fmt.bufPrint(&sbuf, "s{d}", .{i});
+        if (a.router.hashToShard(node_router.routeNsKey(.default, k)) == 1) break k;
+    } else return error.TestUnexpectedResult;
+    for ([_][]const u8{ "a", "b", "c" }) |r| _ = try b.stream_handler.appendPayloadToStream(source, "default", r);
+    two.settle();
+    const made = b.stream_handler.madeAt(.default, source).?;
+    try std.testing.expect(made != 0);
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var ybuf: [512]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: firstpage
+        \\sources:
+        \\  - name: home
+        \\    stream: {{ name: {s} }}
+        \\  - name: src
+        \\    stream: {{ name: {s} }}
+        \\operators:
+        \\  - name: none
+        \\    type: filter
+        \\    condition: value_contains:never-in-a-record
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: firstpage-out }}
+    , .{ home, source });
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = a.processing_handler.pipelines.iterator();
+    const found = while (pit.next()) |e| {
+        if (std.mem.eql(u8, e.value_ptr.src_stream, source)) break e;
+    } else return error.TestUnexpectedResult;
+    const pipe = found.value_ptr;
+    try std.testing.expectEqual(@as(u64, 0), pipe.stream_made);
+    // Asked one tick, taken the next, its batch applied the one after.
+    for (0..3) |_| {
+        pipe.last_batch_ms = 0;
+        tickNow(a, pipe);
+        two.settle();
+    }
+    try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    try std.testing.expectEqual(made, pipe.stream_made);
+    const sm = @import("../processing/sinks_machine.zig");
+    try std.testing.expectEqual(made, sm.cursorOf(.{ .store = &a.defaultPartition().store }, .default, found.key_ptr.*).made);
+}
+
 // ── Silent loss and damage ──────────────────────────────────────────────
 
 /// A lone shard's data directory holding one sealed segment per queue

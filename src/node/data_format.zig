@@ -334,7 +334,7 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // stamp, in the cursor record (`processing.cursor` gains `made`) and in
     // a sink batch's from and to (`processing.sink_batch` gains `from_made`,
     // `to_made`).
-    .{ .format = 85, .segment_version = 48, .entries = 0x0000000000000000 },
+    .{ .format = 85, .segment_version = 48, .entries = 0x1268e70788883c86 },
 };
 
 comptime {
