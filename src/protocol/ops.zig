@@ -23,6 +23,14 @@ pub const Origin = enum { client, internal };
 /// server as a whole.
 pub const Scope = enum { namespace, server };
 
+/// Whether an op of `class` changes state, so goes to the leader.
+pub fn classWrites(class: Class) bool {
+    return switch (class) {
+        .write, .ns_create, .admin => true,
+        .read, .node => false,
+    };
+}
+
 /// How a request finds the shard that runs it.
 pub const Route = union(enum) {
     /// Its key's {tag}, or the whole key when it has none.
@@ -136,10 +144,7 @@ pub const Op = struct {
 
     /// Whether it goes to the leader: as declared, else from its class.
     pub fn isWrite(comptime op: Op) bool {
-        return op.writes orelse switch (op.class) {
-            .write, .ns_create, .admin => true,
-            .read, .node => false,
-        };
+        return op.writes orelse classWrites(op.class);
     }
 };
 
@@ -230,6 +235,9 @@ fn opRule(comptime op: Op, comptime before: []const Op) ?[]const u8 {
         if (f.T.kind == .defaulted and f.T.default_value != w.default_ms) return std.fmt.comptimePrint("wait default {d} ms disagrees with field '{s}', which defaults to {d}", .{ w.default_ms, w.field, f.T.default_value });
     }
     if (op.fanout == .walk and op.route != .key) return "a walk runs on every shard, so it has no route";
+    // The server's metadata (its namespaces among it) lives on shard 0; a
+    // server-scoped op routed by key would reach a shard that doesn't hold it.
+    if (op.scope == .server and op.route != .shard0) return "is server-scoped, so it must route to shard 0";
     if (op.txn) |name| {
         const f = fieldOf(op.request, name) orelse return "names transaction field '" ++ name ++ "', which its request doesn't have";
         const T = if (f.T.kind == .optional) f.T.Inner else f.T;
@@ -633,6 +641,7 @@ test "ops: the table rules refuse what check would, naming why" {
         .{ .op = .{ .name = "kv.a", .code = 0x200, .class = .read, .request = R, .response = R, .doc = "x" }, .why = "outside its family" },
         .{ .op = .{ .name = "kv.a", .code = 0x100, .class = .read, .request = R, .response = R, .doc = "" }, .why = "has no doc line" },
         .{ .op = .{ .name = "zz.a", .code = 0x100, .class = .read, .request = R, .response = R, .doc = "x" }, .why = "names no family" },
+        .{ .op = .{ .name = "kv.a", .code = 0x100, .class = .read, .scope = .server, .request = R, .response = R, .doc = "x" }, .why = "must route to shard 0" },
     };
     inline for (cases) |c| {
         const message = comptime tableRule(&.{c.op}) orelse return error.TestExpectedRefusal;

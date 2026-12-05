@@ -401,7 +401,7 @@ test "Dispatcher: a hand-coded op goes to the leader exactly when its class writ
         if (comptime table.isOp(code)) continue;
         if (comptime std.mem.indexOfScalar(proto.OpCode, &removed, op) != null) continue;
         const class = op_class.of(code).?.class;
-        const writes = class == .write or class == .admin;
+        const writes = @import("../protocol/ops.zig").classWrites(class);
         std.testing.expectEqual(writes, opWrites(op)) catch |err| {
             std.debug.print("op {s}: classed {s}, opWrites says {}\n", .{ name, @tagName(class), opWrites(op) });
             return err;

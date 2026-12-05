@@ -35,7 +35,9 @@ pub fn openToUnauthenticated(code: u16) bool {
 /// The hand-coded ops: each one's class, by name. A table op takes its
 /// class from the table and must not appear here.
 const hand = [_]struct { proto.OpCode, Info }{
-    .{ .ping, .{ .class = .node } },
+    // The node's own ops name no namespace: routing answers them without
+    // resolving one.
+    .{ .ping, .{ .class = .node, .scope = .server } },
     .{ .cluster_status, .{ .class = .node, .scope = .server } },
     .{ .cluster_members, .{ .class = .node, .scope = .server } },
     // Membership and repair change the voter set or the log itself.
@@ -51,7 +53,9 @@ const hand = [_]struct { proto.OpCode, Info }{
     .{ .stream_alter, .{ .class = .write } },
     .{ .stream_delete, .{ .class = .write } },
     .{ .stream_group_create, .{ .class = .write } },
-    // Removed ops, refused by name; classed as what they did.
+    // Removed ops, refused by name whatever their class; classed as what
+    // they did, so a gate that runs before that refusal treats them as
+    // writes.
     .{ .stream_group_join, .{ .class = .write } },
     .{ .stream_group_leave, .{ .class = .write } },
     .{ .stream_group_claim, .{ .class = .write } },
@@ -152,5 +156,25 @@ test "op class: membership and repair are admin, server-scoped; a table op keeps
         try std.testing.expectEqual(op.class, info.class);
         try std.testing.expectEqual(op.scope, info.scope);
         try std.testing.expectEqual(op.origin, info.origin);
+    }
+}
+
+test "op class: the hand-coded ops' node, server and origin sets are exactly these" {
+    // Nothing else pins these yet, and a gate that authorizes by scope or
+    // class would take a one-word edit in `hand` as the truth.
+    const node = [_]proto.OpCode{ .ping, .cluster_status, .cluster_members };
+    const server = [_]proto.OpCode{ .ping, .cluster_status, .cluster_members, .cluster_promote, .cluster_remove, .cluster_repair_skip };
+    const removed = [_]proto.OpCode{ .stream_group_join, .stream_group_leave, .stream_group_claim, .stream_group_configure_sweeper };
+    for (hand) |h| {
+        const op = h[0];
+        const info = h[1];
+        errdefer std.debug.print("op {s}: {any}\n", .{ @tagName(op), info });
+        try std.testing.expectEqual(std.mem.indexOfScalar(proto.OpCode, &node, op) != null, info.class == .node);
+        try std.testing.expectEqual(std.mem.indexOfScalar(proto.OpCode, &server, op) != null, info.scope == .server);
+        try std.testing.expectEqual(Origin.client, info.origin);
+        if (std.mem.indexOfScalar(proto.OpCode, &removed, op) != null) try std.testing.expectEqual(Class.write, info.class);
+        // Scope says what routing does: a hand op names a namespace exactly
+        // when its code is past the node's own families.
+        try std.testing.expectEqual(@backingInt(op) <= ops.Family.range(.cluster).hi, info.scope == .server);
     }
 }

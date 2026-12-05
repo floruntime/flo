@@ -80,6 +80,11 @@ pub const ADMIN_ONLY_MESSAGE = "unauthorized: this op is served only on the node
 /// Ops that administer the node rather than its data: membership, the
 /// repair, and the table's admin ops. They run from the admin socket (or
 /// carried from a peer), never from an anonymous client.
+///
+/// A code with no class isn't admin-only: it has no handler either (a test
+/// over the shard's registrations holds that), so it is answered as an
+/// unknown op, which is what a newer client needs from an older node. A
+/// gate that grants on class must instead refuse a code with none.
 fn adminOnly(op: u16) bool {
     const info = op_class.of(op) orelse return false;
     return info.class == .admin;
