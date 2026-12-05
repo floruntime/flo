@@ -226,6 +226,9 @@ pub const TestContext = struct {
             std.debug.print("\n[EXEC FAILED] Command: flo", .{});
             for (args) |arg| std.debug.print(" {s}", .{arg});
             std.debug.print("\nStderr: {s}\n", .{result.stderr});
+            // What the server was doing when the command failed: in a flush,
+            // waiting on another shard, or never woken.
+            self.dumpServerLogs();
             return error.CommandFailed;
         }
     }
@@ -240,6 +243,9 @@ pub const TestContext = struct {
             std.debug.print("\n[EXEC FAILED] Command: flo", .{});
             for (args) |arg| std.debug.print(" {s}", .{arg});
             std.debug.print("\nStderr: {s}\n", .{result.stderr});
+            // What the server was doing when the command failed: in a flush,
+            // waiting on another shard, or never woken.
+            self.dumpServerLogs();
             return error.CommandFailed;
         }
 
