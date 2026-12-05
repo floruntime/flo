@@ -27794,6 +27794,52 @@ test "Shard: a pipeline answered with a stream made before the one it read neith
         try std.testing.expectEqual(ahead, pipe.stream_made);
         try std.testing.expect(pipe.wait == .older);
         try std.testing.expectEqual(on, pipe.wait.older.shard);
+
+        // Held, it asks once a poll, not each tick, and the shard may
+        // sleep between: ticks no one forces, on a clock the test moves.
+        const Clock = struct {
+            var ms: u64 = 0;
+            fn now() u64 {
+                return ms;
+            }
+        };
+        const h = a.processing_handler;
+        h.mono_ms = Clock.now;
+        const t0: i64 = 1_000_000;
+        Clock.ms = @intCast(t0);
+        pipe.older_since_ms = ProcessingHandler.NEVER_MS;
+        pipe.held_warn_ms = ProcessingHandler.NEVER_MS;
+        tickNow(a, pipe);
+        two.settle();
+        try std.testing.expect(pipe.wait == .older);
+        try std.testing.expectEqual(t0, pipe.last_poll_ms);
+        try std.testing.expectEqual(t0, pipe.held_since_ms);
+        // Said at once.
+        try std.testing.expectEqual(t0, pipe.held_warn_ms);
+        const poll: i64 = @intCast(pipe.src_poll_ms);
+        try std.testing.expect(poll >= 2);
+        for (1..@intCast(poll)) |i| {
+            Clock.ms = @intCast(t0 + @as(i64, @intCast(i)));
+            _ = h.tickPipelines(a);
+            two.settle();
+            try std.testing.expectEqual(t0, pipe.last_poll_ms);
+            try std.testing.expect(!h.nextWork(a, @intCast(Clock.ms)).due);
+        }
+        // Its next poll asks again: still held, held since the first.
+        Clock.ms = @intCast(t0 + poll);
+        _ = h.tickPipelines(a);
+        two.settle();
+        try std.testing.expectEqual(t0 + poll, pipe.last_poll_ms);
+        try std.testing.expect(pipe.wait == .older);
+        try std.testing.expectEqual(t0, pipe.held_since_ms);
+        try std.testing.expectEqual(t0, pipe.held_warn_ms);
+        // Said again once it has held 30 s.
+        Clock.ms = @intCast(t0 + 30_000);
+        _ = h.tickPipelines(a);
+        two.settle();
+        try std.testing.expect(pipe.wait == .older);
+        try std.testing.expectEqual(t0, pipe.held_since_ms);
+        try std.testing.expectEqual(t0 + 30_000, pipe.held_warn_ms);
     }
 }
 

@@ -141,8 +141,6 @@ pub const ProcessingHandler = struct {
     chain_warn_ms: i64 = NEVER_MS,
     /// The job whose pipeline is ticking, so a drop or chain error names it.
     ticking_job: []const u8 = "",
-    /// When a waiting pipeline was last logged (`noteWait`).
-    held_warn_ms: i64 = NEVER_MS,
 
     /// Each running job's pipelines on this leader: under its job's id for
     /// its first source, `id\0n` for each other.
@@ -260,6 +258,14 @@ pub const ProcessingHandler = struct {
         watermark_ms: i64 = 0,
         /// When it began waiting; NEVER_MS while it reads.
         held_since_ms: i64 = NEVER_MS,
+        /// When its wait was last logged (`noteWait`): each pipeline's own,
+        /// so one job's warnings never crowd out another's.
+        held_warn_ms: i64 = NEVER_MS,
+        /// When it first found its source stream older than the one it
+        /// read; NEVER_MS once a poll finds it otherwise. Each poll asks
+        /// the stream again, and its wait is cleared in between, so the
+        /// hold's start is kept here.
+        older_since_ms: i64 = NEVER_MS,
         /// Why it last couldn't read (`waitOf`).
         wait: Wait = .none,
         /// Its cursor as its last applied batch left it: the `from` of its
@@ -1807,9 +1813,11 @@ pub const ProcessingHandler = struct {
         const due = now_ms - pipe.last_poll_ms >= @as(i64, @intCast(pipe.src_poll_ms));
         // A waiting one looks again each tick, so its wait ends as soon
         // as it can.
-        // Operators not rebuilt are tried again at the next poll, records
-        // waiting or not: never every tick.
-        if (!due and (pipe.wait == .operators or (!pipe.more and pipe.wait == .none))) return .not_due;
+        // Operators not rebuilt, and a source stream found older than the
+        // one read, are tried again at the next poll, records waiting or
+        // not: never every tick. Only that shard applying the remake ends
+        // the second, and nothing here would see it sooner.
+        if (!due and (pipe.wait == .operators or pipe.wait == .older or (!pipe.more and pipe.wait == .none))) return .not_due;
         // Its batch in the log: nothing more until it applies.
         if (pipe.batch_term == raft.current_term and pipe.batch_index > raft.last_applied) return .skip;
         // A page asked of the shard owning its source: nothing until it
@@ -1885,6 +1893,7 @@ pub const ProcessingHandler = struct {
             if (!leads) {
                 pipe.wait = .none;
                 pipe.held_since_ms = NEVER_MS;
+                pipe.older_since_ms = NEVER_MS;
                 pipe.more = false;
                 continue;
             }
@@ -2101,8 +2110,9 @@ pub const ProcessingHandler = struct {
     /// the one read is a copy that hasn't applied the remake (stamps only
     /// rise): neither taken nor rewound to, and nothing in it is read.
     fn meetStream(self: *ProcessingHandler, shard: *Shard, pipe: *PipelineState, made: u64) Meet {
+        if (pipe.source_kind == .stream and made < pipe.stream_made) return .older;
+        pipe.older_since_ms = NEVER_MS;
         if (pipe.source_kind != .stream or made == pipe.stream_made) return .same;
-        if (made < pipe.stream_made) return .older;
         if (pipe.stream_cursor_ts == 0 and pipe.stream_cursor_seq == 0) {
             pipe.stream_made = made;
             return .same;
@@ -2119,6 +2129,8 @@ pub const ProcessingHandler = struct {
     /// said in the job's status, counted as a held tick and logged.
     fn olderStream(self: *ProcessingHandler, shard: *Shard, pipe: *PipelineState, owner: u16) void {
         pipe.wait = .{ .older = .{ .stream = pipe.src_stream, .shard = owner } };
+        if (pipe.older_since_ms == NEVER_MS) pipe.older_since_ms = self.nowMs();
+        pipe.held_since_ms = pipe.older_since_ms;
         self.reported = true;
         self.noteWait(shard.metrics_registry, pipe, true);
     }
@@ -2814,14 +2826,14 @@ pub const ProcessingHandler = struct {
         // Only an operator, or memory, ends these: said at once.
         const prompt = (pipe.wait == .namespace or pipe.wait == .operators or pipe.wait == .older) and held_for == 0;
         if (!prompt and held_for < HELD_WARN_MS) return;
-        if (now - self.held_warn_ms < 30_000) return;
-        self.held_warn_ms = now;
+        if (now - pipe.held_warn_ms < 30_000) return;
+        pipe.held_warn_ms = now;
         var wb: [160]u8 = undefined;
         const what = waitText(pipe.wait, &wb);
         switch (pipe.wait) {
             .namespace => |ns| log.warn("job '{s}': {s}: sinks don't create namespaces; create it (flo namespace create {s})", .{ self.ticking_job, what, ns }),
-            // Logged each time the global 30 s allows: it reads nothing
-            // until that shard applies the remake.
+            // Logged every 30 s while it holds: it reads nothing until
+            // that shard applies the remake.
             .older => log.warn("job '{s}': {s}; it hasn't applied the stream's delete and remake. If it never does (an async_flush crash there lost them), the job reads nothing more: cancel it and submit it again", .{ self.ticking_job, what }),
             else => log.warn("job '{s}': a pipeline has waited {d} s: {s}", .{ self.ticking_job, @divTrunc(held_for, 1000), what }),
         }
@@ -4264,7 +4276,7 @@ test "ProcessingHandler: waits, stalls and warnings are timed on the pipelines' 
     t.h.noteWait(null, pipe, true);
     try std.testing.expectEqual(@as(i64, 500), pipe.wait_counted_ms);
     try std.testing.expectEqual(@as(i64, 500), pipe.held_since_ms);
-    try std.testing.expectEqual(@as(i64, 500), t.h.held_warn_ms);
+    try std.testing.expectEqual(@as(i64, 500), pipe.held_warn_ms);
     // Each warning says itself now.
     t.h.noteMemoryStall(pipe, "r0");
     try std.testing.expectEqual(@as(i64, 500), pipe.stalled_ms);
