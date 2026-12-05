@@ -104,6 +104,17 @@ pub const ServerConfig = struct {
     /// Whether the config file set `data_dir`, rather than leaving the
     /// default: what a command that deletes the directory insists on.
     data_dir_set: bool = false,
+    /// Whether `[server] bind` was given: `--dev` takes loopback over the
+    /// default, but refuses a bind someone chose.
+    bind_set: bool = false,
+    /// `server start --dev`: one node on loopback, with the dashboard on
+    /// unless `[dashboard] enabled = false`.
+    dev: bool = false,
+    /// `[server] plaintext_clients = "trusted-network"` (or
+    /// FLO_PLAINTEXT_CLIENTS): the operator says only trusted hosts can
+    /// reach this node's unauthenticated listeners. It is what lets the
+    /// dashboard bind off loopback; it does not yet gate the client port.
+    trusted_network: bool = false,
     shards: u16 = 0, // 0 = auto-detect CPU count; defines data topology (permanent!)
     max_connections: u32 = 0, // 0 = auto from the open-file limit; client connections held at once
     // With async_flush, a write is acked before it reaches disk. If the disk
@@ -208,9 +219,10 @@ pub const ServerConfig = struct {
             .metrics_enabled = self.metrics.enabled,
             .metrics_port = self.metrics.port,
             .metrics_bind = self.metrics.bind,
-            .dashboard_enabled = self.dashboard.enabled,
+            .dashboard_enabled = self.dashboard.enabled orelse self.dev,
             .dashboard_port = self.dashboard.port,
             .dashboard_bind = self.dashboard.bind,
+            .dashboard_trusted_network = self.trusted_network,
             .dashboard_cors_origins = self.dashboard.cors_origins,
             .dashboard_hosts = self.dashboard.hosts,
             .cluster_enabled = self.cluster.enabled,
@@ -259,6 +271,7 @@ const sections = [_]Section{
         .keys = &.{
             .{ .name = "port", .kind = .integer, .max = PORT_MAX },
             .{ .name = "bind", .kind = .string },
+            .{ .name = "plaintext_clients", .kind = .string },
             .{ .name = "data_dir", .kind = .string },
             // Range-checked by load, which names the automatic value.
             .{ .name = "shards", .kind = .integer, .min = std.math.minInt(i64) },
@@ -363,6 +376,12 @@ fn findSection(name: []const u8) ?*const Section {
 
 /// Refuse anything in `root` that `sections` doesn't name, or names with
 /// another type or out of range.
+/// Whether `value` declares the network trusted: exactly "trusted-network",
+/// so a near miss is refused rather than taken as either answer.
+pub fn isTrustedNetwork(value: []const u8) bool {
+    return std.mem.eql(u8, value, "trusted-network");
+}
+
 fn checkSchema(root: *const toml.Table) error{ UnknownSetting, InvalidSetting }!void {
     var it = root.entries.iterator();
     while (it.next()) |e| {
@@ -462,6 +481,14 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
         }
         if (server.getString("bind")) |b| {
             config.bind = try config.dupeString(b);
+            config.bind_set = true;
+        }
+        if (server.getString("plaintext_clients")) |v| {
+            if (!isTrustedNetwork(v)) {
+                log.err("[server] plaintext_clients is \"{s}\"; the one value is \"trusted-network\", saying only trusted hosts can reach this node. Fix or remove the line.", .{v});
+                return error.InvalidSetting;
+            }
+            config.trusted_network = true;
         }
         if (server.getString("data_dir")) |d| {
             config.data_dir = try config.dupeString(d);
@@ -700,8 +727,13 @@ pub fn generateDefaultConfig() []const u8 {
     \\# TCP port for client connections (binary protocol)
     \\port = 9000
     \\
-    \\# Bind address (0.0.0.0 for all interfaces)
-    \\bind = "0.0.0.0"
+    \\# Bind address. Loopback: clients aren't authenticated yet. To serve
+    \\# other hosts, bind a private interface and keep the port behind a firewall.
+    \\bind = "127.0.0.1"
+    \\
+    \\# "trusted-network" says only trusted hosts can reach this node. It lets
+    \\# the dashboard bind off loopback; it doesn't gate the client port yet.
+    \\# plaintext_clients = "trusted-network"
     \\
     \\# Data directory for WAL and storage files
     \\data_dir = "~/.flo/data"
@@ -756,12 +788,14 @@ pub fn generateDefaultConfig() []const u8 {
     \\# bind = "127.0.0.1"
     \\
     \\[dashboard]
-    \\# Enable the web dashboard for monitoring and management
-    \\enabled = true
+    \\# The web console and its REST API. They authenticate no one yet, so
+    \\# they are off unless set here or the server starts with --dev.
+    \\# enabled = true
     \\# Port for dashboard HTTP server (0 = auto: listen_port + 2)
     \\# port = 9002
     \\# Bind address for the dashboard. Loopback by default: it authenticates
-    \\# no one yet. Set "0.0.0.0" only on a private network or behind a firewall.
+    \\# no one yet. Off loopback it starts only with [server] plaintext_clients
+    \\# = "trusted-network", on a network only trusted hosts can reach.
     \\# bind = "127.0.0.1"
     \\# Other origins whose pages may call the API, exact, comma-separated
     \\# cors_origins = "http://localhost:5173"
@@ -1026,6 +1060,9 @@ test "config: the file config init writes loads, and a named file that is missin
     @import("stdx").fs.closeFile(f);
     var config = try load(allocator, path);
     defer config.deinit();
+    // Loopback, so `server start --dev` takes the generated file.
+    try std.testing.expectEqualStrings("127.0.0.1", config.bind);
+    try std.testing.expect(!config.trusted_network);
 }
 
 test "config: [workflows] missing_action_wait_ms reaches the runtime config, and defaults to ten minutes" {
@@ -1182,4 +1219,35 @@ test "config: [workers] timeouts reach the runtime config, and default when abse
     defer defaults.deinit();
     try std.testing.expectEqual(@as(u64, 90_000), defaults.toRuntimeConfig().worker_heartbeat_timeout_ms);
     try std.testing.expectEqual(@as(u64, 600_000), defaults.toRuntimeConfig().worker_remove_after_ms);
+}
+
+test "config: plaintext_clients declares a trusted network by its one exact value" {
+    try std.testing.expect(isTrustedNetwork("trusted-network"));
+    for ([_][]const u8{ "", "trusted", "Trusted-Network", "trusted-network ", "true", "yes" }) |v| {
+        try std.testing.expect(!isTrustedNetwork(v));
+    }
+
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+    for ([_]struct { toml: []const u8, trusted: ?bool }{
+        .{ .toml = "[server]\nplaintext_clients = \"trusted-network\"\n", .trusted = true },
+        .{ .toml = "[server]\nport = 9000\n", .trusted = false },
+        .{ .toml = "[server]\nplaintext_clients = \"trusted\"\n", .trusted = null },
+    }) |c| {
+        const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+        try @import("stdx").fs.writeAll(f, c.toml);
+        @import("stdx").fs.closeFile(f);
+        if (c.trusted) |want| {
+            var config = try load(allocator, path);
+            defer config.deinit();
+            try std.testing.expectEqual(want, config.trusted_network);
+        } else {
+            try std.testing.expectError(error.InvalidSetting, load(allocator, path));
+        }
+    }
 }

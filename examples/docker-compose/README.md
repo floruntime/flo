@@ -14,7 +14,7 @@ docker compose up -d
 |------|---------|
 | 9000 | Wire protocol (clients, SDKs, CLI) |
 | 9001 | Prometheus metrics |
-| 9002 | Dashboard + REST API |
+| 9002 | Dashboard + REST API, on the container's loopback only (see `flo.toml`) |
 
 ## Configuration
 

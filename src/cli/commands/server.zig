@@ -24,6 +24,7 @@ const offline = @import("../../node/offline.zig");
 const data_format = @import("../../node/data_format.zig");
 const membership = @import("../../raft/membership.zig");
 const RuntimeConfig = @import("../../node/runtime.zig").RuntimeConfig;
+const dashboard_config = @import("../../config/dashboard.zig");
 const posix = std.posix;
 
 /// Wrapper to cast *anyopaque to *Context
@@ -76,11 +77,17 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\  [cluster] secret_file (mode 600) or FLO_CLUSTER_SECRET.
                     \\  A cluster replicates one shard: leave --shards at its default, or set 1.
                     \\
+                    \\Development:
+                    \\  --dev runs one node with every listener on 127.0.0.1 and the web
+                    \\  dashboard on. The dashboard authenticates no one yet, so it is off
+                    \\  otherwise unless [dashboard] enabled = true.
+                    \\
                     \\Note: Shard count defines data topology and cannot be changed after
                     \\      initial data is written without running a rebalance operation.
                 )
                 .examples(&.{
                     "flo server start",
+                    "flo server start --dev",
                     "flo server start --port 9000",
                     "flo server start --config /etc/flo/flo.toml",
                     "flo server start -p 9000 --data-dir /var/lib/flo",
@@ -107,6 +114,7 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                 .uintFlag("dashboard-port", 0, 0, "Dashboard HTTP port (default: listen_port + 2)")
                 .boolFlag("no-metrics", 0, "Disable metrics server")
                 .boolFlag("no-dashboard", 0, "Disable web dashboard")
+                .boolFlag("dev", 0, "Development: one node on loopback, with the web dashboard on")
                 .action(wrapHandler(runStart)),
         )
         .subcommand(
@@ -467,6 +475,12 @@ fn resolveSecret(ctx: *commander.Context, config: *server_config.ServerConfig) c
     if (env_secret) |s| config.cluster.secret = try config.dupeString(s);
 }
 
+/// Whether a client bind (an IPv4 literal or "localhost") is loopback.
+fn loopbackBind(bind: []const u8) bool {
+    const ip = stdx.net.parseIp4Bind(bind) catch return false;
+    return stdx.net.isLoopback(ip);
+}
+
 fn runStart(ctx: *commander.Context) commander.Error!void {
     const allocator = ctx.allocator;
     // The global -e names a server to talk to; this one listens.
@@ -576,8 +590,43 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
     }
 
     if (bind_override) |b| {
-        if (b.len > 0) config.bind = try config.dupeString(b);
+        if (b.len > 0) {
+            config.bind = try config.dupeString(b);
+            config.bind_set = true;
+        }
     }
+
+    // The dashboard authenticates no one yet: off unless asked for, by
+    // [dashboard] enabled or by --dev, which keeps the node to itself.
+    if (ctx.getBool("dev")) {
+        if (config.cluster.enabled or config.cluster.seeds.len > 0) return outcome.usage(ctx, "--dev runs one node on loopback, not a cluster member; drop --dev, or drop --cluster, --join and [cluster]", .{});
+        if (!config.bind_set) {
+            config.bind = try config.dupeString("127.0.0.1");
+        } else if (!loopbackBind(config.bind)) {
+            return outcome.usage(ctx, "--dev serves on loopback only, and the client bind is '{s}'; drop --dev, or bind 127.0.0.1", .{config.bind});
+        }
+        if (config.dashboard.enabled orelse true) if (!loopbackBind(config.dashboard.bind)) return outcome.usage(ctx, "--dev serves on loopback only, and the dashboard bind is '{s}'; drop --dev, or bind it to 127.0.0.1", .{config.dashboard.bind});
+        if (config.metrics.enabled) if (!loopbackBind(config.metrics.bind)) return outcome.usage(ctx, "--dev serves on loopback only, and the metrics bind is '{s}'; drop --dev, or bind it to 127.0.0.1", .{config.metrics.bind});
+        config.dev = true;
+    }
+    if (dashboard_port_override != null and !(config.dashboard.enabled orelse config.dev)) {
+        if (config.dashboard.enabled == null) return outcome.usage(ctx, "--dashboard-port names a port for the dashboard, which is off: turn it on with [dashboard] enabled = true, or start with --dev", .{});
+        return outcome.usage(ctx, "--dashboard-port names a port for the dashboard that [dashboard] enabled = false turns off; give one or the other", .{});
+    }
+
+    if (@import("stdx").io.getenv("FLO_PLAINTEXT_CLIENTS")) |v| if (v.len > 0) {
+        if (!server_config.isTrustedNetwork(v)) return outcome.usage(ctx, "FLO_PLAINTEXT_CLIENTS is \"{s}\"; the one value is \"trusted-network\", saying only trusted hosts can reach this node", .{v});
+        config.trusted_network = true;
+    };
+    // The dashboard serves the same data as the client port to anyone who
+    // reaches it. Off loopback it needs the operator's word that only
+    // trusted hosts can.
+    const dashboard_on = config.dashboard.enabled orelse config.dev;
+    if (dashboard_on) switch (dashboard_config.bindRule(config.dashboard.bind, config.trusted_network)) {
+        .ok => {},
+        .invalid => return outcome.usage(ctx, "[dashboard] bind '{s}' isn't an IPv4 address or localhost", .{config.dashboard.bind}),
+        .untrusted => return outcome.usage(ctx, "the dashboard on {s} authenticates no one, and [server] plaintext_clients isn't \"trusted-network\": whoever reaches it can read and change every namespace. Bind it to 127.0.0.1, or add plaintext_clients = \"trusted-network\" under [server] if only trusted hosts can reach this node. That setting gates the dashboard's bind only; the client port isn't gated yet", .{config.dashboard.bind}),
+    };
 
     // Apply log configuration
     stdx.log.configure(.{
@@ -592,6 +641,20 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
             .json => .json,
         },
     });
+
+    if (config.dashboard.enabled == null and !config.dev) {
+        std.log.info("dashboard off: it authenticates no one yet; [dashboard] enabled = true or --dev turns it on", .{});
+    } else if (dashboard_on) {
+        const declared: []const u8 = if (loopbackBind(config.dashboard.bind)) "" else " (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)";
+        const fmt = "the dashboard on {s} authenticates no one: whoever reaches it can read and change every namespace{s}";
+        // Not silenced by the log level: an operator who turned logging
+        // down still learns what the port exposes.
+        if (config.log_level == .err) {
+            std.debug.print("warning: " ++ fmt ++ "\n", .{ config.dashboard.bind, declared });
+        } else {
+            std.log.warn(fmt, .{ config.dashboard.bind, declared });
+        }
+    }
 
     // Expand ~ in data_dir path
     const expanded_data_dir = expandTilde(allocator, config.data_dir) catch |err| {

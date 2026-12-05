@@ -88,13 +88,17 @@ pub const RuntimeConfig = struct {
     /// 0.0.0.0 regardless of what the operator configured.
     metrics_bind: []const u8 = "127.0.0.1",
 
-    dashboard_enabled: bool = true,
+    /// Off unless asked: the dashboard authenticates no one yet.
+    dashboard_enabled: bool = false,
     /// Port for dashboard HTTP server (0 = derive from listen_port + 2)
     dashboard_port: u16 = 0,
     /// Localhost unless asked: the dashboard authenticates no one yet.
     dashboard_bind: []const u8 = "127.0.0.1",
     dashboard_cors_origins: ?[]const u8 = null,
     dashboard_hosts: ?[]const u8 = null,
+    /// `[server] plaintext_clients = "trusted-network"`; without it the
+    /// dashboard listens on loopback only.
+    dashboard_trusted_network: bool = false,
 
     /// Start the peer-facing Raft listener even without seeds. See
     /// `ClusterConfig.enabled`.
@@ -1089,10 +1093,15 @@ pub const Runtime = struct {
                 .bind = self.config.dashboard_bind,
                 .cors_origins = self.config.dashboard_cors_origins orelse "",
                 .hosts = self.config.dashboard_hosts orelse "",
+                .trusted_network = self.config.dashboard_trusted_network,
             }, ctx);
             self.dashboard_server = server;
             server.start() catch |err| {
-                log.err("[dashboard] cannot listen on {s}:{d}: {s}; free the port, set [dashboard] port, or set [dashboard] enabled = false", .{ self.config.dashboard_bind, self.config.effectiveDashboardPort(), @errorName(err) });
+                switch (err) {
+                    error.UntrustedBind => log.err("[dashboard] bind {s} is off loopback and [server] plaintext_clients isn't \"trusted-network\"; the dashboard authenticates no one, so it listens off loopback only on that declaration", .{self.config.dashboard_bind}),
+                    error.InvalidBindAddress => log.err("[dashboard] bind '{s}' isn't an IPv4 address or localhost", .{self.config.dashboard_bind}),
+                    else => log.err("[dashboard] cannot listen on {s}:{d}: {s}; free the port, set [dashboard] port, or set [dashboard] enabled = false", .{ self.config.dashboard_bind, self.config.effectiveDashboardPort(), @errorName(err) }),
+                }
                 return err;
             };
         }

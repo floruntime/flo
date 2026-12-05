@@ -21,7 +21,14 @@ bind = "0.0.0.0"
 # port = 9001 (auto: listen_port + 1)
 
 [dashboard]
+# The console and its REST API authenticate no one, so they stay on the
+# container's loopback: the health checks reach them there, nothing outside
+# the container does. To browse the console, bind "0.0.0.0" in your own
+# config, add plaintext_clients = "trusted-network" under [server] (without
+# it the dashboard won't start off loopback; it doesn't gate the client port
+# yet), and publish the port to the host's loopback only
+# ("127.0.0.1:9002:9002"), or reach it through an SSH tunnel.
 enabled = true
-bind = "0.0.0.0"
+bind = "127.0.0.1"
 # port = 9002 (auto: listen_port + 2)
 # hosts = "flo.example.internal, 10.0.1.5"   # names/addresses you browse to it by (besides localhost)

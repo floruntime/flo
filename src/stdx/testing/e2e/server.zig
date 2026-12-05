@@ -231,6 +231,8 @@ pub const ServerProcess = struct {
         /// `[dashboard] hosts` and `cors_origins`, written as given.
         dashboard_hosts: ?[]const u8 = null,
         dashboard_cors_origins: ?[]const u8 = null,
+        /// `[dashboard] bind`, written as given.
+        dashboard_bind: ?[]const u8 = null,
         /// Enable metrics HTTP server (Prometheus)
         metrics_enabled: bool = false,
         /// Number of shards (1 = faster startup)
@@ -424,6 +426,7 @@ pub const ServerProcess = struct {
         try config_writer.print("\n[dashboard]\nenabled = {}\n", .{self.config.dashboard_enabled});
         if (self.config.dashboard_hosts) |h| try config_writer.print("hosts = \"{s}\"\n", .{h});
         if (self.config.dashboard_cors_origins) |o| try config_writer.print("cors_origins = \"{s}\"\n", .{o});
+        if (self.config.dashboard_bind) |b| try config_writer.print("bind = \"{s}\"\n", .{b});
 
         // Same predicate as the raft port allocation below: the config is
         // written before the port is picked.

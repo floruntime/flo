@@ -71,9 +71,11 @@ level = "info"
 enabled = true
 
 [dashboard]
+# The console and its REST API authenticate no one, so they stay on
+# loopback; reach them through the SSH tunnel in the dashboard_ssh_tunnel
+# output.
 enabled = true
-bind = "0.0.0.0"
-# hosts = "flo.example.internal, 10.0.1.5"   # names/addresses you browse to it by (besides localhost)
+bind = "127.0.0.1"
 TOML
 
 # --- 5. Create systemd service ---
@@ -118,7 +120,7 @@ done
 echo ""
 echo "=== Flo setup completed at $(date -u) ==="
 echo "  Wire protocol: 0.0.0.0:9000"
-echo "  Dashboard:     http://0.0.0.0:9002"
+echo "  Dashboard:     http://127.0.0.1:9002 (loopback; use an SSH tunnel)"
 echo "  Data dir:      $DATA_MOUNT"
 echo "  Config:        /etc/flo/flo.toml"
 echo "  Logs:          journalctl -u flo -f"

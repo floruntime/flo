@@ -7,7 +7,8 @@ Provisions a single Flo server on EC2 with a dedicated EBS data volume.
 - EC2 instance (default: `c6i.xlarge` — 4 vCPU, 8 GiB RAM)
 - Separate gp3 EBS volume for data at `/var/lib/flo`
 - Flo installed via the official installer, running as a systemd service
-- Security group with ports 9000 (wire), 9001 (metrics), 9002 (dashboard), 22 (SSH)
+- Security group with ports 9000 (wire), 9001 (metrics), 22 (SSH); the dashboard
+  (9002) stays on the instance's loopback, reached through an SSH tunnel
 
 ## Quick Start
 
@@ -20,7 +21,8 @@ After apply, Terraform outputs the connection details:
 
 ```
 wire_endpoint = "54.xx.xx.xx:9000"
-dashboard_url = "http://54.xx.xx.xx:9002"
+dashboard_url = "http://127.0.0.1:9002"
+dashboard_ssh_tunnel = "ssh -i ~/.ssh/my-key.pem -N -L 9002:127.0.0.1:9002 ubuntu@54.xx.xx.xx"
 ssh_command   = "ssh -i ~/.ssh/my-key.pem ubuntu@54.xx.xx.xx"
 ```
 
