@@ -1137,6 +1137,25 @@ test "config: [workflows] the four start-rate settings reach the runtime config,
     try std.testing.expectEqual(start_rate.Limits{}, defaults.toRuntimeConfig().start_limits);
 }
 
+test "config: [workflows] a start-rate setting of 0 or past 1000000 is refused" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+    for ([_][]const u8{ "start_rate", "start_burst", "shard_start_rate", "shard_start_burst" }) |key| {
+        for ([_]u32{ 0, 1_000_001 }) |v| {
+            var text: [96]u8 = undefined;
+            const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+            try @import("stdx").fs.writeAll(f, try std.fmt.bufPrint(&text, "[workflows]\n{s} = {d}\n", .{ key, v }));
+            @import("stdx").fs.closeFile(f);
+            try std.testing.expectError(error.InvalidSetting, load(allocator, path));
+        }
+    }
+}
+
 test "config: [workflows] max_lap_rate reaches the runtime config and defaults to 256; below 16 or past 65535 is refused" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

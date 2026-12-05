@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 85;
+pub const CURRENT: u32 = 86;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -331,11 +331,16 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // shares one), and whether it reports one at all. A definition may set
     // `lap_rate` and `max_steps`, refused at apply out of range.
     .{ .format = 84, .segment_version = 47, .entries = 0x04f2da4c992289e3 },
+    // A processing cursor names the stream it was read in: its creation
+    // stamp, in the cursor record (`processing.cursor` gains `made`) and in
+    // a sink batch's from and to (`processing.sink_batch` gains `from_made`,
+    // `to_made`).
+    .{ .format = 85, .segment_version = 48, .entries = 0x1268e70788883c86 },
     // A run's start carries its namespace's start bucket on the shard, as
     // the leader's rate decision left it, and an admitted start stores it
     // in a new family (`workflow.start_rate`). A log from before carries
     // none.
-    .{ .format = 85, .segment_version = 48, .entries = 0x04f2da4c992289e3 },
+    .{ .format = 86, .segment_version = 49, .entries = 0x1268e70788883c86 },
 };
 
 comptime {

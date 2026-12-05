@@ -1,7 +1,7 @@
 //! A namespace starts runs on each shard no faster than `[workflows]
 //! start_rate`. A client start over it is refused by status, `limit`, with
 //! the reason `start_rate` and nothing run; once the bucket refills a start
-//! goes again.
+//! goes again. A trigger over it is held, and starts every event in time.
 
 const std = @import("std");
 const testing = std.testing;
@@ -127,4 +127,52 @@ test "e2e/workflow_start_rate: on 12 shards a burst of client starts past the ra
     var again: [1]Answer = undefined;
     try conn.collect(&again);
     try testing.expectEqual(proto.StatusCode.ok, again[0].status);
+}
+
+const TRIGGERED =
+    \\{"kind":"Workflow","name":"fed","version":"1.0.0","trigger":{"stream":"feed"},
+    \\"start":{"wait_for_signal":{"type":"never"},"transitions":{"success":"flo.Completed"}}}
+;
+
+fn runsOf(ctx: *stdx.testing.TestContext, workflow: []const u8) !usize {
+    const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "--workflow", workflow, "--limit", "1000", "-o", "json" });
+    return std.mem.count(u8, listed, "\"run_id\"");
+}
+
+test "e2e/workflow_start_rate: on 12 shards a trigger over the rate is held, not dropped: every event starts one run, at the rate" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{
+        .shards = SHARDS,
+        .extra_config = "[workflows]\nstart_rate = 4\nstart_burst = 1\n",
+    } });
+    defer ctx.deinit();
+    var conn: Conn = .{ .fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 2000) };
+    defer _ = std.c.close(conn.fd);
+    try conn.send(1, .workflow_create, "fed", TRIGGERED);
+    var created: [1]Answer = undefined;
+    try conn.collect(&created);
+    try testing.expectEqual(proto.StatusCode.ok, created[0].status);
+
+    const EVENTS = 20;
+    const began = stdx.time.monotonicMs();
+    for (0..EVENTS) |i| {
+        var b: [32]u8 = undefined;
+        try ctx.exec(&.{ "stream", "append", "feed", try std.fmt.bufPrint(&b, "{{\"n\":{d}}}", .{i}) });
+    }
+    // Held: at 4 a second from one token, fewer than all have started
+    // while the appends took under 3 s.
+    const early = try runsOf(ctx, "fed");
+    const took_ms = stdx.time.monotonicMs() - began;
+    if (took_ms < 3000) try testing.expect(early < EVENTS);
+
+    // Every event starts its run once the bucket lets it.
+    const deadline = stdx.time.monotonicMs() + 30_000;
+    var n = early;
+    while (n < EVENTS and stdx.time.monotonicMs() < deadline) {
+        stdx.time.sleep(250 * std.time.ns_per_ms);
+        n = try runsOf(ctx, "fed");
+    }
+    try testing.expectEqual(@as(usize, EVENTS), n);
+    // And no more: none started twice.
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(usize, EVENTS), try runsOf(ctx, "fed"));
 }

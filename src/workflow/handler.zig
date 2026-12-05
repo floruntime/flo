@@ -293,6 +293,10 @@ pub const WorkflowHandler = struct {
     quota_held: u64 = 0,
     /// Holds said in the log, one per episode.
     holds_said: u64 = 0,
+    /// The schedules, triggers and namespaces' children the start rate
+    /// held at the last count, and when the log last said so.
+    rate_held: u64 = 0,
+    rate_said_ms: ?i64 = null,
 
     /// The shard's contract state, where the definitions machine keeps each
     /// workflow (`defs_machine.zig`), keyed `writeKey`: namespace id ‖ name.
@@ -610,6 +614,11 @@ pub const WorkflowHandler = struct {
         /// Held by the start rate until then (`triggerNowMs`), its cursor
         /// where it is; polled then whatever its poll interval.
         rate_until_ms: ?i64 = null,
+        /// The read in flight's limit, when the start rate set it. A page
+        /// that fills it may have events behind it, so the trigger reads
+        /// again as soon as it may, not at its poll interval: else a
+        /// trigger the rate caps at one event a read drains one a poll.
+        rate_cap: ?usize = null,
     };
 
     /// The stream a trigger's read read: its namespace, its made stamp and
@@ -1639,7 +1648,12 @@ pub const WorkflowHandler = struct {
         const in: ?i64 = if (at) |a| a -| self.nowMs() else null;
         // A source the start rate holds wakes when its bucket refills: a
         // time on the monotonic clock, so its span is taken on that clock.
-        const rate_in: ?i64 = if (self.rate_wake_ms) |w| w -| self.triggerNowMs() else null;
+        // Held children keep their own: the shared wake is taken by the
+        // trigger pass, which may run before their scan.
+        var rate_at = self.rate_wake_ms;
+        var held = self.child_rate_until.valueIterator();
+        while (held.next()) |u| rate_at = if (rate_at) |r| @min(r, u.*) else u.*;
+        const rate_in: ?i64 = if (rate_at) |w| w -| self.triggerNowMs() else null;
         if (in) |a| return if (rate_in) |r| @min(a, r) else a;
         return rate_in;
     }
@@ -3347,7 +3361,7 @@ pub const WorkflowHandler = struct {
         // Namespaces the start rate held whose wait is over start again.
         const now = self.triggerNowMs();
         var held = self.child_rate_until.iterator();
-        while (held.next()) |h| if (now >= h.value_ptr.*) self.child_rate_until.removeByPtr(h.key_ptr) else self.noteRateWake(h.value_ptr.*);
+        while (held.next()) |h| if (now >= h.value_ptr.*) self.child_rate_until.removeByPtr(h.key_ptr);
         var it = if (self.child_scan_after.items.len > 0) store.rangeAfter(children_mod.Parents.ID, "", self.child_scan_after.items) else store.range(children_mod.Parents.ID, "");
         var looked: usize = 0;
         var at_end = true;
@@ -4767,7 +4781,8 @@ pub const WorkflowHandler = struct {
                 schedule.proposed_term = term;
             } else if (self.takeRateWait()) |u| {
                 schedule.rate_until_ms = u;
-                if (first_held == null) first_held = it.index;
+                self.noteRateWake(u);
+                if (first_held == null) first_held = it.index - 1;
             }
         }
     }
@@ -4780,18 +4795,22 @@ pub const WorkflowHandler = struct {
 
         fn begin(cursor: u32, capacity: usize) Rotation {
             const start: u32 = if (cursor <= capacity) cursor else 0;
-            return .{ .start = start, .wrapped = start == 0 };
+            return .{ .start = start, .wrapped = false };
         }
 
         fn next(r: *Rotation, it: anytype, fresh: @TypeOf(it.*)) ?@TypeOf(it.next().?) {
-            if (r.wrapped and r.start != 0 and it.index >= r.start) return null;
-            if (!r.wrapped and it.index < r.start) it.index = r.start;
-            if (it.next()) |e| return e;
-            if (r.wrapped) return null;
-            r.wrapped = true;
-            it.* = fresh;
-            if (r.start == 0) return null;
-            return r.next(it, fresh);
+            if (!r.wrapped) {
+                if (it.index < r.start) it.index = r.start;
+                if (it.next()) |e| return e;
+                r.wrapped = true;
+                if (r.start == 0) return null;
+                it.* = fresh;
+            }
+            const e = it.next() orelse return null;
+            // Past the wrap the pass ends where it began: an entry at or
+            // after that slot was visited before it.
+            if (it.index - 1 >= r.start) return null;
+            return e;
         }
     };
 
@@ -4831,6 +4850,16 @@ pub const WorkflowHandler = struct {
 
     /// The schedules and triggers held at the share, into the gauge: each
     /// shard adds what moved since it last counted.
+    /// Whether the start rate holds any trigger's, or any schedule's, starts.
+    pub fn rateHolds(self: *const WorkflowHandler, comptime what: enum { triggers, schedules }) bool {
+        var it = switch (what) {
+            .triggers => self.stream_triggers.valueIterator(),
+            .schedules => self.schedules.valueIterator(),
+        };
+        while (it.next()) |x| if (x.rate_until_ms != null) return true;
+        return false;
+    }
+
     fn countDutiesHeld(self: *WorkflowHandler, shard: *Shard) void {
         var n: u64 = 0;
         var q: u64 = 0;
@@ -4844,9 +4873,25 @@ pub const WorkflowHandler = struct {
             n += @intFromBool(t.hold.share != null);
             q += @intFromBool(t.quota_hold.share != null);
         }
+        var rs: u64 = 0;
+        var rt: u64 = 0;
+        sit = self.schedules.valueIterator();
+        while (sit.next()) |s| rs += @intFromBool(s.rate_until_ms != null);
+        tit = self.stream_triggers.valueIterator();
+        while (tit.next()) |t| rt += @intFromBool(t.rate_until_ms != null);
+        const rc: u64 = self.child_rate_until.count();
+        const r = rs + rt + rc;
+        // A rate hold is routine, so one line every 30 s while any is.
+        const now = self.triggerNowMs();
+        if (r == 0) self.rate_said_ms = null else if (self.rate_said_ms == null or now - self.rate_said_ms.? >= 30_000) {
+            self.rate_said_ms = now;
+            log.info("shard {d}: the start rate holds the starts of {d} schedules, {d} triggers and the children in {d} namespaces until their buckets refill", .{ shard.id, rs, rt, rc });
+        }
         defer self.memory_held = n;
         defer self.quota_held = q;
+        defer self.rate_held = r;
         const m = shard.metrics_registry orelse return;
+        if (r > self.rate_held) _ = m.workflow.starts_rate_held.fetchAdd(r - self.rate_held, .monotonic) else _ = m.workflow.starts_rate_held.fetchSub(self.rate_held - r, .monotonic);
         if (n > self.memory_held) _ = m.workflow.duties_memory_held.fetchAdd(n - self.memory_held, .monotonic) else _ = m.workflow.duties_memory_held.fetchSub(self.memory_held - n, .monotonic);
         if (q > self.quota_held) _ = m.workflow.duties_quota_held.fetchAdd(q - self.quota_held, .monotonic) else _ = m.workflow.duties_quota_held.fetchSub(self.quota_held - q, .monotonic);
     }
@@ -4947,17 +4992,30 @@ pub const WorkflowHandler = struct {
             // As many events as this shard can start runs for now; with room
             // for none the trigger waits, its cursor where it is. Never none
             // for the rate: the first start it holds sets the trigger's wait.
-            const limit = @min(triggerReadLimit(shard, trigger) orelse continue, self.rateRoom(shard, trigger.ns) *| @max(@as(usize, trigger.batch_size), 1));
+            const room = triggerReadLimit(shard, trigger) orelse continue;
+            const rate_room = switch (self.rateRoom(shard, trigger.ns)) {
+                .starts => |n| n *| @max(@as(usize, trigger.batch_size), 1),
+                // No start would pass: wait for one without reading.
+                .wait_until => |u| {
+                    trigger.rate_until_ms = u;
+                    self.noteRateWake(u);
+                    if (first_held == null) first_held = it.index - 1;
+                    continue;
+                },
+            };
+            const limit = @min(room, rate_room);
+            const rate_cap: ?usize = if (rate_room < room) limit else null;
             // A namespace the trigger names that isn't known here yet
             // reads as empty.
             const stream_ns = if (trigger.stream_namespace_owned) |n| shard.namespaceId(n) else trigger.ns;
             const owner = streamOwner(shard, stream_ns, trigger.stream_name_owned);
             if (owner != shard.id) {
                 // The shard that owns the stream reads it, on its thread.
-                self.askTrigger(shard, entry.key_ptr.*, trigger, stream_ns, owner, limit, now_ms);
+                self.askTrigger(shard, entry.key_ptr.*, trigger, stream_ns, owner, limit, rate_cap, now_ms);
                 continue;
             }
             trigger.last_poll_ms = now_ms;
+            trigger.rate_cap = rate_cap;
             const sh = shard.stream_handler;
             const made = sh.madeAt(stream_ns, trigger.stream_name_owned) orelse continue;
             if (!self.sameStream(entry.key_ptr.*, trigger, stream_ns, made)) continue;
@@ -4965,7 +5023,7 @@ pub const WorkflowHandler = struct {
             const result = sh.readPayloadsForStreamIn(trigger.stream_name_owned, stream_ns, cursor, limit);
             defer result.deinit(sh.allocator);
             self.takeRecords(shard, entry.key_ptr.*, trigger, .{ .ns = stream_ns, .made = made, .name = trigger.stream_name_owned }, result.payloads, result.ids, result.last_id);
-            if (trigger.rate_until_ms != null and first_held == null) first_held = it.index;
+            if (trigger.rate_until_ms != null and first_held == null) first_held = it.index - 1;
         }
     }
 
@@ -5034,7 +5092,7 @@ pub const WorkflowHandler = struct {
     /// A stream another shard owns: ask that shard for a page from the
     /// trigger's cursor, at most one at a time. The page starts runs when it
     /// comes (`takeTriggerPage`).
-    fn askTrigger(self: *WorkflowHandler, shard: *Shard, key: []const u8, trigger: *StreamTriggerState, ns: NamespaceId, owner: u16, limit: usize, now_ms: i64) void {
+    fn askTrigger(self: *WorkflowHandler, shard: *Shard, key: []const u8, trigger: *StreamTriggerState, ns: NamespaceId, owner: u16, limit: usize, rate_cap: ?usize, now_ms: i64) void {
         const raft = shard.raft_node;
         if (raft.role != .leader) return;
         if (trigger.read_seq != 0 and trigger.read_term == raft.current_term and now_ms - trigger.read_sent_ms < TRIGGER_READ_DEADLINE_MS) return;
@@ -5063,6 +5121,7 @@ pub const WorkflowHandler = struct {
             return;
         }
         trigger.last_poll_ms = now_ms;
+        trigger.rate_cap = rate_cap;
         trigger.next_read_seq = seq;
         trigger.read_seq = seq;
         trigger.read_term = raft.current_term;
@@ -5121,6 +5180,7 @@ pub const WorkflowHandler = struct {
         // proposed again, each spending a token.
         defer if (self.takeRateWait()) |u| {
             trigger.rate_until_ms = u;
+            self.noteRateWake(u);
             if (!std.meta.eql(chain, began)) trigger.proposed = .{ .at = chain, .term = term, .chain = chain };
         };
         if (payloads.len > 0) {
@@ -5144,6 +5204,12 @@ pub const WorkflowHandler = struct {
             }
         }
         trigger.proposed = .{ .at = last, .term = term, .chain = chain };
+        if (trigger.rate_cap) |cap| if (payloads.len >= cap) {
+            const now = self.triggerNowMs();
+            trigger.rate_until_ms = now;
+            self.noteRateWake(now);
+        };
+        trigger.rate_cap = null;
     }
 
     /// Build a JSON array from a batch of payloads: ["payload1","payload2",...]
@@ -5448,6 +5514,8 @@ pub const WorkflowHandler = struct {
 
     /// The rate's state for `term`: the shard's bucket empty from now, and
     /// every namespace's seeded again on its first start. 0 clears it.
+    /// Once a term: a second call would empty a bucket its starts already
+    /// took from.
     fn rateBegin(self: *WorkflowHandler, term: u64) void {
         self.rate_term = term;
         self.rate_ready_ms = self.triggerNowMs();
@@ -5473,7 +5541,6 @@ pub const WorkflowHandler = struct {
             .take => |tokens| return start_rate.encode(tokens, buf),
             .wait_until => |at| {
                 self.rate_wait_ms = at;
-                self.noteRateWake(at);
                 return error.StartRate;
             },
         }
@@ -5510,17 +5577,32 @@ pub const WorkflowHandler = struct {
         self.rate_wake_ms = if (self.rate_wake_ms) |w| @min(w, at) else at;
     }
 
+    const RateRoom = union(enum) { starts: usize, wait_until: i64 };
+
     /// Starts `ns` may make here now, by both buckets, at least 1: what a
-    /// trigger reads ahead for. A start the rate then holds sets the
-    /// trigger's wait; one that passes is read again (`takeRecords`).
-    fn rateRoom(self: *const WorkflowHandler, shard: *Shard, ns: NamespaceId) usize {
-        if (@import("builtin").is_test and self.test_start_rate_off) return std.math.maxInt(usize);
+    /// trigger reads ahead for; or, when its next start wouldn't pass, when
+    /// it would. Decided on copies, so asking takes nothing. A start the
+    /// rate then holds partway sets the trigger's wait; a page it read in
+    /// full is read again at once (`takeRecords`).
+    fn rateRoom(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId) RateRoom {
+        if (@import("builtin").is_test and self.test_start_rate_off) return .{ .starts = std.math.maxInt(usize) };
+        // A term not begun yet: its first start begins it.
+        if (self.rate_term != shard.raft_node.current_term) return .{ .starts = 1 };
         const l = self.start_limits;
         const now = self.triggerNowMs();
-        if (self.rate_term != shard.raft_node.current_term) return 1;
+        var sh = self.rate_shard;
+        const known = self.rate_ns.get(ns.int());
+        var nb: start_rate.Ns = known orelse .{ .bucket = self.seedBucket(ns, now) };
+        switch (start_rate.decide(&sh, &nb, now, l)) {
+            .take => {},
+            // A namespace with no bucket yet is seeded again on each ask, so
+            // one seeded empty would never pass here: its start, held, sets
+            // the wait.
+            .wait_until => |u| if (known != null) return .{ .wait_until = u },
+        }
         const shard_has = self.rate_shard.bucket.at(now, @max(l.shard_rate, 1), l.shard_burst) / start_rate.START;
-        const ns_has = if (self.rate_ns.get(ns.int())) |b| b.bucket.at(now, l.nsRate(), l.burst) / start_rate.START else 1;
-        return @max(1, @min(shard_has, ns_has));
+        const ns_has = if (known) |b| b.bucket.at(now, l.nsRate(), l.burst) / start_rate.START else 1;
+        return .{ .starts = @max(1, @min(shard_has, ns_has)) };
     }
 
     const MARKER_EVENT = "history_trimmed";
@@ -13291,4 +13373,200 @@ test "workflow start rate: each of the four settings changes what a leader admit
     // shard_start_burst: an idle shard holds its burst and no more.
     try testing.expectEqual(@as(usize, 2), try rateAdmits(&handler, &shard, .{ .rate = 1000, .burst = 10, .shard_rate = 1000, .shard_burst = 2 }, 10, 100_000));
     try testing.expectEqual(@as(usize, 3), try rateAdmits(&handler, &shard, .{ .rate = 1000, .burst = 10, .shard_rate = 1000, .shard_burst = 3 }, 10, 100_000));
+}
+
+test "workflow start rate: a trigger whose read the rate capped, and which took a full page, reads again at once, not at its poll interval" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    createTestDef(&handler, testKey(.default, "wf"), "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}");
+    const t = handler.stream_triggers.getPtr(testKey(.default, "wf")).?;
+    handler.start_limits = .{ .rate = 1000, .burst = 10, .shard_rate = 1000, .shard_burst = 1000 };
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.bucket.tokens_milli = 1000 * start_rate.START;
+    try handler.rate_ns.put(allocator, NamespaceId.default.int(), .{ .bucket = .{ .tokens_milli = 10 * start_rate.START, .since_ms = 1_000 } });
+    const read: WorkflowHandler.ReadStream = .{ .ns = .default, .made = 1, .name = "events" };
+    const payloads = [_][]const u8{"{}"};
+
+    // A page as long as the cap: there may be more behind it.
+    t.rate_cap = 1;
+    handler.takeRecords(&shard, testKey(.default, "wf"), t, read, &payloads, &[_]StreamID{.{ .timestamp_ms = 10, .sequence = 0 }}, .{ .timestamp_ms = 10, .sequence = 0 });
+    try testing.expectEqual(@as(?i64, 1_000), t.rate_until_ms);
+    try testing.expectEqual(@as(?i64, 1_000), handler.rate_wake_ms);
+    try testing.expect(t.rate_cap == null);
+
+    // One shorter than the cap reached the stream's end: polled as usual.
+    t.rate_until_ms = null;
+    t.rate_cap = 2;
+    handler.takeRecords(&shard, testKey(.default, "wf"), t, read, &payloads, &[_]StreamID{.{ .timestamp_ms = 11, .sequence = 0 }}, .{ .timestamp_ms = 11, .sequence = 0 });
+    try testing.expect(t.rate_until_ms == null);
+}
+
+test "workflow start rate: a trigger whose next start the rate would hold doesn't read, and waits as the start would" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    createTestDef(&handler, testKey(.default, "wf"), "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}");
+    const t = handler.stream_triggers.getPtr(testKey(.default, "wf")).?;
+    handler.start_limits = .{ .rate = 10, .burst = 1, .shard_rate = 1000, .shard_burst = 1000 };
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.bucket.tokens_milli = 1000 * start_rate.START;
+    try handler.rate_ns.put(allocator, NamespaceId.default.int(), .{ .bucket = .{ .tokens_milli = 0, .since_ms = 1_000 } });
+    const shard_before = handler.rate_shard;
+    const ns_before = handler.rate_ns.get(NamespaceId.default.int()).?;
+
+    handler.triggers_dirty = true;
+    const polled = t.last_poll_ms;
+    handler.tickStreamTriggers(&shard);
+    // Not read, and asking took nothing.
+    try testing.expectEqual(polled, t.last_poll_ms);
+    try testing.expectEqual(shard_before, handler.rate_shard);
+    try testing.expectEqual(ns_before, handler.rate_ns.get(NamespaceId.default.int()).?);
+    // The wait is the one the start itself would have been held for.
+    var buf: [start_rate.ENCODED_LEN]u8 = undefined;
+    try testing.expectError(error.StartRate, handler.takeStart(&shard, .default, &buf));
+    const would = handler.takeRateWait().?;
+    try testing.expectEqual(@as(?i64, would), t.rate_until_ms);
+    try testing.expectEqual(@as(?i64, would), handler.rate_wake_ms);
+    try testing.expectEqual(@as(i64, 1_100), would);
+}
+
+test "workflow start rate: a full page read again sleeps no time; a held child's wake outlives the trigger pass" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    handler.caches_built = true;
+    handler.rateBegin(shard.raft_node.current_term);
+
+    handler.noteRateWake(1_000);
+    try testing.expectEqual(@as(?i64, 0), handler.nextStepDueInMs(&shard));
+
+    // The trigger pass takes the passed wake; the child's own stays.
+    try handler.child_rate_until.put(allocator, NamespaceId.default.int(), 1_050);
+    handler.tickStreamTriggers(&shard);
+    try testing.expect(handler.rate_wake_ms == null);
+    try testing.expectEqual(@as(?i64, 50), handler.nextStepDueInMs(&shard));
+    // Passed, the child scan drops it.
+    RateClock.ms = 1_050;
+    handler.startChildren(&shard);
+    try testing.expectEqual(@as(u32, 0), handler.child_rate_until.count());
+}
+
+test "workflow start rate: a schedule the rate holds notes its own wake, each pass it is held" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    const interval: i64 = 3_600_000;
+    try testing.expectEqual(.created, shard.namespace_handler.applyCreate("a"));
+    try handler.registerSchedule(TEST_NS_A, "wf", .{ .interval_ms = interval, .max_concurrent = 0 }, @import("stdx").time.milliTimestamp() - 2 * interval);
+    const sched = handler.schedules.getPtr(testKey(TEST_NS_A, "wf")).?;
+    handler.start_limits = .{ .rate = 1000, .burst = 1, .shard_rate = 1000, .shard_burst = 1 };
+    // The shard's bucket empty at ready: held for its first token.
+    handler.rateBegin(shard.raft_node.current_term);
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before, shard.raft_node.log.lastIndex());
+    try testing.expectEqual(@as(?i64, 1_001), sched.rate_until_ms);
+    try testing.expectEqual(@as(?i64, 1_001), handler.rate_wake_ms);
+    try testing.expectEqual(@as(u64, 1), handler.rate_held);
+    // Taken by a trigger pass, the wake comes back on the schedule's next.
+    handler.rate_wake_ms = null;
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(@as(?i64, 1_001), handler.rate_wake_ms);
+    RateClock.ms = 1_001;
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
+    try testing.expect(sched.rate_until_ms == null);
+}
+
+test "workflow start rate: a pass in rotation visits each entry once, from where it began" {
+    const allocator = testing.allocator;
+    var map: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer map.deinit(allocator);
+    for (0..5) |i| try map.put(allocator, @intCast(i * 7), {});
+    var it = map.iterator();
+    var slots: [8]u32 = undefined;
+    var n: usize = 0;
+    while (it.next()) |_| : (n += 1) slots[n] = it.index - 1;
+    try testing.expectEqual(@as(usize, 5), n);
+    // From each entry's slot, and from slot 0.
+    for ([_]u32{0} ++ slots[0..5].*) |start| {
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen.deinit(allocator);
+        var rit = map.iterator();
+        var rot: WorkflowHandler.Rotation = .begin(start, map.capacity());
+        var first: ?u32 = null;
+        while (rot.next(&rit, map.iterator())) |e| {
+            if (first == null) first = rit.index - 1;
+            try testing.expect(!(try seen.getOrPut(allocator, e.key_ptr.*)).found_existing);
+        }
+        try testing.expectEqual(@as(u32, 5), seen.count());
+        if (start != 0) try testing.expectEqual(@as(?u32, start), first);
+    }
+}
+
+test "workflow start rate: new namespaces' first starts go at once, together no more than the shard's bucket" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    handler.start_limits = .{ .rate = 1000, .burst = 10, .shard_rate = 1000, .shard_burst = 4 };
+    handler.rateBegin(shard.raft_node.current_term);
+    RateClock.ms = 100_000; // the shard's bucket full
+    var buf: [start_rate.ENCODED_LEN]u8 = undefined;
+    var took: usize = 0;
+    for (100..110) |i| {
+        if (handler.takeStart(&shard, .of(@intCast(i)), &buf)) |_| took += 1 else |err| {
+            try testing.expectEqual(error.StartRate, err);
+            _ = handler.takeRateWait();
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), took);
+}
+
+test "workflow start rate: while one namespace holds the shard short, a bystander still starts" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    handler.start_limits = .{ .rate = 1000, .burst = 1000, .shard_rate = 100, .shard_burst = 100 };
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.bucket.tokens_milli = 40 * start_rate.START; // under half its burst
+    handler.rate_shard.asked_before = 4;
+    const a: NamespaceId = .of(100);
+    try handler.rate_ns.put(allocator, a.int(), .{ .bucket = .{ .tokens_milli = 1000 * start_rate.START, .since_ms = 1_000 } });
+    var buf: [start_rate.ENCODED_LEN]u8 = undefined;
+    var took: usize = 0;
+    while (handler.takeStart(&shard, a, &buf)) |_| took += 1 else |_| {}
+    _ = handler.takeRateWait();
+    try testing.expectEqual(@as(usize, 25), took);
+    _ = try handler.takeStart(&shard, .of(101), &buf);
 }

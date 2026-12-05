@@ -1667,11 +1667,18 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
         break :blk t;
     } else null;
     // Its bucket as a leader logs it, none, bytes no leader writes (apply
-    // stores what it is given), or past the bound.
+    // stores what it is given), or past the bound. Drawn from a stream of
+    // its own, seeded from what this start already drew and the bucket
+    // last stored: drawing from `r` would move every recorded seed.
+    var h = std.hash.Wyhash.init(0x5ea7);
+    h.update(std.mem.asBytes(&[_]u64{ ev, run, w, idem.len, if (at) |t| t.ts *% 7 +% t.seq else 99 }));
+    if (leader.ledger.rate) |lr| h.update(lr.bytes[0..lr.len]);
+    var own = std.Random.DefaultPrng.init(h.final());
+    const rr = own.random();
     var rb: [rm.MAX_START_RATE + 1]u8 = undefined;
-    for (&rb) |*b| b.* = r.int(u8);
-    const rate_roll = r.uintLessThan(u8, 100);
-    const rate: ?[]const u8 = if (rate_roll < 20) null else if (rate_roll < 80) rb[0..5] else if (rate_roll < 96) rb[0 .. 1 + r.uintLessThan(usize, rm.MAX_START_RATE)] else rb[0..];
+    for (&rb) |*b| b.* = rr.int(u8);
+    const rate_roll = rr.uintLessThan(u8, 100);
+    const rate: ?[]const u8 = if (rate_roll < 20) null else if (rate_roll < 80) rb[0..5] else if (rate_roll < 96) rb[0 .. 1 + rr.uintLessThan(usize, rm.MAX_START_RATE)] else rb[0..];
     var vb: [180]u8 = undefined;
     return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at, rate));
 }

@@ -141,8 +141,6 @@ pub const ProcessingHandler = struct {
     chain_warn_ms: i64 = NEVER_MS,
     /// The job whose pipeline is ticking, so a drop or chain error names it.
     ticking_job: []const u8 = "",
-    /// When a waiting pipeline was last logged (`noteWait`).
-    held_warn_ms: i64 = NEVER_MS,
 
     /// Each running job's pipelines on this leader: under its job's id for
     /// its first source, `id\0n` for each other.
@@ -235,6 +233,9 @@ pub const ProcessingHandler = struct {
         /// reports against (`lateEdge`), as last read.
         late_points: u64 = 0,
         stream_cursor_ts: u64, // Stream source: last StreamID timestamp_ms read
+        /// Stream source: the creation stamp of the stream its read cursor
+        /// is in (`sinks_machine.At.made`).
+        stream_made: u64 = 0,
         stream_cursor_seq: u64, // Stream source: last StreamID sequence read
         last_poll_ms: i64, // last time this pipeline was ticked
 
@@ -257,6 +258,14 @@ pub const ProcessingHandler = struct {
         watermark_ms: i64 = 0,
         /// When it began waiting; NEVER_MS while it reads.
         held_since_ms: i64 = NEVER_MS,
+        /// When its wait was last logged (`noteWait`): each pipeline's own,
+        /// so one job's warnings never crowd out another's.
+        held_warn_ms: i64 = NEVER_MS,
+        /// When it first found its source stream older than the one it
+        /// read; NEVER_MS once a poll finds it otherwise. Each poll asks
+        /// the stream again, and its wait is cleared in between, so the
+        /// hold's start is kept here.
+        older_since_ms: i64 = NEVER_MS,
         /// Why it last couldn't read (`waitOf`).
         wait: Wait = .none,
         /// Its cursor as its last applied batch left it: the `from` of its
@@ -1688,6 +1697,10 @@ pub const ProcessingHandler = struct {
         /// Its operators couldn't be built anew for this leader term, and
         /// why: tried again each poll.
         operators: []const u8,
+        /// The source stream's shard answered with a stream made before
+        /// the one this pipeline read: that copy hasn't applied the
+        /// stream's delete and remake. Asked again each poll.
+        older: struct { stream: []const u8, shard: u16 },
     };
 
     /// Why `pipe` can't read now, or `.none`. A sink batch commits all its
@@ -1800,9 +1813,11 @@ pub const ProcessingHandler = struct {
         const due = now_ms - pipe.last_poll_ms >= @as(i64, @intCast(pipe.src_poll_ms));
         // A waiting one looks again each tick, so its wait ends as soon
         // as it can.
-        // Operators not rebuilt are tried again at the next poll, records
-        // waiting or not: never every tick.
-        if (!due and (pipe.wait == .operators or (!pipe.more and pipe.wait == .none))) return .not_due;
+        // Operators not rebuilt, and a source stream found older than the
+        // one read, are tried again at the next poll, records waiting or
+        // not: never every tick. Only that shard applying the remake ends
+        // the second, and nothing here would see it sooner.
+        if (!due and (pipe.wait == .operators or pipe.wait == .older or (!pipe.more and pipe.wait == .none))) return .not_due;
         // Its batch in the log: nothing more until it applies.
         if (pipe.batch_term == raft.current_term and pipe.batch_index > raft.last_applied) return .skip;
         // A page asked of the shard owning its source: nothing until it
@@ -1878,6 +1893,7 @@ pub const ProcessingHandler = struct {
             if (!leads) {
                 pipe.wait = .none;
                 pipe.held_since_ms = NEVER_MS;
+                pipe.older_since_ms = NEVER_MS;
                 pipe.more = false;
                 continue;
             }
@@ -2079,9 +2095,44 @@ pub const ProcessingHandler = struct {
     /// Where it reads next.
     fn readAt(pipe: *const PipelineState) sinks_machine.At {
         return switch (pipe.source_kind) {
-            .stream => .{ .a = pipe.stream_cursor_ts, .b = pipe.stream_cursor_seq },
+            .stream => .{ .made = pipe.stream_made, .a = pipe.stream_cursor_ts, .b = pipe.stream_cursor_seq },
             .ts => .{ .a = pipe.ts_cursor.ns, .b = pipe.ts_cursor.ual },
         };
+    }
+
+    /// A stream source's stream as it is now, made at `made`. One made
+    /// since its cursor was read (deleted and made again) is read from its
+    /// start: its records can number below the old cursor. The read is
+    /// then ahead of the logged cursor, which its next batch moves into
+    /// the new stream. True if it moved the read. A read still at the
+    /// start has nothing to undo, so it only takes the stream's `made`:
+    /// a new pipeline's cursor names no stream yet. A stream made before
+    /// the one read is a copy that hasn't applied the remake (stamps only
+    /// rise): neither taken nor rewound to, and nothing in it is read.
+    fn meetStream(self: *ProcessingHandler, shard: *Shard, pipe: *PipelineState, made: u64) Meet {
+        if (pipe.source_kind == .stream and made < pipe.stream_made) return .older;
+        pipe.older_since_ms = NEVER_MS;
+        if (pipe.source_kind != .stream or made == pipe.stream_made) return .same;
+        if (pipe.stream_cursor_ts == 0 and pipe.stream_cursor_seq == 0) {
+            pipe.stream_made = made;
+            return .same;
+        }
+        self.rewindTo(pipe, .{ .made = made });
+        pipe.ahead = true;
+        pipe.ahead_term = shard.raft_node.current_term;
+        return .rewound;
+    }
+
+    const Meet = enum { same, rewound, older };
+
+    /// A source stream found older than the one read, on shard `owner`:
+    /// said in the job's status, counted as a held tick and logged.
+    fn olderStream(self: *ProcessingHandler, shard: *Shard, pipe: *PipelineState, owner: u16) void {
+        pipe.wait = .{ .older = .{ .stream = pipe.src_stream, .shard = owner } };
+        if (pipe.older_since_ms == NEVER_MS) pipe.older_since_ms = self.nowMs();
+        pipe.held_since_ms = pipe.older_since_ms;
+        self.reported = true;
+        self.noteWait(shard.metrics_registry, pipe, true);
     }
 
     /// The latest time a TS source's read reaches, on the shard holding
@@ -2194,6 +2245,8 @@ pub const ProcessingHandler = struct {
         pipe.page_limit = limit;
         const owner = self.sinkOwner(shard, pipe.src_namespace, pipe.src_stream);
         if (owner != shard.id) return self.askSource(pipeline_key, pipe, shard, owner, limit);
+        if (shard.stream_handler.madeAt(shard.namespaceId(pipe.src_namespace), pipe.src_stream)) |made|
+            if (self.meetStream(shard, pipe, made) == .older) return self.olderStream(shard, pipe, shard.id);
         const cursor = StreamID{ .timestamp_ms = pipe.stream_cursor_ts, .sequence = pipe.stream_cursor_seq };
         const result = shard.stream_handler.readPayloadsForStream(pipe.src_stream, pipe.src_namespace, cursor, limit);
         defer result.deinit(shard.stream_handler.allocator);
@@ -2446,6 +2499,13 @@ pub const ProcessingHandler = struct {
         switch (pipe.source_kind) {
             .stream => {
                 if (page.kind != .stream) return;
+                switch (self.meetStream(shard, pipe, page.made_ns)) {
+                    .same => {},
+                    // Read in a stream made since: asked again, from its start.
+                    .rewound => return,
+                    // From a copy that hasn't applied the remake: asked again.
+                    .older => return self.olderStream(shard, pipe, self.sinkOwner(shard, pipe.src_namespace, pipe.src_stream)),
+                }
                 const recs = shard.allocator.alloc(source_page.Page.Record, page.count) catch return;
                 defer shard.allocator.free(recs);
                 const got = page.records(recs) orelse return;
@@ -2621,7 +2681,7 @@ pub const ProcessingHandler = struct {
     fn proposeBatch(self: *ProcessingHandler, shard: *Shard, ns: NamespaceId, pipeline_key: []const u8, pipe: *PipelineState, batch: *Batch, to: sinks_machine.At) void {
         const term = shard.raft_node.current_term;
         const read = readAt(pipe);
-        const moved = to.a != pipe.from.a or to.b != pipe.from.b;
+        const moved = to.made != pipe.from.made or to.a != pipe.from.a or to.b != pipe.from.b;
         if (batch.n == 0 and !moved) return;
         const now = self.mono_ms();
         const records = pipe.unlogged_records +| batch.records;
@@ -2634,8 +2694,10 @@ pub const ProcessingHandler = struct {
         const entry = pe.SinkBatch.encodeInto(self.entry_buf, .{
             .ns = ns.int(),
             .pipeline = pipeline_key,
+            .from_made = pipe.from.made,
             .from_a = pipe.from.a,
             .from_b = pipe.from.b,
+            .to_made = to.made,
             .to_a = to.a,
             .to_b = to.b,
             .records = records,
@@ -2677,6 +2739,7 @@ pub const ProcessingHandler = struct {
         pipe.carry_bytes = 0;
         switch (pipe.source_kind) {
             .stream => {
+                pipe.stream_made = at.made;
                 pipe.stream_cursor_ts = at.a;
                 pipe.stream_cursor_seq = at.b;
             },
@@ -2761,14 +2824,17 @@ pub const ProcessingHandler = struct {
         if (pipe.held_since_ms == NEVER_MS) pipe.held_since_ms = now;
         const held_for = now - pipe.held_since_ms;
         // Only an operator, or memory, ends these: said at once.
-        const prompt = (pipe.wait == .namespace or pipe.wait == .operators) and held_for == 0;
+        const prompt = (pipe.wait == .namespace or pipe.wait == .operators or pipe.wait == .older) and held_for == 0;
         if (!prompt and held_for < HELD_WARN_MS) return;
-        if (now - self.held_warn_ms < 30_000) return;
-        self.held_warn_ms = now;
+        if (now - pipe.held_warn_ms < 30_000) return;
+        pipe.held_warn_ms = now;
         var wb: [160]u8 = undefined;
         const what = waitText(pipe.wait, &wb);
         switch (pipe.wait) {
             .namespace => |ns| log.warn("job '{s}': {s}: sinks don't create namespaces; create it (flo namespace create {s})", .{ self.ticking_job, what, ns }),
+            // Logged every 30 s while it holds: it reads nothing until
+            // that shard applies the remake.
+            .older => log.warn("job '{s}': {s}; it hasn't applied the stream's delete and remake. If it never does (an async_flush crash there lost them), the job reads nothing more: cancel it and submit it again", .{ self.ticking_job, what }),
             else => log.warn("job '{s}': a pipeline has waited {d} s: {s}", .{ self.ticking_job, @divTrunc(held_for, 1000), what }),
         }
     }
@@ -2779,6 +2845,7 @@ pub const ProcessingHandler = struct {
     fn waitText(w: Wait, buf: []u8) []const u8 {
         return switch (w) {
             .none => "",
+            .older => |o| std.fmt.bufPrint(buf, "reading nothing: stream {s} on shard {d} is older than the one this job read", .{ o.stream, o.shard }) catch "reading nothing: its stream's shard has an older copy of it",
             .namespace => |ns| std.fmt.bufPrint(buf, "waiting for namespace {s}", .{ns}) catch "waiting for a namespace",
             .halted => |to| std.fmt.bufPrint(buf, "waiting: sink shard {d} is halted", .{to}) catch "waiting: a sink's shard is halted",
             .pressure => |r| blk: {
@@ -3735,6 +3802,7 @@ test "processing: what a pipeline waits for, in words" {
     const cases = [_]struct { w: W, says: []const u8 }{
         .{ .w = .{ .namespace = "orders" }, .says = "waiting for namespace orders" },
         .{ .w = .{ .halted = 2 }, .says = "waiting: sink shard 2 is halted" },
+        .{ .w = .{ .older = .{ .stream = "events", .shard = 1 } }, .says = "reading nothing: stream events on shard 1 is older than the one this job read" },
         .{ .w = .{ .pressure = .{ .shard = 3, .stall = .{ .shard = 3, .cause = 4 }, .target = "jobs" } }, .says = "waiting for room on shard 3 (jobs)" },
         .{ .w = .{ .pressure = .{ .shard = 3, .stall = .{ .shard = 3, .cause = 4 }, .target = "" } }, .says = "waiting for room on shard 3" },
         .{ .w = .{ .pressure = .{ .shard = 3, .stall = .{ .shard = 3, .cause = 1 }, .target = "jobs" } }, .says = "waiting: writes to shard 3 are queued: it is halted" },
@@ -4208,7 +4276,7 @@ test "ProcessingHandler: waits, stalls and warnings are timed on the pipelines' 
     t.h.noteWait(null, pipe, true);
     try std.testing.expectEqual(@as(i64, 500), pipe.wait_counted_ms);
     try std.testing.expectEqual(@as(i64, 500), pipe.held_since_ms);
-    try std.testing.expectEqual(@as(i64, 500), t.h.held_warn_ms);
+    try std.testing.expectEqual(@as(i64, 500), pipe.held_warn_ms);
     // Each warning says itself now.
     t.h.noteMemoryStall(pipe, "r0");
     try std.testing.expectEqual(@as(i64, 500), pipe.stalled_ms);

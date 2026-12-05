@@ -151,10 +151,14 @@ pub fn decide(shard: *Shard, ns: *Ns, now_ms: i64, l: Limits) Verdict {
     const shard_has = shard.bucket.at(now_ms, shard_rate, l.shard_burst);
     var wait: i64 = now_ms;
     if (shard_has < START) wait = Bucket.dueAt(shard_has, now_ms, shard_rate);
-    // Contended: less than a second of the shard's rate left. Each
-    // namespace then takes at most its share of a window; one left unused
-    // isn't handed on.
-    const contended = @as(u64, shard_has) < @as(u64, shard_rate) * START;
+    // Contended: the shard's bucket below half its burst. Each namespace
+    // then takes at most its share of a window; one left unused isn't
+    // handed on. The cutoff reads only the bucket and the operator's
+    // burst, never how many namespaces ask: a tenant could raise that by
+    // spreading over namespaces, and widen the band where it takes more
+    // than its share. Above it an idle shard throttles no namespace below
+    // its own rate.
+    const contended = @as(u64, shard_has) * 2 < @as(u64, l.shard_burst) * START;
     if (contended) {
         const share = @max(1, shard_rate / @max(shard.asked_before, 1));
         if (ns.taken >= share) wait = @max(wait, shard.window_ms + WINDOW_MS);
@@ -224,7 +228,7 @@ test "start rate: under contention each namespace takes its share, and waits for
     var sh = Shard.init(0);
     // Two namespaces asked in the window before.
     sh.asked_before = 2;
-    sh.bucket.tokens_milli = 3 * START; // under one second of 4/s: contended
+    sh.bucket.tokens_milli = 3 * START; // under half its burst: contended
     var a: Ns = .{ .bucket = .{ .tokens_milli = 1000 * START, .since_ms = 0 } };
     var b: Ns = .{ .bucket = .{ .tokens_milli = 1000 * START, .since_ms = 0 } };
     try testing.expect(decide(&sh, &a, 0, l) == .take);
@@ -232,6 +236,32 @@ test "start rate: under contention each namespace takes its share, and waits for
     // a's share (4 / 2) is spent: it waits for the window's end, and b
     // still gets the token left.
     try testing.expectEqual(Verdict{ .wait_until = WINDOW_MS }, decide(&sh, &a, 0, l));
+    try testing.expect(decide(&sh, &b, 0, l) == .take);
+}
+
+test "start rate: on a shard above half its burst no namespace is held to a share, however many asked" {
+    // Eight namespaces asked in the window before; at 1024 / 8 = 128 each a
+    // share would hold one below its own 256.
+    const l = lim(256, 256, 1024, 1024);
+    var sh = Shard.init(0);
+    sh.asked_before = 8;
+    sh.bucket.tokens_milli = 1024 * START;
+    var a: Ns = .{ .bucket = .{ .tokens_milli = 256 * START, .since_ms = 0 } };
+    for (0..200) |_| try testing.expect(decide(&sh, &a, 0, l) == .take);
+}
+
+test "start rate: while one namespace holds the shard below half its burst, a bystander still gets in" {
+    const l = lim(1000, 1000, 100, 100);
+    var sh = Shard.init(0);
+    sh.asked_before = 4; // a share of 100 / 4
+    sh.bucket.tokens_milli = 40 * START; // below 50: contended
+    var a: Ns = .{ .bucket = .{ .tokens_milli = 1000 * START, .since_ms = 0 } };
+    var b: Ns = .{ .bucket = .{ .tokens_milli = 1000 * START, .since_ms = 0 } };
+    var took: usize = 0;
+    while (decide(&sh, &a, 0, l) == .take) took += 1;
+    try testing.expectEqual(@as(usize, 25), took);
+    try testing.expectEqual(Verdict{ .wait_until = WINDOW_MS }, decide(&sh, &a, 0, l));
+    // a's share spent, the shard still holds b's start.
     try testing.expect(decide(&sh, &b, 0, l) == .take);
 }
 
