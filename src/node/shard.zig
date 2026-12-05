@@ -27729,7 +27729,7 @@ test "Shard: a pipeline answered with a stream made before the one it read neith
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             var ks = view_mod.KeySet.init(arena.allocator());
-            try ks.add(sm.CursorFam.ID, .default, pipeline_key);
+            try ks.addIn(sm.CursorFam.ID, .default, pipeline_key);
             var v = view_mod.View.init(&a.defaultPartition().store, arena.allocator(), &ks);
             var kb: [64]u8 = undefined;
             try v.put(sm.CursorFam, try view_mod.idKey(&kb, .default, pipeline_key), .{ .v = .{ .made = ahead, .a = at.a, .b = at.b, .records = 2 } });
