@@ -185,6 +185,9 @@ pub const WorkflowMetrics = struct {
     signals_delivered_total: Atomic(u64) = Atomic(u64).init(0),
     /// Total timers fired
     timers_fired_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Loop turns whose sleep a run's timer or paced lap cut short of
+    /// the idle wait: a shard waking often for its runs shows here.
+    step_deadline_wakes_total: Atomic(u64) = Atomic(u64).init(0),
     /// Total steps executed
     steps_executed_total: Atomic(u64) = Atomic(u64).init(0),
     /// A step's call of an action not registered yet, asked for again.
@@ -276,6 +279,7 @@ pub const WorkflowMetrics = struct {
         timed_out_total: u64,
         signals_delivered_total: u64,
         timers_fired_total: u64,
+        step_deadline_wakes_total: u64,
         steps_executed_total: u64,
         action_call_retries_total: u64,
         action_answers_without_call_total: u64,
@@ -295,6 +299,7 @@ pub const WorkflowMetrics = struct {
             .timed_out_total = self.timed_out_total.load(.monotonic),
             .signals_delivered_total = self.signals_delivered_total.load(.monotonic),
             .timers_fired_total = self.timers_fired_total.load(.monotonic),
+            .step_deadline_wakes_total = self.step_deadline_wakes_total.load(.monotonic),
             .steps_executed_total = self.steps_executed_total.load(.monotonic),
             .action_call_retries_total = self.action_call_retries_total.load(.monotonic),
             .action_answers_without_call_total = self.action_answers_without_call_total.load(.monotonic),
@@ -2031,6 +2036,9 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_timers_fired_total Total timers fired\n", .{});
     try writer.print("# TYPE flo_workflow_timers_fired_total counter\n", .{});
     try writer.print("flo_workflow_timers_fired_total {d}\n", .{snapshot.timers_fired_total});
+    try writer.print("# HELP flo_workflow_step_deadline_wakes_total Loop turns whose sleep a run's timer or paced lap cut short of the idle wait\n", .{});
+    try writer.print("# TYPE flo_workflow_step_deadline_wakes_total counter\n", .{});
+    try writer.print("flo_workflow_step_deadline_wakes_total {d}\n", .{snapshot.step_deadline_wakes_total});
 
     try writer.print("# HELP flo_workflow_steps_executed_total Total workflow steps executed\n", .{});
     try writer.print("# TYPE flo_workflow_steps_executed_total counter\n", .{});
