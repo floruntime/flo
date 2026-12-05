@@ -273,6 +273,9 @@ fn heldRunCase(ctx: *stdx.testing.TestContext) !void {
     const laps = try eventsOf(ctx, "s1", "step_started");
     try testing.expect(laps >= 8);
     try testing.expect(laps <= 8 + 8 * 2 + 8);
+    // The bar sits barely above what a lap stalled ~100 ms on its call
+    // reaches, so the sample hardly tells a stall from a pace: the end below,
+    // or `paceRequired` failing the slow branch, is what catches one.
     if (!try reachedPace("held run through its kid", laps, atRate(8, 8, 1500), true)) return;
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "s1", "-n", NS }, "failed", END_WAIT_MS));
     // The loop runs through its kid, so its paced time is the kid's: the
@@ -578,6 +581,10 @@ fn cancelAdopt(ctx: *stdx.testing.TestContext, par: []const u8, kid: []const u8,
         };
         if (try eventsOf(ctx, "cp1", "workflow_failed") > 0) break;
     }
+    // Some kid ran: else the loop above ended on nothing, and a caller that
+    // doesn't require the pace would assert nothing at all.
+    try testing.expect(cancels >= 1);
+    try testing.expect(first_laps >= 1);
     // The first kid starts from its parent's bucket, less the parent's lap.
     const reached = try reachedPace("cancelled kid's laps before its cancel", first_laps, atRate(15, 16, 600), assert_end);
     if ((assert_end and reached) or adopted) {
@@ -613,6 +620,8 @@ test "e2e/workflow_pacing: on 12 shards, a paced child on another shard cancelle
     const none = try nameOn(&nb, "none", shardOf(kid));
     try testing.expect(shardOf(par) != 0);
     try testing.expect(shardOf(kid) != shardOf(par));
+    // Not required to reach its pace: the kid's end crosses shards, and so
+    // waits on the sending shard's async flush, as `NOT_REQUIRED`'s case does.
     const adopted = try cancelAdopt(ctx, par, kid, none, false);
     std.debug.print("cancel carries pace, kid on another shard (parent on shard {d}, kid on {d}): {s}\n", .{ shardOf(par), shardOf(kid), if (adopted) "the parent adopted a cancelled kid's pace: end asserted" else "the parent's resume came a second or more after its call: adoption NOT asserted" });
 }
@@ -664,7 +673,9 @@ fn treeCase(ctx: *stdx.testing.TestContext) !void {
     try testing.expect(started <= 16 + 16 * 2 + 8);
     // Most of its runs are leaves, and a leaf spends two laps, its first
     // and its call's answer (a missing workflow reports no pace, so it isn't
-    // the free resume): at its rate, runs start at about half of it.
+    // the free resume): at its rate, runs start at about half of it. As for
+    // the held run, the bar is barely above a stalled call's count: the end
+    // below, or `paceRequired`, is what catches a stall.
     if (!try reachedPace("call tree, runs started under the root", started, atRate(8, 8, 1500), true)) return;
     // Paced, its time reaches the window, and the root ends.
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "root", "-n", NS }, "failed", TREE_END_WAIT_MS));
