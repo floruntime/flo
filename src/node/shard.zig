@@ -1001,6 +1001,30 @@ pub const Shard = struct {
         }
     };
 
+    /// Every op this node serves, and the answer to one it doesn't.
+    fn registerHandlers(dispatcher: *Dispatcher) void {
+        dispatcher.setErrorHandler(answerUnknownOp);
+        KVHandler.register(dispatcher);
+        StreamHandler.register(dispatcher);
+        QueueHandler.register(dispatcher);
+        TSHandler.register(dispatcher);
+        NamespaceHandler.register(dispatcher);
+        ActionsHandler.register(dispatcher);
+        WorkerHandler.register(dispatcher);
+        WorkflowHandler.register(dispatcher);
+        dispatcher.register(.system_walk_page, walk_mod.handlePage);
+        dispatcher.register(.system_holds_run, handleHoldsRun);
+        dispatcher.register(.system_history_quota, @import("../namespace/handler.zig").NamespaceHandler.handleHistoryQuota);
+        dispatcher.register(.system_runs_page, @import("../workflow/list_runs.zig").handlePage);
+        ProcessingHandler.register(dispatcher);
+        dispatcher.register(.cluster_status, dispatchClusterStatus);
+        dispatcher.register(.cluster_members, dispatchClusterMembers);
+        dispatcher.register(.cluster_promote, dispatchClusterPromote);
+        dispatcher.register(.cluster_remove, dispatchClusterRemove);
+        dispatcher.register(.cluster_repair_skip, dispatchClusterRepairSkip);
+        dispatcher.register(.ping, handlePing);
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         shard_id: u16,
@@ -1398,30 +1422,8 @@ pub const Shard = struct {
             try bringUpGroup(raft_node, cluster_role, apply_buf, shard_id, node_id, had_hard_state, config_mark);
         }
 
-        // Build dispatcher and register all handlers
         var dispatcher = Dispatcher.init();
-        dispatcher.setErrorHandler(answerUnknownOp);
-        KVHandler.register(&dispatcher);
-        StreamHandler.register(&dispatcher);
-        QueueHandler.register(&dispatcher);
-        TSHandler.register(&dispatcher);
-        NamespaceHandler.register(&dispatcher);
-        ActionsHandler.register(&dispatcher);
-        WorkerHandler.register(&dispatcher);
-        WorkflowHandler.register(&dispatcher);
-        dispatcher.register(.system_walk_page, walk_mod.handlePage);
-        dispatcher.register(.system_holds_run, handleHoldsRun);
-        dispatcher.register(.system_history_quota, @import("../namespace/handler.zig").NamespaceHandler.handleHistoryQuota);
-        dispatcher.register(.system_runs_page, @import("../workflow/list_runs.zig").handlePage);
-        ProcessingHandler.register(&dispatcher);
-        dispatcher.register(.cluster_status, dispatchClusterStatus);
-        dispatcher.register(.cluster_members, dispatchClusterMembers);
-        dispatcher.register(.cluster_promote, dispatchClusterPromote);
-        dispatcher.register(.cluster_remove, dispatchClusterRemove);
-        dispatcher.register(.cluster_repair_skip, dispatchClusterRepairSkip);
-
-        // Register ping handler
-        dispatcher.register(.ping, handlePing);
+        registerHandlers(&dispatcher);
 
         log.debug("Shard {d} initializing: shard_count={d} handlers={d} data_dir={s}", .{
             shard_id,
@@ -37587,4 +37589,23 @@ test "Shard: a workflow's bulk delete for an owner longer than any workflow's st
     try ParkTest.send(&shard, conn, .workflow_runs_delete, 2, &long, try Op.request.encodeInto(&rb, .{ .ended_before_ms = 100, .limit = 63, .orphans_cursor = "" }));
     try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+}
+
+test "Shard: every op a handler is registered for has a class" {
+    // Authorization reads the class, so a handler reachable by a code with
+    // none would be served on a default.
+    const op_class = @import("../protocol/op_class.zig");
+    var d = Dispatcher.init();
+    Shard.registerHandlers(&d);
+    var served: usize = 0;
+    for (0..proto.MAX_OPCODES) |code| {
+        if (!d.hasHandler(@fromBackingInt(@intCast(code)))) continue;
+        served += 1;
+        if (op_class.of(@intCast(code)) == null) {
+            std.debug.print("op 0x{x} has a handler but no class\n", .{code});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectEqual(d.handler_count, served);
+    try std.testing.expect(served > 100);
 }

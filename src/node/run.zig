@@ -6,6 +6,7 @@
 const std = @import("std");
 const proto = @import("../protocol/proto.zig");
 const table = @import("../protocol/table.zig");
+const op_class = @import("../protocol/op_class.zig");
 
 /// Who is asking. Every connection is anonymous until clients authenticate.
 pub const Principal = union(enum) {
@@ -76,15 +77,17 @@ pub fn internalFromClient(op: u16, origin: Origin) bool {
 
 pub const ADMIN_ONLY_MESSAGE = "unauthorized: this op is served only on the node's admin socket (admin.sock in its data directory, unless [admin] socket places it elsewhere); run the command on the node itself";
 
-/// Ops that administer the node rather than its data. The membership
-/// changes join the repair here: they alter the voter set, so like a repair
-/// they run from the admin socket (or carried from a peer), never from an
-/// anonymous client.
+/// Ops that administer the node rather than its data: membership, the
+/// repair, and the table's admin ops. They run from the admin socket (or
+/// carried from a peer), never from an anonymous client.
+///
+/// A code with no class isn't admin-only: it has no handler either (a test
+/// over the shard's registrations holds that), so it is answered as an
+/// unknown op, which is what a newer client needs from an older node. A
+/// gate that grants on class must instead refuse a code with none.
 fn adminOnly(op: u16) bool {
-    return op == @backingInt(proto.OpCode.cluster_repair_skip) or
-        op == @backingInt(proto.OpCode.cluster_promote) or
-        op == @backingInt(proto.OpCode.cluster_remove) or
-        table.isAdmin(op);
+    const info = op_class.of(op) orelse return false;
+    return info.class == .admin;
 }
 
 /// What makes an Authorized without `authorize`, or reaches a handler
@@ -266,11 +269,10 @@ test "run: a namespace's quota is set only from the admin socket or as a request
 }
 
 test "run: across the whole cluster page, only the reads are open to a client" {
-    // The cluster ops (0x030–0x04F) are legacy opcodes outside the op table,
-    // so `table.isAdmin` can't class them: each must be named in `adminOnly`
-    // or it falls open to an anonymous client. Walk the page so a new write
-    // op added here without the gate fails this test. Only `cluster_status`
-    // and `cluster_members` — reads — may answer a client.
+    // The cluster ops (0x030–0x04F) are hand-coded, classed in op_class;
+    // a new one without a class doesn't compile. Walk the page so one
+    // classed anything but admin, other than the two reads, fails this
+    // test. Only `cluster_status` and `cluster_members` may answer a client.
     const open = [_]u16{ @backingInt(proto.OpCode.cluster_status), @backingInt(proto.OpCode.cluster_members) };
     var op: u16 = 0x030;
     while (op <= 0x04F) : (op += 1) {
