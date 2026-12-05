@@ -14,8 +14,6 @@ pub const output = @import("output.zig");
 pub const client = @import("client/mod.zig");
 pub const toml = @import("toml.zig");
 
-// Client config for context management
-const cli_config = @import("config.zig");
 const outcome = @import("outcome.zig");
 // Server config for flo.toml generation
 const server_config = @import("../config/server.zig");
@@ -97,7 +95,7 @@ fn buildRoot(allocator: std.mem.Allocator) !*commander.Command {
         .helpSections(&.{
             .{
                 .title = "Configuration",
-                .content = "Server config: ./flo.toml\nClient config: ~/.flo/config.json",
+                .content = "Server config: ./flo.toml",
             },
             .{
                 .title = "Exit codes",
@@ -153,27 +151,6 @@ fn buildRoot(allocator: std.mem.Allocator) !*commander.Command {
                 .about("Configuration management")
                 .group("CONFIG COMMANDS")
                 .subcommand(
-                    commander.newBuilder(allocator)
-                        .name("show")
-                        .about("Show current configuration")
-                        .action(wrapHandler(configShow)),
-                )
-                .subcommand(
-                    commander.newBuilder(allocator)
-                        .name("set-context")
-                        .about("Create or update a context")
-                        .arg("name", "Context name")
-                        .stringFlag("endpoint", 'e', "", "Server endpoint (host:port)")
-                        .action(wrapHandler(configSetContext)),
-                )
-                .subcommand(
-                    commander.newBuilder(allocator)
-                        .name("use-context")
-                        .about("Switch to a different context")
-                        .arg("name", "Context name to use")
-                        .action(wrapHandler(configUseContext)),
-                )
-                .subcommand(
                 commander.newBuilder(allocator)
                     .name("init")
                     .about("Generate default flo.toml")
@@ -202,101 +179,6 @@ fn buildRoot(allocator: std.mem.Allocator) !*commander.Command {
 }
 
 // ==================== Command Handlers ====================
-
-fn configShow(ctx: *commander.Context) commander.Error!void {
-    var cfg = cli_config.Config.load(ctx.allocator) catch |err| {
-        ctx.printErr("Error loading config: {}\n", .{err});
-        return error.Usage;
-    };
-    defer cfg.deinit();
-
-    // Print current context
-    ctx.print("Current context: {s}\n\n", .{cfg.current_context});
-    ctx.print("Contexts:\n", .{});
-
-    // Iterate over contexts
-    var it = cfg.contexts.iterator();
-    while (it.next()) |entry| {
-        const marker: []const u8 = if (std.mem.eql(u8, entry.key_ptr.*, cfg.current_context)) "*" else " ";
-        ctx.print("  {s} {s}: {s}", .{ marker, entry.key_ptr.*, entry.value_ptr.endpoint });
-        if (entry.value_ptr.namespace) |ns| {
-            ctx.print(" (namespace: {s})", .{ns});
-        }
-        ctx.print("\n", .{});
-    }
-}
-
-fn configSetContext(ctx: *commander.Context) commander.Error!void {
-    if (ctx.args.len < 1) {
-        ctx.printErr("Error: missing context name\n", .{});
-        ctx.printErr("Usage: flo config set-context <name> --endpoint <host:port>\n", .{});
-        return error.Usage;
-    }
-
-    const name = ctx.args[0];
-    const endpoint = ctx.getString("endpoint") orelse {
-        ctx.printErr("Error: --endpoint is required\n", .{});
-        ctx.printErr("Usage: flo config set-context <name> --endpoint <host:port>\n", .{});
-        return error.Usage;
-    };
-
-    if (endpoint.len == 0) {
-        ctx.printErr("Error: --endpoint is required\n", .{});
-        ctx.printErr("Usage: flo config set-context <name> --endpoint <host:port>\n", .{});
-        return error.Usage;
-    }
-
-    var cfg = cli_config.Config.load(ctx.allocator) catch |err| {
-        ctx.printErr("Error loading config: {}\n", .{err});
-        return error.Usage;
-    };
-    defer cfg.deinit();
-
-    cfg.setContext(name, endpoint, null) catch |err| {
-        ctx.printErr("Error setting context: {}\n", .{err});
-        return error.Refused;
-    };
-
-    cfg.save() catch |err| {
-        ctx.printErr("Error saving config: {}\n", .{err});
-        return error.Refused;
-    };
-
-    ctx.print("Context '{s}' created with endpoint {s}\n", .{ name, endpoint });
-}
-
-fn configUseContext(ctx: *commander.Context) commander.Error!void {
-    if (ctx.args.len < 1) {
-        ctx.printErr("Error: missing context name\n", .{});
-        ctx.printErr("Usage: flo config use-context <name>\n", .{});
-        return error.Usage;
-    }
-
-    const name = ctx.args[0];
-
-    var cfg = cli_config.Config.load(ctx.allocator) catch |err| {
-        ctx.printErr("Error loading config: {}\n", .{err});
-        return error.Usage;
-    };
-    defer cfg.deinit();
-
-    cfg.useContext(name) catch |err| {
-        if (err == error.ContextNotFound) {
-            ctx.printErr("Error: Context '{s}' not found\n", .{name});
-            ctx.printErr("Use 'flo config show' to see available contexts\n", .{});
-            return error.NotFound;
-        }
-        ctx.printErr("Error switching context: {}\n", .{err});
-        return error.Refused;
-    };
-
-    cfg.save() catch |err| {
-        ctx.printErr("Error saving config: {}\n", .{err});
-        return error.Refused;
-    };
-
-    ctx.print("Switched to context '{s}'\n", .{name});
-}
 
 fn configInit(ctx: *commander.Context) commander.Error!void {
     // Generate default flo.toml
