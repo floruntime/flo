@@ -27643,13 +27643,19 @@ test "Shard: a new pipeline's first page from another shard is read, not dropped
     } else return error.TestUnexpectedResult;
     const pipe = found.value_ptr;
     try std.testing.expectEqual(@as(u64, 0), pipe.stream_made);
-    // Asked one tick, taken the next, its batch applied the one after.
-    for (0..3) |_| {
+    // Asked one tick and taken the next: a page dropped as from a stream
+    // made since is asked again, and read only a tick later.
+    for (0..2) |_| {
         pipe.last_batch_ms = 0;
         tickNow(a, pipe);
         two.settle();
     }
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    try std.testing.expect(!pipe.ahead);
+    // Its batch applied the tick after.
+    pipe.last_batch_ms = 0;
+    tickNow(a, pipe);
+    two.settle();
     try std.testing.expectEqual(made, pipe.stream_made);
     const sm = @import("../processing/sinks_machine.zig");
     try std.testing.expectEqual(made, sm.cursorOf(.{ .store = &a.defaultPartition().store }, .default, found.key_ptr.*).made);
