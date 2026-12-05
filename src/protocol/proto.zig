@@ -289,7 +289,8 @@ pub const StatusCode = enum(u8) {
     /// The node is at a limit on what it holds: retrying won't help until
     /// something is deleted. Most limits are built in; the memory budget
     /// also rises with more memory. The reason names which limit; it never
-    /// ran.
+    /// ran. One is a rate, not a hold: `start_rate` passes again once its
+    /// namespace's bucket refills, within a second at any rate set.
     limit = 15,
     _,
 };
