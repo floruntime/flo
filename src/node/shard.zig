@@ -27659,6 +27659,134 @@ test "Shard: a new pipeline's first page from another shard is read, not dropped
     try std.testing.expectEqual(made, sm.cursorOf(.{ .store = &a.defaultPartition().store }, .default, found.key_ptr.*).made);
 }
 
+test "Shard: a pipeline answered with a stream made before the one it read neither rewinds nor reads it, and says so" {
+    // Stamps only rise, so a stream made earlier than the cursor's is a
+    // copy that hasn't applied the delete and remake: the pipeline's logged
+    // cursor is put a stream ahead of what its source's shard holds.
+    for ([_]u16{ 0, 1 }) |on| {
+        var two: TwoShards = undefined;
+        try two.init();
+        defer two.deinit();
+        const a = &two.shards[0];
+        const b = &two.shards[on];
+        for (&two.shards) |*sh| sh.wireHandlerShardPtrs();
+        var hbuf: [16]u8 = undefined;
+        const home = try keyOn(a, .default, 0, &hbuf);
+        var sbuf: [16]u8 = undefined;
+        const source = for (0..1000) |i| {
+            const k = try std.fmt.bufPrint(&sbuf, "s{d}", .{i});
+            if (a.router.hashToShard(node_router.routeNsKey(.default, k)) == on) break k;
+        } else return error.TestUnexpectedResult;
+        for ([_][]const u8{ "a", "b" }) |r| _ = try b.stream_handler.appendPayloadToStream(source, "default", r);
+        two.settle();
+        const made = b.stream_handler.madeAt(.default, source).?;
+        const c = try TestClient.open(a);
+        defer _ = std.c.close(c.pair[1]);
+        var ybuf: [512]u8 = undefined;
+        const yaml = try std.fmt.bufPrint(&ybuf,
+            \\kind: Processing
+            \\name: older
+            \\sources:
+            \\  - name: home
+            \\    stream: {{ name: {s} }}
+            \\  - name: src
+            \\    stream: {{ name: {s} }}
+            \\operators:
+            \\  - name: none
+            \\    type: filter
+            \\    condition: value_contains:never-in-a-record
+            \\sinks:
+            \\  - name: out
+            \\    stream: {{ name: older-out }}
+        , .{ home, source });
+        a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+        two.settle();
+        var pit = a.processing_handler.pipelines.iterator();
+        const found = while (pit.next()) |e| {
+            if (std.mem.eql(u8, e.value_ptr.src_stream, source)) break e;
+        } else return error.TestUnexpectedResult;
+        const pipe = found.value_ptr;
+        const pipeline_key = found.key_ptr.*;
+        const Round = struct {
+            fn run(t: *TwoShards, p: *ProcessingHandler.PipelineState) void {
+                for (0..3) |_| {
+                    p.last_batch_ms = 0;
+                    tickNow(&t.shards[0], p);
+                    t.settle();
+                }
+            }
+        };
+        Round.run(&two, pipe);
+        try std.testing.expectEqual(@as(u64, 2), pipe.records_in);
+        const sm = @import("../processing/sinks_machine.zig");
+        const read: view_mod.ReadView = .{ .store = &a.defaultPartition().store };
+        const at = sm.cursorOf(read, .default, pipeline_key);
+        try std.testing.expectEqual(made, at.made);
+        // The logged cursor a stream ahead: made since, on a copy this
+        // source's shard hasn't caught up to.
+        const ahead = made + 1_000_000;
+        {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var ks = view_mod.KeySet.init(arena.allocator());
+            try ks.add(sm.CursorFam.ID, .default, pipeline_key);
+            var v = view_mod.View.init(&a.defaultPartition().store, arena.allocator(), &ks);
+            var kb: [64]u8 = undefined;
+            try v.put(sm.CursorFam, try view_mod.idKey(&kb, .default, pipeline_key), .{ .v = .{ .made = ahead, .a = at.a, .b = at.b, .records = 2 } });
+            try v.commit();
+        }
+        pipe.ahead = false;
+        Round.run(&two, pipe);
+        // Not read again, not rewound to, and the job says why.
+        try std.testing.expectEqual(@as(u64, 2), pipe.records_in);
+        try std.testing.expectEqual(ahead, sm.cursorOf(read, .default, pipeline_key).made);
+        try std.testing.expectEqual(ahead, pipe.stream_made);
+        try std.testing.expect(pipe.wait == .older);
+        try std.testing.expectEqual(on, pipe.wait.older.shard);
+    }
+}
+
+test "Shard: a new pipeline on a stream made but empty logs the stream it reads, with no writes" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*sh| sh.wireHandlerShardPtrs();
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    a.runRequest(c.conn, try ParkTest.request(.stream_create, 4, proto.DEFAULT_NAMESPACE, source, "", ""), .client);
+    two.settle();
+    const made = a.stream_handler.madeAt(.default, source) orelse return error.TestUnexpectedResult;
+    var ybuf: [512]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: empty
+        \\sources:
+        \\  - name: src
+        \\    stream: {{ name: {s} }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: empty-out }}
+    , .{source});
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = a.processing_handler.pipelines.iterator();
+    const found = while (pit.next()) |e| {
+        if (std.mem.eql(u8, e.value_ptr.src_stream, source)) break e;
+    } else return error.TestUnexpectedResult;
+    const pipe = found.value_ptr;
+    pipe.last_batch_ms = 0;
+    tickNow(a, pipe);
+    two.settle();
+    // From (0, 0, 0) to (made, 0, 0): only the stream moved.
+    const sm = @import("../processing/sinks_machine.zig");
+    const at = sm.cursorOf(.{ .store = &a.defaultPartition().store }, .default, found.key_ptr.*);
+    try std.testing.expectEqual(sm.At{ .made = made, .a = 0, .b = 0 }, at);
+    try std.testing.expectEqual(@as(u64, 0), pipe.records_in);
+}
+
 // ── Silent loss and damage ──────────────────────────────────────────────
 
 /// A lone shard's data directory holding one sealed segment per queue
