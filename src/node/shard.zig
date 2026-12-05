@@ -27643,13 +27643,11 @@ test "Shard: a new pipeline's first page from another shard is read, not dropped
     } else return error.TestUnexpectedResult;
     const pipe = found.value_ptr;
     try std.testing.expectEqual(@as(u64, 0), pipe.stream_made);
-    // Asked one tick and taken the next: a page dropped as from a stream
-    // made since is asked again, and read only a tick later.
-    for (0..2) |_| {
-        pipe.last_batch_ms = 0;
-        tickNow(a, pipe);
-        two.settle();
-    }
+    // Asked one tick and taken when it comes back. A page dropped as from
+    // a stream made since would be asked again next tick, from its start.
+    pipe.last_batch_ms = 0;
+    tickNow(a, pipe);
+    two.settle();
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
     try std.testing.expect(!pipe.ahead);
     // Its batch applied the tick after.
