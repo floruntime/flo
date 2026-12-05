@@ -81,9 +81,10 @@ COPY examples/docker-compose/flo.toml /etc/flo/flo.toml
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Expose ports: 9000=API, 9001=Metrics (port+1), 9002=Dashboard (port+2)
+# Expose ports: 9000=API, 9001=Metrics (port+1). The dashboard (port+2) stays
+# on the container's loopback, where the health check reaches it.
 # The peer port (port+500) is bound only by a cluster member
-EXPOSE 9000 9001 9002
+EXPOSE 9000 9001
 
 # Liveness, not readiness: runtimes that replace unhealthy containers would
 # otherwise kill a node mid-replay, or one that needs an operator, and

@@ -184,10 +184,15 @@ fn expectBindRefused(comptime which: []const u8) !void {
     var port_buf: [8]u8 = undefined;
     const port_arg = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
 
-    // Only the listener under test is on; bounded, since a regression
-    // starts without it and keeps running.
-    const other = if (comptime std.mem.eql(u8, which, "metrics")) "--no-dashboard" else "--no-metrics";
-    const start = try cli.runAsync(&.{ "server", "start", "--data-dir", server.data_dir, "--port", "0", other, "--" ++ which ++ "-port", port_arg });
+    // Only the listener under test is on (the dashboard by --dev); bounded,
+    // since a regression starts without it and keeps running.
+    const other: []const []const u8 = if (comptime std.mem.eql(u8, which, "metrics")) &.{"--no-dashboard"} else &.{ "--no-metrics", "--dev" };
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(allocator);
+    try args.appendSlice(allocator, &.{ "server", "start", "--data-dir", server.data_dir, "--port", "0" });
+    try args.appendSlice(allocator, other);
+    try args.appendSlice(allocator, &.{ "--" ++ which ++ "-port", port_arg });
+    const start = try cli.runAsync(args.items);
     defer start.deinit();
     defer stopAnyway(cli, &.{ "server", "stop", "--data-dir", server.data_dir, "--force" });
     var out = try start.waitWithTimeout(10_000);

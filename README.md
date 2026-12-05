@@ -69,13 +69,19 @@ CPU (any x86-64 since about 2009) or ARMv8 with the CRC extension.
 flo server start
 ```
 
-Flo starts on port `9000` (client API), `9001` (metrics), and `9002` (dashboard).
+Flo starts on port `9000` (client API) and `9001` (metrics). The dashboard
+(`9002`) authenticates no one yet, so it is off unless you ask for it:
+`flo server start --dev` runs one node on loopback with the dashboard on, or
+set `enabled = true` under `[dashboard]`.
 
 ### Docker
 
 ```bash
-docker run -p 9000:9000 -p 9001:9001 -p 9002:9002 ghcr.io/floruntime/flo:latest
+docker run -p 9000:9000 -p 9001:9001 ghcr.io/floruntime/flo:latest
 ```
+
+The image keeps the dashboard on the container's loopback: it authenticates
+no one yet.
 
 Or with Docker Compose:
 
@@ -86,7 +92,6 @@ services:
     ports:
       - "9000:9000"
       - "9001:9001"
-      - "9002:9002"
     volumes:
       - flo-data:/data/flo
     restart: unless-stopped
@@ -436,8 +441,10 @@ level = "info"        # debug, info, warn, error
 enabled = true
 
 [dashboard]
-enabled = true
-# bind = "127.0.0.1"   # loopback by default: the dashboard authenticates no one yet
+enabled = true        # off unless set, or the server starts with --dev
+# bind = "127.0.0.1"   # loopback by default: the dashboard authenticates no one yet.
+                       # Off loopback it needs plaintext_clients = "trusted-network"
+                       # under [server], which gates only this bind, not yet the client port.
 # hosts = "flo.example.internal, 10.0.1.5"   # names/addresses you browse to it by (besides localhost)
 ```
 

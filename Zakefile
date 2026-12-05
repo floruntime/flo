@@ -283,7 +283,6 @@ docker.run:
             --name flo-local \
             -p {{port}}:9000 \
             -p 9001:9001 \
-            -p 9002:9002 \
             -v flo-data:/data/flo \
             flo:{{tag}}
         echo "✓ Flo container running"
@@ -291,7 +290,7 @@ docker.run:
         echo "Ports:"
         echo "  Client API:  http://localhost:{{port}}"
         echo "  Metrics:     http://localhost:9001"
-        echo "  Dashboard:   http://localhost:9002"
+        echo "  Dashboard:   on the container's loopback (it authenticates no one yet)"
         echo ""
         echo "To stop: docker stop flo-local && docker rm flo-local"
 

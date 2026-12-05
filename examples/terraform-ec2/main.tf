@@ -47,15 +47,6 @@ resource "aws_security_group" "flo" {
     description = "Flo wire protocol"
   }
 
-  # Dashboard + REST API
-  ingress {
-    from_port   = 9002
-    to_port     = 9002
-    protocol    = "tcp"
-    cidr_blocks = [var.allowed_cidr]
-    description = "Flo dashboard"
-  }
-
   # Metrics (Prometheus scrape)
   ingress {
     from_port   = 9001

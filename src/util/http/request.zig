@@ -56,7 +56,6 @@ pub const HttpRequest = struct {
     // Common headers cached for quick access
     content_length: ?usize,
     content_type: ?[]const u8,
-    authorization: ?[]const u8,
     host: ?[]const u8,
     connection: ?[]const u8,
     accept: ?[]const u8,
@@ -160,7 +159,6 @@ pub fn parse(backing_allocator: std.mem.Allocator, data: []const u8) ParseError!
     var headers: std.ArrayListUnmanaged(Header) = .empty;
     var content_length: ?usize = null;
     var content_type: ?[]const u8 = null;
-    var authorization: ?[]const u8 = null;
     var host: ?[]const u8 = null;
     var connection: ?[]const u8 = null;
     var accept: ?[]const u8 = null;
@@ -179,8 +177,6 @@ pub fn parse(backing_allocator: std.mem.Allocator, data: []const u8) ParseError!
             content_length = std.fmt.parseInt(usize, value, 10) catch null;
         } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
             content_type = value;
-        } else if (std.ascii.eqlIgnoreCase(name, "Authorization")) {
-            authorization = value;
         } else if (std.ascii.eqlIgnoreCase(name, "Host")) {
             host = value;
         } else if (std.ascii.eqlIgnoreCase(name, "Connection")) {
@@ -211,7 +207,6 @@ pub fn parse(backing_allocator: std.mem.Allocator, data: []const u8) ParseError!
         .body = body,
         .content_length = content_length,
         .content_type = content_type,
-        .authorization = authorization,
         .host = host,
         .connection = connection,
         .accept = accept,
