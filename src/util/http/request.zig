@@ -100,16 +100,6 @@ pub const HttpRequest = struct {
         }
         return params;
     }
-
-    /// Extract Bearer token from Authorization header
-    pub fn getBearerToken(self: *const HttpRequest) ?[]const u8 {
-        const auth = self.authorization orelse return null;
-        const prefix = "Bearer ";
-        if (std.mem.startsWith(u8, auth, prefix)) {
-            return auth[prefix.len..];
-        }
-        return null;
-    }
 };
 
 pub const ParseError = error{

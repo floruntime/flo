@@ -25,8 +25,6 @@ const http = @import("../../util/http/mod.zig");
 const DashboardContext = api.DashboardContext;
 const Readiness = @import("../health.zig").Readiness;
 const log = @import("stdx").log;
-const auth = @import("../../auth/mod.zig");
-const auth_session = @import("../../auth/session.zig");
 
 // =============================================================================
 // Server Configuration and Implementation
@@ -40,7 +38,6 @@ pub const DashboardServerConfig = struct {
     cors_origins: []const u8 = "",
     /// See `DashboardConfig`.
     hosts: []const u8 = "",
-    key_store: ?*auth.KeyStore = null,
 };
 
 pub const DashboardServer = struct {
@@ -103,8 +100,7 @@ pub const DashboardServer = struct {
         // Start server thread
         self.thread = try std.Thread.spawn(.{}, serverLoop, .{self});
 
-        const auth_status = if (self.config.key_store != null) " (auth enabled)" else " (no authentication)";
-        std.log.info("Dashboard server listening on {s}:{d}{s}", .{ self.config.bind, self.config.port, auth_status });
+        std.log.info("Dashboard server listening on {s}:{d}", .{ self.config.bind, self.config.port });
     }
 
     pub fn stop(self: *Self) void {
@@ -175,35 +171,6 @@ pub const DashboardServer = struct {
         if (parsed.method == .OPTIONS) {
             self.sendCorsPreflightResponse(client, cors_headers);
             return;
-        }
-
-        // Auth session endpoints are accessible with API key (not session token)
-        if (parsed.pathAfter("/api/v1/auth/")) |auth_path| {
-            if (std.mem.eql(u8, auth_path, "session")) {
-                self.handleAuthSession(client, parsed.method, request, body, cors_headers);
-                return;
-            }
-            if (std.mem.eql(u8, auth_path, "status")) {
-                const required = self.config.key_store != null;
-                const resp = if (required) "{\"required\":true}" else "{\"required\":false}";
-                self.sendResponse(client, .ok, .json, resp, cors_headers);
-                return;
-            }
-        }
-
-        if (self.config.key_store) |ks| {
-            const auth_result = auth.authenticateHttpRequest(ks, request);
-            switch (auth_result) {
-                .api_key, .session_token => {},
-                .none => {
-                    self.sendError(client, .unauthorized, "Authentication required");
-                    return;
-                },
-                .denied => |msg| {
-                    self.sendError(client, .unauthorized, msg);
-                    return;
-                },
-            }
         }
 
         // ---- SSE Watch paths: detect and respond with "not wired" ----
@@ -418,70 +385,6 @@ pub const DashboardServer = struct {
         http.serve.writeAll(client, response) catch return;
     }
 
-    /// Handle POST/DELETE /api/v1/auth/session — exchange API key for session token.
-    fn handleAuthSession(self: *Self, client: std.posix.socket_t, method: http.Method, request: []const u8, body: []const u8, cors_headers: ?[]const u8) void {
-        const ks = self.config.key_store orelse {
-            self.sendError(client, .internal_server_error, "Auth not configured");
-            return;
-        };
-
-        if (method == .DELETE) {
-            // Logout — client clears token, server acknowledges
-            self.sendResponse(client, .ok, .json, "{\"status\":\"logged_out\"}", cors_headers);
-            return;
-        }
-
-        if (method != .POST) {
-            self.sendError(client, .method_not_allowed, "Method not allowed");
-            return;
-        }
-
-        // Extract API key from X-Api-Key header or body {"api_key":"..."}
-        const api_key = auth.extractHeader(request, "x-api-key: ") orelse
-            extractJsonField(body, "api_key") orelse
-            {
-                self.sendError(client, .unauthorized, "API key required");
-                return;
-            };
-
-        // Validate the key
-        const found = ks.validateKey(api_key) orelse {
-            self.sendError(client, .unauthorized, "Invalid API key");
-            return;
-        };
-
-        // Issue session token
-        const secret = ks.getSigningSecret() orelse {
-            self.sendError(client, .internal_server_error, "Server not bootstrapped");
-            return;
-        };
-
-        const token = auth_session.issueSessionToken(
-            self.allocator,
-            found.getId(),
-            found.role,
-            secret,
-            auth_session.default_ttl_seconds,
-        ) catch {
-            self.sendError(client, .internal_server_error, "Failed to create session");
-            return;
-        };
-        defer self.allocator.free(token);
-
-        // Build response JSON
-        var resp_buf: [2048]u8 = undefined;
-        const resp = std.fmt.bufPrint(&resp_buf, "{{\"token\":\"{s}\",\"role\":\"{s}\",\"expires_in\":{d}}}", .{
-            token,
-            found.role.toString(),
-            auth_session.default_ttl_seconds,
-        }) catch {
-            self.sendError(client, .internal_server_error, "Response too large");
-            return;
-        };
-
-        self.sendResponse(client, .ok, .json, resp, cors_headers);
-    }
-
     /// Get the actual bound port (useful when port was 0)
     pub fn getBoundPort(self: *const Self) !u16 {
         const sock = self.listener orelse return error.NotListening;
@@ -491,37 +394,6 @@ pub const DashboardServer = struct {
         return std.mem.bigToNative(u16, addr.port);
     }
 };
-
-// =============================================================================
-// JSON Field Extraction (for auth endpoint body parsing)
-// =============================================================================
-
-/// Extract a string value from a JSON body given a field name.
-/// Finds `"field":"value"` and returns the value (slice into input).
-fn extractJsonField(json: []const u8, field: []const u8) ?[]const u8 {
-    // Search for "field"
-    var i: usize = 0;
-    while (i + field.len + 2 < json.len) : (i += 1) {
-        if (json[i] == '"' and
-            i + 1 + field.len < json.len and
-            std.mem.eql(u8, json[i + 1 ..][0..field.len], field) and
-            json[i + 1 + field.len] == '"')
-        {
-            // Found the key, skip to value
-            var j = i + 1 + field.len + 1; // past closing quote
-            // Skip colon and whitespace
-            while (j < json.len and (json[j] == ':' or json[j] == ' ')) : (j += 1) {}
-            // Expect opening quote
-            if (j < json.len and json[j] == '"') {
-                j += 1;
-                const start = j;
-                while (j < json.len and json[j] != '"') : (j += 1) {}
-                if (j > start) return json[start..j];
-            }
-        }
-    }
-    return null;
-}
 
 // =============================================================================
 // Request header checks
@@ -719,24 +591,6 @@ test "DashboardServerConfig defaults" {
     try std.testing.expectEqual(@as(u16, 9080), config.port);
     try std.testing.expectEqualStrings("127.0.0.1", config.bind);
     try std.testing.expectEqualStrings("", config.cors_origins);
-    try std.testing.expect(config.key_store == null);
-}
-
-test "extractJsonField basic" {
-    const body = "{\"api_key\":\"flo_sk_admin_abc123\",\"other\":\"value\"}";
-    const result = extractJsonField(body, "api_key");
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings("flo_sk_admin_abc123", result.?);
-}
-
-test "extractJsonField missing" {
-    const body = "{\"other\":\"value\"}";
-    try std.testing.expect(extractJsonField(body, "api_key") == null);
-}
-
-test "extractJsonField empty body" {
-    try std.testing.expect(extractJsonField("", "api_key") == null);
-    try std.testing.expect(extractJsonField("{}", "api_key") == null);
 }
 
 fn testServer(config: DashboardServerConfig) DashboardServer {
