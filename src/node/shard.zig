@@ -37598,8 +37598,8 @@ test "Shard: every op a handler is registered for has a class" {
     var d = Dispatcher.init();
     Shard.registerHandlers(&d);
     var served: usize = 0;
-    for (d.handlers, 0..) |h, code| {
-        if (h == null) continue;
+    for (0..proto.MAX_OPCODES) |code| {
+        if (!d.hasHandler(@fromBackingInt(@intCast(code)))) continue;
         served += 1;
         if (op_class.of(@intCast(code)) == null) {
             std.debug.print("op 0x{x} has a handler but no class\n", .{code});
