@@ -12664,6 +12664,157 @@ const TestClient = struct {
     }
 };
 
+/// Hand `fd` to `shard` as the acceptor does: written to its acceptor pipe.
+fn handOver(pipe_wr: std.posix.fd_t, fd: std.posix.fd_t) !void {
+    const v: i32 = fd;
+    try std.testing.expectEqual(@as(isize, @sizeOf(i32)), std.c.write(pipe_wr, std.mem.asBytes(&v).ptr, @sizeOf(i32)));
+}
+
+/// Answers on `fd` after the shard's own ticks, up to `max_ticks`: nothing
+/// but the loop reads, runs or flushes. How many bytes came.
+fn answerAfterTicks(shard: *Shard, fd: std.posix.fd_t, out: []u8, want: usize, max_ticks: usize) !usize {
+    var got: usize = 0;
+    var ticks: usize = 0;
+    while (got < want and ticks < max_ticks) : (ticks += 1) {
+        _ = try shard.tick(0);
+        const n = std.c.read(fd, out[got..].ptr, out.len - got);
+        if (n > 0) got += @intCast(n);
+    }
+    return got;
+}
+
+test "Shard: a connection whose request arrived before it was handed over is answered, with nothing more sent" {
+    // On Linux a connection's poll reports data as it arrives; bytes that
+    // came first must still be read once the shard registers the fd.
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    _ = try shard.tick(0);
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
+    try @import("stdx").net.sysFcntlSetNonblocking(pair[1]);
+    const ping = try testRequest(.ping, 7, "", "");
+    defer std.testing.allocator.free(ping);
+    try std.testing.expectEqual(@as(isize, @intCast(ping.len)), std.c.write(pair[1], ping.ptr, ping.len));
+    try handOver(pipe_fds[1], pair[0]);
+    var out: [256]u8 = undefined;
+    const want = @sizeOf(proto.ResponseHeader);
+    const got = try answerAfterTicks(&shard, pair[1], &out, want, 20);
+    try std.testing.expect(got >= want);
+    const r = try proto.Response.parse(out[0..got]);
+    try std.testing.expectEqual(@as(u64, 7), r.header.request_id);
+}
+
+test "Shard: several connections handed over in one wake, each with its request sent, are all answered" {
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    _ = try shard.tick(0);
+    const n = 8;
+    var pairs: [n][2]std.posix.fd_t = undefined;
+    for (&pairs, 0..) |*p, i| {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, p));
+        try @import("stdx").net.sysFcntlSetNonblocking(p[0]);
+        try @import("stdx").net.sysFcntlSetNonblocking(p[1]);
+        const ping = try testRequest(.ping, 100 + i, "", "");
+        defer std.testing.allocator.free(ping);
+        try std.testing.expectEqual(@as(isize, @intCast(ping.len)), std.c.write(p[1], ping.ptr, ping.len));
+    }
+    defer for (pairs) |p| {
+        _ = std.c.close(p[1]);
+    };
+    // All in the pipe before the shard looks: one wake for every one.
+    for (pairs) |p| try handOver(pipe_fds[1], p[0]);
+    const want = @sizeOf(proto.ResponseHeader);
+    var outs: [n][256]u8 = undefined;
+    var gots: [n]usize = @splat(0);
+    var ticks: usize = 0;
+    while (ticks < 20) : (ticks += 1) {
+        _ = try shard.tick(0);
+        for (pairs, 0..) |p, i| {
+            const r = std.c.read(p[1], outs[i][gots[i]..].ptr, outs[i].len - gots[i]);
+            if (r > 0) gots[i] += @intCast(r);
+        }
+    }
+    for (gots, 0..) |g, i| {
+        try std.testing.expect(g >= want);
+        const r = try proto.Response.parse(outs[i][0..g]);
+        try std.testing.expectEqual(@as(u64, 100 + i), r.header.request_id);
+    }
+}
+
+test "Shard: a request that arrives while its connection is paused is answered once the client drains, with nothing more sent" {
+    // Only the loop runs: a readable event that came while the connection
+    // was paused isn't reported again on Linux, so the resume must read.
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    _ = try shard.tick(0);
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
+    try @import("stdx").net.sysFcntlSetNonblocking(pair[1]);
+    const small: c_int = 4096;
+    _ = std.c.setsockopt(pair[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, @ptrCast(&small), @sizeOf(c_int));
+    try handOver(pipe_fds[1], pair[0]);
+    _ = try shard.tick(0);
+
+    const value = try std.testing.allocator.alloc(u8, 2 * Shard.PAUSE_READS_AT);
+    defer std.testing.allocator.free(value);
+    @memset(value, 'v');
+    const put = try testRequest(.kv_put, 1, "k", value);
+    defer std.testing.allocator.free(put);
+    var sent: usize = 0;
+    var out: [512]u8 = undefined;
+    var ticks: usize = 0;
+    var answered = false;
+    while (!answered and ticks < 10_000) : (ticks += 1) {
+        if (sent < put.len) {
+            const w = std.c.write(pair[1], put[sent..].ptr, put.len - sent);
+            if (w > 0) sent += @intCast(w);
+        }
+        _ = try shard.tick(0);
+        if (std.c.read(pair[1], &out, out.len) > 0) answered = true;
+    }
+    try std.testing.expect(answered);
+
+    // Its large answer is left unread: the connection pauses.
+    const get = try testRequest(.kv_get, 2, "k", "");
+    defer std.testing.allocator.free(get);
+    try std.testing.expectEqual(@as(isize, @intCast(get.len)), std.c.write(pair[1], get.ptr, get.len));
+    ticks = 0;
+    while (!shard.getConnection(pair[0]).?.reads_paused and ticks < 20) : (ticks += 1) _ = try shard.tick(0);
+    try std.testing.expect(shard.getConnection(pair[0]).?.reads_paused);
+
+    // Sent while paused, and nothing after it.
+    const ping = try testRequest(.ping, 99, "", "");
+    defer std.testing.allocator.free(ping);
+    try std.testing.expectEqual(@as(isize, @intCast(ping.len)), std.c.write(pair[1], ping.ptr, ping.len));
+    for (0..3) |_| _ = try shard.tick(0);
+
+    // The client drains; the loop alone must answer the ping.
+    const answer_len = @sizeOf(proto.ResponseHeader) + 8 + 4 + value.len + 1;
+    const want = answer_len + @sizeOf(proto.ResponseHeader);
+    const all = try std.testing.allocator.alloc(u8, want + 64);
+    defer std.testing.allocator.free(all);
+    const got = try answerAfterTicks(&shard, pair[1], all, want, 10_000);
+    try std.testing.expect(got >= want);
+    const pong = try proto.Response.parse(all[answer_len..got]);
+    try std.testing.expectEqual(@as(u64, 99), pong.header.request_id);
+}
+
 test "Shard: a client that sends without reading is paced: its requests wait until its answers drain, then run in order" {
     const pipe_fds = try @import("stdx").io.pipe();
     defer _ = std.c.close(pipe_fds[0]);

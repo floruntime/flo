@@ -196,6 +196,12 @@ pub const Reactor = struct {
     /// and the multishot re-arm) runs through those two, so one set exercises the
     /// re-arm-or-defer path. Null in production.
     test_arm_error: ?anyerror = null,
+    /// Tests only: while above zero, each `pollAdd` fails with
+    /// `error.SubmissionQueueFull` and counts it down.
+    test_arm_failures: u32 = 0,
+    /// Multishot polls ended with -ECANCELED for a source still registered
+    /// at the poll's generation.
+    cancel_ends: u64 = 0,
 
     const Self = @This();
 
@@ -579,6 +585,10 @@ pub const Reactor = struct {
                 self.test_arm_error = null;
                 return e;
             }
+            if (self.test_arm_failures > 0) {
+                self.test_arm_failures -= 1;
+                return error.SubmissionQueueFull;
+            }
         }
         var tries: u8 = 0;
         while (true) : (tries += 1) {
@@ -741,7 +751,10 @@ pub const Reactor = struct {
             // and the kernel fails again at once would hot-loop, so after a run
             // of immediate failures give up rather than spin.
             if (cqe.res < 0) {
-                if (cqe.res == -@as(i32, @backingInt(linux.E.CANCELED))) continue;
+                if (cqe.res == -@as(i32, @backingInt(linux.E.CANCELED))) {
+                    self.cancel_ends += 1;
+                    continue;
+                }
                 source.neg_ends +|= 1;
                 if (source.neg_ends > MAX_NEG_ENDS) {
                     count = self.giveUpSource(fd, source.*, count);
@@ -1470,5 +1483,102 @@ test "Reactor: a failed internal poll op is counted, but ECANCELED, ENOENT and s
         reactor.cqe_buf[0] = .{ .user_data = iud, .res = 0, .flags = 0 };
         _ = try reactor.iouringProcessCqes(0, 1);
         try std.testing.expectEqual(@as(u64, 1), reactor.internal_op_failures);
+    } else return error.SkipZigTest;
+}
+
+/// `n` socketpairs, each end non-blocking; `fds[i][0]` is the end a
+/// reactor polls, `fds[i][1]` the end a test writes.
+fn testPairs(fds: [][2]std.posix.fd_t) !void {
+    for (fds) |*p| {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, p));
+        try @import("stdx").net.sysFcntlSetNonblocking(p[0]);
+        try @import("stdx").net.sysFcntlSetNonblocking(p[1]);
+    }
+}
+
+fn closePairs(fds: []const [2]std.posix.fd_t) void {
+    for (fds) |p| {
+        _ = std.c.close(p[0]);
+        _ = std.c.close(p[1]);
+    }
+}
+
+test "Reactor: a poll with error events ahead of a full batch of completions loses none of them" {
+    // A multishot poll reports data once, as it arrives: an event dropped
+    // for want of room is never reported again. Error events from deferred
+    // re-arms take the front of the result first.
+    if (is_linux) {
+        var fds: [MAX_EVENTS + 1][2]std.posix.fd_t = undefined;
+        try testPairs(&fds);
+        defer closePairs(&fds);
+        var reactor = try Reactor.init(std.testing.allocator);
+        defer reactor.deinit();
+        for (fds) |p| try reactor.addSource(.{ .fd = p[0], .tag = .client_read, .interests = .{ .readable = true } });
+        _ = try reactor.poll(0);
+        // The last pair's fd is deferred, and its re-arm fails again: one
+        // error event at the front. Every other pair has data.
+        const failing = fds[MAX_EVENTS][0];
+        try reactor.deferred_rearm.put(std.testing.allocator, failing, {});
+        for (fds[0..MAX_EVENTS]) |p| try std.testing.expectEqual(@as(isize, 1), std.c.write(p[1], "x", 1));
+        reactor.test_arm_failures = 1;
+        var seen = std.AutoHashMap(i32, void).init(std.testing.allocator);
+        defer seen.deinit();
+        var errs: usize = 0;
+        for (0..4) |_| {
+            for (try reactor.poll(0)) |ev| {
+                if (ev.err) errs += 1;
+                if (ev.readable) try seen.put(ev.fd, {});
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), errs);
+        try std.testing.expectEqual(@as(usize, MAX_EVENTS), seen.count());
+    } else return error.SkipZigTest;
+}
+
+test "Reactor: deferred re-arms that fail when the error room is full stay deferred" {
+    if (is_linux) {
+        var fds: [MAX_EVENTS + 2][2]std.posix.fd_t = undefined;
+        try testPairs(&fds);
+        defer closePairs(&fds);
+        var reactor = try Reactor.init(std.testing.allocator);
+        defer reactor.deinit();
+        for (fds) |p| try reactor.addSource(.{ .fd = p[0], .tag = .client_read, .interests = .{ .readable = true } });
+        _ = try reactor.poll(0);
+        for (fds) |p| try reactor.deferred_rearm.put(std.testing.allocator, p[0], {});
+        // Every re-arm fails: room for MAX_EVENTS error events; the rest
+        // must wait for the next drain, not be dropped un-polled.
+        reactor.test_arm_failures = fds.len;
+        const errs = reactor.drainDeferredRearm();
+        try std.testing.expectEqual(@as(usize, MAX_EVENTS), errs);
+        try std.testing.expectEqual(@as(usize, fds.len - MAX_EVENTS), reactor.deferred_rearm.count());
+    } else return error.SkipZigTest;
+}
+
+test "Reactor: after the completion queue overflows, every fd still reports new data" {
+    // More readable fds than the completion queue holds, all reported
+    // before one poll: whatever the kernel does with a multishot poll it
+    // can't post to (keep it, or end it), each fd must report again.
+    if (is_linux) {
+        const n = 3 * MAX_EVENTS;
+        var fds: [n][2]std.posix.fd_t = undefined;
+        try testPairs(&fds);
+        defer closePairs(&fds);
+        var reactor = try Reactor.init(std.testing.allocator);
+        defer reactor.deinit();
+        for (fds) |p| try reactor.addSource(.{ .fd = p[0], .tag = .client_read, .interests = .{ .readable = true } });
+        _ = try reactor.poll(0);
+        var buf: [8]u8 = undefined;
+        for (0..2) |round| {
+            for (fds) |p| try std.testing.expectEqual(@as(isize, 1), std.c.write(p[1], "x", 1));
+            var seen = std.AutoHashMap(i32, void).init(std.testing.allocator);
+            defer seen.deinit();
+            var polls: usize = 0;
+            while (seen.count() < n and polls < 64) : (polls += 1) {
+                for (try reactor.poll(0)) |ev| if (ev.readable) try seen.put(ev.fd, {});
+            }
+            if (seen.count() < n) std.debug.print("round {d}: {d} of {d} fds reported; ECANCELED ends dropped so far: {d}\n", .{ round, seen.count(), n, reactor.cancel_ends });
+            try std.testing.expectEqual(@as(usize, n), seen.count());
+            for (fds) |p| _ = std.c.read(p[0], &buf, buf.len);
+        }
     } else return error.SkipZigTest;
 }
