@@ -12,49 +12,14 @@ const ServerProcess = stdx.testing.ServerProcess;
 const CliRunner = stdx.testing.CliRunner;
 const HttpRunner = stdx.testing.HttpRunner;
 
-/// The client port `server status` reports for `data_dir`, polled until the
-/// server is up.
-fn clientPort(cli: *CliRunner, data_dir: []const u8) !u16 {
-    for (0..200) |_| {
-        var st = try cli.run(&.{ "server", "status", "--data-dir", data_dir });
-        defer st.deinit();
-        if (std.mem.indexOf(u8, st.stdout, "Port:")) |at| {
-            const rest = std.mem.trimStart(u8, st.stdout[at + "Port:".len ..], " ");
-            const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-            return try std.fmt.parseInt(u16, rest[0..end], 10);
-        }
-        stdx.time.sleep(50 * std.time.ns_per_ms);
-    }
-    return error.NeverReady;
-}
-
-fn stopAnyway(cli: *CliRunner, data_dir: []const u8) void {
-    var r = cli.run(&.{ "server", "stop", "--data-dir", data_dir, "--force" }) catch return;
-    r.deinit();
-}
-
-/// Starts a server with `extra` flags, waits for it, runs `check` on its
-/// client port, stops it and returns everything it printed.
-fn startCheckStop(allocator: std.mem.Allocator, server: *ServerProcess, cli: *CliRunner, extra: []const []const u8, check: *const fn (u16) anyerror!void) !stdx.testing.CommandResult {
-    var args: std.ArrayList([]const u8) = .empty;
-    defer args.deinit(allocator);
-    try args.appendSlice(allocator, &.{ "server", "start", "--data-dir", server.data_dir, "--port", "0", "--shards", "1" });
-    try args.appendSlice(allocator, extra);
-    const start = try cli.runAsync(args.items);
-    defer start.deinit();
-    defer stopAnyway(cli, server.data_dir);
-    try check(try clientPort(cli, server.data_dir));
-    var stop = try cli.run(&.{ "server", "stop", "--data-dir", server.data_dir });
-    defer stop.deinit();
-    try testing.expectEqual(@as(u8, 0), stop.exit_code);
-    return start.waitWithTimeout(10_000);
-}
-
-fn refused(port: u16) bool {
-    const addr = stdx.net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
-    const stream = stdx.net.tcpConnectToAddress(addr) catch return true;
-    stream.close();
-    return false;
+/// Starts a server on its own config (`opts`) and waits for its ports
+/// line. The HTTP ports are read from that line, never derived: on port 0
+/// each listener gets its own ephemeral port.
+fn started(allocator: std.mem.Allocator, opts: ServerProcess.ServerConfig) !*ServerProcess {
+    const server = try ServerProcess.initWithConfig(allocator, opts);
+    errdefer server.deinit();
+    try server.start();
+    return server;
 }
 
 fn httpOk(port: u16, path: []const u8) !void {
@@ -66,66 +31,30 @@ fn httpOk(port: u16, path: []const u8) !void {
 }
 
 test "e2e/dashboard: unset, it is off and nothing listens on its port; metrics still serve" {
-    const allocator = testing.allocator;
-    const server = try ServerProcess.init(allocator);
+    const server = try started(testing.allocator, .{ .dashboard_enabled = null, .metrics_enabled = true });
     defer server.deinit();
-    const cli = try CliRunner.init(allocator, server.flo_binary, "127.0.0.1:1");
-    defer cli.deinit();
-
-    var out = try startCheckStop(allocator, server, cli, &.{}, struct {
-        fn check(port: u16) !void {
-            try testing.expect(refused(port + 2));
-            try httpOk(port + 1, "/metrics");
-        }
-    }.check);
-    defer out.deinit();
-    try testing.expect(out.stdoutContains("dashboard off: it authenticates no one yet; [dashboard] enabled = true or --dev turns it on"));
-    try testing.expect(out.stdoutContains(", dashboard none\n"));
-    try testing.expect(!out.stdoutContains("authenticates no one: whoever reaches it"));
+    try testing.expectEqual(@as(u16, 0), server.getDashboardPort());
+    try httpOk(server.getMetricsPort(), "/metrics");
+    try testing.expect(try server.logsContain("dashboard off: it authenticates no one yet; [dashboard] enabled = true or --dev turns it on"));
+    try testing.expect(try server.logsContain(", dashboard none\n"));
+    try testing.expect(!try server.logsContain("authenticates no one: whoever reaches it"));
 }
 
 test "e2e/dashboard: enabled = true keeps it on, with a warning naming its bind" {
-    const allocator = testing.allocator;
-    const server = try ServerProcess.init(allocator);
+    const server = try started(testing.allocator, .{ .dashboard_enabled = true });
     defer server.deinit();
-    const cli = try CliRunner.init(allocator, server.flo_binary, "127.0.0.1:1");
-    defer cli.deinit();
-
-    const config_path = try std.fmt.allocPrint(allocator, "{s}.toml", .{server.data_dir});
-    defer allocator.free(config_path);
-    {
-        const f = try stdx.fs.createFile(config_path, .{});
-        defer stdx.fs.closeFile(f);
-        try stdx.fs.writeAll(f, "[dashboard]\nenabled = true\n");
-    }
-    defer stdx.fs.deleteFile(config_path) catch {};
-
-    var out = try startCheckStop(allocator, server, cli, &.{ "--config", config_path }, struct {
-        fn check(port: u16) !void {
-            try httpOk(port + 2, "/health");
-        }
-    }.check);
-    defer out.deinit();
-    try testing.expect(out.stdoutContains("WRN the dashboard on 127.0.0.1 authenticates no one: whoever reaches it can read and change every namespace"));
-    try testing.expect(!out.stdoutContains("dashboard off"));
+    try httpOk(server.getDashboardPort(), "/health");
+    try testing.expect(try server.logsContain("WRN the dashboard on 127.0.0.1 authenticates no one: whoever reaches it can read and change every namespace"));
+    try testing.expect(!try server.logsContain("dashboard off"));
 }
 
 test "e2e/dashboard: --dev turns it on and binds the node to loopback" {
-    const allocator = testing.allocator;
-    const server = try ServerProcess.init(allocator);
+    const server = try started(testing.allocator, .{ .dashboard_enabled = null, .extra_args = &.{"--dev"} });
     defer server.deinit();
-    const cli = try CliRunner.init(allocator, server.flo_binary, "127.0.0.1:1");
-    defer cli.deinit();
-
-    var out = try startCheckStop(allocator, server, cli, &.{"--dev"}, struct {
-        fn check(port: u16) !void {
-            try httpOk(port + 2, "/health");
-        }
-    }.check);
-    defer out.deinit();
-    try testing.expect(out.stdoutContains("Flo server ready on 127.0.0.1:"));
-    try testing.expect(!out.stdoutContains("dashboard off"));
-    try testing.expect(out.stdoutContains("WRN the dashboard on 127.0.0.1 authenticates no one: whoever reaches it can read and change every namespace\n"));
+    try httpOk(server.getDashboardPort(), "/health");
+    try testing.expect(try server.logsContain("Flo server ready on 127.0.0.1:"));
+    try testing.expect(!try server.logsContain("dashboard off"));
+    try testing.expect(try server.logsContain("WRN the dashboard on 127.0.0.1 authenticates no one: whoever reaches it can read and change every namespace\n"));
 }
 
 /// Writes `toml` beside `server`'s data dir; the caller deletes it.
@@ -158,16 +87,10 @@ test "e2e/dashboard: off loopback it starts only on the trusted-network declarat
     }
     {
         // The setting is read: with it, the same dashboard starts.
-        const path = try writeConfig(allocator, server, "[server]\nplaintext_clients = \"trusted-network\"\n\n[dashboard]\nenabled = true\nbind = \"0.0.0.0\"\n");
-        defer allocator.free(path);
-        defer stdx.fs.deleteFile(path) catch {};
-        var out = try startCheckStop(allocator, server, cli, &.{ "--config", path }, struct {
-            fn check(port: u16) !void {
-                try httpOk(port + 2, "/health");
-            }
-        }.check);
-        defer out.deinit();
-        try testing.expect(out.stdoutContains("WRN the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)"));
+        const on = try started(allocator, .{ .dashboard_enabled = true, .dashboard_bind = "0.0.0.0", .extra_config = "[server]\nplaintext_clients = \"trusted-network\"\n" });
+        defer on.deinit();
+        try httpOk(on.getDashboardPort(), "/health");
+        try testing.expect(try on.logsContain("WRN the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)"));
     }
 }
 
@@ -224,61 +147,25 @@ test "e2e/dashboard: FLO_PLAINTEXT_CLIENTS declares the network as the file sett
 }
 
 test "e2e/dashboard: enabled = false keeps it off under --dev" {
-    const allocator = testing.allocator;
-    const server = try ServerProcess.init(allocator);
+    const server = try started(testing.allocator, .{ .dashboard_enabled = false, .extra_args = &.{"--dev"} });
     defer server.deinit();
-    const cli = try CliRunner.init(allocator, server.flo_binary, "127.0.0.1:1");
-    defer cli.deinit();
-    const path = try writeConfig(allocator, server, "[dashboard]\nenabled = false\n");
-    defer allocator.free(path);
-    defer stdx.fs.deleteFile(path) catch {};
-
-    var out = try startCheckStop(allocator, server, cli, &.{ "--config", path, "--dev" }, struct {
-        fn check(port: u16) !void {
-            try testing.expect(refused(port + 2));
-        }
-    }.check);
-    defer out.deinit();
-    try testing.expect(out.stdoutContains("Flo server ready on 127.0.0.1:"));
-    try testing.expect(!out.stdoutContains("authenticates no one: whoever reaches it"));
+    try testing.expectEqual(@as(u16, 0), server.getDashboardPort());
+    try testing.expect(try server.logsContain("Flo server ready on 127.0.0.1:"));
+    try testing.expect(!try server.logsContain("authenticates no one: whoever reaches it"));
 }
 
 test "e2e/dashboard: a localhost bind parses at the listener as it does at the gate" {
-    const allocator = testing.allocator;
-    const server = try ServerProcess.init(allocator);
+    const server = try started(testing.allocator, .{ .dashboard_enabled = true, .dashboard_bind = "localhost" });
     defer server.deinit();
-    const cli = try CliRunner.init(allocator, server.flo_binary, "127.0.0.1:1");
-    defer cli.deinit();
-    const path = try writeConfig(allocator, server, "[dashboard]\nenabled = true\nbind = \"localhost\"\n");
-    defer allocator.free(path);
-    defer stdx.fs.deleteFile(path) catch {};
-
-    var out = try startCheckStop(allocator, server, cli, &.{ "--config", path }, struct {
-        fn check(port: u16) !void {
-            try httpOk(port + 2, "/health");
-        }
-    }.check);
-    defer out.deinit();
-    try testing.expect(out.stdoutContains("WRN the dashboard on localhost authenticates no one"));
+    try httpOk(server.getDashboardPort(), "/health");
+    try testing.expect(try server.logsContain("WRN the dashboard on localhost authenticates no one"));
 }
 
 test "e2e/dashboard: the warning survives a log level of error" {
-    const allocator = testing.allocator;
-    const server = try ServerProcess.init(allocator);
+    const server = try started(testing.allocator, .{ .dashboard_enabled = true, .dashboard_bind = "0.0.0.0", .log_level = "error", .extra_config = "[server]\nplaintext_clients = \"trusted-network\"\n" });
     defer server.deinit();
-    const cli = try CliRunner.init(allocator, server.flo_binary, "127.0.0.1:1");
-    defer cli.deinit();
-    const path = try writeConfig(allocator, server, "[server]\nplaintext_clients = \"trusted-network\"\n\n[logging]\nlevel = \"error\"\n\n[dashboard]\nenabled = true\nbind = \"0.0.0.0\"\n");
-    defer allocator.free(path);
-    defer stdx.fs.deleteFile(path) catch {};
-
-    var out = try startCheckStop(allocator, server, cli, &.{ "--config", path }, struct {
-        fn check(port: u16) !void {
-            try httpOk(port + 2, "/health");
-        }
-    }.check);
-    defer out.deinit();
-    try testing.expect(out.stderrContains("warning: the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)\n"));
+    try httpOk(server.getDashboardPort(), "/health");
+    try testing.expect(try server.logsContain("warning: the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)\n"));
 }
 
 test "e2e/dashboard: --dev refuses a file that puts the node in a cluster or any listener off loopback" {

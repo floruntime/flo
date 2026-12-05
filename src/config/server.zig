@@ -796,6 +796,7 @@ pub fn generateDefaultConfig() []const u8 {
     \\# Bind address for the dashboard. Loopback by default: it authenticates
     \\# no one yet. Off loopback it starts only with [server] plaintext_clients
     \\# = "trusted-network", on a network only trusted hosts can reach.
+    \\# An IPv4 address or "localhost"; IPv6 (such as "::1") isn't accepted.
     \\# bind = "127.0.0.1"
     \\# Other origins whose pages may call the API, exact, comma-separated
     \\# cors_origins = "http://localhost:5173"

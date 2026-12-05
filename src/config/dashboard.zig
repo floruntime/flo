@@ -14,9 +14,9 @@ pub const DashboardConfig = struct {
     enabled: ?bool = null,
     /// Port for dashboard HTTP server (0 = derive from listen_port + 2)
     port: u16 = 0,
-    /// Bind address for dashboard server
-    /// Default: "127.0.0.1" (localhost only - safe by default)
-    /// Set to "0.0.0.0" to expose externally (use with firewall/VPN)
+    /// Bind address: an IPv4 address or "localhost" (IPv6 isn't accepted).
+    /// Loopback by default; off loopback it needs `[server]
+    /// plaintext_clients = "trusted-network"`.
     bind: []const u8 = "127.0.0.1",
     /// Other origins whose pages may call the API, exactly as a browser
     /// names them (`https://ops.example.com:8443`), comma-separated. Empty:

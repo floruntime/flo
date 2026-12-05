@@ -226,8 +226,9 @@ pub const ServerProcess = struct {
 
     /// Server configuration for tests
     pub const ServerConfig = struct {
-        /// Enable dashboard HTTP server
-        dashboard_enabled: bool = false,
+        /// `[dashboard] enabled`; null leaves it out of flo.toml, which
+        /// means off unless the server starts with `--dev`.
+        dashboard_enabled: ?bool = false,
         /// `[dashboard] hosts` and `cors_origins`, written as given.
         dashboard_hosts: ?[]const u8 = null,
         dashboard_cors_origins: ?[]const u8 = null,
@@ -423,7 +424,8 @@ pub const ServerProcess = struct {
         try config_writer.print("\n", .{});
 
         try config_writer.print("[metrics]\nenabled = {}\n", .{self.config.metrics_enabled});
-        try config_writer.print("\n[dashboard]\nenabled = {}\n", .{self.config.dashboard_enabled});
+        try config_writer.print("\n[dashboard]\n", .{});
+        if (self.config.dashboard_enabled) |on| try config_writer.print("enabled = {}\n", .{on});
         if (self.config.dashboard_hosts) |h| try config_writer.print("hosts = \"{s}\"\n", .{h});
         if (self.config.dashboard_cors_origins) |o| try config_writer.print("cors_origins = \"{s}\"\n", .{o});
         if (self.config.dashboard_bind) |b| try config_writer.print("bind = \"{s}\"\n", .{b});
@@ -991,7 +993,7 @@ pub const ServerProcess = struct {
 
     /// Check if dashboard is enabled
     pub fn isDashboardEnabled(self: *const Self) bool {
-        return self.config.dashboard_enabled;
+        return self.config.dashboard_enabled orelse false;
     }
 
     /// Check if metrics is enabled
