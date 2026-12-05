@@ -2237,7 +2237,6 @@ pub const Shard = struct {
         // Clean up SegmentWriter
         self.segment_writer.deinit();
         self.allocator.destroy(self.segment_writer);
-        self.allocator.destroy(self.layout);
 
         // The store borrows shard_data_dir, so it goes first.
         if (self.hard_state_store) |store| self.allocator.destroy(store);
@@ -2307,6 +2306,8 @@ pub const Shard = struct {
         self.history_scratch.deinit();
         self.slab.deinit();
         self.reactor.deinit();
+        // Last: the processing handler and anything else that routes hold it.
+        self.allocator.destroy(self.layout);
     }
 
     // ─── Partition access ────────────────────────────────────────────────

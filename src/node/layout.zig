@@ -149,7 +149,10 @@ fn routesAroundLayout(a: std.mem.Allocator, path: []const u8, text: []const u8, 
     // The owner rule itself.
     if (is_layout) return null;
     const code = try scan.blankLiterals(a, try scan.codeOf(a, text));
-    if (is_router) return modulo(code, true);
+    if (is_router) {
+        if (modulo(code, true)) |line| return try std.fmt.allocPrint(a, "{s} -- the router takes nothing modulo but SLOTS", .{line});
+        return null;
+    }
     if (scan.wordIndex(all, "Router.init(") != null) return "Router.init(; take the router from the layout";
     if (std.mem.indexOf(u8, all, ".local_shard_id") != null) return "a Router built field by field";
     if (builtLayout(a, all)) |why| return why;
@@ -157,7 +160,8 @@ fn routesAroundLayout(a: std.mem.Allocator, path: []const u8, text: []const u8, 
     // `Place` of any count would route by it. Tests may compare against it.
     if (!std.mem.startsWith(u8, path, "src/contract/") and scan.wordIndex(code, "ownerIn") != null) return "ownerIn outside contract/; routing takes the owner from the shard's layout";
     if (scan.wordIndex(all, "routerOwner") != null) return "routerOwner outside the router; take the router from the layout";
-    return modulo(code, false);
+    if (modulo(code, false)) |line| return try std.fmt.allocPrint(a, "{s} -- a modulo by a count name; if this isn't routing (a ring buffer, say), rename the operand, else take the owner from the shard's layout", .{line});
+    return null;
 }
 
 /// Why `all` builds a layout other than through `init`, or null: a
@@ -179,8 +183,9 @@ fn withoutSpace(a: std.mem.Allocator, text: []const u8) ![]const u8 {
 
 /// The count names a slot or hash taken modulo is checked against outside
 /// the router: the names the tree's routing code has used for a group
-/// count. A count under another name passes; see the guard's tests.
-const count_names = [_][]const u8{ "shard_count", "peer_shard_count", "shards", "groups", "count", "n", "g", "G" };
+/// count, or for a slice with one entry per group (read through `.len`).
+/// A count under another name passes; see the guard's tests.
+const count_names = [_][]const u8{ "shard_count", "peer_shard_count", "shards", "groups", "count", "n", "g", "G", "mailboxes", "peers" };
 
 /// A modulo in `code` that routes by slot: `%`, `%=`, `@mod` or `@rem` by
 /// one of `count_names`, read as the last name inside the operand, so a
@@ -262,12 +267,14 @@ fn closing(code: []const u8, open: usize) ?usize {
 }
 
 /// The last name inside an operand: `count` of `place.count`, of
-/// `@as(u32, place.count)` and of `(count)`.
+/// `@as(u32, place.count)` and of `(count)`. A slice's length is named by
+/// its slice: `shards` of `self.shards.len`.
 fn lastName(operand: []const u8) []const u8 {
     var end = operand.len;
     while (end > 0 and !scan.isIdent(operand[end - 1])) end -= 1;
     var start = end;
     while (start > 0 and scan.isIdent(operand[start - 1])) start -= 1;
+    if (std.mem.eql(u8, operand[start..end], "len") and start > 0 and operand[start - 1] == '.') return lastName(operand[0 .. start - 1]);
     return operand[start..end];
 }
 
@@ -299,6 +306,10 @@ test "layout: the routing scan catches each way around the layout and passes wha
         "const o = layout.ownerIn(.{ .group = 0, .count = n }, slot);\n",
         "const f = layout.ownerIn;\n",
         "const o = layout.routerOwner(r, slot);\n",
+        "const o = slot % self.shards.len;\n",
+        "const o = slot % self.mailboxes.len;\n",
+        "const o = x % cfg.shards.len;\n",
+        "const o: u16 = @intCast(slot % peers.len);\n",
     };
     for (caught) |c| try std.testing.expect(try routesAroundLayout(a, "src/x.zig", c, &inits) != null);
     const passed = [_][]const u8{
@@ -311,6 +322,7 @@ test "layout: the routing scan catches each way around the layout and passes wha
         "test \"t\" {\n    const l = Layout.forTest(4);\n    _ = l;\n}\n",
         "const at = (head + 1) % @as(u32, QUEUE_CAPACITY);\n",
         "self.groups = 3;\n",
+        "const at = (head + 1) % self.items.len;\n",
     };
     for (passed) |c| try std.testing.expect(try routesAroundLayout(a, "src/x.zig", c, &inits) == null);
     // A test in tests/ may build a layout to route by; the boot one only
