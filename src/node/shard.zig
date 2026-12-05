@@ -884,6 +884,9 @@ pub const Shard = struct {
     producers_deadline_ms: ?i64 = null,
     /// Ticks entered without sleeping only because a pipeline was due.
     processing_unslept_ticks: u64 = 0,
+    /// Ticks whose sleep a run's timer or paced lap cut short of what it
+    /// would otherwise have been.
+    step_deadline_wakes: u64 = 0,
     /// Connections marked closing (`markClosing`), closed at the end of the
     /// tick. Room for one entry per connection is reserved as each is
     /// added, so marking never fails.
@@ -7659,21 +7662,33 @@ pub const Shard = struct {
         // it and moves its deadline on (`tickUnpark`).
         const unpark = self.unparkDue(nowMs());
         if (unpark == .now) return 0;
-        return sleepMs(self.producers_deadline_ms, self.processing_handler.nowMs(), unpark);
+        // Read here, after everything this tick armed: nothing runs
+        // between this and the poll.
+        const steps = self.workflow_handler.nextStepDueInMs(self);
+        const pnow = self.processing_handler.nowMs();
+        const ms = sleepMs(self.producers_deadline_ms, pnow, unpark, steps);
+        if (steps != null and ms < sleepMs(self.producers_deadline_ms, pnow, unpark, null)) {
+            self.step_deadline_wakes += 1;
+            if (self.metrics_registry) |m| _ = m.workflow.step_deadline_wakes_total.fetchAdd(1, .monotonic);
+        }
+        return ms;
     }
 
     /// How long an idle tick may sleep: the loop's 100 ms, or less when a
-    /// pipeline or the next unpark try becomes due sooner. Never 0: either
-    /// already due keeps the loop busy instead, and a due pipeline that
-    /// waits gives no deadline. `now_ms` must be the processing handler's
-    /// `nowMs`, the clock the pipelines' deadline is on (as a pipeline's
-    /// `last_poll_ms` is); the unpark's wait is already a span, reckoned
-    /// by `unparkDue` on the shard's `nowMs`, which writes `unpark_ms`.
-    fn sleepMs(producers_deadline_ms: ?i64, now_ms: i64, unpark: UnparkDue) u32 {
+    /// pipeline, the next unpark try, or a run's timer or paced lap comes
+    /// due sooner. Never 0: an already due pipeline or unpark keeps the
+    /// loop busy instead, a due pipeline that waits gives no deadline, and
+    /// a due timer or lap sleeps 1 ms, so a pass that couldn't take every
+    /// due one takes the rest next tick without spinning. `now_ms` must be
+    /// the processing handler's `nowMs`, the clock the pipelines' deadline
+    /// is on (as a pipeline's `last_poll_ms` is); the unpark's and the
+    /// steps' waits are already spans, each on its own writer's clock.
+    fn sleepMs(producers_deadline_ms: ?i64, now_ms: i64, unpark: UnparkDue, steps_in_ms: ?i64) u32 {
         const IDLE_MS = 100;
         var ms: i64 = IDLE_MS;
         if (producers_deadline_ms) |at| ms = @min(ms, at - now_ms);
         if (unpark == .in_ms) ms = @min(ms, @as(i64, @intCast(@min(unpark.in_ms, IDLE_MS))));
+        if (steps_in_ms) |in| ms = @min(ms, in);
         return @intCast(std.math.clamp(ms, 1, IDLE_MS));
     }
 
@@ -34499,12 +34514,173 @@ test "Shard: the unpark's wait is reckoned from elapsed time, at any unpark_ms, 
     const later = b.loopTimeoutMs(false);
     try std.testing.expect(later >= 1 and later <= 90);
     const t: i64 = 1_000_000;
-    try std.testing.expectEqual(@as(u32, 30), Shard.sleepMs(t + 50, t, .{ .in_ms = 30 }));
-    try std.testing.expectEqual(@as(u32, 10), Shard.sleepMs(t + 10, t, .{ .in_ms = 30 }));
-    try std.testing.expectEqual(@as(u32, 30), Shard.sleepMs(null, t, .{ .in_ms = 30 }));
-    try std.testing.expectEqual(@as(u32, 100), Shard.sleepMs(null, t, .{ .in_ms = 500 }));
-    try std.testing.expectEqual(@as(u32, 100), Shard.sleepMs(null, t, .none));
-    try std.testing.expectEqual(@as(u32, 1), Shard.sleepMs(t - 5, t, .none));
+    try std.testing.expectEqual(@as(u32, 30), Shard.sleepMs(t + 50, t, .{ .in_ms = 30 }, null));
+    try std.testing.expectEqual(@as(u32, 10), Shard.sleepMs(t + 10, t, .{ .in_ms = 30 }, null));
+    try std.testing.expectEqual(@as(u32, 30), Shard.sleepMs(null, t, .{ .in_ms = 30 }, null));
+    try std.testing.expectEqual(@as(u32, 100), Shard.sleepMs(null, t, .{ .in_ms = 500 }, null));
+    try std.testing.expectEqual(@as(u32, 100), Shard.sleepMs(null, t, .none, null));
+    try std.testing.expectEqual(@as(u32, 1), Shard.sleepMs(t - 5, t, .none, null));
+}
+
+/// A lone leader whose loop has nothing to do but its runs' timers and
+/// paced laps, its workflow clock held far from the wall clock.
+fn idleStepLoop(t: *AsyncAlone) *WorkflowHandler {
+    const sh = &t.shard;
+    sh.more_work = false;
+    sh.apply_behind = false;
+    sh.producers_due = false;
+    sh.producers_deadline_ms = null;
+    sh.quota_propose_refused = true;
+    const wf = sh.workflow_handler;
+    wf.caches_built = true;
+    wf.test_now_ms = 5_000_000_000_000;
+    return wf;
+}
+
+fn pushStep(wf: *WorkflowHandler, heap: enum { timer, paced }, in_ms: i64) !void {
+    const key = try wf.allocator.dupe(u8, "run");
+    errdefer wf.allocator.free(key);
+    const at = wf.test_now_ms.? + in_ms;
+    switch (heap) {
+        .timer => try wf.timers.push(wf.allocator, .{ .at_ms = at, .ns_key = key }),
+        .paced => try wf.paced.push(wf.allocator, .{ .at_ms = at, .ns_key = key }),
+    }
+}
+
+fn clearSteps(wf: *WorkflowHandler) void {
+    while (wf.timers.pop()) |e| wf.allocator.free(e.ns_key);
+    while (wf.paced.pop()) |e| wf.allocator.free(e.ns_key);
+}
+
+test "Shard: a run's timer or paced lap sets the loop's sleep, on the workflow clock: either heap alone, the earliest of both, 1 ms when due, never 0, and 100 ms once taken" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const wf = idleStepLoop(&t);
+    try std.testing.expect(sh.raft_node.leaderReady());
+    // Nothing armed: the idle wait, and no wake counted.
+    try std.testing.expectEqual(@as(?i64, null), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    try std.testing.expectEqual(@as(u64, 0), sh.step_deadline_wakes);
+    // A timer alone, read on the workflow clock (held far from the wall
+    // clock, which would make it long due or far off).
+    try pushStep(wf, .timer, 60);
+    try std.testing.expectEqual(@as(?i64, 60), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 60), sh.loopTimeoutMs(false));
+    try std.testing.expectEqual(@as(u64, 1), sh.step_deadline_wakes);
+    clearSteps(wf);
+    // A paced lap alone.
+    try pushStep(wf, .paced, 25);
+    try std.testing.expectEqual(@as(u32, 25), sh.loopTimeoutMs(false));
+    // Both: the earlier, whichever heap holds it.
+    try pushStep(wf, .timer, 40);
+    try std.testing.expectEqual(@as(u32, 25), sh.loopTimeoutMs(false));
+    try pushStep(wf, .timer, 7);
+    try std.testing.expectEqual(@as(u32, 7), sh.loopTimeoutMs(false));
+    // Further off than the idle wait: the idle wait, not counted.
+    clearSteps(wf);
+    try pushStep(wf, .paced, 5_000);
+    const counted = sh.step_deadline_wakes;
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    try std.testing.expectEqual(counted, sh.step_deadline_wakes);
+    // Due, or long due: exactly 1, not 0, and not an unslept tick.
+    const unslept = sh.processing_unslept_ticks;
+    try pushStep(wf, .timer, 0);
+    try std.testing.expectEqual(@as(u32, 1), sh.loopTimeoutMs(false));
+    clearSteps(wf);
+    try pushStep(wf, .paced, -1_000_000);
+    try std.testing.expectEqual(@as(u32, 1), sh.loopTimeoutMs(false));
+    try std.testing.expectEqual(unslept, sh.processing_unslept_ticks);
+    // A logged time at either extreme: saturated, never a trap.
+    clearSteps(wf);
+    try wf.timers.push(wf.allocator, .{ .at_ms = std.math.minInt(i64), .ns_key = try wf.allocator.dupe(u8, "run") });
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 1), sh.loopTimeoutMs(false));
+    clearSteps(wf);
+    try wf.paced.push(wf.allocator, .{ .at_ms = std.math.maxInt(i64), .ns_key = try wf.allocator.dupe(u8, "run") });
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64) - wf.test_now_ms.?), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    wf.test_now_ms = std.math.minInt(i64) + 1;
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    wf.test_now_ms = 5_000_000_000_000;
+    // Taken: the loop goes back to the idle wait.
+    clearSteps(wf);
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    const t0: i64 = 1_000_000;
+    try std.testing.expectEqual(@as(u32, 7), Shard.sleepMs(t0 + 50, t0, .{ .in_ms = 30 }, 7));
+    try std.testing.expectEqual(@as(u32, 30), Shard.sleepMs(null, t0, .{ .in_ms = 30 }, 40));
+    try std.testing.expectEqual(@as(u32, 100), Shard.sleepMs(null, t0, .none, 5_000));
+    try std.testing.expectEqual(@as(u32, 1), Shard.sleepMs(null, t0, .none, 0));
+    try std.testing.expectEqual(@as(u32, 1), Shard.sleepMs(null, t0, .none, -1_000_000));
+}
+
+test "Shard: a due timer and paced lap wake only a ready, online, unhalted leader with its caches built: a halted one sleeps its idle wait and holds the duty, an offline one waits too" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const r = sh.raft_node;
+    const wf = idleStepLoop(&t);
+    try pushStep(wf, .timer, -5);
+    try pushStep(wf, .paced, -5);
+    try std.testing.expectEqual(@as(u32, 1), sh.loopTimeoutMs(false));
+    // Halted: nothing would take them, so no 1 ms wakes; the stepping duty
+    // is held, with work.
+    sh.halted = .{ .index = 1, .term = r.current_term, .crc = 0 };
+    try std.testing.expectEqual(@as(?i64, null), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    sh.runStepping();
+    try std.testing.expectEqual(@as(u32, 1), sh.duties.held());
+    sh.halted = null;
+    // Caches not built yet.
+    wf.caches_built = false;
+    try std.testing.expectEqual(@as(?i64, null), wf.nextStepDueInMs(sh));
+    wf.caches_built = true;
+    // A leader not ready: applied short of its term's first entry.
+    const ready = r.ready_index;
+    r.ready_index = r.last_applied + 1;
+    try std.testing.expectEqual(@as(?i64, null), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    r.ready_index = ready;
+    // A follower.
+    r.role = .follower;
+    try std.testing.expectEqual(@as(?i64, null), wf.nextStepDueInMs(sh));
+    r.role = .leader;
+    // Offline: its applier stopped.
+    sh.offline = silent_loss.Damage.init(.applier_failed, "test", .{});
+    try std.testing.expectEqual(@as(?i64, null), wf.nextStepDueInMs(sh));
+    try std.testing.expectEqual(@as(u32, 100), sh.loopTimeoutMs(false));
+    sh.offline = null;
+    try std.testing.expectEqual(@as(?i64, -5), wf.nextStepDueInMs(sh));
+}
+
+test "Shard: a timer a step arms in a tick's stepping passes shortens the sleep that tick ends with" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    var buf: [2048]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    const def =
+        \\{"kind":"Workflow","name":"waits","version":"1.0.0",
+        \\"start":{"wait_for_signal":{"type":"go","timeout_ms":40},"transitions":{"timeout":"flo.Completed","success":"flo.Completed"}}}
+    ;
+    try ParkTest.send(sh, t.conn, .workflow_create, 1, "waits", def);
+    try ParkTest.responses(sh, t.conn, t.pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    try ParkTest.send(sh, t.conn, .workflow_start, 2, "waits", "");
+    try ParkTest.responses(sh, t.conn, t.pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    // Ticks that don't sleep, until a pass has stepped the run to its wait.
+    var ticks: u32 = 0;
+    while (sh.workflow_handler.timers.count() == 0 and ticks < 50) : (ticks += 1) _ = try sh.tick(0);
+    try std.testing.expectEqual(@as(usize, 1), sh.workflow_handler.timers.count());
+    sh.more_work = false;
+    sh.quota_propose_refused = true;
+    const slept = sh.loopTimeoutMs(false);
+    try std.testing.expect(slept >= 1 and slept <= 40);
 }
 
 test "Shard: only this leader's own full unpark, applied whole, makes the next due at once; a partial one, or one of another term at its index, does not" {
