@@ -293,6 +293,8 @@ pub const WorkflowRuns = struct {
         workflow_mismatch,
         /// A step or cancel for an earlier incarnation of its workflow.
         stale_incarnation,
+        /// An admitted start's rate bucket, stored as given.
+        rate_stored,
     };
 
     /// Classes reached only in the bulk-deletes slice.
@@ -364,6 +366,9 @@ pub const WorkflowRuns = struct {
     };
 
     const Ledger = struct {
+        /// The start bucket the last admitted start carried: what the
+        /// namespace's row must hold, byte for byte.
+        rate: ?RateL = null,
         runs: [RUNS.len]?RunL = @splat(null),
         per_def: [NAMES.len]?PerDefL = @splat(null),
         idem: [NAMES.len][IDEMS.len]?usize = @splat(@splat(null)),
@@ -377,10 +382,11 @@ pub const WorkflowRuns = struct {
         gone_next: usize = 0,
     };
     const GONE = 32;
+    pub const RateL = struct { bytes: [rm.MAX_START_RATE]u8, len: u8 };
     pub const GoneL = struct { wf: usize, run: usize, idem: ?usize, created_ns: u64, completed_ms: i64, orphaned: bool };
 
-    pub const FAMILIES = [_]u16{ rm.RunFam.ID, hm.Workflows.ID, rm.OutFam.ID, rm.IdemFam.ID, rm.PerDefFam.ID, rm.Parents.ID, calls_mod.Calls.ID, rm.SigFam.ID, rm.RunAtFam.ID, rm.RunAllFam.ID, hm.UsageFam.ID, @import("../budget/history_quota.zig").WorkflowReserved.ID, rm.EndedAtFam.ID };
-    pub const FAMILY_NAMES = [_][]const u8{ "workflow.run", "history.wf", "workflow.out", "workflow.idem", "workflow.per_def", "workflow.parents", "step.calls", "workflow.sig", "workflow.run_at", "workflow.run_all", "history.usage", "workflow.reserved", "workflow.ended_at" };
+    pub const FAMILIES = [_]u16{ rm.RunFam.ID, hm.Workflows.ID, rm.OutFam.ID, rm.IdemFam.ID, rm.PerDefFam.ID, rm.Parents.ID, calls_mod.Calls.ID, rm.SigFam.ID, rm.RunAtFam.ID, rm.RunAllFam.ID, hm.UsageFam.ID, @import("../budget/history_quota.zig").WorkflowReserved.ID, rm.EndedAtFam.ID, rm.StartRateFam.ID };
+    pub const FAMILY_NAMES = [_][]const u8{ "workflow.run", "history.wf", "workflow.out", "workflow.idem", "workflow.per_def", "workflow.parents", "step.calls", "workflow.sig", "workflow.run_at", "workflow.run_all", "history.usage", "workflow.reserved", "workflow.ended_at", "workflow.start_rate" };
 
     pub const Kind = enum { start, step, complete, child_start, child_refuse, reply, done, retry, clear, signal, delete, bulk_delete };
 
@@ -716,6 +722,9 @@ pub const WorkflowRuns = struct {
                         const w = indexOf(&NAMES, s.workflow) orelse return null;
                         const ev = indexOf(&EVENTS, s.event) orelse return null;
                         const k: ?usize = if (s.idem) |key| indexOf(&IDEMS, key) orelse return null else null;
+                        // Its bucket is stored, not read: refused only past
+                        // its bound.
+                        if (s.rate) |b| if (b.len > rm.MAX_START_RATE) return refuse(.start, "its rate bucket is past its bound");
                         // The server's key on a start the server doesn't make:
                         // refused first.
                         if (k) |ki| if (IDEMS[ki][0] == '_' and ev != SCHEDULE and ev != TRIGGER) return refuse(.start, "its key is the server's");
@@ -795,6 +804,12 @@ pub const WorkflowRuns = struct {
                             }
                         }
                         if (l.deleted[r]) want.classes.insert(.deleted_id_reused);
+                        if (s.rate) |b| {
+                            var rl: RateL = .{ .bytes = undefined, .len = @intCast(b.len) };
+                            @memcpy(rl.bytes[0..b.len], b);
+                            l.rate = rl;
+                            want.classes.insert(.rate_stored);
+                        }
                         l.deleted[r] = false;
                         l.runs[r] = .{ .wf = w, .status = s.status, .stepped = false, .idem = k, .created_ms = stamp_ms, .created_ns = e.header.timestamp_ns, .completed_ms = if (s.status.isTerminal()) stamp_ms else 0, .hist_next = 1, .started = ev };
                         if (k) |ki| l.idem[w][ki] = r;
@@ -1183,6 +1198,13 @@ pub const WorkflowRuns = struct {
 
         if (try self.callsRule(store, a)) |why| return why;
         if (try hm.ruleOf(hm.Workflows, rv, a)) |why| return why;
+        // The start bucket the last admitted start carried, byte for byte:
+        // apply stores it and decides nothing from it.
+        const rate_row = rm.startRateOf(rv, NS);
+        if (l.rate) |want_rate| {
+            const got = rate_row orelse return "an admitted start's rate bucket wasn't stored";
+            if (!std.mem.eql(u8, got, want_rate.bytes[0..want_rate.len])) return "the namespace's start bucket isn't the last admitted start's";
+        } else if (rate_row != null) return "a start bucket stored with no admitted start carrying one";
         if (!sweep) return if (touched) |t| self.runRule(store, a, t, true) else null;
         if (store.history_usage_drift != 0) return "a history usage subtract went past zero";
         if (try hm.usageRule(rv, a)) |why| return why;
@@ -1644,8 +1666,14 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
         }
         break :blk t;
     } else null;
-    var vb: [160]u8 = undefined;
-    return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at));
+    // Its bucket as a leader logs it, none, bytes no leader writes (apply
+    // stores what it is given), or past the bound.
+    var rb: [rm.MAX_START_RATE + 1]u8 = undefined;
+    for (&rb) |*b| b.* = r.int(u8);
+    const rate_roll = r.uintLessThan(u8, 100);
+    const rate: ?[]const u8 = if (rate_roll < 20) null else if (rate_roll < 80) rb[0..5] else if (rate_roll < 96) rb[0 .. 1 + r.uintLessThan(usize, rm.MAX_START_RATE)] else rb[0..];
+    var vb: [180]u8 = undefined;
+    return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at, rate));
 }
 
 /// A callee's answer to a call (a reply or its end), its step's retry, or
@@ -1733,8 +1761,8 @@ fn command(buf: []u8, t: EntryType, key: []const u8, value: []const u8) ?Made {
     return .{ .entry_type = t, .payload = buf[0..n] };
 }
 
-fn startValue(buf: []u8, wf: []const u8, event: []const u8, idem: []const u8, at: ?rm.TriggerAt) []const u8 {
-    return (rm.Start{ .workflow = wf, .version = "1", .status = .running, .event = event, .idem = if (idem.len > 0) idem else null, .trigger = at, .input = INPUT }).encode(buf).?;
+fn startValue(buf: []u8, wf: []const u8, event: []const u8, idem: []const u8, at: ?rm.TriggerAt, rate: ?[]const u8) []const u8 {
+    return (rm.Start{ .workflow = wf, .version = "1", .status = .running, .event = event, .idem = if (idem.len > 0) idem else null, .trigger = at, .rate = rate, .input = INPUT }).encode(buf).?;
 }
 
 /// Whether the machine's place is the ledger's (none: nothing recorded).

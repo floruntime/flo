@@ -111,6 +111,11 @@ pub const Reason = enum(u16) {
     /// reserve is past the part is told so: only a smaller run (fewer
     /// attempts) or a larger quota admits it.
     history_quota = 40,
+    /// The namespace is starting runs on this shard faster than its start
+    /// rate allows, or the shard's namespaces together are: back off and
+    /// start again. The message names the namespace's id, the shard and the
+    /// rate.
+    start_rate = 41,
 };
 
 /// Whether a refused request took effect.

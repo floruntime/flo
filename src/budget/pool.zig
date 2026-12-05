@@ -99,6 +99,8 @@ pub const CHARGED = [_]u16{
     // workflow.reserved, action.reserved: a namespace's live runs' reserves here
     79,
     80,
+    // workflow.start_rate: a namespace's start bucket here, one small row
+    83,
 };
 
 /// The families the pool is not charged for: the node's own state, and a
