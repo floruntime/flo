@@ -45,12 +45,17 @@ pub const Messages = schema.BoundedList(SinkMessage, ce.MAX_BATCH, @intCast(limi
 /// sink's write, as one. It applies only if its cursor is still at `from`:
 /// one a leader change left behind, or applied already, changes nothing.
 /// A cursor is a stream source's (timestamp, sequence) or a time-series
-/// source's last point's (time, position); (0, 0) is none yet.
+/// source's last point's (time, position); (0, 0) is none yet. `made` is
+/// a stream source's stream's creation stamp (0 for a time-series
+/// source): a cursor read in a stream since deleted is no place in the
+/// one made after it.
 pub const SinkBatch = Record(&.{
     .{ .name = "ns", .T = kv_entries.NamespaceId },
     .{ .name = "pipeline", .T = Bytes(MAX_PIPELINE_KEY) },
+    .{ .name = "from_made", .T = Int(u64) },
     .{ .name = "from_a", .T = Int(u64) },
     .{ .name = "from_b", .T = Int(u64) },
+    .{ .name = "to_made", .T = Int(u64) },
     .{ .name = "to_a", .T = Int(u64) },
     .{ .name = "to_b", .T = Int(u64) },
     // The source records the batch covers.

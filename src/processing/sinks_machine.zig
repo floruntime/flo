@@ -103,6 +103,7 @@ pub fn statusOf(j: Job.Value) JobStatus {
 /// A pipeline's source cursor, keyed by its job's namespace and its
 /// pipeline key (`pe.SinkBatch`).
 pub const Cursor = Record(&.{
+    .{ .name = "made", .T = Int(u64) },
     .{ .name = "a", .T = Int(u64) },
     .{ .name = "b", .T = Int(u64) },
     // The source records its batches covered, ever.
@@ -111,7 +112,12 @@ pub const Cursor = Record(&.{
 
 pub const CursorFam = view_mod.Family(63, "processing.cursor", .id, delivery.Stored(Cursor));
 
-pub const At = struct { a: u64 = 0, b: u64 = 0 };
+/// Where a source was read to. `made` is a stream source's stream's
+/// creation stamp: a stream deleted and made again under the same name
+/// can number its records below where the old one was read to, so a
+/// cursor counts only in the stream it was read in. 0 for a time-series
+/// source.
+pub const At = struct { made: u64 = 0, a: u64 = 0, b: u64 = 0 };
 
 /// The source records pipeline `key`'s batches have covered.
 pub fn recordsOf(read: ReadView, ns: NamespaceId, key: []const u8) u64 {
@@ -126,7 +132,7 @@ pub fn cursorOf(read: ReadView, ns: NamespaceId, key: []const u8) At {
     var kb: [4 + pe.MAX_PIPELINE_KEY]u8 = undefined;
     const k = view_mod.idKey(&kb, ns, key) catch return .{};
     const v = (read.get(CursorFam, k) catch null) orelse return .{};
-    return .{ .a = v.v.a, .b = v.v.b };
+    return .{ .made = v.v.made, .a = v.v.a, .b = v.v.b };
 }
 
 fn typeOf(e: *const Entry) ?EntryType {
@@ -292,11 +298,11 @@ fn batchApply(view: *View, e: *const Entry) ApplyError!void {
     var kb: [4 + pe.MAX_PIPELINE_KEY]u8 = undefined;
     const k = view_mod.idKey(&kb, ns, p.pipeline) catch return error.Halt;
     const held: ?Cursor.Value = if (try view.get(CursorFam, k)) |v| v.v else null;
-    const at: At = if (held) |v| .{ .a = v.a, .b = v.b } else .{};
+    const at: At = if (held) |v| .{ .made = v.made, .a = v.a, .b = v.b } else .{};
     // Its cursor moved on: applied already, or left behind by a leader change.
-    if (at.a != p.from_a or at.b != p.from_b) return;
+    if (at.made != p.from_made or at.a != p.from_a or at.b != p.from_b) return;
     const records = (if (held) |v| v.records else 0) +| p.records;
-    try view.put(CursorFam, k, .{ .v = .{ .a = p.to_a, .b = p.to_b, .records = records } });
+    try view.put(CursorFam, k, .{ .v = .{ .made = p.to_made, .a = p.to_a, .b = p.to_b, .records = records } });
     var it = p.messages.iterator();
     while (it.next() catch return error.Halt) |m| {
         if (m.flags != entry_mod.Flags.SINK) return error.Halt;
@@ -350,7 +356,7 @@ const T = struct {
         var w: schema_w = .{ .buf = &mb };
         for (bodies) |b| try pe.SinkMessage.encode(&w, .{ .slot = 1, .entry_type = @backingInt(EntryType.kv_put), .flags = entry_mod.Flags.SINK, .ns = 1, .payload = b });
         var buf: [2048]u8 = undefined;
-        const payload = try pe.SinkBatch.encodeInto(&buf, .{ .ns = 21, .pipeline = "job", .from_a = from.a, .from_b = from.b, .to_a = to.a, .to_b = to.b, .records = 0, .messages = .{ .bytes = w.written(), .count = @intCast(bodies.len) } });
+        const payload = try pe.SinkBatch.encodeInto(&buf, .{ .ns = 21, .pipeline = "job", .from_made = from.made, .from_a = from.a, .from_b = from.b, .to_made = to.made, .to_a = to.a, .to_b = to.b, .records = 0, .messages = .{ .bytes = w.written(), .count = @intCast(bodies.len) } });
         const e = t.entry(.processing_sink_batch, payload);
         var r = Result.start(&e);
         try machine_mod.applyEntry(&machine, &t.store, &t.scratch, &e, &r);
@@ -374,6 +380,20 @@ const T = struct {
         return channels.metaOf(t.read(), 1, .sink).next_seq - 1;
     }
 };
+
+test "sinks: a cursor counts only in the stream it was read in" {
+    var t = T.init();
+    defer t.deinit();
+    try t.batch(.{}, .{ .made = 100, .a = 5, .b = 1 }, &.{"w1"});
+    // Into a stream made since, from the old one's cursor: applies.
+    try t.batch(.{ .made = 100, .a = 5, .b = 1 }, .{ .made = 200, .a = 3, .b = 0 }, &.{"w2"});
+    try testing.expectEqual(At{ .made = 200, .a = 3, .b = 0 }, cursorOf(t.read(), .of(21), "job"));
+    // One from the same place in the old stream, applied late: nothing,
+    // though its (a, b) is below the cursor's.
+    try t.batch(.{ .made = 100, .a = 3, .b = 0 }, .{ .made = 100, .a = 9, .b = 0 }, &.{"stale"});
+    try testing.expectEqual(At{ .made = 200, .a = 3, .b = 0 }, cursorOf(t.read(), .of(21), "job"));
+    try testing.expectEqual(@as(u64, 2), t.sent());
+}
 
 test "sinks: a batch moves its pipeline's cursor and sends its writes once; one whose cursor moved on changes nothing" {
     var t = T.init();
@@ -440,7 +460,7 @@ test "processing: removing a job drops it and its pipelines' cursors, and no oth
     const keys_ = [_][]const u8{ "job\x001", "jobber" };
     for (keys_) |k| {
         var buf: [256]u8 = undefined;
-        const payload = try pe.SinkBatch.encodeInto(&buf, .{ .ns = 21, .pipeline = k, .from_a = 0, .from_b = 0, .to_a = 2, .to_b = 2, .records = 3, .messages = .{ .bytes = "", .count = 0 } });
+        const payload = try pe.SinkBatch.encodeInto(&buf, .{ .ns = 21, .pipeline = k, .from_made = 0, .from_a = 0, .from_b = 0, .to_made = 0, .to_a = 2, .to_b = 2, .records = 3, .messages = .{ .bytes = "", .count = 0 } });
         const e = t.entry(.processing_sink_batch, payload);
         var r = Result.start(&e);
         try machine_mod.applyEntry(&machine, &t.store, &t.scratch, &e, &r);
@@ -460,7 +480,7 @@ test "sinks: a batch whose write carries a flag other than the sink's halts: onl
     var w: schema_w = .{ .buf = &mb };
     try pe.SinkMessage.encode(&w, .{ .slot = 1, .entry_type = @backingInt(EntryType.kv_put), .flags = 0, .ns = 1, .payload = "x" });
     var buf: [512]u8 = undefined;
-    const payload = try pe.SinkBatch.encodeInto(&buf, .{ .ns = 21, .pipeline = "job", .from_a = 0, .from_b = 0, .to_a = 1, .to_b = 0, .records = 0, .messages = .{ .bytes = w.written(), .count = 1 } });
+    const payload = try pe.SinkBatch.encodeInto(&buf, .{ .ns = 21, .pipeline = "job", .from_made = 0, .from_a = 0, .from_b = 0, .to_made = 0, .to_a = 1, .to_b = 0, .records = 0, .messages = .{ .bytes = w.written(), .count = 1 } });
     const e = t.entry(.processing_sink_batch, payload);
     var r = Result.start(&e);
     try testing.expectError(error.Halt, machine_mod.applyEntry(&machine, &t.store, &t.scratch, &e, &r));
