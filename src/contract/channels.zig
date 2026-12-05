@@ -509,8 +509,16 @@ pub fn tooMuchSent(sends: []const view_mod.Send) ?[]const u8 {
 /// The group that owns `slot`, from this group's own `Place`: apply reads
 /// its group count from there, never the node's routing view, which can
 /// lag on one replica. The callers check `place.count` is nonzero.
-pub fn ownerOf(place: view_mod.Place, slot: u16) u16 {
-    return node_layout.owner(place.count, slot);
+/// Private: a public one would hand any file `ownerIn` with a `Place` of
+/// its own making.
+fn ownerOf(place: view_mod.Place, slot: u16) u16 {
+    return node_layout.ownerIn(place, slot);
+}
+
+/// `ownerOf` by a `Place` a test makes up.
+pub fn ownerOfForTest(place: view_mod.Place, slot: u16) u16 {
+    if (!@import("builtin").is_test) @compileError("channels.ownerOfForTest is for tests; apply takes its owner by its own Place");
+    return ownerOf(place, slot);
 }
 
 /// Why an apply's sends wait, or null: one is for a slot this group has

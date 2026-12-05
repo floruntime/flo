@@ -1748,7 +1748,7 @@ const Fixture = struct {
         f.store.strict_keys = true;
         // A group of two, so a parent's slot is another group's; this one
         // owns workflow "wf"'s slot, where its runs' history goes.
-        const group = channels.ownerOf(.{ .group = 0, .count = 2 }, calls_mod.callerSlot(.default, "wf"));
+        const group = channels.ownerOfForTest(.{ .group = 0, .count = 2 }, calls_mod.callerSlot(.default, "wf"));
         f.store.place = .{ .group = group, .count = 2 };
         return f;
     }
@@ -2381,7 +2381,7 @@ fn otherWorkflowHere(f: *const Fixture) []const u8 {
 /// group takes.
 fn workflowHereIn(f: *const Fixture, ns: NamespaceId) []const u8 {
     const names = [_][]const u8{ "wf1", "wf2", "wf3", "wf4", "wf5", "wf6", "wf7", "wf8", "wf9", "wfa", "wfb", "wfc" };
-    for (names) |n| if (channels.ownerOf(.{ .group = 0, .count = 2 }, calls_mod.callerSlot(ns, n)) == f.store.place.?.group) return n;
+    for (names) |n| if (channels.ownerOfForTest(.{ .group = 0, .count = 2 }, calls_mod.callerSlot(ns, n)) == f.store.place.?.group) return n;
     unreachable;
 }
 
@@ -3096,7 +3096,7 @@ test "workflow runs machine: a workflow named as long as a history owner may run
     @memset(&longest, 'w');
     const at_most = longest[0..he.MAX_OWNER];
     // This group owns the long name's slot, where its runs' history goes.
-    f.store.place.?.group = channels.ownerOf(.{ .group = 0, .count = 2 }, calls_mod.callerSlot(.default, at_most));
+    f.store.place.?.group = channels.ownerOfForTest(.{ .group = 0, .count = 2 }, calls_mod.callerSlot(.default, at_most));
     _ = try f.start("r1", at_most, "workflow_started", "", 1);
     var vb: [1024]u8 = undefined;
     try testing.expect((try f.complete("r1", completeValue(&vb, .cancelled, at_most), 5)).refused() == null);

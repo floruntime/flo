@@ -63,6 +63,7 @@ const Connection = @import("connection.zig").Connection;
 const connection_mod = @import("connection.zig");
 const RingBuffer = @import("connection.zig").RingBuffer;
 const Router = @import("router.zig").Router;
+const Layout = @import("layout.zig").Layout;
 const node_router = @import("router.zig");
 const SlabAllocator = @import("slab.zig").SlabAllocator;
 const proto = @import("../protocol/proto.zig");
@@ -447,7 +448,10 @@ pub const Shard = struct {
     /// Active connections: fd → Connection.
     connections: std.AutoHashMapUnmanaged(i32, *Connection),
 
-    /// Partition router.
+    /// The shard's one layout: built once at boot, read by every routing path.
+    layout: *const Layout,
+
+    /// Partition router, from `layout`.
     router: Router,
 
     /// Per-shard slab allocator.
@@ -1147,6 +1151,13 @@ pub const Shard = struct {
         workflow_handler.history = stream_handler;
         workflow_handler.namespaces = namespace_handler;
 
+        // The shard's one layout, which everything that routes for it reads
+        // (the router below, the processing handler's sinks). On the heap,
+        // so a pointer to it outlives the shard value's moves.
+        const layout = try allocator.create(Layout);
+        errdefer allocator.destroy(layout);
+        layout.* = Layout.init(shard_count);
+
         // Create Processing handler
         const processing_handler = try allocator.create(ProcessingHandler);
         errdefer allocator.destroy(processing_handler);
@@ -1154,6 +1165,7 @@ pub const Shard = struct {
         // Set before the log replays: whether a stored job starts depends on
         // them (a kv_lookup, a sink on another shard).
         processing_handler.peer_shard_count = shard_count;
+        processing_handler.layout = layout;
         processing_handler.own_shard = shard_id;
         processing_handler.local_kv = kv_handler;
         processing_handler.ns_table = namespace_handler.table;
@@ -1451,7 +1463,8 @@ pub const Shard = struct {
             .gathers = gathers,
             .dispatcher = dispatcher,
             .connections = .{},
-            .router = @import("layout.zig").Layout.init(shard_count).router(shard_id),
+            .layout = layout,
+            .router = layout.router(shard_id),
             .channel = channel,
             // Everything replay put in the log came from disk.
             .flushed_index = raft_node.log.lastIndex(),
@@ -2298,6 +2311,8 @@ pub const Shard = struct {
         self.history_scratch.deinit();
         self.slab.deinit();
         self.reactor.deinit();
+        // Last: the processing handler and anything else that routes hold it.
+        self.allocator.destroy(self.layout);
     }
 
     // ─── Partition access ────────────────────────────────────────────────
@@ -12882,6 +12897,25 @@ const TwoShards = struct {
         }
     }
 };
+
+// Routing reads the shard's layout and apply reads its store's Place; both
+// must name the same owner for every slot, or a message routed to one group
+// is refused as moved by it. And every routing path reads the one layout:
+// the processing handler's sinks too, not a copy.
+test "Shard: routing and apply take each slot's owner from the same count, and the handler reads the shard's layout" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    for (&two.shards) |*s| {
+        const place = s.defaultPartition().store.place.?;
+        try std.testing.expectEqual(s.layout.groups, place.count);
+        try std.testing.expectEqual(s.layout, s.processing_handler.layout.?);
+        var slot: u32 = 0;
+        while (slot < @import("router.zig").SLOTS) : (slot += 1) {
+            try std.testing.expectEqual(@import("layout.zig").ownerIn(place, slot), s.router.slotToShard(slot));
+        }
+    }
+}
 
 /// The next answer on a test client's socket, parsed.
 fn nextAnswer(c: TestClient, shard: *Shard, out: []u8) !proto.Response {
