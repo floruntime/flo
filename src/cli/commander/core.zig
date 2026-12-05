@@ -1952,7 +1952,7 @@ test "a flag given both before and after the command takes the later value, shor
         .user_data = @ptrCast(&seen),
     });
     try root.addCommand(child);
-    // A command that declares the global again, as `config set-context` does.
+    // A command that declares the global again.
     try child.stringFlag("endpoint", 'e', "", "Server endpoint");
 
     try root.executeSlice(&.{ "app", "-e", "early:1", "set", "-e", "late:2" });
