@@ -912,7 +912,7 @@ test "e2e/workflow: on 12 shards, in a namespace of its own, a run by an id the 
     // The first namespace created takes the first allocated id: its
     // workflows' shards follow from it, as the server routes them.
     const src = @import("src");
-    const router = src.node.layout.Layout.init(shards).router(0);
+    const router = src.node.layout.Layout.forTest(shards).router(0);
     const first = src.namespace_table.FIRST_ALLOCATED;
     const shardOf = struct {
         fn f(r: src.node.router.Router, id: src.node.router.NamespaceId, name: []const u8) u16 {
@@ -1190,7 +1190,7 @@ test "e2e/workflow: on 4 shards, a run whose chosen id reads as another shard's 
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
     defer ctx.deinit();
     const run_id_mod = @import("src").node.run_id;
-    const r = @import("src").node.layout.Layout.init(4).router(0);
+    const r = @import("src").node.layout.Layout.forTest(4).router(0);
     const wf = "cid-wf";
     var act_buf: [32]u8 = undefined;
     const action = try actionPlaced(&act_buf, "cid-act", wf, false);
@@ -3672,7 +3672,7 @@ test "e2e/workflow: on 4 shards, a run started with an id the client chose is fo
 
 /// Which shard the server routes `key` to on 4 shards: by namespace and key.
 fn shardOfKey(key: []const u8) u16 {
-    const r = @import("src").node.layout.Layout.init(4).router(0);
+    const r = @import("src").node.layout.Layout.forTest(4).router(0);
     return switch (r.route(@import("src").node.router.routeNsKey(.default, key))) {
         .local => 0,
         .shard => |s| s.shard_id,
@@ -4624,7 +4624,7 @@ test "e2e/workflow: on 12 shards, in a namespace of its own, a run by a generate
     const ns = "rk-ns";
     try ctx.exec(&.{ "namespace", "create", ns });
     const src = @import("src");
-    const router = src.node.layout.Layout.init(shards).router(0);
+    const router = src.node.layout.Layout.forTest(shards).router(0);
     const first = src.namespace_table.FIRST_ALLOCATED;
     var http = try ctx.createDashboardHttp();
     defer http.deinit();
@@ -4774,7 +4774,7 @@ test "e2e/workflow/runs-delete: on 12 shards, in a namespace of its own, a workf
         var i: usize = 0;
         while (i < 256) : (i += 1) {
             const name = try std.fmt.bufPrint(&nb, "wrd-wf-{d}", .{i});
-            const on: u16 = switch (@import("src").node.layout.Layout.init(shards).router(0).route(router.routeNsKey(first, name))) {
+            const on: u16 = switch (@import("src").node.layout.Layout.forTest(shards).router(0).route(router.routeNsKey(first, name))) {
                 .local => 0,
                 .shard => |s| s.shard_id,
             };
@@ -4796,7 +4796,7 @@ test "e2e/workflow/runs-delete: on 12 shards, in a namespace of its own, a workf
     defer cleanupTempFile(testing.allocator, path);
     try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", ns });
     // Generated ids, each on the shard its slot names: the workflow's, not 0.
-    const want_shard: u16 = switch (@import("src").node.layout.Layout.init(shards).router(0).route(router.routeNsKey(first, wf))) {
+    const want_shard: u16 = switch (@import("src").node.layout.Layout.forTest(shards).router(0).route(router.routeNsKey(first, wf))) {
         .local => 0,
         .shard => |s| s.shard_id,
     };
@@ -4809,7 +4809,7 @@ test "e2e/workflow/runs-delete: on 12 shards, in a namespace of its own, a workf
         defer parsed.deinit();
         const rid = parsed.value.run_id;
         const slot = @import("src").node.run_id.extractSlot(rid) orelse return error.TestFailed;
-        const at = @import("src").node.layout.Layout.init(shards).router(0).slotToShard(slot);
+        const at = @import("src").node.layout.Layout.forTest(shards).router(0).slotToShard(slot);
         try testing.expect(at != 0);
         try testing.expectEqual(want_shard, at);
         @memcpy(ids[k][0..rid.len], rid);
@@ -4847,7 +4847,7 @@ test "e2e/workflow/runs-delete: on 12 shards, in a namespace of its own, a workf
 /// The shard `name` routes to among `shards`, in namespace `id`.
 fn shardOfName(shards: u16, id: @import("src").node.router.NamespaceId, name: []const u8) u16 {
     const router = @import("src").node.router;
-    return switch (@import("src").node.layout.Layout.init(shards).router(0).route(router.routeNsKey(id, name))) {
+    return switch (@import("src").node.layout.Layout.forTest(shards).router(0).route(router.routeNsKey(id, name))) {
         .local => 0,
         .shard => |s| s.shard_id,
     };

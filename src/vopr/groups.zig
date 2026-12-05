@@ -732,7 +732,7 @@ pub const GroupChannel = struct {
             }
             name[15] = 'H';
             body[0..16].* = name;
-            slot = slot - slot % n + c.g;
+            slot = @intCast(@import("../node/layout.zig").slotOwnedBy(n, slot, c.g));
             if (slot >= 4096) slot -= n;
         } else if (c.probes_proposed % 5 == 2) {
             // And every fifth another's, on the main lane: to any slot,

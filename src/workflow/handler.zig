@@ -6580,6 +6580,8 @@ fn appliedHistoryForTest(handler: *WorkflowHandler, run_key: []const u8, events:
 
 /// Create a minimal test shard with an actions handler for unit tests.
 /// Only `actions_handler` is usable — all other fields are undefined.
+const test_shard_layout = @import("../node/layout.zig").Layout.forTest(1);
+
 fn createTestShard(actions: *ActionsHandler) !Shard {
     const RaftNode = @import("../raft/node.zig").RaftNode;
     var shard: Shard = undefined;
@@ -6613,7 +6615,8 @@ fn createTestShard(actions: *ActionsHandler) !Shard {
     try raft_node.bootstrap();
     shard.raft_node = raft_node;
     shard.raft_network = null;
-    shard.router = @import("../node/layout.zig").Layout.init(1).router(0);
+    shard.layout = &test_shard_layout;
+    shard.router = test_shard_layout.router(0);
     shard.run_id_gen = .{};
     shard.waiter_pool = try waiter_pool_mod.WaiterPool.init(std.testing.allocator);
     // The one applier needs a partition to append to (whose store holds

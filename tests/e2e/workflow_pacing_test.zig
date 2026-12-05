@@ -16,7 +16,7 @@ const NS = "pace";
 const FIRST_NS: router.NamespaceId = .of(16);
 
 fn shardOf(name: []const u8) u16 {
-    return switch (@import("src").node.layout.Layout.init(SHARDS).router(0).route(router.routeNsKey(FIRST_NS, name))) {
+    return switch (@import("src").node.layout.Layout.forTest(SHARDS).router(0).route(router.routeNsKey(FIRST_NS, name))) {
         .local => 0,
         .shard => |s| s.shard_id,
     };

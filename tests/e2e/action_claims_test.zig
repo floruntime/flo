@@ -281,7 +281,7 @@ test "e2e/action/claims: on 4 shards, a worker whose shard isn't its action's is
     defer ctx.deinit();
     // A worker and an action on different shards, as the server routes
     // them: by namespace and key, on 4 shards.
-    const router = src.node.layout.Layout.init(4).router(0);
+    const router = src.node.layout.Layout.forTest(4).router(0);
     const shardOf = struct {
         fn f(r: src.node.router.Router, key: []const u8) u16 {
             return switch (r.route(src.node.router.routeNsKey(.default, key))) {
