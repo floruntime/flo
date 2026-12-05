@@ -333,6 +333,15 @@ pub const RunAllFam = view_mod.Family(73, "workflow.run_all", .id, delivery.Empt
 /// then by id. Written in the apply that ends the run, gone at its delete;
 /// the keys alone. Its workflow's `per_def.ended` counts them.
 pub const EndedAtFam = view_mod.Family(81, "workflow.ended_at", .id, delivery.Empty);
+/// One row per namespace on a shard: its start bucket as the last admitted
+/// start left it (`start_rate.zig`), the bytes its entry carried. Written
+/// only here, and read only by a new leader's seed, never by apply.
+pub const StartRateFam = view_mod.Family(83, "workflow.start_rate", .id, Stored(StartRate));
+pub const StartRate = Record(&.{
+    .{ .name = "bucket", .T = Bytes(MAX_START_RATE) },
+});
+/// The most a start's bucket bytes may be.
+pub const MAX_START_RATE: usize = 16;
 
 /// A start time as the index keys order it: the newest first.
 pub fn listedAt(created_ms: i64) u64 {
@@ -486,8 +495,8 @@ pub fn perDefOf(read: ReadView, def_key: []const u8) ?PerDef.Value {
 
 /// A `workflow_start` value:
 /// `[wf_len:u16][wf][ver_len:u16][ver][status:u8][evt_len:u16][evt][idem_len:u16][idem]`
-/// `[has_trigger:u8]([ns:u32][made:u64][stream_len:u16][stream][ts:u64][seq:u64][after_ts:u64][after_seq:u64])?[input]`,
-/// little-endian. The input is "{}" when none follows.
+/// `[has_trigger:u8]([ns:u32][made:u64][stream_len:u16][stream][ts:u64][seq:u64][after_ts:u64][after_seq:u64])?`
+/// `[rate_len:u8][rate][input]`, little-endian. The input is "{}" when none follows.
 pub const Start = struct {
     workflow: []const u8,
     version: []const u8,
@@ -497,6 +506,9 @@ pub const Start = struct {
     /// A trigger's start: the stream its poll read, and the event (a
     /// batch's last) the run starts from.
     trigger: ?TriggerAt = null,
+    /// The namespace's start bucket as its leader's decision left it
+    /// (`start_rate.zig`): stored as bytes, never read here.
+    rate: ?[]const u8 = null,
     input: []const u8,
 
     pub fn parse(value: []const u8) ?Start {
@@ -520,6 +532,7 @@ pub const Start = struct {
             },
             else => return null,
         };
+        const rate = c.take((c.take(1) orelse return null)[0]) orelse return null;
         const rest = value[c.off..];
         return .{
             .workflow = workflow,
@@ -528,6 +541,7 @@ pub const Start = struct {
             .event = event,
             .idem = if (idem.len > 0) idem else null,
             .trigger = trigger,
+            .rate = if (rate.len > 0) rate else null,
             .input = if (rest.len > 0) rest else "{}",
         };
     }
@@ -559,6 +573,10 @@ pub const Start = struct {
             w.writeInt(u64, t.after_ts, .little) catch return null;
             w.writeInt(u64, t.after_seq, .little) catch return null;
         } else w.writeByte(0) catch return null;
+        const rate = s.rate orelse "";
+        if (rate.len > std.math.maxInt(u8)) return null;
+        w.writeByte(@intCast(rate.len)) catch return null;
+        w.writeAll(rate) catch return null;
         w.writeAll(s.input) catch return null;
         return w.buffered();
     }
@@ -793,6 +811,7 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
             // Its reserve, raised, and read by its verdict.
             try hq.addKeys(hq.WorkflowReserved, out, n.ns);
             const s = Start.parse(cmd.value) orelse return;
+            if (s.rate != null) try out.addIn(StartRateFam.ID, n.ns, "");
             try out.addIn(defs_machine.DefFam.ID, n.ns, s.workflow);
             try out.addIn(PerDefFam.ID, n.ns, s.workflow);
             if (s.idem) |k| try out.addIn(IdemFam.ID, n.ns, (try idemKey(arena, n.ns, s.workflow, k))[KEY_PREFIX..]);
@@ -952,6 +971,8 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     if (s.workflow.len > he.MAX_OWNER) return out.refuse(.bad_request, .unclassified, NAME_TOO_LONG);
     // Its index rows bound its id: the handler's bound, held here too.
     if (n.run.len > MAX_RUN_ID) return out.refuse(.bad_request, .unclassified, RUN_ID_TOO_LONG);
+    // Its bucket is stored, never read: only its length is held.
+    if (s.rate) |r| if (r.len > MAX_START_RATE) return out.refuse(.bad_request, .unclassified, "a start's rate bucket is past its bound");
     // Only a trigger's start says where it read, and every one does.
     if ((s.trigger != null) != std.mem.eql(u8, s.event, "trigger_started")) return error.Halt;
     // A server's key on a start the server didn't make: refused.
@@ -1147,8 +1168,23 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
         return;
     };
 
+    // Admitted: the namespace's start bucket as its leader left it. A start
+    // refused above spent its token all the same, and writes nothing.
+    if (s.rate) |r| {
+        var rk: [KEY_PREFIX]u8 = undefined;
+        try view.put(StartRateFam, view_mod.idKey(&rk, n.ns, "") catch unreachable, .{ .v = .{ .bucket = r } });
+    }
+
     out.putInt(u8, 1);
     out.putBytes(n.run);
+}
+
+/// Namespace `ns`'s start bucket on this shard as committed, the bytes the
+/// last admitted start logged; null for none.
+pub fn startRateOf(read: ReadView, ns: NamespaceId) ?[]const u8 {
+    var rk: [KEY_PREFIX]u8 = undefined;
+    const got = read.get(StartRateFam, view_mod.idKey(&rk, ns, "") catch unreachable) catch return null;
+    return if (got) |r| r.v.bucket else null;
 }
 
 /// A schedule's start fired its slot, the key's last part. It never moves
@@ -1725,6 +1761,7 @@ pub const machine: machine_mod.Machine = .{
         machine_mod.info(RunAllFam),
         machine_mod.info(EndedAtFam),
         machine_mod.info(hq.WorkflowReserved),
+        machine_mod.info(StartRateFam),
     },
     .keys = keys,
     .apply = apply,

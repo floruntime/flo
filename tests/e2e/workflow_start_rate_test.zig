@@ -1,0 +1,178 @@
+//! A namespace starts runs on each shard no faster than `[workflows]
+//! start_rate`. A client start over it is refused by status, `limit`, with
+//! the reason `start_rate` and nothing run; once the bucket refills a start
+//! goes again. A trigger over it is held, and starts every event in time.
+
+const std = @import("std");
+const testing = std.testing;
+const stdx = @import("stdx");
+const proto = @import("src").protocol.proto;
+const reason = proto;
+
+const SHARDS = 12;
+const STARTS = 48;
+
+const Answer = struct { status: proto.StatusCode, reason: ?reason.Reason = null, ran: ?reason.Ran = null, message: [256]u8 = undefined, message_len: usize = 0 };
+
+/// One connection, requests pipelined; answers matched by id, since a
+/// multi-shard server answers out of order.
+const Conn = struct {
+    fd: std.c.fd_t,
+    buf: [65536]u8 = undefined,
+    got: usize = 0,
+
+    fn send(self: *Conn, id: u64, op: proto.OpCode, key: []const u8, value: []const u8) !void {
+        const req: proto.Request = .{ .header = proto.RequestHeader.init(op, id), .namespace = "", .key = key, .value = value, .options = "" };
+        var frame_buf: [2048]u8 = undefined;
+        const frame = try req.serialize(&frame_buf);
+        var off: usize = 0;
+        while (off < frame.len) {
+            const n = std.c.write(self.fd, frame.ptr + off, frame.len - off);
+            if (n <= 0) return error.ShortWrite;
+            off += @intCast(n);
+        }
+    }
+
+    /// Every answer to ids 1..=n, into `out` by id.
+    fn collect(self: *Conn, out: []Answer) !void {
+        var left = out.len;
+        const deadline = stdx.time.milliTimestamp() + 20_000;
+        while (left > 0) {
+            if (proto.Response.parse(self.buf[0..self.got])) |r| {
+                const total = @sizeOf(proto.ResponseHeader) + r.data.len;
+                defer {
+                    std.mem.copyForwards(u8, self.buf[0..], self.buf[total..self.got]);
+                    self.got -= total;
+                }
+                const id = r.header.request_id;
+                if (id == 0 or id > out.len) return error.UnknownId;
+                var a: Answer = .{ .status = @fromBackingInt(r.header.status) };
+                if (a.status != .ok) {
+                    const why = try r.refused();
+                    a.reason = why.reason;
+                    a.ran = why.ran;
+                    a.message_len = @min(why.message.len, a.message.len);
+                    @memcpy(a.message[0..a.message_len], why.message[0..a.message_len]);
+                }
+                out[id - 1] = a;
+                left -= 1;
+                continue;
+            } else |_| {}
+            const rc = std.c.recv(self.fd, self.buf[self.got..].ptr, self.buf.len - self.got, std.c.MSG.DONTWAIT);
+            if (rc > 0) {
+                self.got += @intCast(rc);
+                continue;
+            }
+            if (rc == 0) return error.Closed;
+            if (stdx.time.milliTimestamp() > deadline) return error.NoAnswer;
+            stdx.time.sleep(50 * std.time.ns_per_us);
+        }
+    }
+};
+
+const DEF =
+    \\{"kind":"Workflow","name":"flow","version":"1.0.0",
+    \\"start":{"wait_for_signal":{"type":"never"},"transitions":{"success":"flo.Completed"}}}
+;
+
+test "e2e/workflow_start_rate: on 12 shards a burst of client starts past the rate is refused as limit, start_rate, not run; a start after the refill goes" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{
+        .shards = SHARDS,
+        .extra_config = "[workflows]\nstart_rate = 1\nstart_burst = 1\n",
+    } });
+    defer ctx.deinit();
+    var conn: Conn = .{ .fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 2000) };
+    defer _ = std.c.close(conn.fd);
+
+    try conn.send(1, .workflow_create, "flow", DEF);
+    var created: [1]Answer = undefined;
+    try conn.collect(&created);
+    try testing.expectEqual(proto.StatusCode.ok, created[0].status);
+
+    // All at once: each shard's namespace bucket holds one start, so at most
+    // one a shard, and one more for each second the burst took, goes.
+    const began = stdx.time.monotonicMs();
+    for (1..STARTS + 1) |id| try conn.send(id, .workflow_start, "flow", "");
+    var answers: [STARTS]Answer = undefined;
+    try conn.collect(&answers);
+    const took_s = (stdx.time.monotonicMs() - began) / 1000;
+
+    var started: usize = 0;
+    var refused: usize = 0;
+    for (answers) |a| switch (a.status) {
+        .ok => started += 1,
+        .limit => {
+            refused += 1;
+            try testing.expectEqual(reason.Reason.start_rate, a.reason.?);
+            try testing.expectEqual(reason.Ran.no, a.ran.?);
+            try testing.expect(std.mem.indexOf(u8, a.message[0..a.message_len], "at its rate of 1 a second") != null);
+        },
+        else => {
+            std.debug.print("unexpected answer: {t} {s}\n", .{ a.status, a.message[0..a.message_len] });
+            return error.UnexpectedStatus;
+        },
+    };
+    try testing.expectEqual(@as(usize, STARTS), started + refused);
+    try testing.expect(started >= 1);
+    try testing.expect(started <= SHARDS * (1 + took_s));
+    try testing.expect(refused > 0);
+
+    // Each refused start ran nothing: the runs listed are the ones started.
+    const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "--workflow", "flow", "--limit", "1000", "-o", "json" });
+    try testing.expectEqual(started, std.mem.count(u8, listed, "\"run_id\""));
+
+    // A refilled bucket takes a start again.
+    stdx.time.sleep(1100 * std.time.ns_per_ms);
+    try conn.send(1, .workflow_start, "flow", "");
+    var again: [1]Answer = undefined;
+    try conn.collect(&again);
+    try testing.expectEqual(proto.StatusCode.ok, again[0].status);
+}
+
+const TRIGGERED =
+    \\{"kind":"Workflow","name":"fed","version":"1.0.0","trigger":{"stream":"feed"},
+    \\"start":{"wait_for_signal":{"type":"never"},"transitions":{"success":"flo.Completed"}}}
+;
+
+fn runsOf(ctx: *stdx.testing.TestContext, workflow: []const u8) !usize {
+    const listed = try ctx.execCapture(&.{ "workflow", "list-runs", "--workflow", workflow, "--limit", "1000", "-o", "json" });
+    return std.mem.count(u8, listed, "\"run_id\"");
+}
+
+test "e2e/workflow_start_rate: on 12 shards a trigger over the rate is held, not dropped: every event starts one run, at the rate" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{
+        .shards = SHARDS,
+        .extra_config = "[workflows]\nstart_rate = 4\nstart_burst = 1\n",
+    } });
+    defer ctx.deinit();
+    var conn: Conn = .{ .fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 2000) };
+    defer _ = std.c.close(conn.fd);
+    try conn.send(1, .workflow_create, "fed", TRIGGERED);
+    var created: [1]Answer = undefined;
+    try conn.collect(&created);
+    try testing.expectEqual(proto.StatusCode.ok, created[0].status);
+
+    const EVENTS = 20;
+    const began = stdx.time.monotonicMs();
+    for (0..EVENTS) |i| {
+        var b: [32]u8 = undefined;
+        try ctx.exec(&.{ "stream", "append", "feed", try std.fmt.bufPrint(&b, "{{\"n\":{d}}}", .{i}) });
+    }
+    // Held: at 4 a second from one token, fewer than all have started
+    // while the appends took under 3 s.
+    const early = try runsOf(ctx, "fed");
+    const took_ms = stdx.time.monotonicMs() - began;
+    if (took_ms < 3000) try testing.expect(early < EVENTS);
+
+    // Every event starts its run once the bucket lets it.
+    const deadline = stdx.time.monotonicMs() + 30_000;
+    var n = early;
+    while (n < EVENTS and stdx.time.monotonicMs() < deadline) {
+        stdx.time.sleep(250 * std.time.ns_per_ms);
+        n = try runsOf(ctx, "fed");
+    }
+    try testing.expectEqual(@as(usize, EVENTS), n);
+    // And no more: none started twice.
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(usize, EVENTS), try runsOf(ctx, "fed"));
+}
