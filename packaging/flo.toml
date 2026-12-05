@@ -9,12 +9,16 @@ port = 9000
 # only. To serve other hosts, set the address of a private interface (or
 # "0.0.0.0") and keep the port behind a firewall.
 bind = "127.0.0.1"
+# "trusted-network" says only trusted hosts can reach this node. It lets the
+# dashboard bind off loopback; it doesn't gate the client port yet.
+# plaintext_clients = "trusted-network"
 
 [storage]
 durability = "async_flush"
 
 [dashboard]
-# The web console. Like the client port, it is unauthenticated.
+# The web console. It authenticates no one yet, so it is off unless set here:
+# enabled = true
 bind = "127.0.0.1"
 
 [metrics]

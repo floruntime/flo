@@ -8,13 +8,15 @@
 
 /// Dashboard configuration
 pub const DashboardConfig = struct {
-    /// Enable embedded web dashboard
-    enabled: bool = true,
+    /// Whether the embedded web dashboard runs. It authenticates no one
+    /// yet, so unset means off unless the server starts with `--dev`; an
+    /// operator who sets `true` has chosen it.
+    enabled: ?bool = null,
     /// Port for dashboard HTTP server (0 = derive from listen_port + 2)
     port: u16 = 0,
-    /// Bind address for dashboard server
-    /// Default: "127.0.0.1" (localhost only - safe by default)
-    /// Set to "0.0.0.0" to expose externally (use with firewall/VPN)
+    /// Bind address: an IPv4 address or "localhost" (IPv6 isn't accepted).
+    /// Loopback by default; off loopback it needs `[server]
+    /// plaintext_clients = "trusted-network"`.
     bind: []const u8 = "127.0.0.1",
     /// Other origins whose pages may call the API, exactly as a browser
     /// names them (`https://ops.example.com:8443`), comma-separated. Empty:
@@ -26,6 +28,40 @@ pub const DashboardConfig = struct {
 };
 
 const std = @import("std");
+const stdx = @import("stdx");
+
+/// Whether the dashboard may listen on `bind`. The start command and the
+/// listener both ask this, so they can't disagree on what parses or what
+/// counts as loopback.
+pub const BindRule = union(enum) {
+    ok: [4]u8,
+    /// Not an IPv4 literal or "localhost".
+    invalid,
+    /// Off loopback without `[server] plaintext_clients = "trusted-network"`:
+    /// the dashboard authenticates no one, so whoever reaches it could read
+    /// and change every namespace.
+    untrusted,
+};
+
+pub fn bindRule(bind: []const u8, trusted_network: bool) BindRule {
+    const ip = stdx.net.parseIp4Bind(bind) catch return .invalid;
+    if (!stdx.net.isLoopback(ip) and !trusted_network) return .untrusted;
+    return .{ .ok = ip };
+}
+
+test "dashboard: the bind rule parses once and lets off-loopback through only on the declaration" {
+    try std.testing.expectEqual(BindRule{ .ok = .{ 127, 0, 0, 1 } }, bindRule("127.0.0.1", false));
+    try std.testing.expectEqual(BindRule{ .ok = .{ 127, 0, 0, 1 } }, bindRule("localhost", false));
+    try std.testing.expectEqual(BindRule{ .ok = .{ 127, 1, 2, 3 } }, bindRule("127.1.2.3", false));
+    try std.testing.expectEqual(BindRule.untrusted, bindRule("0.0.0.0", false));
+    try std.testing.expectEqual(BindRule.untrusted, bindRule("10.0.1.5", false));
+    try std.testing.expectEqual(BindRule{ .ok = .{ 0, 0, 0, 0 } }, bindRule("0.0.0.0", true));
+    // Unparseable stays unparseable whatever the declaration says.
+    for ([_][]const u8{ "::1", "lo0", "", "127.0.0", "127.0.0.1.1", "256.0.0.1" }) |b| {
+        try std.testing.expectEqual(BindRule.invalid, bindRule(b, false));
+        try std.testing.expectEqual(BindRule.invalid, bindRule(b, true));
+    }
+}
 
 /// Why `list` is not a valid `cors_origins`, or null. Each entry must be an
 /// origin as a browser sends it — lowercase `http://` or `https://`, a host,

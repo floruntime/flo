@@ -233,7 +233,6 @@ pub const CliRunner = struct {
     /// context sets it (TestContext → its server's assertAlive).
     before_run_ctx: ?*anyopaque = null,
     before_run: ?*const fn (*anyopaque) void = null,
-    /// API key injected as --api-key flag on every command (set when auth is enabled)
     /// Initialize CLI runner
     pub fn init(allocator: Allocator, flo_binary: []const u8, endpoint: []const u8) !*Self {
         const self = try allocator.create(Self);
@@ -384,10 +383,10 @@ pub const CliRunner = struct {
         if (self.before_run) |f| f(self.before_run_ctx.?);
     }
 
-    /// Run a CLI command (automatically inserts --endpoint and --api-key before any `--` separator)
+    /// Run a CLI command (automatically inserts --endpoint before any `--` separator)
     pub fn run(self: *Self, args: []const []const u8) !CommandResult {
         self.beforeRun();
-        // Build full argument list: [flo_binary] + args_before_-- + [--endpoint, endpoint, (--api-key, key)] + args_from_--
+        // Build full argument list: [flo_binary] + args_before_-- + [--endpoint, endpoint] + args_from_--
         // We must insert flags BEFORE "--" because commander treats everything
         // after "--" as positional (no flag parsing).
         // A command that refuses -e/--endpoint gets none.

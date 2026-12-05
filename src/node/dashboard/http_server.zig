@@ -25,6 +25,7 @@ const http = @import("../../util/http/mod.zig");
 const DashboardContext = api.DashboardContext;
 const Readiness = @import("../health.zig").Readiness;
 const log = @import("stdx").log;
+const dashboard_config = @import("../../config/dashboard.zig");
 
 // =============================================================================
 // Server Configuration and Implementation
@@ -38,6 +39,10 @@ pub const DashboardServerConfig = struct {
     cors_origins: []const u8 = "",
     /// See `DashboardConfig`.
     hosts: []const u8 = "",
+    /// `[server] plaintext_clients = "trusted-network"`: the operator's word
+    /// that only trusted hosts can reach this node. Without it the listener
+    /// refuses any bind off loopback, whoever starts it.
+    trusted_network: bool = false,
 };
 
 pub const DashboardServer = struct {
@@ -81,10 +86,10 @@ pub const DashboardServer = struct {
         const one: u32 = 1;
         try std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one));
 
-        // Parse bind address
-        const bind_ip = parseIpAddress(self.config.bind) catch |err| {
-            std.log.err("Invalid dashboard bind address '{s}': {}", .{ self.config.bind, err });
-            return error.InvalidBindAddress;
+        const bind_ip = switch (dashboard_config.bindRule(self.config.bind, self.config.trusted_network)) {
+            .ok => |ip| ip,
+            .invalid => return error.InvalidBindAddress,
+            .untrusted => return error.UntrustedBind,
         };
 
         // Bind to configured address and port
@@ -529,34 +534,22 @@ fn parseWorkflowSSEPath(api_path: []const u8) ?WorkflowSSEWatchTarget {
     return null;
 }
 
-/// Parse an IPv4 address string into bytes
-fn parseIpAddress(addr_str: []const u8) ![4]u8 {
-    var result: [4]u8 = undefined;
-    var parts = std.mem.splitScalar(u8, addr_str, '.');
-    var i: usize = 0;
-
-    while (parts.next()) |part| {
-        if (i >= 4) return error.InvalidAddress;
-        result[i] = std.fmt.parseInt(u8, part, 10) catch return error.InvalidAddress;
-        i += 1;
-    }
-
-    if (i != 4) return error.InvalidAddress;
-    return result;
-}
-
 // =============================================================================
 // Tests
 // =============================================================================
 
-test "parseIpAddress valid" {
-    const addr = try parseIpAddress("127.0.0.1");
-    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, addr);
-}
-
-test "parseIpAddress invalid" {
-    const result = parseIpAddress("not.an.ip");
-    try std.testing.expectError(error.InvalidAddress, result);
+test "DashboardServer: start refuses a bind off loopback without the declaration, and one that doesn't parse" {
+    var ctx: DashboardContext = undefined;
+    for ([_]struct { bind: []const u8, trusted: bool, want: anyerror }{
+        .{ .bind = "0.0.0.0", .trusted = false, .want = error.UntrustedBind },
+        .{ .bind = "10.0.0.1", .trusted = false, .want = error.UntrustedBind },
+        .{ .bind = "::1", .trusted = true, .want = error.InvalidBindAddress },
+        .{ .bind = "lo0", .trusted = false, .want = error.InvalidBindAddress },
+    }) |c| {
+        var srv = DashboardServer.init(std.testing.allocator, .{ .port = 0, .bind = c.bind, .trusted_network = c.trusted }, &ctx);
+        defer srv.deinit();
+        try std.testing.expectError(c.want, srv.start());
+    }
 }
 
 test "parseSSEWatchPath correct" {
