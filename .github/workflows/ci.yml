@@ -171,6 +171,10 @@ jobs:
           name: dashboard-dist
           path: src/node/dashboard/dist
 
+      # The reactor's io_uring behaviour depends on the kernel; record it.
+      - name: Kernel
+        run: uname -r
+
       - name: zig build ${{ matrix.step }}
         env:
           STEP: ${{ matrix.step }}
