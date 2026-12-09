@@ -5,6 +5,7 @@ const std = @import("std");
 const limits = @import("../protocol/limits.zig");
 const qe = @import("../protocol/queue_entries.zig");
 const pacing = @import("../workflow/pacing.zig");
+const start_rate = @import("../workflow/start_rate.zig");
 const log = @import("stdx").log;
 const Allocator = std.mem.Allocator;
 const toml = @import("toml.zig");
@@ -74,6 +75,11 @@ pub const WorkflowsConfig = struct {
     /// only a rate asked for is refused. Set it the same on every node,
     /// since whichever node leads a run's shard paces it.
     max_lap_rate: u32 = pacing.DEFAULT_MAX_RATE,
+    /// How fast a namespace may start runs on a shard, and every namespace
+    /// together: starts a second and how many at once. A client over it is
+    /// refused; a trigger, schedule or child start waits. Set them the same
+    /// on every node, since whichever node leads a shard decides.
+    start_limits: start_rate.Limits = .{},
 };
 
 /// KV limits an operator sets.
@@ -236,6 +242,7 @@ pub const ServerConfig = struct {
             .worker_remove_after_ms = self.workers.remove_after_ms,
             .missing_action_wait_ms = self.workflows.missing_action_wait_ms,
             .max_lap_rate = self.workflows.max_lap_rate,
+            .start_limits = self.workflows.start_limits,
             .max_txn_ops = self.kv.max_txn_ops,
             .max_txn_bytes = self.kv.max_txn_bytes,
             .queue_caps = .{ .max_messages = self.queues.max_messages, .max_bytes = self.queues.max_bytes, .shard_held_bytes = self.queues.shard_held_bytes },
@@ -330,6 +337,10 @@ const sections = [_]Section{
     .{ .name = "workflows", .keys = &.{
         .{ .name = "missing_action_wait_ms", .kind = .integer, .min = 0 },
         .{ .name = "max_lap_rate", .kind = .integer, .min = pacing.MIN_RATE, .max = pacing.MAX_RATE },
+        .{ .name = "start_rate", .kind = .integer, .min = 1, .max = start_rate.MAX_SETTING },
+        .{ .name = "start_burst", .kind = .integer, .min = 1, .max = start_rate.MAX_SETTING },
+        .{ .name = "shard_start_rate", .kind = .integer, .min = 1, .max = start_rate.MAX_SETTING },
+        .{ .name = "shard_start_burst", .kind = .integer, .min = 1, .max = start_rate.MAX_SETTING },
     } },
 };
 
@@ -587,6 +598,11 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
     if (table.getTable("workflows")) |w| {
         if (w.getInt("missing_action_wait_ms")) |t| config.workflows.missing_action_wait_ms = @intCast(t);
         if (w.getInt("max_lap_rate")) |r| config.workflows.max_lap_rate = @intCast(r);
+        const l = &config.workflows.start_limits;
+        if (w.getInt("start_rate")) |r| l.rate = @intCast(r);
+        if (w.getInt("start_burst")) |r| l.burst = @intCast(r);
+        if (w.getInt("shard_start_rate")) |r| l.shard_rate = @intCast(r);
+        if (w.getInt("shard_start_burst")) |r| l.shard_burst = @intCast(r);
     }
 
     if (table.getTable("admin")) |a| {
@@ -848,6 +864,15 @@ pub fn generateDefaultConfig() []const u8 {
     \\# if lower) unless their definition sets lap_rate; one asking for more
     \\# than this is refused. Set it the same on every node.
     \\# max_lap_rate = 256
+    \\# How fast one namespace may start runs on a shard: starts a second, and
+    \\# how many at once. A client start over it is refused (start_rate); a
+    \\# trigger, schedule or child start waits for room. No namespace runs
+    \\# above the shard's rate below. Set them the same on every node.
+    \\# start_rate = 256
+    \\# start_burst = 32
+    \\# How fast every namespace together may start runs on a shard.
+    \\# shard_start_rate = 1024
+    \\# shard_start_burst = 128
     \\
     \\[kv]
     \\# What one transaction may hold: ops, 1 to 256, and key and value bytes,
@@ -1085,6 +1110,50 @@ test "config: [workflows] missing_action_wait_ms reaches the runtime config, and
     var defaults = ServerConfig.init(allocator);
     defer defaults.deinit();
     try std.testing.expectEqual(@as(u64, 600_000), defaults.toRuntimeConfig().missing_action_wait_ms);
+}
+
+test "config: [workflows] the four start-rate settings reach the runtime config, each its own field" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+
+    const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+    try @import("stdx").fs.writeAll(f, "[workflows]\nstart_rate = 11\nstart_burst = 12\nshard_start_rate = 13\nshard_start_burst = 14\n");
+    @import("stdx").fs.closeFile(f);
+    var set = try load(allocator, path);
+    defer set.deinit();
+    const l = set.toRuntimeConfig().start_limits;
+    try std.testing.expectEqual(@as(u32, 11), l.rate);
+    try std.testing.expectEqual(@as(u32, 12), l.burst);
+    try std.testing.expectEqual(@as(u32, 13), l.shard_rate);
+    try std.testing.expectEqual(@as(u32, 14), l.shard_burst);
+
+    var defaults = ServerConfig.init(allocator);
+    defer defaults.deinit();
+    try std.testing.expectEqual(start_rate.Limits{}, defaults.toRuntimeConfig().start_limits);
+}
+
+test "config: [workflows] a start-rate setting of 0 or past 1000000 is refused" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+    for ([_][]const u8{ "start_rate", "start_burst", "shard_start_rate", "shard_start_burst" }) |key| {
+        for ([_]u32{ 0, 1_000_001 }) |v| {
+            var text: [96]u8 = undefined;
+            const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+            try @import("stdx").fs.writeAll(f, try std.fmt.bufPrint(&text, "[workflows]\n{s} = {d}\n", .{ key, v }));
+            @import("stdx").fs.closeFile(f);
+            try std.testing.expectError(error.InvalidSetting, load(allocator, path));
+        }
+    }
 }
 
 test "config: [workflows] max_lap_rate reaches the runtime config and defaults to 256; below 16 or past 65535 is refused" {

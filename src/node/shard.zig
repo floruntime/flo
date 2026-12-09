@@ -7579,7 +7579,7 @@ pub const Shard = struct {
         if (leads or holds) self.runProducers() else {
             self.duties.clear();
             self.processing_handler.stopLeading(self);
-            if (self.workflow_handler.memory_held > 0 or self.workflow_handler.quota_held > 0) self.workflow_handler.dropHolds(self);
+            if (self.workflow_handler.anyHeld()) self.workflow_handler.dropHolds(self);
         }
 
         // Shard 0's leader keeps the memory-budget settings rows current. It
@@ -7750,7 +7750,7 @@ pub const Shard = struct {
         // scheduled ones (interval → start runs), once the caches are built.
         const built = self.workflow_handler.caches_built;
         // Halted, nothing is held at the share: the halt holds it.
-        if (self.halted != null and (self.workflow_handler.memory_held > 0 or self.workflow_handler.quota_held > 0)) self.workflow_handler.dropHolds(self);
+        if (self.halted != null and self.workflow_handler.anyHeld()) self.workflow_handler.dropHolds(self);
         if (!self.heldIfHalted(.stream_triggers, self.workflow_handler.stream_triggers.count() > 0)) {
             if (built) self.workflow_handler.tickStreamTriggers(self);
             self.duties.note(.stream_triggers, null, now);
@@ -19484,7 +19484,7 @@ const FollowerTest = struct {
 };
 
 test "Shard: a start leaves its run to step on every replica; the leader logs its step once while it may apply" {
-    const start = [_]u8{ 2, 0, 'w', 'f', 1, 0, '1', 1 } ++ [_]u8{ 0, 0, 0, 0, 0 };
+    const start = [_]u8{ 2, 0, 'w', 'f', 1, 0, '1', 1 } ++ [_]u8{ 0, 0, 0, 0, 0, 0 };
     var pbuf: [128]u8 = undefined;
     const e = entry_mod.buildCommandEntry(.workflow_start, 0, 1, 1, 0, .default, wf_test_key(.default, "r1"), &start, &pbuf).?;
 
@@ -24176,7 +24176,7 @@ test "Shard: a node keeps its workflow caches only while it leads: built from th
     // A follower applies a start and indexes nothing; leading, it builds the
     // index from the store.
     {
-        const start = [_]u8{ 2, 0, 'w', 'f', 1, 0, '1', 1 } ++ [_]u8{ 0, 0, 0, 0, 0 };
+        const start = [_]u8{ 2, 0, 'w', 'f', 1, 0, '1', 1 } ++ [_]u8{ 0, 0, 0, 0, 0, 0 };
         var pbuf: [128]u8 = undefined;
         const e = entry_mod.buildCommandEntry(.workflow_start, 0, 1, 1, 0, .default, wf_test_key(.default, "r1"), &start, &pbuf).?;
         var t: FollowerTest = undefined;
@@ -32207,8 +32207,8 @@ test "Shard: a start's chosen run id is read from its value, and a start with no
 
 /// A run of "wf" started at `key`, applied on `wh`'s store as its shard applies one.
 fn wfTestStart(wh: *WorkflowHandler, key: []const u8) !void {
-    // [wf_len][wf][ver_len][ver][status: running][evt_len][idem_len][no trigger]
-    const start = [_]u8{ 2, 0, 'w', 'f', 1, 0, '1', 1, 0, 0, 0, 0, 0 };
+    // [wf_len][wf][ver_len][ver][status: running][evt_len][idem_len][no trigger][no rate]
+    const start = [_]u8{ 2, 0, 'w', 'f', 1, 0, '1', 1, 0, 0, 0, 0, 0, 0 };
     var out: persistence_mod.Result = .{};
     try wh.replayStart(key, &start, 1, &out);
     try std.testing.expect(out.refused() == null);
