@@ -1860,8 +1860,13 @@ test "Runtime: an admin socket is unsafe unless it is a socket this user owns th
 fn openSockets() std.StaticBitSet(1024) {
     var set: std.StaticBitSet(1024) = .empty;
     for (0..1024) |fd| {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(@intCast(fd), &st) == 0 and st.mode & std.c.S.IFMT == std.c.S.IFSOCK) set.set(fd);
+        if (@import("builtin").os.tag == .linux) {
+            var sx: std.os.linux.Statx = undefined;
+            if (std.c.statx(@intCast(fd), "", std.c.AT.EMPTY_PATH, .{ .TYPE = true }, &sx) == 0 and sx.mode & std.c.S.IFMT == std.c.S.IFSOCK) set.set(fd);
+        } else {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(@intCast(fd), &st) == 0 and st.mode & std.c.S.IFMT == std.c.S.IFSOCK) set.set(fd);
+        }
     }
     return set;
 }
