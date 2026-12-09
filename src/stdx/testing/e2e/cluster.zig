@@ -172,6 +172,7 @@ pub const ClusterContext = struct {
             errdefer if (self.endpoints[i]) |e| allocator.free(e);
             self.clis[i] = try CliRunner.init(allocator, self.servers[i].?.flo_binary, self.endpoints[i].?);
             errdefer if (self.clis[i]) |c| c.deinit();
+            if (self.servers[i].?.adminConfig()) |c| try self.clis[i].?.setNodeConfig(c);
         }
 
         try self.awaitFormed(config.formation_delay_ns);
@@ -427,6 +428,8 @@ pub const ClusterContext = struct {
         const endpoint = try server.getEndpoint(self.allocator);
         errdefer self.allocator.free(endpoint);
         const cli = try CliRunner.init(self.allocator, server.flo_binary, endpoint);
+        errdefer cli.deinit();
+        if (server.adminConfig()) |c| try cli.setNodeConfig(c);
         if (self.clis[node]) |old| old.deinit();
         if (self.endpoints[node]) |old| self.allocator.free(old);
         self.clis[node] = cli;

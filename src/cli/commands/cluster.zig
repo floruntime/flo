@@ -1,27 +1,28 @@
 //! Cluster management commands for Flo CLI
 //!
 //! Usage:
-//!   flo cluster status [--endpoint <host:port>]     Show cluster health
-//!   flo cluster members [--endpoint <host:port>]    List cluster members
+//!   flo cluster status [--data-dir D]               Show cluster health
+//!   flo cluster members [--data-dir D]              List cluster members
 //!   flo cluster promote <id>... [--data-dir D]      Make caught-up replicas voters
 //!   flo cluster remove <id> [--yes] [--data-dir D]  Remove a member
 //!   flo cluster repair skip --index I [--yes]       Skip the entry the group halted at
 //!
 //! promote, remove and repair administer the node: they go to its admin
 //! socket (--config/--data-dir locate it), which carries them to the leader.
-//! status and members are reads, served on the client --endpoint.
+//! status and members describe the node and its group, so they go to its
+//! admin socket too: the one --config/--data-dir name, or this user's node
+//! at the default data directory. --endpoint/--port ask a server's client
+//! port instead.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const commander = @import("../commander/mod.zig");
 const proto = @import("../../protocol/proto.zig");
 const output = @import("../output.zig");
-const cli_config = @import("../config.zig");
+const admin = @import("../admin.zig");
 const outcome = @import("../outcome.zig");
 const client_mod = @import("../client/mod.zig");
 const wire = @import("../../protocol/cluster_wire.zig");
-const server_cmd = @import("server.zig");
-const stdx = @import("stdx");
 const EntryType = @import("../../storage/ual/entry.zig").EntryType;
 
 /// Wrapper to cast *anyopaque to *Context
@@ -52,9 +53,11 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
                 .about("Show cluster status and health")
                 .examples(&.{
                     "flo cluster status",
-                    "flo cluster status --endpoint localhost:9000",
+                    "flo cluster status --data-dir /var/lib/flo",
                     "flo cluster status -o json",
                 })
+                .stringFlag("config", 'c', "", admin.CONFIG_FLAG_HELP)
+                .stringFlag("data-dir", 'd', "", admin.DATA_DIR_FLAG_HELP)
                 .action(wrapHandler(runStatus)),
         )
         .subcommand(
@@ -63,9 +66,11 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
                 .about("List all cluster members")
                 .examples(&.{
                     "flo cluster members",
-                    "flo cluster members --endpoint localhost:9000",
+                    "flo cluster members --data-dir /var/lib/flo",
                     "flo cluster members -o json",
                 })
+                .stringFlag("config", 'c', "", admin.CONFIG_FLAG_HELP)
+                .stringFlag("data-dir", 'd', "", admin.DATA_DIR_FLAG_HELP)
                 .action(wrapHandler(runMembers)),
         )
         .subcommand(
@@ -157,13 +162,11 @@ fn formatNodeId(buf: *[11]u8, node_id: u32) []const u8 {
     return buf[0..10];
 }
 
-/// Sends one request to the endpoint and returns its ok answer; the caller
-/// frees it.
-fn ask(ctx: *commander.Context, op: proto.OpCode, value: []const u8) commander.Error!client_mod.Response {
-    const endpoint = cli_config.getEndpoint(ctx);
-    var client = client_mod.Client.init(ctx.allocator, endpoint);
+/// Sends one request to `to` and returns its ok answer; the caller frees
+/// it.
+fn ask(ctx: *commander.Context, to: admin.Target, op: proto.OpCode, value: []const u8) commander.Error!client_mod.Response {
+    var client = try admin.openTarget(ctx, to);
     defer client.deinit();
-    client.connect() catch |err| return outcome.connectFailed(ctx, err, endpoint);
     var response = client.sendRequest(op, "", "", value) catch |err| return outcome.requestFailed(ctx, err);
     outcome.check(ctx, response) catch |err| {
         response.deinit();
@@ -173,10 +176,12 @@ fn ask(ctx: *commander.Context, op: proto.OpCode, value: []const u8) commander.E
 }
 
 fn runStatus(ctx: *commander.Context) commander.Error!void {
-    const endpoint = cli_config.getEndpoint(ctx);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const to = try admin.target(ctx, &path_buf);
+    const endpoint = to.address();
     const json_output = output.getFormat(ctx) == .json;
 
-    var response = try ask(ctx, .cluster_status, "");
+    var response = try ask(ctx, to, .cluster_status, "");
     defer response.deinit();
 
     const status = wire.Status.decode(response.data) catch return outcome.malformed(ctx, "cluster status");
@@ -237,7 +242,8 @@ fn runStatus(ctx: *commander.Context) commander.Error!void {
 fn runMembers(ctx: *commander.Context) commander.Error!void {
     const json_output = output.getFormat(ctx) == .json;
 
-    var response = try ask(ctx, .cluster_members, "");
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var response = try ask(ctx, try admin.target(ctx, &path_buf), .cluster_members, "");
     defer response.deinit();
     const list = wire.Members.decode(response.data) catch return outcome.malformed(ctx, "member list");
 
@@ -346,10 +352,7 @@ fn refuseClientEndpoint(ctx: *commander.Context) commander.Error!void {
 /// the client port refuses it — so it goes over the socket, like a repair.
 fn sendChange(ctx: *commander.Context, op: proto.OpCode, value: []const u8) commander.Error!void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try server_cmd.adminSocketPath(ctx, &path_buf);
-    if (path.len > stdx.net.UNIX_PATH_MAX) {
-        return outcome.localRefusal(ctx, "the admin socket {s} is {d} bytes, past the {d} a Unix socket path may hold, so the node started without one. Set [admin] socket to a shorter path in its config and restart it", .{ path, path.len, stdx.net.UNIX_PATH_MAX });
-    }
+    const path = try admin.socketPath(ctx, &path_buf);
     var response = try sendAdmin(ctx, path, op, value);
     response.deinit();
 }
@@ -359,13 +362,7 @@ fn sendChange(ctx: *commander.Context, op: proto.OpCode, value: []const u8) comm
 fn sendAdmin(ctx: *commander.Context, path: []const u8, op: proto.OpCode, value: []const u8) commander.Error!client_mod.Response {
     var client = client_mod.Client.init(ctx.allocator, path);
     defer client.deinit();
-    client.connectUnix(path) catch |err| return switch (err) {
-        error.ConnectionRefused => outcome.localRefusal(ctx, "no server listens on the admin socket {s}: is a node running on this data directory? One that started without its socket logged why", .{path}),
-        error.PermissionDenied => outcome.localRefusal(ctx, "permission denied on the admin socket {s}: run as the user the server runs as", .{path}),
-        // Another user's socket could answer as the server would.
-        error.NotOurs => outcome.localRefusal(ctx, "{s} isn't a socket you own, so it isn't your server's admin socket: run as the user the server runs as, or check [admin] socket", .{path}),
-        else => outcome.localRefusal(ctx, "cannot connect to the admin socket {s}: {s}", .{ path, @errorName(err) }),
-    };
+    try admin.connectSocket(ctx, &client, path);
     var response = client.sendRequest(op, "", "", value) catch |err| return outcome.requestFailed(ctx, err);
     outcome.check(ctx, response) catch |err| {
         response.deinit();
@@ -381,10 +378,7 @@ fn runRepairSkip(ctx: *commander.Context) commander.Error!void {
     const reason = ctx.getString("reason") orelse "";
     if (reason.len > wire.RepairSkip.MAX_REASON) return outcome.usage(ctx, "--reason is {d} bytes; at most {d}", .{ reason.len, wire.RepairSkip.MAX_REASON });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try server_cmd.adminSocketPath(ctx, &path_buf);
-    if (path.len > stdx.net.UNIX_PATH_MAX) {
-        return outcome.localRefusal(ctx, "the admin socket {s} is {d} bytes, past the {d} a Unix socket path may hold, so the node started without one. Set [admin] socket to a shorter path in its config and restart it", .{ path, path.len, stdx.net.UNIX_PATH_MAX });
-    }
+    const path = try admin.socketPath(ctx, &path_buf);
 
     const seq = ctx.getUint("seq") orelse 0;
     const whole = ctx.getBool("whole-entry");

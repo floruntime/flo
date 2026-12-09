@@ -212,7 +212,7 @@ pub fn unixListen(path: []const u8) UnixListenError!UnixListener {
     const parent = (fs.lstatMeta(dir_z) catch return error.Unexpected) orelse return error.Unexpected;
     if (parent.mode & 0o022 != 0 and parent.mode & fs.Meta.ISVTX == 0) return error.UnsafeDirectory;
     if (fs.lstatMeta(path_z) catch return error.Unexpected) |there| {
-        if (!there.isSocket() or there.uid != std.c.getuid()) return error.PathNotOurs;
+        if (!there.isSocket() or there.uid != std.c.geteuid()) return error.PathNotOurs;
         if (unixConnect(path)) |s| {
             s.close();
             return error.PathInUse;
@@ -246,7 +246,7 @@ pub fn unixConnectOwned(path: []const u8) (ConnectError || error{ NameTooLong, N
     const addr = try unixAddress(path);
     const path_z: [*:0]const u8 = @ptrCast(&addr.path);
     const there = (@import("fs.zig").lstatMeta(path_z) catch return error.Unexpected) orelse return error.ConnectionRefused;
-    if (!there.isSocket() or there.uid != std.c.getuid()) return error.NotOurs;
+    if (!there.isSocket() or there.uid != std.c.geteuid()) return error.NotOurs;
     return unixConnect(path);
 }
 

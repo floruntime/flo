@@ -981,6 +981,12 @@ pub const ServerProcess = struct {
         return std.fmt.allocPrint(allocator, "{s}:{d}", .{ self.hostForClients(), self.port });
     }
 
+    /// The config this server was started with, which names its admin
+    /// socket; null when the test started it without one.
+    pub fn adminConfig(self: *const Self) ?[]const u8 {
+        return if (self.config.config_file_missing) null else self.config_file;
+    }
+
     /// Get the data directory path
     pub fn getDataDir(self: *const Self) []const u8 {
         return self.data_dir;
