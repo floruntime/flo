@@ -625,6 +625,8 @@ pub const Runtime = struct {
             return error.InvalidBindAddress;
         };
 
+        @import("reactor.zig").Reactor.warnIfOldKernel();
+
         // A directory refused for its format, or as not Flo's, is left as
         // it was found: without the lock file, if this start made it.
         const lock_was_there = lockFileExists(data_dir);

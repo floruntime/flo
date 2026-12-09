@@ -16,6 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const linux = if (is_linux) std.os.linux else void;
 
 const log = std.log.scoped(.reactor);
@@ -196,8 +197,30 @@ pub const Reactor = struct {
     /// and the multishot re-arm) runs through those two, so one set exercises the
     /// re-arm-or-defer path. Null in production.
     test_arm_error: ?anyerror = null,
+    /// Tests only: while above zero, each `pollAdd` fails with
+    /// `error.SubmissionQueueFull` and counts it down.
+    test_arm_failures: u32 = 0,
+    /// Multishot polls ended with -ECANCELED for a source still registered
+    /// at the poll's generation.
+    cancel_ends: u64 = 0,
 
     const Self = @This();
+
+    /// Once per node: below Linux 6.0 a full completion queue can leave a
+    /// connection never polled again (see the -ECANCELED case in
+    /// iouringProcessCqes). Warn, don't refuse.
+    pub fn warnIfOldKernel() void {
+        if (comptime !is_linux) return;
+        const uts = posix.uname();
+        const release = std.mem.sliceTo(&uts.release, 0);
+        if (kernelBefore6(release)) log.warn("Linux {s} is older than 6.0: under heavy load a connection can stop being read. Flo needs Linux 6.0 or newer.", .{release});
+    }
+
+    fn kernelBefore6(release: []const u8) bool {
+        const end = std.mem.indexOfScalar(u8, release, '.') orelse release.len;
+        const major = std.fmt.parseInt(u32, release[0..end], 10) catch return false;
+        return major < 6;
+    }
 
     pub fn init(allocator: Allocator) !Self {
         if (comptime is_bsd) {
@@ -579,6 +602,10 @@ pub const Reactor = struct {
                 self.test_arm_error = null;
                 return e;
             }
+            if (self.test_arm_failures > 0) {
+                self.test_arm_failures -= 1;
+                return error.SubmissionQueueFull;
+            }
         }
         var tries: u8 = 0;
         while (true) : (tries += 1) {
@@ -669,10 +696,22 @@ pub const Reactor = struct {
         // twice) go at the front of result_cache; this tick's completions follow.
         const start = self.drainDeferredRearm();
 
+        // Take only as many completions as result_cache has room for: each
+        // yields at most one event, so none is dropped. A multishot poll
+        // reports data once, as it arrives, so an event dropped here would
+        // never be reported again. The rest stay in the completion queue for
+        // the next poll.
+        const room = self.result_cache.len - start;
+        if (room == 0) return self.result_cache[0..start];
+        const cqes = self.cqe_buf[0..room];
+
+        // With error events already in hand, return them now rather than wait.
+        if (start > 0) return self.iouringProcessCqes(start, try self.ring.copy_cqes(cqes, 0));
+
         if (timeout_ms) |ms| {
             if (ms == 0) {
                 // Non-blocking: just check for available completions
-                const n = try self.ring.copy_cqes(&self.cqe_buf, 0);
+                const n = try self.ring.copy_cqes(cqes, 0);
                 return self.iouringProcessCqes(start, n);
             }
             // Timed wait: submit a timeout SQE, then block until an event or timeout
@@ -689,16 +728,21 @@ pub const Reactor = struct {
                 error.SignalInterrupt => return self.result_cache[0..start],
                 else => return err,
             };
-            const n = try self.ring.copy_cqes(&self.cqe_buf, 0);
+            const n = try self.ring.copy_cqes(cqes, 0);
             return self.iouringProcessCqes(start, n);
         } else {
             // Block indefinitely until at least one event
-            const n = try self.ring.copy_cqes(&self.cqe_buf, 1);
+            const n = try self.ring.copy_cqes(cqes, 1);
             return self.iouringProcessCqes(start, n);
         }
     }
 
+    /// Each of the `n` CQEs adds at most one event to `result_cache` after the
+    /// `start` already there: a client fd given up on (giveUpSource, then
+    /// `continue`) or a readiness event, never both. iouringPoll copies at
+    /// most `result_cache.len - start` CQEs, so every write below has room.
     fn iouringProcessCqes(self: *Self, start: usize, n: u32) ![]const Event {
+        assert(start + n <= self.result_cache.len);
         var count: usize = start;
         for (self.cqe_buf[0..n]) |cqe| {
             // Skip timeout sentinel CQEs
@@ -734,14 +778,22 @@ pub const Reactor = struct {
             }
 
             // A negative result ends the multishot poll. -ECANCELED is a
-            // deliberate pollRemove (the fd is being dropped) — and older kernels
-            // also end a multishot this way when the completion queue is full —
-            // so let it go. Any other negative end leaves a source that still
+            // deliberate pollRemove (the fd is being dropped or taken off all
+            // interests), so let it go. Linux 5.18 and 5.19 also end a multishot
+            // with -ECANCELED when the completion queue is full, and there that
+            // strands the source: nothing re-arms it. It can't be told from a
+            // remove followed by a fresh add within one tick, where a re-arm
+            // would put a second poll on the fd. From 6.0 a full queue ends the
+            // poll with its events and no F_MORE instead, re-armed below; init
+            // warns on older kernels. Any other negative end leaves a source that still
             // wants events un-polled, so re-arm it; but a re-arm the ring accepts
             // and the kernel fails again at once would hot-loop, so after a run
             // of immediate failures give up rather than spin.
             if (cqe.res < 0) {
-                if (cqe.res == -@as(i32, @backingInt(linux.E.CANCELED))) continue;
+                if (cqe.res == -@as(i32, @backingInt(linux.E.CANCELED))) {
+                    self.cancel_ends += 1;
+                    continue;
+                }
                 source.neg_ends +|= 1;
                 if (source.neg_ends > MAX_NEG_ENDS) {
                     count = self.giveUpSource(fd, source.*, count);
@@ -773,10 +825,10 @@ pub const Reactor = struct {
                 .hangup = (revents & linux.POLL.HUP) != 0,
             };
             if (event.readable or event.writable or event.err or event.hangup) {
-                if (count < self.result_cache.len) {
-                    self.result_cache[count] = event;
-                    count += 1;
-                }
+                // This CQE's one event: count <= start + (CQEs before it) < start + n.
+                assert(count < self.result_cache.len);
+                self.result_cache[count] = event;
+                count += 1;
             }
 
             // A multishot poll the kernel dropped (IORING_CQE_F_MORE not set)
@@ -790,14 +842,15 @@ pub const Reactor = struct {
     /// `fd`. A client fd is surfaced as an error event (appended at `count`) so
     /// the shard closes it; an infrastructure fd cannot be closed, so it is
     /// logged loudly and left. Either way its deferred entry is dropped.
+    /// Called only from iouringProcessCqes, where the appended event is the
+    /// one event of the CQE being processed (the caller then `continue`s), so
+    /// it is counted within that CQE's room.
     fn giveUpSource(self: *Self, fd: i32, source: EventSource, count: usize) usize {
         _ = self.deferred_rearm.swapRemove(fd);
         if (source.tag == .client_read) {
-            if (count < self.result_cache.len) {
-                self.result_cache[count] = .{ .fd = fd, .tag = source.tag, .user_data = source.user_data, .readable = false, .writable = false, .err = true, .hangup = false };
-                return count + 1;
-            }
-            return count;
+            assert(count < self.result_cache.len);
+            self.result_cache[count] = .{ .fd = fd, .tag = source.tag, .user_data = source.user_data, .readable = false, .writable = false, .err = true, .hangup = false };
+            return count + 1;
         }
         if (self.armLogDue()) log.err("reactor: fd {d} ({s}) keeps failing to re-arm; giving up on it", .{ fd, @tagName(source.tag) });
         return count;
@@ -837,8 +890,9 @@ pub const Reactor = struct {
     /// events is simply dropped. One that arms is removed; a client fd that fails
     /// again is surfaced as an error so the shard closes it (rare, loud); an
     /// infrastructure fd (the acceptor pipe, a Raft wake, the inbox) is kept for
-    /// the next tick, since it cannot be closed. Returns how many error events it
-    /// wrote at the front of `result_cache`.
+    /// the next tick, since it cannot be closed, as is a client fd once
+    /// `result_cache` is full of errors. Returns how many error events it wrote
+    /// at the front of `result_cache`.
     fn drainDeferredRearm(self: *Self) usize {
         var errs: usize = 0;
         var i: usize = 0;
@@ -856,13 +910,14 @@ pub const Reactor = struct {
             if (self.pollAdd(pollUserData(fd, source.gen), fd, mask)) |_| {
                 self.deferred_rearm.swapRemoveAt(i);
             } else |_| {
-                if (source.tag == .client_read) {
-                    if (errs < self.result_cache.len) {
-                        self.result_cache[errs] = .{ .fd = fd, .tag = source.tag, .user_data = source.user_data, .readable = false, .writable = false, .err = true, .hangup = false };
-                        errs += 1;
-                    }
+                if (source.tag == .client_read and errs < self.result_cache.len) {
+                    self.result_cache[errs] = .{ .fd = fd, .tag = source.tag, .user_data = source.user_data, .readable = false, .writable = false, .err = true, .hangup = false };
+                    errs += 1;
                     self.deferred_rearm.swapRemoveAt(i);
                 } else {
+                    // An infrastructure fd, or a client fd with no room left
+                    // to report it: kept for the next drain. Dropping it here
+                    // would leave the fd neither polled nor closed.
                     i += 1;
                 }
             }
@@ -1044,6 +1099,39 @@ test "Reactor: a connection not read for a while, with nothing to send, is read 
     try reactor.modifyInterests(pair[0], .{ .readable = true, .writable = false });
     const readable = Seen.of(try reactor.poll(100), pair[0]).?;
     try std.testing.expect(readable.readable);
+}
+
+test "Reactor: reads turned off and on again before a poll report the data waiting, and data sent after" {
+    // A connection held and released within one tick: the old poll's end
+    // and the new one reach the next poll together.
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
+    var reactor = try Reactor.init(std.testing.allocator);
+    defer reactor.deinit();
+    try reactor.addSource(.{ .fd = pair[0], .tag = .client_read, .interests = .{ .readable = true } });
+    const Seen = struct {
+        fn readable(r: *Reactor, fd: i32) !bool {
+            for (0..4) |_| {
+                for (try r.poll(50)) |ev| if (ev.fd == fd and ev.readable) return true;
+            }
+            return false;
+        }
+    };
+    _ = std.c.write(pair[1], "X", 1);
+    try std.testing.expect(try Seen.readable(&reactor, pair[0]));
+    // Off and on, no poll between: the byte still waits, and is reported.
+    try reactor.modifyInterests(pair[0], .{ .readable = false, .writable = false });
+    try reactor.modifyInterests(pair[0], .{ .readable = true, .writable = false });
+    try std.testing.expect(try Seen.readable(&reactor, pair[0]));
+    // Read out; what comes next is reported too: the source isn't lost.
+    var buf: [8]u8 = undefined;
+    _ = std.c.read(pair[0], &buf, buf.len);
+    _ = std.c.write(pair[1], "Y", 1);
+    try std.testing.expect(try Seen.readable(&reactor, pair[0]));
 }
 
 test "Reactor: more interest changes in one tick than the submission queue holds all take effect" {
@@ -1470,5 +1558,119 @@ test "Reactor: a failed internal poll op is counted, but ECANCELED, ENOENT and s
         reactor.cqe_buf[0] = .{ .user_data = iud, .res = 0, .flags = 0 };
         _ = try reactor.iouringProcessCqes(0, 1);
         try std.testing.expectEqual(@as(u64, 1), reactor.internal_op_failures);
+    } else return error.SkipZigTest;
+}
+
+/// `n` socketpairs, each end non-blocking; `fds[i][0]` is the end a
+/// reactor polls, `fds[i][1]` the end a test writes.
+fn testPairs(fds: [][2]std.posix.fd_t) !void {
+    for (fds) |*p| {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, p));
+        try @import("stdx").net.sysFcntlSetNonblocking(p[0]);
+        try @import("stdx").net.sysFcntlSetNonblocking(p[1]);
+    }
+}
+
+fn closePairs(fds: []const [2]std.posix.fd_t) void {
+    for (fds) |p| {
+        _ = std.c.close(p[0]);
+        _ = std.c.close(p[1]);
+    }
+}
+
+test "Reactor: a kernel release below 6 is recognised" {
+    try std.testing.expect(Reactor.kernelBefore6("5.19.0-50-generic"));
+    try std.testing.expect(Reactor.kernelBefore6("4.4.0"));
+    try std.testing.expect(!Reactor.kernelBefore6("6.0.0"));
+    try std.testing.expect(!Reactor.kernelBefore6("7.0.0-1020-azure"));
+    try std.testing.expect(!Reactor.kernelBefore6("7.0.14-linuxkit"));
+    try std.testing.expect(!Reactor.kernelBefore6("garbage"));
+}
+
+/// `failing` client fds whose deferred re-arm fails again (one error event
+/// each, at the front of the result), then a full batch of readable fds:
+/// every error and every readable fd is reported within a few polls.
+fn expectErrorsAheadOfFullBatchKept(failing: usize) !void {
+    const fds = try std.testing.allocator.alloc([2]std.posix.fd_t, MAX_EVENTS + failing);
+    defer std.testing.allocator.free(fds);
+    try testPairs(fds);
+    defer closePairs(fds);
+    var reactor = try Reactor.init(std.testing.allocator);
+    defer reactor.deinit();
+    for (fds) |p| try reactor.addSource(.{ .fd = p[0], .tag = .client_read, .interests = .{ .readable = true } });
+    _ = try reactor.poll(0);
+    for (fds[MAX_EVENTS..]) |p| try reactor.deferred_rearm.put(std.testing.allocator, p[0], {});
+    for (fds[0..MAX_EVENTS]) |p| try std.testing.expectEqual(@as(isize, 1), std.c.write(p[1], "x", 1));
+    reactor.test_arm_failures = @intCast(failing);
+    var seen = std.AutoHashMap(i32, void).init(std.testing.allocator);
+    defer seen.deinit();
+    var errs: usize = 0;
+    for (0..4) |_| {
+        for (try reactor.poll(0)) |ev| {
+            if (ev.err) errs += 1;
+            if (ev.readable) try seen.put(ev.fd, {});
+        }
+    }
+    try std.testing.expectEqual(failing, errs);
+    try std.testing.expectEqual(@as(usize, MAX_EVENTS), seen.count());
+}
+
+test "Reactor: a poll with error events ahead of a full batch of completions loses none of them" {
+    // A multishot poll reports data once, as it arrives: an event dropped
+    // for want of room is never reported again. Error events from deferred
+    // re-arms take the front of the result first: one, all but one slot,
+    // and every slot (no room for completions at all).
+    if (is_linux) {
+        try expectErrorsAheadOfFullBatchKept(1);
+        try expectErrorsAheadOfFullBatchKept(MAX_EVENTS - 1);
+        try expectErrorsAheadOfFullBatchKept(MAX_EVENTS);
+    } else return error.SkipZigTest;
+}
+
+test "Reactor: deferred re-arms that fail when the error room is full stay deferred" {
+    if (is_linux) {
+        var fds: [MAX_EVENTS + 2][2]std.posix.fd_t = undefined;
+        try testPairs(&fds);
+        defer closePairs(&fds);
+        var reactor = try Reactor.init(std.testing.allocator);
+        defer reactor.deinit();
+        for (fds) |p| try reactor.addSource(.{ .fd = p[0], .tag = .client_read, .interests = .{ .readable = true } });
+        _ = try reactor.poll(0);
+        for (fds) |p| try reactor.deferred_rearm.put(std.testing.allocator, p[0], {});
+        // Every re-arm fails: room for MAX_EVENTS error events; the rest
+        // must wait for the next drain, not be dropped un-polled.
+        reactor.test_arm_failures = fds.len;
+        const errs = reactor.drainDeferredRearm();
+        try std.testing.expectEqual(@as(usize, MAX_EVENTS), errs);
+        try std.testing.expectEqual(@as(usize, fds.len - MAX_EVENTS), reactor.deferred_rearm.count());
+    } else return error.SkipZigTest;
+}
+
+test "Reactor: after the completion queue overflows, every fd still reports new data" {
+    // More readable fds than the completion queue holds, all reported
+    // before one poll: whatever the kernel does with a multishot poll it
+    // can't post to (keep it, or end it), each fd must report again.
+    if (is_linux) {
+        const n = 3 * MAX_EVENTS;
+        var fds: [n][2]std.posix.fd_t = undefined;
+        try testPairs(&fds);
+        defer closePairs(&fds);
+        var reactor = try Reactor.init(std.testing.allocator);
+        defer reactor.deinit();
+        for (fds) |p| try reactor.addSource(.{ .fd = p[0], .tag = .client_read, .interests = .{ .readable = true } });
+        _ = try reactor.poll(0);
+        var buf: [8]u8 = undefined;
+        for (0..2) |round| {
+            for (fds) |p| try std.testing.expectEqual(@as(isize, 1), std.c.write(p[1], "x", 1));
+            var seen = std.AutoHashMap(i32, void).init(std.testing.allocator);
+            defer seen.deinit();
+            var polls: usize = 0;
+            while (seen.count() < n and polls < 64) : (polls += 1) {
+                for (try reactor.poll(0)) |ev| if (ev.readable) try seen.put(ev.fd, {});
+            }
+            if (seen.count() < n) std.debug.print("round {d}: {d} of {d} fds reported; ECANCELED ends dropped so far: {d}\n", .{ round, seen.count(), n, reactor.cancel_ends });
+            try std.testing.expectEqual(@as(usize, n), seen.count());
+            for (fds) |p| _ = std.c.read(p[0], &buf, buf.len);
+        }
     } else return error.SkipZigTest;
 }
