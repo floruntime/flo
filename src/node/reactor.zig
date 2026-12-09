@@ -1101,6 +1101,39 @@ test "Reactor: a connection not read for a while, with nothing to send, is read 
     try std.testing.expect(readable.readable);
 }
 
+test "Reactor: reads turned off and on again before a poll report the data waiting, and data sent after" {
+    // A connection held and released within one tick: the old poll's end
+    // and the new one reach the next poll together.
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
+    var reactor = try Reactor.init(std.testing.allocator);
+    defer reactor.deinit();
+    try reactor.addSource(.{ .fd = pair[0], .tag = .client_read, .interests = .{ .readable = true } });
+    const Seen = struct {
+        fn readable(r: *Reactor, fd: i32) !bool {
+            for (0..4) |_| {
+                for (try r.poll(50)) |ev| if (ev.fd == fd and ev.readable) return true;
+            }
+            return false;
+        }
+    };
+    _ = std.c.write(pair[1], "X", 1);
+    try std.testing.expect(try Seen.readable(&reactor, pair[0]));
+    // Off and on, no poll between: the byte still waits, and is reported.
+    try reactor.modifyInterests(pair[0], .{ .readable = false, .writable = false });
+    try reactor.modifyInterests(pair[0], .{ .readable = true, .writable = false });
+    try std.testing.expect(try Seen.readable(&reactor, pair[0]));
+    // Read out; what comes next is reported too: the source isn't lost.
+    var buf: [8]u8 = undefined;
+    _ = std.c.read(pair[0], &buf, buf.len);
+    _ = std.c.write(pair[1], "Y", 1);
+    try std.testing.expect(try Seen.readable(&reactor, pair[0]));
+}
+
 test "Reactor: more interest changes in one tick than the submission queue holds all take effect" {
     // Only io_uring queues changes; kqueue applies each at once.
     if (comptime !is_linux) return error.SkipZigTest;

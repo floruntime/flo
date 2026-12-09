@@ -12664,7 +12664,6 @@ const TestClient = struct {
     }
 };
 
-/// Hand `fd` to `shard` as the acceptor does: written to its acceptor pipe.
 /// An acceptor pipe as the runtime makes one, its read end non-blocking:
 /// `acceptFromPipe` reads until the pipe is empty, and on a blocking pipe
 /// that last read never returns.
@@ -12674,6 +12673,7 @@ fn acceptorPipe() ![2]std.posix.fd_t {
     return fds;
 }
 
+/// Hand `fd` to `shard` as the acceptor does: written to its acceptor pipe.
 fn handOver(pipe_wr: std.posix.fd_t, fd: std.posix.fd_t) !void {
     const v: i32 = fd;
     try std.testing.expectEqual(@as(isize, @sizeOf(i32)), std.c.write(pipe_wr, std.mem.asBytes(&v).ptr, @sizeOf(i32)));
@@ -14094,6 +14094,56 @@ test "Shard: a request read while one of its connection's waits for room runs af
     var out: [1024]u8 = undefined;
     var answers: [2]proto.Response = undefined;
     try ParkTest.responses(b, c.conn, c.pair[1], &out, &answers);
+    try std.testing.expectEqual(@as(u64, 7), answers[0].header.request_id);
+    try std.testing.expectEqual(@as(u64, 8), answers[1].header.request_id);
+    var diag: schema.Diagnostic = .{};
+    try std.testing.expectEqualStrings("v", (try table_run.op("kv.get").response.decodeAll(answers[1].data, &diag)).value);
+}
+
+test "Shard: a request sent while its connection's reads are held for room is answered by the loops alone once the held one goes" {
+    // On Linux a multishot poll reports data once, as it arrives: what came
+    // while reads were off must be read when they come back on.
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    const c = try TestClient.open(b);
+    defer _ = std.c.close(c.pair[1]);
+    try b.reactor.addSource(.{ .fd = c.conn.fd, .tag = .client_read, .interests = .{ .readable = true } });
+    var kbuf: [16]u8 = undefined;
+    const k = try keyOn(b, nextNamespaceId(a), 0, &kbuf);
+    b.runRequest(c.conn, try ParkTest.request(.kv_put, 7, "fresh", k, "v", ""), .client);
+    shard0Answers(&two, b);
+    spendShare(a, 1);
+    _ = b.drainInbox();
+    try std.testing.expect(c.conn.reads_held);
+    // Sent on the socket while held: nothing reads it yet.
+    var body: [64]u8 = undefined;
+    const get = try Shard.serializeRequest(std.testing.allocator, edgeGet(&body, 8, "fresh", k));
+    defer std.testing.allocator.free(get);
+    try std.testing.expectEqual(@as(isize, @intCast(get.len)), std.c.write(c.pair[1], get.ptr, get.len));
+    _ = try b.tick(0);
+    try std.testing.expectEqual(@as(usize, 0), c.conn.read_buf.readable());
+    // From here only the loops run.
+    var out: [1024]u8 = undefined;
+    var got: usize = 0;
+    var answers: [2]proto.Response = undefined;
+    var n: usize = 0;
+    var ticks: usize = 0;
+    while (n < 2 and ticks < 2_000) : (ticks += 1) {
+        _ = try a.tick(0);
+        _ = try b.tick(0);
+        const r = std.c.recv(c.pair[1], out[got..].ptr, out.len - got, std.c.MSG.DONTWAIT);
+        if (r > 0) got += @intCast(r);
+        n = 0;
+        var off: usize = 0;
+        while (n < 2) : (n += 1) {
+            answers[n] = proto.Response.parse(out[off..got]) catch break;
+            off += @sizeOf(proto.ResponseHeader) + answers[n].data.len;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqual(@as(u64, 7), answers[0].header.request_id);
     try std.testing.expectEqual(@as(u64, 8), answers[1].header.request_id);
     var diag: schema.Diagnostic = .{};
