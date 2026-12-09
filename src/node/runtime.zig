@@ -19,6 +19,7 @@
 //! 4. Clean up pipes and resources
 
 const std = @import("std");
+const builtin = @import("builtin");
 const stdx = @import("stdx");
 const log = @import("stdx").log;
 const shard_mod = @import("shard.zig");
@@ -194,6 +195,18 @@ pub fn adminSocketPath(buf: []u8, data_dir: []const u8, configured: ?[]const u8)
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ data_dir, ADMIN_SOCKET_FILENAME });
 }
 
+/// Why the bound admin socket `file` can't be the node's admin door, or
+/// null when it can. The socket is the only check on admin commands, so it
+/// must be a socket this user owns that no group or other user may open.
+/// The server sets 0600 before listening; this catches a file system that
+/// doesn't keep that.
+pub fn adminSocketUnsafe(file: stdx.fs.Meta, uid: u32) ?[]const u8 {
+    if (!file.isSocket()) return "is not a socket";
+    if (file.uid != uid) return "is owned by another user";
+    if (file.mode & 0o077 != 0) return "can be opened by its group or by other users";
+    return null;
+}
+
 /// Take the data dir's lock, or refuse if another server holds it. The lock
 /// is the OS's (flock), so it goes when the holder exits, however it exits.
 pub fn lockDataDir(data_dir: []const u8) !stdx.fs.File {
@@ -344,6 +357,9 @@ pub const Runtime = struct {
     admin_path_len: usize = 0,
     /// The file it bound: only that is removed at stop.
     admin_file: ?stdx.fs.Meta = null,
+    /// What a test says the bound admin socket looks like, in place of the
+    /// file system's answer: no test can make a file system drop a mode.
+    test_admin_file: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
 
     /// Write-ends of shard pipes (slice into pipes for acceptor).
     pipe_write_ends: ?[]i32,
@@ -1033,11 +1049,20 @@ pub const Runtime = struct {
                 log.warn("admin socket: the directory of {s} can be written by other users and isn't sticky; starting without one, so admin commands (flo cluster repair skip) can't reach this node. Set [admin] socket in a directory only this user can write", .{path});
                 return;
             },
+            // A failed chmod leaves no socket: `unixListen` unlinks the
+            // path and closes it before returning, and it never listened.
             else => {
                 log.warn("admin socket: cannot listen at {s}: {s}; starting without one, so admin commands (flo cluster repair skip) can't reach this node", .{ path, @errorName(err) });
                 return;
             },
         };
+        const seen = if (builtin.is_test) self.test_admin_file orelse l.file else l.file;
+        if (adminSocketUnsafe(seen, std.c.geteuid())) |why| {
+            stdx.net.unixUnlink(path, l.file);
+            _ = std.c.close(l.fd);
+            log.err("admin socket: {s} {s}. Anyone who can connect to it can run admin commands on this node, so the server won't start. Put it on a local file system that keeps a file's owner and mode: set [admin] socket to a path in a directory only this user can write", .{ path, why });
+            return error.AdminSocketUnsafe;
+        }
         acc.admin_fd = l.fd;
         self.admin_file = l.file;
         self.admin_path_len = path.len;
@@ -1790,6 +1815,48 @@ test "Runtime: a cluster start that fails after the bulk thread began stops it b
     // The start's own cleanup took the bulk thread down, before the shards
     // whose buffers it writes into: not left to deinit, which comes after.
     try std.testing.expect(runtime.bulk_io == null);
+    try std.testing.expect(runtime.shards == null);
+}
+
+test "Runtime: an admin socket is unsafe unless it is a socket this user owns that no group or other user may open" {
+    const uid: u32 = 501;
+    const ok: stdx.fs.Meta = .{ .dev = 1, .ino = 2, .mode = stdx.fs.Meta.IFSOCK | 0o600, .uid = uid, .ctime_ns = 0 };
+    try std.testing.expectEqual(@as(?[]const u8, null), adminSocketUnsafe(ok, uid));
+    // Owner bits other than read and write don't open it to anyone else.
+    var owner_only = ok;
+    owner_only.mode = stdx.fs.Meta.IFSOCK | 0o700;
+    try std.testing.expectEqual(@as(?[]const u8, null), adminSocketUnsafe(owner_only, uid));
+
+    for ([_]u32{ 0o660, 0o606, 0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o666 }) |bits| {
+        var open = ok;
+        open.mode = stdx.fs.Meta.IFSOCK | bits;
+        try std.testing.expectEqualStrings("can be opened by its group or by other users", adminSocketUnsafe(open, uid).?);
+    }
+    var file = ok;
+    file.mode = 0o100000 | 0o600;
+    try std.testing.expectEqualStrings("is not a socket", adminSocketUnsafe(file, uid).?);
+    try std.testing.expectEqualStrings("is owned by another user", adminSocketUnsafe(ok, uid + 1).?);
+}
+
+test "Runtime: a node whose admin socket other users could open refuses to start and leaves no socket behind" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+    // A short path: the tmp dir's may be past what a Unix socket path holds.
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/flo-unsafe-admin-{d}.sock", .{std.c.getpid()});
+    defer stdx.fs.deleteFileAbsolute(path) catch {};
+
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .admin_socket = path });
+    defer runtime.deinit();
+    // As a file system that ignored the server's chmod would leave it.
+    runtime.test_admin_file = .{ .dev = 0, .ino = 0, .mode = stdx.fs.Meta.IFSOCK | 0o660, .uid = std.c.geteuid(), .ctime_ns = 0 };
+    try std.testing.expectError(error.AdminSocketUnsafe, runtime.start());
+
+    var z: [64]u8 = undefined;
+    const path_z = try std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0);
+    try std.testing.expectEqual(@as(?stdx.fs.Meta, null), try stdx.fs.lstatMeta(path_z));
     try std.testing.expect(runtime.shards == null);
 }
 
