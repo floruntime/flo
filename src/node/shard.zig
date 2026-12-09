@@ -12799,10 +12799,15 @@ test "Shard: a request that arrives while its connection is paused is answered o
     }
     try std.testing.expect(answered);
 
-    // Its large answer is left unread: the connection pauses.
+    // Its large answer is left unread; the next request finds it unsent,
+    // and the connection pauses with that request read but not run.
     const get = try testRequest(.kv_get, 2, "k", "");
     defer std.testing.allocator.free(get);
     try std.testing.expectEqual(@as(isize, @intCast(get.len)), std.c.write(pair[1], get.ptr, get.len));
+    for (0..3) |_| _ = try shard.tick(0);
+    const first = try testRequest(.ping, 98, "", "");
+    defer std.testing.allocator.free(first);
+    try std.testing.expectEqual(@as(isize, @intCast(first.len)), std.c.write(pair[1], first.ptr, first.len));
     ticks = 0;
     while (!shard.getConnection(pair[0]).?.reads_paused and ticks < 20) : (ticks += 1) _ = try shard.tick(0);
     try std.testing.expect(shard.getConnection(pair[0]).?.reads_paused);
@@ -12813,15 +12818,20 @@ test "Shard: a request that arrives while its connection is paused is answered o
     try std.testing.expectEqual(@as(isize, @intCast(ping.len)), std.c.write(pair[1], ping.ptr, ping.len));
     for (0..3) |_| _ = try shard.tick(0);
 
-    // The client drains; the loop alone must answer the ping.
-    const answer_len = @sizeOf(proto.ResponseHeader) + 8 + 4 + value.len + 1;
-    const want = answer_len + @sizeOf(proto.ResponseHeader);
-    const all = try std.testing.allocator.alloc(u8, want + 64);
+    // The client drains; the loop alone must answer both pings, in order.
+    const hdr = @sizeOf(proto.ResponseHeader);
+    const answer_len = hdr + 8 + 4 + value.len + 1;
+    const want = answer_len + 2 * hdr;
+    const all = try std.testing.allocator.alloc(u8, want + 512);
     defer std.testing.allocator.free(all);
-    const got = try answerAfterTicks(&shard, pair[1], all, want, 10_000);
+    var got = try answerAfterTicks(&shard, pair[1], all, want, 10_000);
     try std.testing.expect(got >= want);
-    const pong = try proto.Response.parse(all[answer_len..got]);
-    try std.testing.expectEqual(@as(u64, 99), pong.header.request_id);
+    // A pong has a body too: take the rest of both.
+    got += try answerAfterTicks(&shard, pair[1], all[got..], all.len - got, 50);
+    const pong1 = try proto.Response.parse(all[answer_len..got]);
+    try std.testing.expectEqual(@as(u64, 98), pong1.header.request_id);
+    const pong2 = try proto.Response.parse(all[answer_len + hdr + pong1.header.data_len .. got]);
+    try std.testing.expectEqual(@as(u64, 99), pong2.header.request_id);
 }
 
 test "Shard: a client that sends without reading is paced: its requests wait until its answers drain, then run in order" {
