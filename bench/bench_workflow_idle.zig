@@ -4,6 +4,11 @@
 //! and at each count times one small read, one at a time. A duty that walks
 //! every run on each tick shows here as read latency that grows with the
 //! count.
+//!
+//! It starts runs faster than the default start rate allows, so give its
+//! server a higher one, or starts past the burst are refused and it stops:
+//! `[workflows]` start_rate, start_burst, shard_start_rate and
+//! shard_start_burst at 1000000.
 
 const std = @import("std");
 const src = @import("src");

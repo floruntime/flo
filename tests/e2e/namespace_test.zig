@@ -847,7 +847,8 @@ fn heldOn(ctx: *stdx.testing.TestContext, ns: []const u8, shard: u16) !struct { 
 
 test "e2e/namespace: on 12 shards, in a namespace of its own, a run's steps are held once its shard's history reaches the part, info shows it held there alone, and it goes on once the quota is lifted" {
     const shards = 12;
-    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
+    // Ninety starts on one shard back to back; this tests the quota, not the start rate.
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .extra_config = stdx.testing.NO_START_LIMIT } });
     defer ctx.deinit();
     const ns = "qh-ns";
     try ctx.exec(&.{ "namespace", "create", ns });
@@ -946,7 +947,8 @@ test "e2e/namespace: on 12 shards, in a namespace of its own, a run's steps are 
 
 test "e2e/namespace: on 12 shards, in a namespace of its own, a run's steps held at its shard's part go on once runs there are deleted" {
     const shards = 12;
-    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
+    // Ninety starts on one shard back to back; this tests the quota, not the start rate.
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .extra_config = stdx.testing.NO_START_LIMIT } });
     defer ctx.deinit();
     const ns = "qd-ns";
     try ctx.exec(&.{ "namespace", "create", ns });
@@ -1047,7 +1049,8 @@ fn runsOf(ctx: *stdx.testing.TestContext, ns: []const u8, wf: []const u8) !usize
 
 test "e2e/namespace: on 12 shards, in a namespace of its own, a schedule and a trigger at their shard's part start nothing, and start again once the quota is lifted" {
     const shards = 12;
-    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
+    // Ninety starts on one shard back to back; this tests the quota, not the start rate.
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .extra_config = stdx.testing.NO_START_LIMIT } });
     defer ctx.deinit();
     const ns = "qs-ns";
     try ctx.exec(&.{ "namespace", "create", ns });

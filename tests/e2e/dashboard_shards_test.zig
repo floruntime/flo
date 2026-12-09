@@ -245,8 +245,9 @@ test "e2e/dashboard: on many shards, the runs list holds every run of the asked 
 }
 
 test "e2e/dashboard: a runs list asks each of its first 100 runs' status, and no more" {
+    // 103 starts back to back; this tests the runs list, not the start rate.
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
-        .server = .{ .dashboard_enabled = true },
+        .server = .{ .dashboard_enabled = true, .extra_config = stdx.testing.NO_START_LIMIT },
     });
     defer ctx.deinit();
     const def =
