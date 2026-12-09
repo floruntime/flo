@@ -4,6 +4,11 @@
 //! completes as its worker; the time is from that completion's answer to
 //! the parent's status reading completed, polled. It spans the child's
 //! completion, the parent resuming on it, and the parent's own completion.
+//!
+//! It starts runs faster than the default start rate allows, so give its
+//! server a higher one, or starts past the burst are refused and it stops:
+//! `[workflows]` start_rate, start_burst, shard_start_rate and
+//! shard_start_burst at 1000000.
 
 const std = @import("std");
 const src = @import("src");

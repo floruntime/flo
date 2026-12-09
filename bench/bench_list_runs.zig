@@ -4,6 +4,11 @@
 //! matches nothing, so each page reads its bound of index rows, the most a
 //! page reads, and answers none with more. The walk doesn't yield, so this
 //! is how long the page holds its shard.
+//!
+//! It starts runs faster than the default start rate allows, so give its
+//! server a higher one, or starts past the burst are refused and it stops:
+//! `[workflows]` start_rate, start_burst, shard_start_rate and
+//! shard_start_burst at 1000000.
 
 const std = @import("std");
 const src = @import("src");

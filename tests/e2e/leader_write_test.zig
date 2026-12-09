@@ -172,7 +172,8 @@ test "e2e/leader-write: after failover, a delete without --force never drops a s
 }
 
 test "e2e/leader-write: after failover, a cancel never overwrites how a run the old leader committed finished" {
-    var cluster = try ClusterContext.init(testing.allocator, .{ .node_count = 3, .durability = .sync });
+    // Its BURST starts go back to back; this tests cancel, not the start rate.
+    var cluster = try ClusterContext.init(testing.allocator, .{ .node_count = 3, .durability = .sync, .node_config = @splat(stdx.testing.NO_START_LIMIT) });
     defer cluster.deinit();
     errdefer cluster.printLogs();
     try cluster.execOnWithRetry(0, &.{ "kv", "set", "up", "v" }, 40, 250);

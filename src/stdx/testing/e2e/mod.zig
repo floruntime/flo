@@ -45,6 +45,12 @@ pub const CommandResult = @import("client.zig").CommandResult;
 pub const HttpRunner = @import("http.zig").HttpRunner;
 pub const HttpResponse = @import("http.zig").HttpResponse;
 
+/// Config for a test that starts more runs in one namespace than the
+/// default start burst allows back to back, and isn't testing the rate:
+/// with it, whether a start is refused can't depend on how fast the
+/// machine runs the starts.
+pub const NO_START_LIMIT = "[workflows]\nstart_rate = 1000000\nstart_burst = 1000000\nshard_start_rate = 1000000\nshard_start_burst = 1000000\n";
+
 // Cluster testing
 pub const cluster = @import("cluster.zig");
 pub const ClusterContext = cluster.ClusterContext;
