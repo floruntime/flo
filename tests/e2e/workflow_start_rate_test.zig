@@ -1,7 +1,7 @@
 //! A namespace starts runs on each shard no faster than `[workflows]
 //! start_rate`. A client start over it is refused by status, `limit`, with
 //! the reason `start_rate` and nothing run; once the bucket refills a start
-//! goes again. A trigger over it is held, and starts every event in time.
+//! goes again. A trigger or a child over it is held, and starts in time.
 
 const std = @import("std");
 const testing = std.testing;
@@ -175,4 +175,55 @@ test "e2e/workflow_start_rate: on 12 shards a trigger over the rate is held, not
     // And no more: none started twice.
     stdx.time.sleep(1500 * std.time.ns_per_ms);
     try testing.expectEqual(@as(usize, EVENTS), try runsOf(ctx, "fed"));
+}
+
+const KIDS = 6;
+
+const KID =
+    \\{"kind":"Workflow","name":"kid","version":"1.0.0",
+    \\"start":{"run":"@workflow/none","transitions":{"success":"flo.Completed","failure":"flo.Completed","target_not_found":"flo.Completed"}}}
+;
+
+test "e2e/workflow_start_rate: a parent's children over the rate are held, not refused: each starts once, at the rate, and the parent completes" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{
+        .shards = 1,
+        .extra_config = "[workflows]\nstart_rate = 2\nstart_burst = 1\n",
+    } });
+    defer ctx.deinit();
+
+    // The parent calls `kid` KIDS times, one after another.
+    var db: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&db);
+    try w.writeAll(
+        \\{"kind":"Workflow","name":"par","version":"1.0.0",
+        \\"start":{"run":"@workflow/kid","transitions":{"success":"k1","failure":"flo.Failed"}},"steps":{
+    );
+    for (1..KIDS) |i| {
+        var nb: [16]u8 = undefined;
+        const next = if (i + 1 == KIDS) "flo.Completed" else try std.fmt.bufPrint(&nb, "k{d}", .{i + 1});
+        try w.print("{s}\"k{d}\":{{\"run\":\"@workflow/kid\",\"transitions\":{{\"success\":\"{s}\",\"failure\":\"flo.Failed\"}}}}", .{ if (i == 1) "" else ",", i, next });
+    }
+    try w.writeAll("}}");
+    const def = w.buffered();
+
+    for ([_]struct { []const u8, []const u8 }{ .{ KID, "e2e-rate-kid.yaml" }, .{ def, "e2e-rate-par.yaml" } }) |d| {
+        const path = try stdx.testing.writeTempYaml(testing.allocator, d[0], d[1]);
+        defer stdx.testing.cleanupTempFile(testing.allocator, path);
+        try ctx.exec(&.{ "workflow", "create", "-f", path });
+    }
+
+    const began = stdx.time.monotonicMs();
+    try ctx.exec(&.{ "workflow", "start", "par", "{}", "--run-id", "p1" });
+    const deadline = began + 30_000;
+    while (stdx.time.monotonicMs() < deadline) : (stdx.time.sleep(100 * std.time.ns_per_ms)) {
+        const st = try ctx.execCapture(&.{ "workflow", "status", "p1" });
+        if (std.mem.indexOf(u8, st, "completed") != null) break;
+    }
+    const took = stdx.time.monotonicMs() - began;
+    const st = try ctx.execCapture(&.{ "workflow", "status", "p1" });
+    try testing.expect(std.mem.indexOf(u8, st, "completed") != null);
+    // Seven starts at 2 a second from one token: held, at least 2.5 s.
+    try testing.expect(took >= 2500);
+    // Each child started once.
+    try testing.expectEqual(@as(usize, KIDS), try runsOf(ctx, "kid"));
 }

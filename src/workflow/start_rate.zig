@@ -154,9 +154,8 @@ pub fn decide(shard: *Shard, ns: *Ns, now_ms: i64, l: Limits) Verdict {
     // Contended: the shard's bucket below half its burst. Each namespace
     // then takes at most its share of a window; one left unused isn't
     // handed on. The cutoff reads only the bucket and the operator's
-    // burst, never how many namespaces ask: a tenant could raise that by
-    // spreading over namespaces, and widen the band where it takes more
-    // than its share. Above it an idle shard throttles no namespace below
+    // burst, never how many namespaces ask, so the asking can't move where
+    // shares begin. Above it an idle shard throttles no namespace below
     // its own rate.
     const contended = @as(u64, shard_has) * 2 < @as(u64, l.shard_burst) * START;
     if (contended) {

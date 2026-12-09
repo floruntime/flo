@@ -9,13 +9,11 @@ pub const Duty = enum { processing, stream_triggers, schedules, workflow_steps, 
 pub const Reason = enum {
     shard_halted,
     sink_halted,
-    start_rate,
 
     fn text(r: Reason) []const u8 {
         return switch (r) {
             .shard_halted => "the shard is halted",
             .sink_halted => "a sink's shard is halted",
-            .start_rate => "the start rate holds its starts",
         };
     }
 };
