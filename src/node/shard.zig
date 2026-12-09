@@ -12665,6 +12665,15 @@ const TestClient = struct {
 };
 
 /// Hand `fd` to `shard` as the acceptor does: written to its acceptor pipe.
+/// An acceptor pipe as the runtime makes one, its read end non-blocking:
+/// `acceptFromPipe` reads until the pipe is empty, and on a blocking pipe
+/// that last read never returns.
+fn acceptorPipe() ![2]std.posix.fd_t {
+    const fds = try @import("stdx").io.pipe();
+    try @import("stdx").net.sysFcntlSetNonblocking(fds[0]);
+    return fds;
+}
+
 fn handOver(pipe_wr: std.posix.fd_t, fd: std.posix.fd_t) !void {
     const v: i32 = fd;
     try std.testing.expectEqual(@as(isize, @sizeOf(i32)), std.c.write(pipe_wr, std.mem.asBytes(&v).ptr, @sizeOf(i32)));
@@ -12686,7 +12695,7 @@ fn answerAfterTicks(shard: *Shard, fd: std.posix.fd_t, out: []u8, want: usize, m
 test "Shard: a connection whose request arrived before it was handed over is answered, with nothing more sent" {
     // On Linux a connection's poll reports data as it arrives; bytes that
     // came first must still be read once the shard registers the fd.
-    const pipe_fds = try @import("stdx").io.pipe();
+    const pipe_fds = try acceptorPipe();
     defer _ = std.c.close(pipe_fds[0]);
     defer _ = std.c.close(pipe_fds[1]);
     var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
@@ -12711,7 +12720,7 @@ test "Shard: a connection whose request arrived before it was handed over is ans
 }
 
 test "Shard: several connections handed over in one wake, each with its request sent, are all answered" {
-    const pipe_fds = try @import("stdx").io.pipe();
+    const pipe_fds = try acceptorPipe();
     defer _ = std.c.close(pipe_fds[0]);
     defer _ = std.c.close(pipe_fds[1]);
     var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
@@ -12754,7 +12763,7 @@ test "Shard: several connections handed over in one wake, each with its request 
 test "Shard: a request that arrives while its connection is paused is answered once the client drains, with nothing more sent" {
     // Only the loop runs: a readable event that came while the connection
     // was paused isn't reported again on Linux, so the resume must read.
-    const pipe_fds = try @import("stdx").io.pipe();
+    const pipe_fds = try acceptorPipe();
     defer _ = std.c.close(pipe_fds[0]);
     defer _ = std.c.close(pipe_fds[1]);
     var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
