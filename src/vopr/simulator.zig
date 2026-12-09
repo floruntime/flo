@@ -48,6 +48,8 @@ const kv_reap_workload = @import("kv_reap_workload.zig");
 const group_family = @import("group_family.zig");
 const group_workload = @import("group_workload.zig");
 const namespace_entries = @import("../protocol/namespace_entries.zig");
+const access_entries = @import("../protocol/access_entries.zig");
+const access_machine = @import("../access/machine.zig");
 const settings_entries = @import("../protocol/settings_entries.zig");
 const schema = @import("../protocol/schema.zig");
 const quota_walk_mod = @import("../settings/quota_walk.zig");
@@ -155,6 +157,10 @@ pub const Invariant = enum {
     /// keeps true: an id of its own, below the next free one, and the live
     /// count one past the names.
     ns_rule,
+    /// An access row or count breaks what every access entry keeps true.
+    access_rule,
+    /// The copy built from the access rows answers otherwise than they say.
+    access_copy,
     convergence,
     api_error, // error return from a public API on protocol-legal input
 };
@@ -480,6 +486,8 @@ const SimNode = struct {
     groups_term_since_ns: u64 = 0,
     /// Shard 0's namespace handler, on this replica's own table.
     ns: families.Namespaces,
+    /// Shard 0's access rows.
+    access: families.Access,
     /// Its leader's walk of that table for the quota parts to bind, as a
     /// shard's leader walks its own. Leader memory: none after a restart.
     quota_walk: quota_walk_mod.Walk = .{},
@@ -651,7 +659,7 @@ const SimIo = struct {
 const Canon = struct { term: u64, hash: u64, op_id: ?u64, recorded_at: u64 };
 /// The server machines' families compared: KV's, then actions', then
 /// queues', groups', then the namespaces.
-const SAMPLED = families.Kv.FAMILIES.len + families.Actions.FAMILIES.len + families.Queues.FAMILIES.len + group_family.SUMS + families.Jobs.FAMILIES.len + workflow_defs_family.WorkflowDefs.FAMILIES.len + workflow_runs_family.WorkflowRuns.FAMILIES.len + 1;
+const SAMPLED = families.Kv.FAMILIES.len + families.Actions.FAMILIES.len + families.Queues.FAMILIES.len + group_family.SUMS + families.Jobs.FAMILIES.len + workflow_defs_family.WorkflowDefs.FAMILIES.len + workflow_runs_family.WorkflowRuns.FAMILIES.len + families.Access.FAMILIES.len + 1;
 const Sums = [SAMPLED]u64;
 const StateCanon = struct { history: u64, checksum: u64, rebuilt: bool, sums: ?Sums, pool: u64 = 0 };
 
@@ -665,7 +673,7 @@ const APPLY_BUF_FLOOR = 64 * 1024;
 
 /// What a checksum mismatch names, by family.
 const MISMATCH = blk: {
-    const names = [_][]const u8{ "kv.value", "kv.history", "kv.ns_counts" } ++ families.Actions.NAMES ++ families.Queues.NAMES ++ group_family.NAMES ++ families.Jobs.NAMES ++ workflow_defs_family.WorkflowDefs.FAMILY_NAMES ++ workflow_runs_family.WorkflowRuns.FAMILY_NAMES ++ [_][]const u8{"namespaces"};
+    const names = [_][]const u8{ "kv.value", "kv.history", "kv.ns_counts" } ++ families.Actions.NAMES ++ families.Queues.NAMES ++ group_family.NAMES ++ families.Jobs.NAMES ++ workflow_defs_family.WorkflowDefs.FAMILY_NAMES ++ workflow_runs_family.WorkflowRuns.FAMILY_NAMES ++ families.Access.NAMES ++ [_][]const u8{"namespaces"};
     var out: [SAMPLED][2][]const u8 = undefined;
     for (names, &out) |name, *m| m.* = .{
         "two replicas hold different " ++ name ++ " after the same history",
@@ -1040,6 +1048,7 @@ pub const Summary = struct {
     ns_submits: NsSubmits,
     ns_stale_from_ready: u64,
     ns: families.Namespaces.Counts,
+    access: families.Access.Counts,
     violation_count: usize,
 };
 
@@ -1132,6 +1141,10 @@ pub const Simulator = struct {
     /// what their leaders did with them at submit.
     ns_counts: families.Namespaces.Counts = .{},
     ns_submits: NsSubmits = .{},
+    /// Access entries at apply, each counted once: keyed by index and
+    /// payload, as an index can hold another entry after a new term.
+    access_counts: families.Access.Counts = .{},
+    access_seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Acked ops not in canonical history once a violation had stopped the
     /// run: how many, and the first.
     durability_after_stop: ?struct { count: u64, term: u64, index: u64 } = null,
@@ -1226,6 +1239,7 @@ pub const Simulator = struct {
                 .wf_runs = workflow_runs_family.WorkflowRuns.init(allocator),
                 .groups = group_family.ConsumerGroups.init(allocator),
                 .ns = families.Namespaces.init(allocator),
+                .access = families.Access.init(allocator),
             };
             node.groups.config_percent = scenario.stream_config_percent;
             node.wf_runs.bulk_percent = scenario.bulk_delete_percent;
@@ -1270,6 +1284,7 @@ pub const Simulator = struct {
             node.wf_runs.deinit();
             node.groups.deinit();
             node.ns.deinit();
+            node.access.deinit();
             self.allocator.free(node.replica.rpc_entries);
             self.allocator.free(node.replica.rpc_arena);
             self.allocator.free(node.replica.rpc_out);
@@ -1283,6 +1298,7 @@ pub const Simulator = struct {
         self.crash_ticks.deinit(self.allocator);
         self.ns_ready.deinit(self.allocator);
         self.ns_seen.deinit(self.allocator);
+        self.access_seen.deinit(self.allocator);
         self.allocator.free(self.apply_buf);
         self.allocator.free(self.action_buf);
         self.allocator.free(self.runs_buf);
@@ -1544,6 +1560,7 @@ pub const Simulator = struct {
         node.wf_runs.reset();
         node.groups.reset();
         node.ns.reset();
+        node.access.reset();
         node.quota_walk = .{};
         if (self.scenario.memory_share > 0) bindShare(node, self.scenario.memory_share);
         if (self.extension) |x| x.reset(x.ctx, node.id);
@@ -2135,6 +2152,7 @@ pub const Simulator = struct {
         if (self.scenario.workflow_percent > 0 and self.action_prng.random().uintLessThan(u8, 100) < self.scenario.workflow_percent) return self.submitWorkflowDefOp(target);
         if (self.scenario.kv_reap_percent > 0 and self.action_prng.random().uintLessThan(u8, 100) < self.scenario.kv_reap_percent) return self.submitKvReapOp(target);
         if (self.scenario.quota_percent > 0 and self.action_prng.random().uintLessThan(u8, 100) < self.scenario.quota_percent) return self.submitQuotaOp(target);
+        if (self.scenario.access_percent > 0 and self.action_prng.random().uintLessThan(u8, 100) < self.scenario.access_percent) return self.submitAccessOp(target);
         const op = try self.workload.nextOp();
         if (op.entry_type == .namespace_create) return self.submitCreate(target, op.id, op.payload);
         // Production refuses a client write on a leader still applying earlier
@@ -2193,6 +2211,73 @@ pub const Simulator = struct {
     /// leader's binds of the parts its walk finds due, as a shard's leader
     /// proposes them (`quota_walk`). One group stands for every shard: the
     /// part is the whole quota.
+    /// An access entry, as shard 0's admin ops will propose one: ids from
+    /// the leader's applied rows, now and then a stale, reserved or wrong
+    /// one, so the machine's named refusals are met too.
+    fn submitAccessOp(self: *Simulator, target: *SimNode) !void {
+        if (!target.raft.leaderReady()) {
+            self.leader_not_ready_refused += 1;
+            return;
+        }
+        const A = families.Access;
+        const ae = access_entries;
+        const r = self.action_prng.random();
+        const rd = target.access.read();
+        const m = access_machine.meta(rd);
+        // Mostly an id given; now and then 0 or the next, never given.
+        const any_p = if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u64, m.next_principal_id + 1) else r.intRangeLessThan(u64, 1, @max(2, m.next_principal_id));
+        const any_k = if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u64, m.next_key_id + 1) else r.intRangeLessThan(u64, 1, @max(2, m.next_key_id));
+        const buf = self.action_buf;
+        const payload: []const u8, const etype: entry_mod.EntryType = switch (r.uintLessThan(u8, 16)) {
+            0...2 => blk: {
+                const id: u64 = switch (r.uintLessThan(u8, 10)) {
+                    0 => access_machine.SYSTEM,
+                    1 => m.next_principal_id -| 1,
+                    else => m.next_principal_id,
+                };
+                // A name of its own, but now and then one another took.
+                var nb: [24]u8 = undefined;
+                const name = std.fmt.bufPrint(&nb, "p{d}", .{if (r.uintLessThan(u8, 8) == 0) any_p else id}) catch unreachable;
+                var gb: [4 * ae.Grant.max_size]u8 = undefined;
+                var w: schema.Writer = .{ .buf = &gb };
+                const n = r.uintAtMost(u8, 3);
+                for (0..n) |_| ae.Grant.encode(&w, .{ .role = @fromBackingInt(@intCast(r.intRangeAtMost(u8, 1, 3))), .pattern = A.PATTERNS[r.uintLessThan(usize, A.PATTERNS.len)] }) catch return;
+                break :blk .{ ae.PrincipalCreate.encodeInto(buf, .{ .principal_id = id, .name = name, .grants = .{ .bytes = w.written(), .count = n } }) catch return, .access_principal_create };
+            },
+            3...5 => blk: {
+                const id = if (r.uintLessThan(u8, 8) == 0) m.next_key_id -| 1 else m.next_key_id;
+                const s = A.sha(id);
+                break :blk .{ ae.KeyCreate.encodeInto(buf, .{ .key_id = id, .principal_id = any_p, .sha256 = &s }) catch return, .access_key_create };
+            },
+            6...7 => blk: {
+                const owner = if (access_machine.key(rd, any_k)) |k| (if (r.uintLessThan(u8, 8) == 0) k.principal_id + 1 else k.principal_id) else any_p;
+                break :blk .{ ae.KeyRevoke.encodeInto(buf, .{ .key_id = any_k, .principal_id = owner }) catch return, .access_key_revoke };
+            },
+            8 => .{ ae.KeyId.encodeInto(buf, .{ .key_id = any_k }) catch return, .access_key_delete },
+            9...10 => .{ ae.GrantSet.encodeInto(buf, .{ .principal_id = any_p, .role = @fromBackingInt(@intCast(r.intRangeAtMost(u8, 1, 3))), .pattern = A.PATTERNS[r.uintLessThan(usize, A.PATTERNS.len)] }) catch return, .access_grant },
+            11...12 => .{ ae.Ungrant.encodeInto(buf, .{ .principal_id = any_p, .pattern = A.PATTERNS[r.uintLessThan(usize, A.PATTERNS.len)] }) catch return, .access_ungrant },
+            13...14 => .{ ae.Enable.encodeInto(buf, .{ .principal_id = any_p, .enabled = r.boolean() }) catch return, .access_principal_enable },
+            else => blk: {
+                // Mostly one that can go (no live key, no grant), so
+                // deletes are met applied as well as refused.
+                var pid = any_p;
+                if (r.uintLessThan(u8, 4) != 0) {
+                    var it = rd.range(access_machine.PrincipalFam, "");
+                    while (it.next() catch null) |rec| if (rec.value.v.live_keys == 0 and rec.value.v.grants == 0) {
+                        pid = std.mem.readInt(u64, rec.key[1..9], .big);
+                        break;
+                    };
+                }
+                const name = if (access_machine.principal(rd, pid)) |p| p.name else "p0";
+                break :blk .{ ae.PrincipalDelete.encodeInto(buf, .{ .principal_id = pid, .name = name }) catch return, .access_principal_delete };
+            },
+        };
+        const id = try self.workload.nextActionOp(etype, payload);
+        const res = target.raft.propose(etype, 0, payload) catch return;
+        self.workload.recordProposal(id, target.id, res.term, res.index);
+        try self.pending_ops.append(self.allocator, id);
+    }
+
     fn submitQuotaOp(self: *Simulator, target: *SimNode) !void {
         if (!target.raft.leaderReady()) {
             self.leader_not_ready_refused += 1;
@@ -2805,6 +2890,18 @@ pub const Simulator = struct {
             families.applyQuotaBind(&node.actions.store, &node.actions.scratch, e) catch self.checker.fail(.{ .invariant = .applied_integrity, .node = node.id, .index = idx, .tick = self.now, .detail = "the settings machine failed a quota bind" });
             families.applyQuotaBind(&node.wf_defs.store, &node.wf_defs.scratch, e) catch self.checker.fail(.{ .invariant = .applied_integrity, .node = node.id, .index = idx, .tick = self.now, .detail = "the settings machine failed a quota bind" });
         }
+        if (is_op and families.Access.owns(e.header.entry_type)) if (node.access.apply(e, self.options.family_mutant)) |effect| {
+            if (node.access.rule()) |why| self.checker.fail(.{ .invariant = .access_rule, .node = node.id, .index = idx, .tick = self.now, .detail = why });
+            if (node.access.copyBroke(idx)) |why| self.checker.fail(.{ .invariant = .access_copy, .node = node.id, .index = idx, .tick = self.now, .detail = why });
+            if (!(self.access_seen.getOrPut(self.allocator, std.hash.Wyhash.hash(idx, e.payload) ^ e.header.entry_type) catch @panic("sim OOM")).found_existing) {
+                switch (effect) {
+                    .applied => self.access_counts.applied += 1,
+                    .refused => self.access_counts.refused += 1,
+                }
+                if (effect == .applied and e.header.entry_type == @backingInt(entry_mod.EntryType.access_key_revoke)) self.access_counts.revokes += 1;
+                if (effect == .applied and e.header.entry_type == @backingInt(entry_mod.EntryType.access_principal_delete)) self.access_counts.principal_deletes += 1;
+            }
+        } else |_| self.checker.fail(.{ .invariant = .applied_integrity, .node = node.id, .index = idx, .tick = self.now, .detail = "the access machine failed an entry it should refuse by name or apply" });
         if (is_op and families.Namespaces.owns(e.header.entry_type)) if (node.ns.apply(e, self.options.family_mutant)) |effect| {
             if (node.ns.rule()) |why| self.checker.fail(.{ .invariant = .ns_rule, .node = node.id, .index = idx, .tick = self.now, .detail = why });
             const first_entry = !(self.ns_seen.getOrPut(self.allocator, .{ idx, std.hash.Wyhash.hash(HASH_SEED, e.payload) }) catch @panic("sim OOM")).found_existing;
@@ -3313,7 +3410,7 @@ pub const Simulator = struct {
     }
 
     fn sumsOf(node: *SimNode) Sums {
-        return node.kv.checksums() ++ node.actions.checksums() ++ node.queues.checksums() ++ node.groups.checksums(&node.queues.store) ++ node.jobs.checksums() ++ node.wf_defs.checksums() ++ workflow_runs_family.WorkflowRuns.checksums(&node.wf_defs.store) ++ [1]u64{node.ns.checksum()};
+        return node.kv.checksums() ++ node.actions.checksums() ++ node.queues.checksums() ++ node.groups.checksums(&node.queues.store) ++ node.jobs.checksums() ++ node.wf_defs.checksums() ++ workflow_runs_family.WorkflowRuns.checksums(&node.wf_defs.store) ++ node.access.checksums() ++ [1]u64{node.ns.checksum()};
     }
 
     fn summary(self: *Simulator) Summary {
@@ -3380,6 +3477,7 @@ pub const Simulator = struct {
             .txn = self.txn_counts,
             .ns_submits = self.ns_submits,
             .ns = self.ns_counts,
+            .access = self.access_counts,
             .ns_stale_from_ready = self.ns_stale_from_ready,
             .violation_count = self.checker.violations.items.len,
         };
@@ -3709,7 +3807,7 @@ test "vopr sim: KV's families are compared at a run's last index even when sampl
     checker.onState(1, idx, 42, 7, null, 0, false, 0);
     checker.onState(2, idx, 42, 7, null, 0, false, 0);
     // The first final records them, the next compares.
-    const same: Sums = .{ 1, 2, 3 } ++ @as([families.Actions.FAMILIES.len]u64, @splat(4)) ++ @as([families.Queues.FAMILIES.len]u64, @splat(6)) ++ @as([group_family.SUMS]u64, @splat(7)) ++ @as([families.Jobs.FAMILIES.len]u64, @splat(8)) ++ @as([workflow_defs_family.WorkflowDefs.FAMILIES.len]u64, @splat(10)) ++ @as([workflow_runs_family.WorkflowRuns.FAMILIES.len]u64, @splat(11)) ++ [1]u64{5};
+    const same: Sums = .{ 1, 2, 3 } ++ @as([families.Actions.FAMILIES.len]u64, @splat(4)) ++ @as([families.Queues.FAMILIES.len]u64, @splat(6)) ++ @as([group_family.SUMS]u64, @splat(7)) ++ @as([families.Jobs.FAMILIES.len]u64, @splat(8)) ++ @as([workflow_defs_family.WorkflowDefs.FAMILIES.len]u64, @splat(10)) ++ @as([workflow_runs_family.WorkflowRuns.FAMILIES.len]u64, @splat(11)) ++ @as([families.Access.FAMILIES.len]u64, @splat(12)) ++ [1]u64{5};
     var other = same;
     other[1] = 9;
     checker.onFinalSums(1, idx, 42, same, false, 0);
@@ -4527,6 +4625,37 @@ test "vopr sim: the same loss after a violation is one secondary line, and no du
     sim.finalDurabilityCheck();
     try testing.expect(!hasViolation(&sim, .durability));
     try testing.expectEqual(@as(u64, 1), sim.durability_after_stop.?.count);
+}
+
+const ACCESS_SEEDS = [_]u64{ 1, 2, 3, 4 };
+
+fn accessScenario(seed: u64) Scenario {
+    var sc = Scenario.fromSeed(seed);
+    sc.access_percent = Scenario.accessPercent(seed);
+    return sc;
+}
+
+test "vopr sim: access entries under faults: every replica holds the same rows, live or rebuilt, and the copy answers as they say" {
+    for (ACCESS_SEEDS) |seed| {
+        var sim = try Simulator.init(testing.allocator, accessScenario(seed), .{});
+        defer sim.deinit();
+        const s = try sim.run();
+        errdefer std.debug.print("seed {d}: {any} restarts={d}\n", .{ seed, s.access, s.restarts });
+        try testing.expect(s.ok);
+        try testing.expect(s.access.applied >= 20);
+        try testing.expect(s.access.refused >= 5);
+        try testing.expect(s.access.revokes >= 1);
+    }
+}
+
+test "vopr sim: a revoke that leaves its key live fails access_rule" {
+    for (ACCESS_SEEDS) |seed| {
+        var sim = try Simulator.init(testing.allocator, accessScenario(seed), .{ .family_mutant = .access_revoke_kept });
+        defer sim.deinit();
+        _ = try sim.run();
+        errdefer std.debug.print("seed {d}: not caught\n", .{seed});
+        try testing.expect(hasViolation(&sim, .access_rule));
+    }
 }
 
 fn staleIdUnder(mutant: families.Mutant) !void {

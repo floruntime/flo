@@ -326,6 +326,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "bench-sync-write", .source = "bench/bench_sync_write.zig" },
         .{ .name = "bench-idle-memory", .source = "bench/bench_idle_memory.zig" },
         .{ .name = "bench-warm", .source = "bench/bench_warm.zig" },
+        .{ .name = "bench-access", .source = "bench/bench_access.zig" },
     };
 
     // A figure is only worth having for what a release ships, so a bench takes

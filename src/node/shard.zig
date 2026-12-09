@@ -113,6 +113,7 @@ const TSProjection = @import("../projection/ts.zig").TSProjection;
 const TSHandler = @import("../ts/handler.zig").TSHandler;
 const handler_mod = @import("../namespace/handler.zig");
 const ns_table = @import("../namespace/table.zig");
+const access_hub_mod = @import("../access/hub.zig");
 const settings_entries = @import("../protocol/settings_entries.zig");
 const edge_mod = @import("edge.zig");
 const reentry_mod = @import("reentry.zig");
@@ -503,6 +504,13 @@ pub const Shard = struct {
 
     /// Namespace handler instance.
     namespace_handler: *NamespaceHandler,
+    /// The node's access hub (`access/hub.zig`), or null for a shard built
+    /// without one (most tests): it then keeps no access copy.
+    access_hub: ?*access_hub_mod.Hub = null,
+    /// The access copy this shard authorizes against.
+    access_local: access_hub_mod.Local = .{},
+    /// Shard 0's: when to build access copies, and what waits for a flush.
+    access_builder: access_hub_mod.Builder = .{},
 
     /// Actions handler instance.
     actions_handler: *ActionsHandler,
@@ -694,6 +702,9 @@ pub const Shard = struct {
     /// Under `async_flush`, the last index a flush put on disk: what channels
     /// deliver against there (`channelDurable`).
     flushed_index: u64 = 0,
+    /// When a failing flush or a failed build for access was last logged.
+    access_flush_warn_ms: i64 = 0,
+    access_build_warn_ms: i64 = 0,
     /// This shard's side of its channels, while it leads.
     channel: channel_driver.Driver,
     /// What its channel outboxes may hold before its pipelines stop adding
@@ -995,6 +1006,9 @@ pub const Shard = struct {
         /// The node's namespace table, shared by its shards; a shard built
         /// without one makes its own.
         namespaces: ?*@import("../namespace/table.zig").Table = null,
+        /// The node's access hub, shared by its shards; a shard built
+        /// without one keeps no access copy.
+        access: ?*access_hub_mod.Hub = null,
         /// Async-flush write bound: refuse new writes once flushing has been
         /// failing this long, or this many bytes sit unflushed. 0 disables
         /// that half of the bound. Both default off, so a shard built for a
@@ -1482,6 +1496,7 @@ pub const Shard = struct {
             .queue_handler = queue_handler,
             .ts_handler = ts_handler,
             .namespace_handler = namespace_handler,
+            .access_hub = boot.access,
             .actions_handler = actions_handler,
             .worker_handler = worker_handler,
             .workflow_handler = workflow_handler,
@@ -2200,6 +2215,7 @@ pub const Shard = struct {
 
     pub fn deinit(self: *Shard) void {
         self.marker.close();
+        if (self.access_hub) |hub| self.access_local.deinit(hub);
         self.channel.deinit();
         // Freed only: the registry may be gone, and expiry returns them.
         for (self.handbacks.items) |h| self.allocator.free(h.payload);
@@ -3952,6 +3968,8 @@ pub const Shard = struct {
     /// holds no more than this shard asked for.
     pub fn drainInbox(self: *Shard) usize {
         const flags = self.mailbox.wake.take();
+        // First, before replies and forwards: they authorize against it.
+        if (flags & mailbox_mod.Flag.access_published.bit() != 0) self.takeAccessCopy();
         if (flags & mailbox_mod.Flag.stream_appended.bit() != 0) self.workflow_handler.triggers_dirty = true;
         if (flags & mailbox_mod.Flag.action_invoked.bit() != 0) ActionsHandler.wakeFromPeer(self);
         if (flags & mailbox_mod.Flag.stream_disk_read.bit() != 0) self.streamDiskReadsBack();
@@ -6871,6 +6889,7 @@ pub const Shard = struct {
             self.recordApplied(entry, result);
         }
         self.namespace_handler.afterApply(entry);
+        if (self.id == 0) if (self.access_hub) |hub| self.access_builder.applied(hub, self.access_local.copy, entry, result.refused() != null);
         // The leader's workflow caches follow what applied; a follower,
         // and a replay at boot, keep none (`WorkflowHandler.leadCaches`).
         if (self.raft_node.role == .leader) self.workflow_handler.entryApplied(entry, result, .{ .term = self.raft_node.current_term, .last_index = self.raft_node.log.lastIndex() });
@@ -7233,6 +7252,64 @@ pub const Shard = struct {
     /// each shard's walk binds. A flag, not a bare ring: a shard about to
     /// sleep re-checks the flags, so one that read the old epoch doesn't
     /// sleep through it. A busy shard costs a load.
+    /// What shard 0's access builder may hold: what is on disk, or with no
+    /// data directory what applied, since such a shard keeps nothing.
+    fn accessWatermark(self: *const Shard) u64 {
+        if (self.durable_log == null) return self.raft_node.last_applied;
+        // No path restores a store above the log tip yet; one that does
+        // passes its snapshot's last index here.
+        return access_hub_mod.watermark(self.flushed_index, 0);
+    }
+
+    /// Shard 0, once a tick: flush what an access addition waits on, and
+    /// build and publish copies when a removal applied or a flushed
+    /// addition is due. A halted or suspended shard still does this, so the
+    /// copy as of the halt keeps serving.
+    fn settleAccess(self: *Shard) void {
+        if (self.id != 0) return;
+        const hub = self.access_hub orelse return;
+        const b = &self.access_builder;
+        if (b.oldest_unflushed != 0 and self.accessWatermark() < b.oldest_unflushed) {
+            self.flushSegmentToDisk() catch |err| {
+                const now: i64 = @intCast(nowMs());
+                if (now - self.access_flush_warn_ms >= 30_000) {
+                    self.access_flush_warn_ms = now;
+                    log.warn("access: key and grant changes are not on disk ({s}); new access waits until they are, removals already hold", .{@errorName(err)});
+                }
+            };
+        }
+        b.flushed(self.accessWatermark());
+        const now: i64 = @intCast(nowMs());
+        if (!b.shouldBuild(hub, now)) return;
+        const fenced = b.removalPending(hub);
+        b.buildAll(hub, &self.access_local, .{ .store = &self.defaultPartition().store }, self.accessWatermark(), now) catch |err| {
+            if (now - self.access_build_warn_ms >= 30_000) {
+                self.access_build_warn_ms = now;
+                if (fenced)
+                    log.err("access: building key tables failed ({s}); every shard refuses authenticated requests until a build succeeds", .{@errorName(err)})
+                else
+                    log.warn("access: building key tables failed ({s}); new access waits", .{@errorName(err)});
+            }
+            return;
+        };
+        self.wakeAccessPeers();
+    }
+
+    fn wakeAccessPeers(self: *Shard) void {
+        const all = self.peer_mailboxes orelse return;
+        for (all, 0..) |mb, i| if (i != self.id) mb.wake.set(.access_published);
+    }
+
+    /// Any shard, at the top of its loop and between requests: installs a
+    /// copy shard 0 published since it last looked.
+    fn takeAccessCopy(self: *Shard) void {
+        const hub = self.access_hub orelse return;
+        const c = hub.take(self.id) orelse return;
+        self.access_local.install(hub, self.id, c);
+        // An admin answer may be waiting for every shard to install.
+        if (self.id != 0 and hub.install_waiters.load(.acquire) > 0) if (self.peer_mailboxes) |all| all[0].wake.set(.access_published);
+    }
+
     pub fn wakePeerShards(self: *Shard) void {
         const all = self.peer_mailboxes orelse return;
         for (all, 0..) |mb, i| {
@@ -7608,6 +7685,7 @@ pub const Shard = struct {
         // Shard 0: namespaces created this tick go to disk, then into the
         // node's table, and what waited for them is answered.
         self.namespace_handler.settle(self);
+        self.settleAccess();
         // After shard 0 publishes, so a forward held there for this tick's
         // creates runs now, and so does a read held for them: on a node
         // with no peers too, whose ticks take no membership steps.
@@ -7673,6 +7751,9 @@ pub const Shard = struct {
             self.step_deadline_wakes += 1;
             if (self.metrics_registry) |m| _ = m.workflow.step_deadline_wakes_total.fetchAdd(1, .monotonic);
         }
+        // Shard 0's access builder: 0 only for a removal not yet built and
+        // not backing off from a failed build.
+        if (self.id == 0) if (self.access_hub) |hub| if (self.access_builder.timeoutMs(hub, @intCast(Shard.nowMs()))) |at| return @min(ms, at);
         return ms;
     }
 
@@ -10219,6 +10300,19 @@ fn applyRaftConfig(raft: *RaftNode, entry: *const entry_mod.Entry) persistence_m
 /// Those ids are reported, not refused (`reportUnknownNamespaces`).
 /// Shard 0 then publishes every create it replayed: all are on disk, and
 /// no request runs until they are in the table.
+/// After every shard of the node has replayed and before any runs: shard
+/// 0 builds the first access copies from what it replayed, all of it on
+/// disk, and every shard installs its own. No shard serves without one, and
+/// the boot build settles whatever the replay marked.
+pub fn installAccessAtBoot(shards: []Shard) access_hub_mod.table.BuildError!void {
+    if (shards.len == 0) return;
+    const hub = shards[0].access_hub orelse return;
+    const s0 = &shards[0];
+    s0.access_builder.dirty = true;
+    try s0.access_builder.buildAll(hub, &s0.access_local, .{ .store = &s0.defaultPartition().store }, s0.accessWatermark(), @intCast(Shard.nowMs()));
+    for (shards[1..]) |*s| s.access_local.install(hub, s.id, hub.take(s.id).?);
+}
+
 pub fn raiseNamespaceIdFloor(shards: []Shard) error{OutOfMemory}!void {
     if (shards.len == 0) return;
     try shards[0].namespace_handler.publishAll();
@@ -13022,10 +13116,15 @@ const TwoShards = struct {
     /// Two shards keeping their logs under `data_dir`: a second `initAt`
     /// on the same directory is a restart.
     fn initAt(self: *TwoShards, data_dir: ?[]const u8) !void {
+        return self.initWith(data_dir, null);
+    }
+
+    /// With the node's access hub, as the runtime boots its shards.
+    fn initWith(self: *TwoShards, data_dir: ?[]const u8, access: ?*access_hub_mod.Hub) !void {
         self.namespaces = try @import("../namespace/table.zig").Table.create(std.testing.allocator);
         for (&self.pipes, 0..) |*p, i| {
             p.* = try @import("stdx").io.pipe();
-            self.shards[i] = try Shard.init(std.testing.allocator, @intCast(i), 2, p[0], data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{ .namespaces = self.namespaces });
+            self.shards[i] = try Shard.init(std.testing.allocator, @intCast(i), 2, p[0], data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{ .namespaces = self.namespaces, .access = access });
         }
         for (0..2) |i| {
             self.mailboxes[i] = self.shards[i].mailbox;
@@ -13067,6 +13166,84 @@ const TwoShards = struct {
         }
     }
 };
+
+/// Proposes access entry `P` on shard 0 and applies what committed: the
+/// applier and its hook, as a tick runs them.
+fn applyAccess(shard: *Shard, comptime P: type, etype: entry_mod.EntryType, v: P.Value) !u64 {
+    var buf: [P.max_size]u8 = undefined;
+    const r = try shard.raft_node.propose(etype, entry_mod.Flags.NONE, try P.encodeInto(&buf, v));
+    _ = shard.applyCommitted();
+    try std.testing.expectEqual(r.index, shard.raft_node.last_applied);
+    return r.index;
+}
+
+test "Shard: an access removal applied on shard 0 moves the fence without building; its tick builds and wakes shard 1, which installs and refuses the key" {
+    const ae = @import("../protocol/access_entries.zig");
+    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 2);
+    // After the shards' deinit, which releases into it.
+    defer hub.destroy();
+    var two: TwoShards = undefined;
+    try two.initWith(null, hub);
+    defer two.deinit();
+    const s0 = &two.shards[0];
+    const s1 = &two.shards[1];
+
+    // Boot: every shard holds a copy before any request runs.
+    try installAccessAtBoot(&two.shards);
+    try std.testing.expect(s0.access_local.copy != null and s1.access_local.copy != null);
+    try std.testing.expectEqual(@as(u64, 1), hub.installed_seq[1].load(.acquire));
+
+    // Additions: no fence, no build in apply; the tick builds them once
+    // past the 50 ms window (no data dir: applied is on disk).
+    const sha: [32]u8 = @splat(7);
+    var gb: [ae.Grant.max_size]u8 = undefined;
+    var gw: @import("../protocol/schema.zig").Writer = .{ .buf = &gb };
+    try ae.Grant.encode(&gw, .{ .role = .writer, .pattern = "*" });
+    _ = try applyAccess(s0, ae.PrincipalCreate, .access_principal_create, .{ .principal_id = 1, .name = "ci", .grants = .{ .bytes = gw.written(), .count = 1 } });
+    _ = try applyAccess(s0, ae.KeyCreate, .access_key_create, .{ .key_id = 1, .principal_id = 1, .sha256 = &sha });
+    try std.testing.expectEqual(@as(u64, 0), hub.fence());
+    try std.testing.expectEqual(@as(u64, 1), s0.access_builder.seq);
+    s0.access_builder.last_build_ms -= 1000;
+    _ = try s0.tick(0);
+    try std.testing.expectEqual(@as(u64, 2), s0.access_builder.seq);
+    _ = s1.drainInbox();
+    try std.testing.expectEqual(@as(u64, 2), hub.installed_seq[1].load(.acquire));
+    try std.testing.expectEqual(access_hub_mod.Verdict.ok, s1.access_local.check(hub, false, 1, &sha, "orders", .writer));
+
+    try std.testing.expectEqual(@as(?u32, null), s0.access_builder.timeoutMs(hub, @intCast(Shard.nowMs())));
+    // A removal: the fence moves in apply, nothing builds there, and
+    // shard 1 answers fenced until it installs; shard 0 won't sleep.
+    const rv = try applyAccess(s0, ae.KeyRevoke, .access_key_revoke, .{ .key_id = 1, .principal_id = 1 });
+    try std.testing.expectEqual(rv, hub.fence());
+    try std.testing.expectEqual(@as(u64, 2), s0.access_builder.seq);
+    try std.testing.expect(hub.slots[1].load(.acquire) == null);
+    try std.testing.expectEqual(access_hub_mod.Verdict.fenced, s1.access_local.check(hub, false, 1, &sha, "orders", .writer));
+    try std.testing.expectEqual(@as(?u32, 0), s0.access_builder.timeoutMs(hub, @intCast(Shard.nowMs())));
+    try std.testing.expectEqual(@as(u32, 0), s0.loopTimeoutMs(false));
+    _ = try s0.tick(0);
+    try std.testing.expectEqual(@as(u64, 3), s0.access_builder.seq);
+    try std.testing.expect(hub.slots[1].load(.acquire) != null);
+    _ = s1.drainInbox();
+    try std.testing.expectEqual(@as(u64, 3), hub.installed_seq[1].load(.acquire));
+    try std.testing.expectEqual(access_hub_mod.Verdict.revoked, s1.access_local.check(hub, false, 1, &sha, "orders", .reader));
+
+    // A refused revoke (already revoked) moves nothing and builds nothing.
+    _ = try applyAccess(s0, ae.KeyRevoke, .access_key_revoke, .{ .key_id = 1, .principal_id = 1 });
+    try std.testing.expectEqual(rv, hub.fence());
+    try std.testing.expect(!s0.access_builder.dirty);
+
+    // Nor does one refused against a LIVE key the copy holds (the wrong
+    // principal named): only the refusal tells it from a real revoke.
+    _ = try applyAccess(s0, ae.KeyCreate, .access_key_create, .{ .key_id = 2, .principal_id = 1, .sha256 = &sha });
+    s0.access_builder.last_build_ms -= 1000;
+    _ = try s0.tick(0);
+    try std.testing.expect(s0.access_local.copy.?.key(2) != null);
+    const seq = s0.access_builder.seq;
+    _ = try applyAccess(s0, ae.KeyRevoke, .access_key_revoke, .{ .key_id = 2, .principal_id = 99 });
+    try std.testing.expectEqual(rv, hub.fence());
+    try std.testing.expect(!s0.access_builder.removalPending(hub));
+    try std.testing.expectEqual(seq, s0.access_builder.seq);
+}
 
 // Routing reads the shard's layout and apply reads its store's Place; both
 // must name the same owner for every slot, or a message routed to one group

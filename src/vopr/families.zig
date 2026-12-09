@@ -17,6 +17,10 @@
 //! `Namespaces` is shard 0's own namespace handler, its creates applied
 //! through the namespaces machine as the server's applier runs it.
 //!
+//! `Access` is shard 0's access rows (principals, keys, grants), applied
+//! through the access machine, with the copy every shard authorizes
+//! against rebuilt from them after each entry and held to them.
+//!
 //! `Mutant` plants the bugs this check exists to catch, one at a time.
 
 const std = @import("std");
@@ -43,6 +47,9 @@ const ns_handler = @import("../namespace/handler.zig");
 const NamespaceId = @import("../namespace/table.zig").Id;
 const namespace_entries = @import("../protocol/namespace_entries.zig");
 const ns_machine = @import("../namespace/machine.zig");
+const access_machine = @import("../access/machine.zig");
+const access_table = @import("../access/table.zig");
+const access_entries = @import("../protocol/access_entries.zig");
 const ns_table = @import("../namespace/table.zig");
 
 const Allocator = std.mem.Allocator;
@@ -124,6 +131,9 @@ pub const Mutant = enum {
     /// A create leaves the live count where it was: the room is counted
     /// short, and the limit passed.
     ns_live_unraised,
+    /// A revoke leaves its key live, on every replica: only the rule and
+    /// the copy check see it.
+    access_revoke_kept,
     // Bugs in the queue machine, planted as the actions ones are: by
     // rewriting the entry it applies, or the state just before it.
     /// A settle completes the message whatever delivery it names.
@@ -207,12 +217,18 @@ pub const Mutant = enum {
     /// entries never reaches it.
     pub fn inActions(m: Mutant) bool {
         return switch (m) {
-            .none, .node_clock, .local_refusal, .map_order, .live_only_effect, .kv_replay_skips_batches, .kv_refused_commits, .kv_condition_local, .kv_if_absent_holds, .kv_batch_conditions_ignored, .kv_refuses_over_own_limit, .leader_ignores_limit, .kv_refuses_large, .kv_stops_batch_short, .ns_ungated, .ns_ready_on_commit, .ns_keeps_alloc, .ns_stale_accepted, .ns_live_unraised => false,
+            .none, .node_clock, .local_refusal, .map_order, .live_only_effect, .kv_replay_skips_batches, .kv_refused_commits, .kv_condition_local, .kv_if_absent_holds, .kv_batch_conditions_ignored, .kv_refuses_over_own_limit, .leader_ignores_limit, .kv_refuses_large, .kv_stops_batch_short, .ns_ungated, .ns_ready_on_commit, .ns_keeps_alloc, .ns_stale_accepted, .ns_live_unraised, .access_revoke_kept => false,
             .deliver_ignores_due, .expire_ignores_deadline, .expire_matches_delivery, .settle_ignores_token, .release_counts_nothing, .settle_keeps_request, .extend_ignores_held_since, .action_node_clock => true,
             .queue_settle_ignores_token, .queue_release_removes, .queue_expire_ignores_deadline, .queue_deliver_wrong_order, .queue_deliver_short, .queue_expire_first_only, .queue_report_changes_unnamed, .queue_node_clock, .queue_cap_unchecked, .queue_cap_tightened, .queue_settle_keeps_bytes, .queue_requeue_keeps_failures, .queue_drop_keeps_bytes => false,
             .group_deliver_cursor_first, .group_abandon_counts_failure, .group_expire_ignores_deadline, .group_settle_keeps_bytes, .stream_trim_leaves_floor, .group_delete_keeps_count, .group_extend_clock_ahead, .group_steal_ignores_idle, .group_requeue_keeps_failures, .group_drop_keeps_bytes, .stream_append_reuses_id, .stream_forget_ignores_groups, .stream_clean_crosses_floor, .stream_recreate_restarts_ids, .stream_alter_drops_retained => false,
             .job_stop_keeps_running, .job_remove_keeps_job, .job_limit_unchecked => false,
         };
+    }
+
+    /// Whether the bug is in the access machine: a run with no access
+    /// entries never reaches it.
+    pub fn inAccess(m: Mutant) bool {
+        return m == .access_revoke_kept;
     }
 
     /// Whether the bug is in the processing machine's jobs: a run with no
@@ -1611,6 +1627,168 @@ pub const Namespaces = struct {
             hasher.update(std.mem.asBytes(&[3]u64{ @backingInt(q.mode), q.bytes, q.set_index }));
         }
         return hasher.final();
+    }
+};
+
+/// Shard 0's access rows, applied as its applier does, with the copy
+/// shards authorize against rebuilt after every entry and checked against
+/// them: the rows say what a key and a grant may do, and the copy must
+/// answer exactly that once everything is on disk.
+pub const Access = struct {
+    store: store_mod.Store,
+    scratch: std.heap.ArenaAllocator,
+    allocator: Allocator,
+
+    pub const FAMILIES = [_]u16{ access_machine.PrincipalFam.ID, access_machine.NameFam.ID, access_machine.KeyFam.ID, access_machine.GrantFam.ID, access_machine.MetaFam.ID };
+    pub const NAMES = [_][]const u8{ "access.principal", "access.name", "access.key", "access.grant", "access.meta" };
+    /// The patterns the workload grants and the namespaces the copy check
+    /// asks about: each pattern matches some of them and misses others.
+    pub const PATTERNS = [_][]const u8{ "*", "team-a-*", "orders", "team-b-x" };
+    pub const NAMESPACES = [_][]const u8{ "orders", "team-a-x", "team-b-x", "ledger" };
+
+    pub const Effect = enum { applied, refused };
+
+    pub const Counts = struct {
+        applied: u64 = 0,
+        refused: u64 = 0,
+        revokes: u64 = 0,
+        principal_deletes: u64 = 0,
+    };
+
+    pub fn init(allocator: Allocator) Access {
+        var a: Access = .{ .store = store_mod.Store.init(allocator), .scratch = std.heap.ArenaAllocator.init(allocator), .allocator = allocator };
+        a.store.place = .{ .group = 0, .count = 1 };
+        return a;
+    }
+
+    pub fn deinit(self: *Access) void {
+        self.store.deinit();
+        self.scratch.deinit();
+    }
+
+    /// Empty, as a restarted replica starts.
+    pub fn reset(self: *Access) void {
+        self.store.clear();
+    }
+
+    pub fn owns(entry_type: u8) bool {
+        return entry_type >= @backingInt(entry_mod.EntryType.access_principal_create) and entry_type <= @backingInt(entry_mod.EntryType.access_principal_delete);
+    }
+
+    pub fn read(self: *const Access) view_mod.ReadView {
+        return .{ .store = @constCast(&self.store) };
+    }
+
+    /// The secret's digest a workload key is created with: its id's, so a
+    /// check knows it without the log.
+    pub fn sha(key_id: u64) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&key_id), &out, .{});
+        return out;
+    }
+
+    /// Apply `e` as shard 0 does, with `mutant` planted. An error is one a
+    /// workload entry must never meet: every bad one is a named no-op.
+    pub fn apply(self: *Access, e: *const entry_mod.Entry, mutant: Mutant) persistence.ApplyError!Effect {
+        var out: persistence.Result = .{};
+        out.reset(e);
+        try machine_mod.applyEntry(&access_machine.machine, &self.store, &self.scratch, e, &out);
+        if (out.refused() != null) return .refused;
+        if (mutant == .access_revoke_kept and e.header.entry_type == @backingInt(entry_mod.EntryType.access_key_revoke)) {
+            var diag: schema.Diagnostic = .{};
+            const c = access_entries.KeyRevoke.decodeAll(e.payload, &diag) catch return error.Halt;
+            var row = access_machine.key(self.read(), c.key_id).?;
+            row.revoked = false;
+            var kb: [9]u8 = undefined;
+            var bytes: [access_machine.KeyRow.max_size]u8 = undefined;
+            const k = access_machine.idKey(&kb, c.key_id);
+            const owned = try self.store.allocator.dupe(u8, access_machine.KeyRow.encodeInto(&bytes, row) catch return error.Halt);
+            self.store.replace(access_machine.KeyFam.ID, self.store.find(access_machine.KeyFam.ID, k).?, owned);
+        }
+        return .applied;
+    }
+
+    /// What the rows must keep true: counts that match what is held, ids
+    /// given before they are held, none reserved, a name per principal.
+    pub fn rule(self: *const Access) ?[]const u8 {
+        const rd = self.read();
+        const m = access_machine.meta(rd);
+        var principals: u32 = 0;
+        var pit = rd.range(access_machine.PrincipalFam, "");
+        while (pit.next() catch return "a principal row doesn't decode") |rec| {
+            const id = std.mem.readInt(u64, rec.key[1..9], .big);
+            if (id < access_machine.FIRST_ID or id >= m.next_principal_id) return "a principal holds an id it was never given";
+            const p = rec.value.v;
+            if (access_machine.principalByName(rd, p.name) != id) return "a principal's name doesn't lead back to it";
+            var grants: u32 = 0;
+            var git = rd.range(access_machine.GrantFam, rec.key[0..9]);
+            while (git.next() catch return "a grant row doesn't decode") |_| grants += 1;
+            if (grants != p.grants) return "a principal's grant count isn't the grants it holds";
+            principals += 1;
+        }
+        if (principals != m.principals) return "the principal count isn't the principals held";
+        var keys: u32 = 0;
+        var live: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer live.deinit(self.allocator);
+        var kit = rd.range(access_machine.KeyFam, "");
+        while (kit.next() catch return "a key row doesn't decode") |rec| {
+            const id = std.mem.readInt(u64, rec.key[1..9], .big);
+            if (id < access_machine.FIRST_ID or id >= m.next_key_id) return "a key holds an id it was never given";
+            const k = rec.value.v;
+            if (!k.revoked) {
+                if (access_machine.principal(rd, k.principal_id) == null) return "a live key's principal is gone";
+                const g = live.getOrPut(self.allocator, k.principal_id) catch @panic("sim OOM");
+                g.value_ptr.* = if (g.found_existing) g.value_ptr.* + 1 else 1;
+            }
+            keys += 1;
+        }
+        if (keys != m.keys) return "the key count isn't the keys held";
+        pit = rd.range(access_machine.PrincipalFam, "");
+        while (pit.next() catch unreachable) |rec| {
+            const id = std.mem.readInt(u64, rec.key[1..9], .big);
+            if ((live.get(id) orelse 0) != rec.value.v.live_keys) return "a principal's live-key count isn't its keys not revoked";
+        }
+        return null;
+    }
+
+    /// Build the copy from the rows, all on disk, and hold it to them: a
+    /// key authenticates as its row and its principal say, and a
+    /// principal's role on a namespace is the highest grant matching it.
+    pub fn copyBroke(self: *const Access, index: u64) ?[]const u8 {
+        const rd = self.read();
+        const c = access_table.build(self.allocator, rd, null, .{ .build_seq = 1, .removed_through = 0, .watermark = index }) catch @panic("sim OOM");
+        defer c.destroy(self.allocator);
+        var kit = rd.range(access_machine.KeyFam, "");
+        while (kit.next() catch unreachable) |rec| {
+            const id = std.mem.readInt(u64, rec.key[1..9], .big);
+            const k = rec.value.v;
+            const want: std.meta.Tag(access_table.Authentication) = if (k.revoked) .revoked else if (access_machine.principal(rd, k.principal_id)) |p| (if (p.enabled) .ok else .disabled) else .unknown_key;
+            const s = sha(id);
+            if (std.meta.activeTag(c.authenticate(id, &s)) != want) return "the copy authenticates a key otherwise than its rows say";
+            var wrong = s;
+            wrong[0] ^= 1;
+            if (c.authenticate(id, &wrong) == .ok) return "the copy authenticates a key with the wrong secret";
+        }
+        const m = access_machine.meta(rd);
+        if (c.authenticate(m.next_key_id, &sha(m.next_key_id)) != .not_visible) return "the copy answers a key past its horizon as anything but not visible";
+        var pit = rd.range(access_machine.PrincipalFam, "");
+        while (pit.next() catch unreachable) |rec| {
+            const id = std.mem.readInt(u64, rec.key[1..9], .big);
+            for (NAMESPACES) |ns| {
+                var best: ?access_entries.Role = null;
+                for (PATTERNS) |pat| if (access_machine.matches(pat, ns)) if (access_machine.grant(rd, id, pat)) |g| {
+                    if (best == null or g.role.level() > best.?.level()) best = g.role;
+                };
+                if (c.roleOn(id, ns) != best) return "the copy's role on a namespace isn't the highest grant matching it";
+            }
+        }
+        return null;
+    }
+
+    pub fn checksums(self: *Access) [FAMILIES.len]u64 {
+        var sums: [FAMILIES.len]u64 = undefined;
+        for (FAMILIES, &sums) |fam, *sum| sum.* = store_mod.checksum(&self.store, fam);
+        return sums;
     }
 };
 
