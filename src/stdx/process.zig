@@ -131,6 +131,8 @@ pub const Child = struct {
     /// The child's whole environment; null inherits the one this process
     /// started with.
     env_map: ?*const std.process.Environ.Map = null,
+    /// The child's working directory; null inherits this process's.
+    cwd: ?[]const u8 = null,
 
     /// Set after `spawn()` succeeds.
     inner: ?NativeChild = null,
@@ -166,6 +168,7 @@ pub const Child = struct {
             .stderr = toStdIo(self.stderr_behavior),
             .pgid = self.pgid,
             .environ_map = self.env_map,
+            .cwd = if (self.cwd) |d| .{ .path = d } else .inherit,
         };
         var child = try std.process.spawn(io(), opts);
         _ = &child;

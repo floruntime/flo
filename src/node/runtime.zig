@@ -1029,14 +1029,13 @@ pub const Runtime = struct {
         log.debug("Runtime.start: all components started, node is ready", .{});
     }
 
-    /// Listen on the admin socket. A node starts without one rather than
-    /// not at all when the path can't hold one safely: it serves only
-    /// admin commands, and the warning says how to place it. One whose
-    /// path another server answers on, or someone else's file holds, is
+    /// Bind and check the admin socket: its fd, or null when the node
+    /// starts without one. It starts without one rather than not at all
+    /// when the path can't hold one safely: the socket serves only admin
+    /// commands, and the warning says how to place it. One whose path
+    /// another server answers on, or someone else's file holds, is
     /// refused: `[admin] socket` names it outside the data dir's lock, so
     /// two nodes could be configured onto one path.
-    /// Bind and check the admin socket; its fd, or null when the node
-    /// starts without one (each reason logged).
     fn listenAdmin(self: *Runtime, data_dir: []const u8) !?i32 {
         const configured = if (self.config.admin_socket) |c| stdx.fs.expandTilde(self.allocator, c) catch {
             log.warn("admin socket: cannot expand [admin] socket \"{s}\"; starting without one, so admin commands (flo cluster repair skip) can't reach this node", .{c});

@@ -6,9 +6,8 @@
 //!   flo namespace list
 //!   flo namespace info <name>
 //!
-//! These administer the node, so they go to its admin socket: the one
-//! named by --config/--data-dir, or this user's node at the default data
-//! directory. --endpoint/--port name a server's client port instead.
+//! These administer the node, so they go to its admin socket; where
+//! exactly is `admin.WHERE_HELP`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -43,7 +42,7 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
             \\
             \\Namespaces provide logical separation between different
             \\applications or environments using the same Flo cluster.
-        )
+        ++ admin.WHERE_HELP)
         .subcommand(
             commander.newBuilder(allocator)
                 .name("create")

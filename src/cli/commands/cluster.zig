@@ -10,9 +10,7 @@
 //! promote, remove and repair administer the node: they go to its admin
 //! socket (--config/--data-dir locate it), which carries them to the leader.
 //! status and members describe the node and its group, so they go to its
-//! admin socket too: the one --config/--data-dir name, or this user's node
-//! at the default data directory. --endpoint/--port ask a server's client
-//! port instead.
+//! admin socket too; where exactly is `admin.WHERE_HELP`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -46,7 +44,7 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
             \\
             \\These commands interact with the distributed cluster, querying
             \\any node which will forward requests to the leader as needed.
-        )
+        ++ admin.WHERE_HELP)
         .subcommand(
             commander.newBuilder(allocator)
                 .name("status")

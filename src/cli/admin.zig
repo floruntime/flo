@@ -15,6 +15,20 @@ const Client = @import("client/mod.zig").Client;
 pub const CONFIG_FLAG_HELP = "The node's config, naming its data directory or [admin] socket";
 pub const DATA_DIR_FLAG_HELP = "The node's data directory (overrides the config)";
 
+/// Where these commands go, for their help.
+pub const WHERE_HELP =
+    \\
+    \\
+    \\Where it goes: --endpoint/--port ask that server's client port.
+    \\Otherwise --config/--data-dir name a node, asked on its admin
+    \\socket. Otherwise FLO_ENDPOINT/FLO_PORT name a server's client port.
+    \\Otherwise the node a flo.toml in this directory names, or with none
+    \\this user's node at ~/.flo/data, asked on its admin socket when a
+    \\socket of this user's is there; else 127.0.0.1:9000. A socket a
+    \\killed node left behind is an error, "no server listens on the
+    \\admin socket", never a fall back to a client port.
+;
+
 pub const Target = union(enum) {
     /// A server's client port.
     endpoint: []const u8,
@@ -28,19 +42,18 @@ pub const Target = union(enum) {
     }
 };
 
-/// Where the command goes. A server named by `--endpoint` or `--port` is
-/// asked on its client port. Otherwise a node named by `--config` or
-/// `--data-dir` is asked on its admin socket, then a server named by
-/// FLO_ENDPOINT or FLO_PORT on its client port, then this user's node at
-/// the default data directory on its admin socket when one is there, and
-/// last the default endpoint. `buf` holds the socket's path.
+/// Where the command goes, as `WHERE_HELP` says. A node found by
+/// `./flo.toml` or the default data directory is asked only when a socket
+/// this user owns is at its path; a node named outright is asked whatever
+/// is there, so a stopped one is an error rather than another server's
+/// answer. `buf` holds the socket's path.
 pub fn target(ctx: *commander.Context, buf: []u8) commander.Error!Target {
     if (ctx.flagChanged("endpoint") or ctx.flagChanged("port")) return .{ .endpoint = cli_config.getEndpoint(ctx) };
     const named = ctx.flagChanged("config") or ctx.flagChanged("data-dir");
     if (!named and (stdx.io.getenv("FLO_ENDPOINT") != null or stdx.io.getenv("FLO_PORT") != null))
         return .{ .endpoint = cli_config.getEndpoint(ctx) };
     const path = try server_cmd.adminSocketPath(ctx, buf);
-    if (named or ownSocketAt(path)) return .{ .socket = try usable(ctx, path) };
+    if (named or ownSocketAt(path, std.c.geteuid())) return .{ .socket = try usable(ctx, path) };
     return .{ .endpoint = cli_config.getEndpoint(ctx) };
 }
 
@@ -85,11 +98,31 @@ pub fn connectSocket(ctx: *commander.Context, client: *Client, path: []const u8)
     };
 }
 
-/// Whether a socket this user owns is at `path`: a node of theirs that
-/// nothing on the command line named.
-fn ownSocketAt(path: []const u8) bool {
+/// Whether a socket the user `euid` owns is at `path`: a node of theirs
+/// that nothing on the command line named.
+fn ownSocketAt(path: []const u8, euid: std.c.uid_t) bool {
     var z: [std.fs.max_path_bytes]u8 = undefined;
     const path_z = std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0) catch return false;
     const meta = (stdx.fs.lstatMeta(path_z) catch return false) orelse return false;
-    return meta.isSocket() and meta.uid == std.c.geteuid();
+    return meta.isSocket() and meta.uid == euid;
+}
+
+test "admin: a socket at the default path is this user's node only if this user owns it" {
+    var z: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&z, "/tmp/flo-admin-own-{d}.sock", .{std.c.getpid()}, 0);
+    const l = try stdx.net.unixListen(path);
+    defer {
+        _ = std.c.close(l.fd);
+        stdx.net.unixUnlink(path, l.file);
+    }
+    const me = std.c.geteuid();
+    try std.testing.expect(ownSocketAt(path, me));
+    try std.testing.expect(!ownSocketAt(path, me +% 1));
+    // Nothing there, or something that isn't a socket.
+    try std.testing.expect(!ownSocketAt("/tmp/flo-admin-none-at-all.sock", me));
+    var pz: [64]u8 = undefined;
+    const plain = try std.fmt.bufPrint(&pz, "/tmp/flo-admin-plain-{d}", .{std.c.getpid()});
+    stdx.fs.closeFile(try stdx.fs.createFile(plain, .{}));
+    defer stdx.fs.deleteFileAbsolute(plain) catch {};
+    try std.testing.expect(!ownSocketAt(plain, me));
 }

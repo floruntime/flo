@@ -486,6 +486,12 @@ pub const CliRunner = struct {
 
     /// Run a CLI command without appending --endpoint
     pub fn runRaw(self: *Self, args: []const []const u8) !CommandResult {
+        return self.runRawIn(args, null, null);
+    }
+
+    /// `runRaw` with the child's whole environment `env` (null: this
+    /// process's) and working directory `cwd` (null: this process's).
+    pub fn runRawIn(self: *Self, args: []const []const u8, env: ?*const std.process.Environ.Map, cwd: ?[]const u8) !CommandResult {
         self.beforeRun();
         const total_args = 1 + args.len;
 
@@ -498,6 +504,8 @@ pub const CliRunner = struct {
         }
 
         var child = @import("../../process.zig").Child.init(argv, self.allocator);
+        child.env_map = env;
+        child.cwd = cwd;
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Pipe;
@@ -596,10 +604,6 @@ test "CommandResult: count occurrences" {
     result.stderr = "";
 }
 
-/// Whether `args` run a command that refuses -e/--endpoint: `server start`,
-/// which listens, `server metrics`, which reads the metrics endpoint, and the
-/// commands that administer a node over its admin socket (cluster promote,
-/// remove and repair, namespace alter) rather than the client port.
 /// The commands the admin socket serves that also answer on the client
 /// port: the namespace catalog and the cluster's state.
 fn goesToSocket(args: []const []const u8) bool {
@@ -623,6 +627,10 @@ fn namesItsNode(args: []const []const u8) bool {
     return false;
 }
 
+/// Whether `args` run a command that refuses -e/--endpoint: `server start`,
+/// which listens, `server metrics`, which reads the metrics endpoint, and the
+/// commands that administer a node over its admin socket (cluster promote,
+/// remove and repair, namespace alter) rather than the client port.
 fn takesNoEndpoint(args: []const []const u8) bool {
     if (args.len < 2) return false;
     if (std.mem.eql(u8, args[0], "server"))
