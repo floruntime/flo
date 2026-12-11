@@ -233,6 +233,10 @@ pub const CliRunner = struct {
     /// context sets it (TestContext → its server's assertAlive).
     before_run_ctx: ?*anyopaque = null,
     before_run: ?*const fn (*anyopaque) void = null,
+    /// The config of the node this CLI drives, which names its admin
+    /// socket: the commands the socket serves go there with `--config`.
+    /// Unset, they go to `endpoint` like any other.
+    node_config: ?[]const u8 = null,
     /// Initialize CLI runner
     pub fn init(allocator: Allocator, flo_binary: []const u8, endpoint: []const u8) !*Self {
         const self = try allocator.create(Self);
@@ -248,15 +252,40 @@ pub const CliRunner = struct {
     pub fn deinit(self: *Self) void {
         self.allocator.free(self.flo_binary);
         self.allocator.free(self.endpoint);
+        if (self.node_config) |c| self.allocator.free(c);
         self.allocator.destroy(self);
+    }
+
+    /// Name the config of the node this CLI drives, as its server wrote it.
+    pub fn setNodeConfig(self: *Self, config_file: []const u8) !void {
+        const owned = try self.allocator.dupe(u8, config_file);
+        if (self.node_config) |c| self.allocator.free(c);
+        self.node_config = owned;
+    }
+
+    /// The flags put before any `--`, naming where the command goes: the
+    /// endpoint; for a command the admin socket serves, the node's config
+    /// when known; none when the command refuses an endpoint or the test
+    /// named where it goes.
+    fn injectedFlags(self: *const Self, args: []const []const u8) ?[2][]const u8 {
+        if (takesNoEndpoint(args)) return null;
+        if (goesToSocket(args)) {
+            if (namesItsNode(args)) return null;
+            if (self.node_config) |config| return .{ "--config", config };
+        }
+        return .{ "--endpoint", self.endpoint };
     }
 
     /// Run a CLI command asynchronously (returns handle to wait on)
     /// Useful for testing blocking operations like `kv get --wait-ms`
     pub fn runAsync(self: *Self, args: []const []const u8) !*AsyncCommand {
         // Build full argument list, inserting --endpoint before any "--"
-        // separator; a command that refuses it gets none.
-        const extra_flags: usize = if (takesNoEndpoint(args)) 0 else 2;
+        // separator; a command that refuses it gets none, and one the admin
+        // socket serves gets the node's config instead, unless the test
+        // named where it goes itself.
+        const injected = self.injectedFlags(args);
+        const extra: [2][]const u8 = injected orelse .{ "", "" };
+        const extra_flags: usize = if (injected == null) 0 else 2;
         const total_args = 1 + args.len + extra_flags;
 
         var argv = try self.allocator.alloc([]const u8, total_args);
@@ -282,15 +311,15 @@ pub const CliRunner = struct {
         } else if (dashdash_pos) |dd| {
             for (0..dd) |i| argv[1 + i] = owned_argv[i];
             var inject_at: usize = 1 + dd;
-            argv[inject_at] = "--endpoint";
-            argv[inject_at + 1] = self.endpoint;
+            argv[inject_at] = extra[0];
+            argv[inject_at + 1] = extra[1];
             inject_at += 2;
             for (dd..args.len) |i| argv[inject_at + (i - dd)] = owned_argv[i];
         } else {
             for (args, 0..) |_, i| argv[1 + i] = owned_argv[i];
             var inject_at: usize = 1 + args.len;
-            argv[inject_at] = "--endpoint";
-            argv[inject_at + 1] = self.endpoint;
+            argv[inject_at] = extra[0];
+            argv[inject_at + 1] = extra[1];
             inject_at += 2;
         }
 
@@ -390,7 +419,7 @@ pub const CliRunner = struct {
         // We must insert flags BEFORE "--" because commander treats everything
         // after "--" as positional (no flag parsing).
         // A command that refuses -e/--endpoint gets none.
-        if (takesNoEndpoint(args)) return self.runRaw(args);
+        const extra = self.injectedFlags(args) orelse return self.runRaw(args);
         const extra_flags: usize = 2;
         const total_args = 1 + args.len + extra_flags;
 
@@ -411,16 +440,16 @@ pub const CliRunner = struct {
             // Insert args before --, then flags, then -- and rest
             for (args[0..dd], 0..) |arg, i| argv[1 + i] = arg;
             var inject_at: usize = 1 + dd;
-            argv[inject_at] = "--endpoint";
-            argv[inject_at + 1] = self.endpoint;
+            argv[inject_at] = extra[0];
+            argv[inject_at + 1] = extra[1];
             inject_at += 2;
             for (args[dd..], 0..) |arg, i| argv[inject_at + i] = arg;
         } else {
             // No -- separator, append at end
             for (args, 0..) |arg, i| argv[1 + i] = arg;
             var inject_at: usize = 1 + args.len;
-            argv[inject_at] = "--endpoint";
-            argv[inject_at + 1] = self.endpoint;
+            argv[inject_at] = extra[0];
+            argv[inject_at + 1] = extra[1];
             inject_at += 2;
         }
 
@@ -457,6 +486,12 @@ pub const CliRunner = struct {
 
     /// Run a CLI command without appending --endpoint
     pub fn runRaw(self: *Self, args: []const []const u8) !CommandResult {
+        return self.runRawIn(args, null, null);
+    }
+
+    /// `runRaw` with the child's whole environment `env` (null: this
+    /// process's) and working directory `cwd` (null: this process's).
+    pub fn runRawIn(self: *Self, args: []const []const u8, env: ?*const std.process.Environ.Map, cwd: ?[]const u8) !CommandResult {
         self.beforeRun();
         const total_args = 1 + args.len;
 
@@ -469,6 +504,8 @@ pub const CliRunner = struct {
         }
 
         var child = @import("../../process.zig").Child.init(argv, self.allocator);
+        child.env_map = env;
+        child.cwd = cwd;
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Pipe;
@@ -565,6 +602,29 @@ test "CommandResult: count occurrences" {
     // Reset to prevent deinit from freeing string literals
     result.stdout = "";
     result.stderr = "";
+}
+
+/// The commands the admin socket serves that also answer on the client
+/// port: the namespace catalog and the cluster's state.
+fn goesToSocket(args: []const []const u8) bool {
+    if (args.len < 2) return false;
+    if (std.mem.eql(u8, args[0], "cluster"))
+        return std.mem.eql(u8, args[1], "status") or std.mem.eql(u8, args[1], "members");
+    if (std.mem.eql(u8, args[0], "namespace") or std.mem.eql(u8, args[0], "ns")) {
+        for ([_][]const u8{ "create", "delete", "rm", "remove", "list", "ls", "info" }) |sub|
+            if (std.mem.eql(u8, args[1], sub)) return true;
+    }
+    return false;
+}
+
+/// Whether the test named where the command goes itself.
+fn namesItsNode(args: []const []const u8) bool {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--")) return false;
+        for ([_][]const u8{ "--config", "-c", "--data-dir", "-d", "--endpoint", "-e", "--port", "-p" }) |flag|
+            if (std.mem.eql(u8, a, flag)) return true;
+    }
+    return false;
 }
 
 /// Whether `args` run a command that refuses -e/--endpoint: `server start`,

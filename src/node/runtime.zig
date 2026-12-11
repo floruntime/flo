@@ -657,6 +657,14 @@ pub const Runtime = struct {
         const client_fd = try Acceptor.bindSocket(bind_ip, self.config.listen_port);
         var client_fd_owned = true;
         errdefer if (client_fd_owned) stdx.net.sysClose(client_fd);
+        // The admin socket too, before any shard starts: a refused socket
+        // stops the node before it has threads to tear down.
+        const admin_fd = try self.listenAdmin(data_dir);
+        var admin_fd_owned = admin_fd != null;
+        errdefer if (admin_fd_owned) {
+            _ = std.c.close(admin_fd.?);
+            self.unlinkAdmin();
+        };
         self.client_port = (try stdx.net.sysLocalIp4(client_fd)).port;
 
         // 1. Create per-shard pipes
@@ -1004,8 +1012,11 @@ pub const Runtime = struct {
             log.warn("[server] max_connections = {d} is above what the open-file limit ({d}) leaves after the reserve; the node may run short of descriptors for files, HTTP and peers", .{ self.config.max_connections, soft_limit });
         }
         try acceptor.listenOn(client_fd);
+        // The acceptor owns both sockets from here, so nothing between this
+        // and storing it may fail.
         client_fd_owned = false;
-        try self.listenAdmin(&acceptor, data_dir);
+        if (admin_fd) |fd| acceptor.admin_fd = fd;
+        admin_fd_owned = false;
         self.acceptor = acceptor;
         log.debug("Runtime.start: acceptor listening on {s}:{d}", .{ self.config.listen_addr, self.client_port });
 
@@ -1018,25 +1029,26 @@ pub const Runtime = struct {
         log.debug("Runtime.start: all components started, node is ready", .{});
     }
 
-    /// Listen on the admin socket. A node starts without one rather than
-    /// not at all when the path can't hold one safely: it serves only
-    /// admin commands, and the warning says how to place it. One whose
-    /// path another server answers on, or someone else's file holds, is
+    /// Bind and check the admin socket: its fd, or null when the node
+    /// starts without one. It starts without one rather than not at all
+    /// when the path can't hold one safely: the socket serves only admin
+    /// commands, and the warning says how to place it. One whose path
+    /// another server answers on, or someone else's file holds, is
     /// refused: `[admin] socket` names it outside the data dir's lock, so
     /// two nodes could be configured onto one path.
-    fn listenAdmin(self: *Runtime, acc: *Acceptor, data_dir: []const u8) !void {
+    fn listenAdmin(self: *Runtime, data_dir: []const u8) !?i32 {
         const configured = if (self.config.admin_socket) |c| stdx.fs.expandTilde(self.allocator, c) catch {
             log.warn("admin socket: cannot expand [admin] socket \"{s}\"; starting without one, so admin commands (flo cluster repair skip) can't reach this node", .{c});
-            return;
+            return null;
         } else null;
         defer if (configured) |c| self.allocator.free(c);
         const path = adminSocketPath(&self.admin_path_buf, data_dir, configured) catch {
             log.warn("admin socket: the path is too long; starting without one, so admin commands (flo cluster repair skip) can't reach this node. Set [admin] socket to a shorter path", .{});
-            return;
+            return null;
         };
         if (path.len > stdx.net.UNIX_PATH_MAX) {
             log.warn("admin socket: {s} is {d} bytes, past the {d} a Unix socket path may hold; starting without one, so admin commands (flo cluster repair skip) can't reach this node. Set [admin] socket to a shorter path", .{ path, path.len, stdx.net.UNIX_PATH_MAX });
-            return;
+            return null;
         }
         const l = stdx.net.unixListen(path) catch |err| switch (err) {
             error.PathInUse => {
@@ -1049,13 +1061,13 @@ pub const Runtime = struct {
             },
             error.UnsafeDirectory => {
                 log.warn("admin socket: the directory of {s} can be written by other users and isn't sticky; starting without one, so admin commands (flo cluster repair skip) can't reach this node. Set [admin] socket in a directory only this user can write", .{path});
-                return;
+                return null;
             },
             // A failed chmod leaves no socket: `unixListen` unlinks the
             // path and closes it before returning, and it never listened.
             else => {
                 log.warn("admin socket: cannot listen at {s}: {s}; starting without one, so admin commands (flo cluster repair skip) can't reach this node", .{ path, @errorName(err) });
-                return;
+                return null;
             },
         };
         const seen = if (builtin.is_test) self.test_admin_file orelse l.file else l.file;
@@ -1065,9 +1077,18 @@ pub const Runtime = struct {
             log.err("admin socket: {s} {s}. Anyone who can connect to it can run admin commands on this node, so the server won't start. Put it on a local file system that keeps a file's owner and mode: set [admin] socket to a path in a directory only this user can write", .{ path, why });
             return error.AdminSocketUnsafe;
         }
-        acc.admin_fd = l.fd;
         self.admin_file = l.file;
         self.admin_path_len = path.len;
+        return l.fd;
+    }
+
+    /// Remove the admin socket's path, if it is still the one this node bound.
+    fn unlinkAdmin(self: *Runtime) void {
+        if (self.admin_file) |file| {
+            stdx.net.unixUnlink(self.admin_path_buf[0..self.admin_path_len], file);
+            self.admin_file = null;
+            self.admin_path_len = 0;
+        }
     }
 
     /// The metrics registry, the exporter and the dashboard, before any
@@ -1234,11 +1255,7 @@ pub const Runtime = struct {
             acc.close();
             self.acceptor = null;
         }
-        if (self.admin_file) |file| {
-            stdx.net.unixUnlink(self.admin_path_buf[0..self.admin_path_len], file);
-            self.admin_file = null;
-            self.admin_path_len = 0;
-        }
+        self.unlinkAdmin();
 
         // 3. Send shutdown to each shard
         if (self.shards) |shards| {
@@ -1840,7 +1857,22 @@ test "Runtime: an admin socket is unsafe unless it is a socket this user owns th
     try std.testing.expectEqualStrings("is owned by another user", adminSocketUnsafe(ok, uid + 1).?);
 }
 
-test "Runtime: a node whose admin socket other users could open refuses to start and leaves no socket behind" {
+/// The sockets below 1024 this process has open, one bit each.
+fn openSockets() std.StaticBitSet(1024) {
+    var set: std.StaticBitSet(1024) = .empty;
+    for (0..1024) |fd| {
+        if (@import("builtin").os.tag == .linux) {
+            var sx: std.os.linux.Statx = undefined;
+            if (std.c.statx(@intCast(fd), "", std.c.AT.EMPTY_PATH, .{ .TYPE = true }, &sx) == 0 and sx.mode & std.c.S.IFMT == std.c.S.IFSOCK) set.set(fd);
+        } else {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(@intCast(fd), &st) == 0 and st.mode & std.c.S.IFMT == std.c.S.IFSOCK) set.set(fd);
+        }
+    }
+    return set;
+}
+
+test "Runtime: a node whose admin socket other users could open refuses to start and leaves no socket or descriptor behind" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
@@ -1850,8 +1882,10 @@ test "Runtime: a node whose admin socket other users could open refuses to start
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/flo-unsafe-admin-{d}.sock", .{std.c.getpid()});
     defer stdx.fs.deleteFileAbsolute(path) catch {};
 
+    const before = openSockets();
     var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .admin_socket = path });
-    defer runtime.deinit();
+    var live = true;
+    defer if (live) runtime.deinit();
     // As a file system that ignored the server's chmod would leave it.
     runtime.test_admin_file = .{ .dev = 0, .ino = 0, .mode = stdx.fs.Meta.IFSOCK | 0o660, .uid = std.c.geteuid(), .ctime_ns = 0 };
     try std.testing.expectError(error.AdminSocketUnsafe, runtime.start());
@@ -1860,6 +1894,13 @@ test "Runtime: a node whose admin socket other users could open refuses to start
     const path_z = try std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0);
     try std.testing.expectEqual(@as(?stdx.fs.Meta, null), try stdx.fs.lstatMeta(path_z));
     try std.testing.expect(runtime.shards == null);
+    // The client port and the admin socket are closed with it.
+    runtime.deinit();
+    live = false;
+    // Only new sockets, so another test's files coming and going don't count.
+    var left = openSockets();
+    left.setIntersection(before.complement());
+    try std.testing.expectEqual(@as(usize, 0), left.count());
 }
 
 test "Runtime: a cluster member's shutdown writes nothing to its metrics after freeing them, with a peer linked" {

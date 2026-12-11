@@ -5,6 +5,9 @@
 //!   flo namespace delete <name>
 //!   flo namespace list
 //!   flo namespace info <name>
+//!
+//! These administer the node, so they go to its admin socket; where
+//! exactly is `admin.WHERE_HELP`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -13,11 +16,9 @@ const outcome = @import("../outcome.zig");
 const client_mod = @import("../client/mod.zig");
 const Client = client_mod.Client;
 const output = @import("../output.zig");
-const cli_config = @import("../config.zig");
 const schema = @import("../../protocol/schema.zig");
 const namespace_ops = @import("../../protocol/namespace_ops.zig");
-const server_cmd = @import("server.zig");
-const stdx = @import("stdx");
+const admin = @import("../admin.zig");
 
 /// Wrapper to cast *anyopaque to *Context
 fn wrapHandler(comptime handler: fn (*commander.Context) commander.Error!void) commander.RunFn {
@@ -41,7 +42,7 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
             \\
             \\Namespaces provide logical separation between different
             \\applications or environments using the same Flo cluster.
-        )
+        ++ admin.WHERE_HELP)
         .subcommand(
             commander.newBuilder(allocator)
                 .name("create")
@@ -51,6 +52,8 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
                     "flo namespace create staging",
                 })
                 .arg("name", "Name of the namespace to create")
+                .stringFlag("config", 'c', "", admin.CONFIG_FLAG_HELP)
+                .stringFlag("data-dir", 'd', "", admin.DATA_DIR_FLAG_HELP)
                 .action(wrapHandler(runCreate)),
         )
         .subcommand(
@@ -63,6 +66,8 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
                     "flo ns rm staging",
                 })
                 .arg("name", "Name of the namespace to delete")
+                .stringFlag("config", 'c', "", admin.CONFIG_FLAG_HELP)
+                .stringFlag("data-dir", 'd', "", admin.DATA_DIR_FLAG_HELP)
                 .action(wrapHandler(runDelete)),
         )
         .subcommand(
@@ -74,6 +79,8 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
                     "flo namespace list",
                     "flo ns ls",
                 })
+                .stringFlag("config", 'c', "", admin.CONFIG_FLAG_HELP)
+                .stringFlag("data-dir", 'd', "", admin.DATA_DIR_FLAG_HELP)
                 .action(wrapHandler(runList)),
         )
         .subcommand(
@@ -84,6 +91,8 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
                     "flo namespace info myapp",
                 })
                 .arg("name", "Name of the namespace")
+                .stringFlag("config", 'c', "", admin.CONFIG_FLAG_HELP)
+                .stringFlag("data-dir", 'd', "", admin.DATA_DIR_FLAG_HELP)
                 .action(wrapHandler(runInfo)),
         )
         .subcommand(
@@ -97,8 +106,8 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
                 })
                 .arg("name", "Name of the namespace")
                 .stringFlag("history-quota", 0, "", "Bytes over every shard (a number, or with KiB, MiB, GiB or TiB), none to turn it off, or default for the server's")
-                .stringFlag("config", 'c', "", "The node's config, naming its data directory or [admin] socket")
-                .stringFlag("data-dir", 'd', "", "The node's data directory (overrides the config)")
+                .stringFlag("config", 'c', "", admin.CONFIG_FLAG_HELP)
+                .stringFlag("data-dir", 'd', "", admin.DATA_DIR_FLAG_HELP)
                 .action(wrapHandler(runAlter)),
         )
         .build();
@@ -106,12 +115,9 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
 
 fn runCreate(ctx: *commander.Context) commander.Error!void {
     const name = ctx.getPositional("name").?;
-    const endpoint = cli_config.getEndpoint(ctx);
-
-    var client = Client.init(ctx.allocator, endpoint);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var client = try admin.open(ctx, &path_buf);
     defer client.deinit();
-
-    client.connect() catch |err| return outcome.connectFailed(ctx, err, client.endpoint);
 
     var result = client_mod.namespace.create(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
@@ -123,12 +129,9 @@ fn runCreate(ctx: *commander.Context) commander.Error!void {
 
 fn runDelete(ctx: *commander.Context) commander.Error!void {
     const name = ctx.getPositional("name").?;
-    const endpoint = cli_config.getEndpoint(ctx);
-
-    var client = Client.init(ctx.allocator, endpoint);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var client = try admin.open(ctx, &path_buf);
     defer client.deinit();
-
-    client.connect() catch |err| return outcome.connectFailed(ctx, err, client.endpoint);
 
     var result = client_mod.namespace.delete(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
@@ -140,12 +143,9 @@ fn runDelete(ctx: *commander.Context) commander.Error!void {
 
 /// Every name, a page at a time, following the cursor to the last page.
 fn runList(ctx: *commander.Context) commander.Error!void {
-    const endpoint = cli_config.getEndpoint(ctx);
-
-    var client = Client.init(ctx.allocator, endpoint);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var client = try admin.open(ctx, &path_buf);
     defer client.deinit();
-
-    client.connect() catch |err| return outcome.connectFailed(ctx, err, client.endpoint);
 
     const format = output.getFormat(ctx);
     var table = output.Table.init(ctx.allocator);
@@ -231,17 +231,10 @@ fn runAlter(ctx: *commander.Context) commander.Error!void {
     if (ctx.flagChanged("namespace"))
         return outcome.usage(ctx, "-n/--namespace isn't read here: the namespace to alter is the name given, as in flo namespace alter myapp", .{});
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try server_cmd.adminSocketPath(ctx, &path_buf);
-    if (path.len > stdx.net.UNIX_PATH_MAX)
-        return outcome.localRefusal(ctx, "the admin socket {s} is {d} bytes, past the {d} a Unix socket path may hold, so the node started without one. Set [admin] socket to a shorter path in its config and restart it", .{ path, path.len, stdx.net.UNIX_PATH_MAX });
+    const path = try admin.socketPath(ctx, &path_buf);
     var client = Client.init(ctx.allocator, path);
     defer client.deinit();
-    client.connectUnix(path) catch |err| return switch (err) {
-        error.ConnectionRefused => outcome.localRefusal(ctx, "no server listens on the admin socket {s}: is a node running on this data directory? One that started without its socket logged why", .{path}),
-        error.PermissionDenied => outcome.localRefusal(ctx, "permission denied on the admin socket {s}: run as the user the server runs as", .{path}),
-        error.NotOurs => outcome.localRefusal(ctx, "{s} isn't a socket you own, so it isn't your server's admin socket: run as the user the server runs as, or check [admin] socket", .{path}),
-        else => outcome.localRefusal(ctx, "cannot connect to the admin socket {s}: {s}", .{ path, @errorName(err) }),
-    };
+    try admin.connectSocket(ctx, &client, path);
     var result = client_mod.namespace.alter(&client, name, quota.mode, quota.bytes) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
     try outcome.check(ctx, result);
@@ -250,12 +243,9 @@ fn runAlter(ctx: *commander.Context) commander.Error!void {
 
 fn runInfo(ctx: *commander.Context) commander.Error!void {
     const name = ctx.getPositional("name").?;
-    const endpoint = cli_config.getEndpoint(ctx);
-
-    var client = Client.init(ctx.allocator, endpoint);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var client = try admin.open(ctx, &path_buf);
     defer client.deinit();
-
-    client.connect() catch |err| return outcome.connectFailed(ctx, err, client.endpoint);
 
     var result = client_mod.namespace.info(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();

@@ -212,7 +212,7 @@ pub fn unixListen(path: []const u8) UnixListenError!UnixListener {
     const parent = (fs.lstatMeta(dir_z) catch return error.Unexpected) orelse return error.Unexpected;
     if (parent.mode & 0o022 != 0 and parent.mode & fs.Meta.ISVTX == 0) return error.UnsafeDirectory;
     if (fs.lstatMeta(path_z) catch return error.Unexpected) |there| {
-        if (!there.isSocket() or there.uid != std.c.getuid()) return error.PathNotOurs;
+        if (!there.isSocket() or there.uid != std.c.geteuid()) return error.PathNotOurs;
         if (unixConnect(path)) |s| {
             s.close();
             return error.PathInUse;
@@ -243,10 +243,15 @@ pub fn unixUnlink(path: []const u8, l: @import("fs.zig").Meta) void {
 /// Connect to the Unix stream socket at `path` if this user owns it: one
 /// another user put there could answer as the server would.
 pub fn unixConnectOwned(path: []const u8) (ConnectError || error{ NameTooLong, NotOurs })!Stream {
+    return unixConnectOwnedBy(path, std.c.geteuid());
+}
+
+/// `unixConnectOwned`, for the user `euid`.
+fn unixConnectOwnedBy(path: []const u8, euid: std.c.uid_t) (ConnectError || error{ NameTooLong, NotOurs })!Stream {
     const addr = try unixAddress(path);
     const path_z: [*:0]const u8 = @ptrCast(&addr.path);
     const there = (@import("fs.zig").lstatMeta(path_z) catch return error.Unexpected) orelse return error.ConnectionRefused;
-    if (!there.isSocket() or there.uid != std.c.getuid()) return error.NotOurs;
+    if (!there.isSocket() or there.uid != euid) return error.NotOurs;
     return unixConnect(path);
 }
 
@@ -311,6 +316,20 @@ test "net: a Unix socket replaces only a dead socket of its owner's, and unlinks
     defer _ = std.c.unlink(path_z.ptr);
     try std.testing.expectError(error.PathNotOurs, unixListen(path_z));
     try std.testing.expectError(error.NotOurs, unixConnectOwned(path_z));
+}
+
+test "net: a Unix socket is connected to only by the user who owns it" {
+    var z: [64]u8 = undefined;
+    const path_z = try std.fmt.bufPrintSentinel(&z, "/tmp/flo-owned-{d}.sock", .{std.c.getpid()}, 0);
+    const l = try unixListen(path_z);
+    defer {
+        _ = std.c.close(l.fd);
+        unixUnlink(path_z, l.file);
+    }
+    const me = std.c.geteuid();
+    const s = try unixConnectOwnedBy(path_z, me);
+    s.close();
+    try std.testing.expectError(error.NotOurs, unixConnectOwnedBy(path_z, me +% 1));
 }
 
 test "net: a Unix socket refuses a directory others may write that isn't sticky" {
