@@ -174,6 +174,7 @@ pub const TestContext = struct {
         self.cli.before_run_ctx = self.server;
         self.cli.before_run = serverAliveThunk;
         errdefer self.cli.deinit();
+        if (self.server.adminConfig()) |c| try self.cli.setNodeConfig(c);
 
         self.allocator = allocator;
 
@@ -334,6 +335,7 @@ pub const TestContext = struct {
         self.cli = try CliRunner.init(self.allocator, self.server.flo_binary, self.endpoint);
         self.cli.before_run_ctx = self.server;
         self.cli.before_run = serverAliveThunk;
+        if (self.server.adminConfig()) |c| try self.cli.setNodeConfig(c);
     }
 };
 

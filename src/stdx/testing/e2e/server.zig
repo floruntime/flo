@@ -283,6 +283,9 @@ pub const ServerProcess = struct {
         extra_args: []const []const u8 = &.{},
         /// Start with `--config` naming a file that doesn't exist.
         config_file_missing: bool = false,
+        /// Put the admin socket here rather than at a path named after the
+        /// test's dir, e.g. where a command that names no node looks for one.
+        admin_socket_at: ?[]const u8 = null,
     };
 
     /// Initialize a new server process manager with default config
@@ -315,7 +318,7 @@ pub const ServerProcess = struct {
         errdefer allocator.free(config_path);
         self.config_file = config_path;
 
-        self.admin_socket = try std.fmt.allocPrint(allocator, "/tmp/flo-e2e-{s}.sock", .{std.fs.path.basename(root)});
+        self.admin_socket = if (config.admin_socket_at) |at| try allocator.dupe(u8, at) else try std.fmt.allocPrint(allocator, "/tmp/flo-e2e-{s}.sock", .{std.fs.path.basename(root)});
         errdefer allocator.free(self.admin_socket);
 
         // Create log file path
@@ -979,6 +982,12 @@ pub const ServerProcess = struct {
     /// Get the endpoint string (host:port)
     pub fn getEndpoint(self: *const Self, allocator: Allocator) ![]const u8 {
         return std.fmt.allocPrint(allocator, "{s}:{d}", .{ self.hostForClients(), self.port });
+    }
+
+    /// The config this server was started with, which names its admin
+    /// socket; null when the test started it without one.
+    pub fn adminConfig(self: *const Self) ?[]const u8 {
+        return if (self.config.config_file_missing) null else self.config_file;
     }
 
     /// Get the data directory path
