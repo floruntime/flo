@@ -73,6 +73,9 @@ test "e2e/cluster: peers are reached at the address they advertise" {
     defer cli2.deinit();
     const cli3 = try CliRunner.init(allocator, n3.flo_binary, ep3);
     defer cli3.deinit();
+    // Each node's own config names its admin socket, where cluster status goes.
+    for ([_]*CliRunner{ cli_seed, cli2, cli3 }, [_]*ServerProcess{ seed, n2, n3 }) |cli, node|
+        if (node.adminConfig()) |c| try cli.setNodeConfig(c);
 
     // The join: node 2 could only have found the seed at 127.0.0.2.
     var set1 = try cli_seed.run(&.{ "kv", "set", "from-seed", "v1" });
