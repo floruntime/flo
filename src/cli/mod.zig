@@ -184,7 +184,10 @@ fn configInit(ctx: *commander.Context) commander.Error!void {
     // Generate default flo.toml
     const default_config = server_config.generateDefaultConfig();
 
-    const file = @import("stdx").fs.createFile("flo.toml", .{ .exclusive = true }) catch |err| {
+    // Readable by all: it holds no secret, and root may write it for a
+    // service user to read. The umask would cut a named 0644 to 0600, so
+    // it's set again once made.
+    const file = @import("stdx").fs.createFile("flo.toml", .{ .exclusive = true, .permissions = .fromMode(0o644) }) catch |err| {
         if (err == error.PathAlreadyExists) {
             ctx.printErr("Error: flo.toml already exists\n", .{});
             return error.Refused;
@@ -193,6 +196,10 @@ fn configInit(ctx: *commander.Context) commander.Error!void {
         return error.Refused;
     };
     defer @import("stdx").fs.closeFile(file);
+    file.setPermissions(@import("stdx").io.instance(), .fromMode(0o644)) catch |err| {
+        ctx.printErr("Error setting flo.toml's permissions: {}\n", .{err});
+        return error.Refused;
+    };
 
     @import("stdx").fs.writeAll(file, default_config) catch |err| {
         ctx.printErr("Error writing flo.toml: {}\n", .{err});

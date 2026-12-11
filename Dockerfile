@@ -73,7 +73,7 @@ RUN apk add --no-cache \
     su-exec
 
 # Create data directory
-RUN mkdir -p /data/flo
+RUN mkdir -p -m 0700 /data/flo
 
 # Copy the binary, default config, and entrypoint from builder
 COPY --from=zig-builder /build/zig-out/bin/flo /usr/local/bin/flo

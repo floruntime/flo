@@ -1186,7 +1186,7 @@ fn runWipe(ctx: *commander.Context) commander.Error!void {
     }
 
     if (keep_as.len > 0) {
-        dir.createDir(io, kept, .default_dir) catch |err|
+        dir.createDir(io, kept, stdx.fs.OWNER_DIR) catch |err|
             return outcome.localRefusal(ctx, "cannot create {s}/{s}: {}", .{ data_dir, kept, err });
         const into = dir.openDir(io, kept, .{ .follow_symlinks = false }) catch |err|
             return outcome.localRefusal(ctx, "cannot open {s}/{s}: {}", .{ data_dir, kept, err });

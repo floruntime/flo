@@ -306,7 +306,7 @@ pub const ServerProcess = struct {
         // aren't Flo's.
         const root = try stdx.fs.dirRealpathAlloc(self.tmp_dir.dir, allocator, ".");
         defer allocator.free(root);
-        try self.tmp_dir.dir.createDir(stdx.io.instance(), "data", .default_dir);
+        try self.tmp_dir.dir.createDir(stdx.io.instance(), "data", stdx.fs.OWNER_DIR);
         self.data_dir = try std.fmt.allocPrint(allocator, "{s}/data", .{root});
         errdefer allocator.free(self.data_dir);
 

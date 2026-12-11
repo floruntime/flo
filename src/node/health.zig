@@ -271,6 +271,9 @@ pub const NodeHealth = struct {
     /// Directories this start found open to other users (the data
     /// directory's root, then each shard's) and made owner-only.
     data_dir_tightened: Atomic(u32) = .init(0),
+    /// Directories this start found open to other users and could not make
+    /// owner-only.
+    data_dir_left_open: Atomic(u32) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator, node_id: u32, shard_count: usize) !NodeHealth {
         const shards = try allocator.alloc(ShardSlot, shard_count);
@@ -315,6 +318,8 @@ pub const NodeHealth = struct {
         // Shown once any was, so a node that started tight stays quiet.
         const tightened = self.data_dir_tightened.load(.monotonic);
         if (tightened > 0) try w.print(",\"data_dir_tightened\":{d}", .{tightened});
+        const left_open = self.data_dir_left_open.load(.monotonic);
+        if (left_open > 0) try w.print(",\"data_dir_left_open\":{d}", .{left_open});
         try w.writeAll(",\"shards\":[");
         for (self.shards, 0..) |*s, i| {
             if (i > 0) try w.writeByte(',');

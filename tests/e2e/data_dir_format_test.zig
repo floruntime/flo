@@ -65,6 +65,9 @@ test "e2e/data-dir: a non-empty directory that isn't Flo's refuses to start, exi
     const notes = try std.fmt.allocPrint(allocator, "{s}/notes.txt", .{server.data_dir});
     defer allocator.free(notes);
     try writeFile(notes, "not flo's\n");
+    // Open to others, as a shared directory named by mistake would be: a
+    // refused directory keeps its mode.
+    try chmodPath(server.data_dir, 0o755);
 
     const says = try std.fmt.allocPrint(allocator, "{s} is not a Flo data directory and isn't empty (it holds notes.txt); check data_dir", .{server.data_dir});
     defer allocator.free(says);
@@ -74,6 +77,8 @@ test "e2e/data-dir: a non-empty directory that isn't Flo's refuses to start, exi
     defer allocator.free(left);
     // Not even its lock file is left behind.
     try testing.expectEqualStrings("notes.txt", left);
+    try expectMode(server.data_dir, "", 0o755);
+    try testing.expect(!try server.logsContain("owner-only"));
 }
 
 test "e2e/data-dir: a Flo directory without FORMAT refuses to start, exit 78, naming wipe; after wipe the server starts on it afresh" {
@@ -489,6 +494,8 @@ test "e2e/data-dir: a fresh data directory is owner-only throughout, and one ope
         }
         try testing.expect(n > 0);
     }
+    // A data directory the harness made owner-only starts without a word.
+    try testing.expect(!try ctx.server.logsContain("owner-only"));
 
     // Opened to others while it runs, then restarted: tightened, and said.
     try chmodPath(dd, 0o755);
@@ -504,4 +511,10 @@ test "e2e/data-dir: a fresh data directory is owner-only throughout, and one ope
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, resp.body, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 2), parsed.value.object.get("data_dir_tightened").?.integer);
+    // Both were made owner-only, so none is counted as left open.
+    try testing.expect(parsed.value.object.get("data_dir_left_open") == null);
+    var mresp = try metrics.get("/metrics");
+    defer mresp.deinit();
+    try testing.expect(std.mem.indexOf(u8, mresp.body, "\nflo_data_dir_tightened 2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, mresp.body, "\nflo_data_dir_left_open 0\n") != null);
 }

@@ -63,17 +63,52 @@ pub fn makePath(sub_path: []const u8) Dir.CreateDirPathError!void {
     _ = try cwd().createDirPathStatus(io(), sub_path, OWNER_DIR);
 }
 
-/// Make `dir_path` owner-only if it isn't: true when group or other had
-/// any access before. Only this directory, never what it holds.
-pub fn tightenDir(dir_path: []const u8) !bool {
+/// What making a directory owner-only came to.
+pub const Tightened = enum {
+    /// No group or other access to begin with.
+    already,
+    /// Group or other had access, and now has none.
+    made,
+    /// Group or other may still have access: the directory couldn't be
+    /// read, belongs to another user (and is left as it is), the chmod
+    /// failed, or it reported success on a file system that doesn't keep
+    /// modes.
+    failed,
+};
+
+/// Whether a directory whose Meta is `before` (null when it couldn't be
+/// read) is to be chmod-ed by a process running as `euid`: only one open
+/// to others that this user owns. Another user's directory is never
+/// changed, even by root.
+pub fn tightenWanted(before: ?Meta, euid: u32) bool {
+    const b = before orelse return false;
+    return b.mode & 0o077 != 0 and b.uid == euid;
+}
+
+/// What a tightening came to, from the directory's Meta before it (null
+/// when it couldn't be read), whether the chmod ran and reported success,
+/// and the Meta read again after it. Only the second read says the chmod
+/// took.
+pub fn tightenOutcome(before: ?Meta, chmod_ok: bool, after: ?Meta) Tightened {
+    const b = before orelse return .failed;
+    if (b.mode & 0o077 == 0) return .already;
+    if (!chmod_ok) return .failed;
+    const a = after orelse return .failed;
+    return if (a.mode & 0o077 == 0) .made else .failed;
+}
+
+/// Make `dir_path` owner-only if it isn't and `euid` owns it, and read it
+/// back to see that it is. Only this directory, never what it holds.
+pub fn tightenDir(dir_path: []const u8, euid: u32) Tightened {
     var buf: [std.fs.max_path_bytes:0]u8 = undefined;
-    if (dir_path.len >= buf.len) return error.NameTooLong;
+    if (dir_path.len >= buf.len) return .failed;
     @memcpy(buf[0..dir_path.len], dir_path);
     buf[dir_path.len] = 0;
-    const meta = (statMeta(&buf) catch return error.StatFailed) orelse return error.StatFailed;
-    if (meta.mode & 0o077 == 0) return false;
-    if (std.c.chmod(&buf, 0o700) != 0) return error.ChmodFailed;
-    return true;
+    const before = statMeta(&buf) catch null;
+    if (!tightenWanted(before, euid)) return tightenOutcome(before, false, null);
+    const chmod_ok = std.c.chmod(&buf, 0o700) == 0;
+    const after = if (chmod_ok) statMeta(&buf) catch null else null;
+    return tightenOutcome(before, chmod_ok, after);
 }
 
 /// Delete a file relative to cwd.
@@ -465,7 +500,45 @@ test "tightenDir makes a directory others could enter owner-only, says so, and l
     @memcpy(zb[0..d.len], d);
     zb[d.len] = 0;
     try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&zb, 0o755));
-    try std.testing.expect(try tightenDir(d));
+    try std.testing.expectEqual(Tightened.made, tightenDir(d, std.c.geteuid()));
     try std.testing.expectEqual(@as(u32, 0o700), try modeOf(d));
-    try std.testing.expect(!try tightenDir(d));
+    try std.testing.expectEqual(Tightened.already, tightenDir(d, std.c.geteuid()));
+    var mb: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqual(Tightened.failed, tightenDir(try std.fmt.bufPrint(&mb, "{s}/missing", .{d}), std.c.geteuid()));
+}
+
+test "tightenOutcome counts a directory made owner-only only when a second read shows it is" {
+    const dir = 0o040000;
+    const open: Meta = .{ .dev = 1, .ino = 2, .mode = dir | 0o755, .uid = 501, .ctime_ns = 0 };
+    var closed = open;
+    closed.mode = dir | 0o700;
+    try std.testing.expectEqual(Tightened.already, tightenOutcome(closed, false, null));
+    try std.testing.expectEqual(Tightened.made, tightenOutcome(open, true, closed));
+    // The chmod failed.
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, false, null));
+    // It reported success on a file system that doesn't keep modes.
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, true, open));
+    for ([_]u32{ 0o770, 0o707, 0o710, 0o701, 0o750, 0o705 }) |bits| {
+        var still = open;
+        still.mode = dir | bits;
+        try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, true, still));
+    }
+    // Neither read worked.
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(null, false, null));
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, true, null));
+}
+
+test "tightenWanted chmods only a directory open to others that this user owns, root included" {
+    const dir = 0o040000;
+    const open: Meta = .{ .dev = 1, .ino = 2, .mode = dir | 0o755, .uid = 501, .ctime_ns = 0 };
+    try std.testing.expect(tightenWanted(open, 501));
+    // Another user's directory, even to root: left as it is, and counted
+    // as not made owner-only.
+    try std.testing.expect(!tightenWanted(open, 502));
+    try std.testing.expect(!tightenWanted(open, 0));
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, false, null));
+    var closed = open;
+    closed.mode = dir | 0o700;
+    try std.testing.expect(!tightenWanted(closed, 501));
+    try std.testing.expect(!tightenWanted(null, 501));
 }
