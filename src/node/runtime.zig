@@ -42,6 +42,7 @@ const ActionsHandler = @import("../actions/handler.zig").ActionsHandler;
 const manifest = @import("manifest.zig");
 const data_format = @import("data_format.zig");
 const ns_table = @import("../namespace/table.zig");
+const access_hub = @import("../access/hub.zig");
 const DashboardServer = @import("dashboard/mod.zig").DashboardServer;
 const DashboardServerConfig = @import("dashboard/mod.zig").DashboardServerConfig;
 const DashboardContext = @import("dashboard/api.zig").DashboardContext;
@@ -392,6 +393,9 @@ pub const Runtime = struct {
     health: ?*NodeHealth,
     /// The node's namespace table: shard 0 publishes it, every shard reads it.
     namespaces: ?*ns_table.Table = null,
+    /// The node's access hub: shard 0 publishes key tables to every shard
+    /// through it.
+    access: ?*access_hub.Hub = null,
 
     /// Every shard's mailbox — allocated during wirePeerMailboxes, freed on deinit.
     peer_mailboxes_slice: ?[]*Mailbox,
@@ -548,6 +552,11 @@ pub const Runtime = struct {
                 shard.deinit();
             }
             self.allocator.free(shards);
+        }
+        // After the shards: each releases its access copy into it.
+        if (self.access) |h| {
+            h.destroy();
+            self.access = null;
         }
 
         if (self.shard_threads) |threads| {
@@ -778,11 +787,15 @@ pub const Runtime = struct {
         if (self.namespaces) |t| t.destroy();
         self.namespaces = null;
         self.namespaces = try ns_table.Table.create(self.allocator);
+        if (self.access) |h| h.destroy();
+        self.access = null;
+        self.access = try access_hub.Hub.create(self.allocator, self.shard_count);
         var boot: ShardBoot = .{
             .runtime = self,
             .shards = shards,
             .health = node_health,
             .namespaces = self.namespaces.?,
+            .access = self.access.?,
             .data_dir = data_dir,
             .pipes = pipes,
             .cluster_node_id = cluster_node_id,
@@ -814,6 +827,7 @@ pub const Runtime = struct {
         // Every replay has finished on the workers above, and no shard
         // thread has started: shard 0 reads the others' maps safely.
         try shard_mod.raiseNamespaceIdFloor(shards);
+        try shard_mod.installAccessAtBoot(shards);
 
         wireWalkContexts(shards);
         for (shards) |*s| {
@@ -1304,6 +1318,7 @@ const ShardBoot = struct {
     shards: []Shard,
     health: *NodeHealth,
     namespaces: *ns_table.Table,
+    access: *access_hub.Hub,
     data_dir: []const u8,
     pipes: []const [2]i32,
     cluster_node_id: u32,
@@ -1356,6 +1371,7 @@ const ShardBoot = struct {
                     .node_health = self.health.shards,
                     .cancel = &self.cancel,
                     .namespaces = self.namespaces,
+                    .access = self.access,
                     .async_flush_bound_ms = @as(u64, rt.config.async_flush_bound_seconds) * 1000,
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
                 },
@@ -1629,9 +1645,13 @@ test "Runtime: each shard says it is done replaying as soon as it is, not when e
     var failed: [2]?anyerror = .{ null, null };
     const namespaces = try ns_table.Table.create(std.testing.allocator);
     defer namespaces.destroy();
+    // Destroyed after the shards' deinit below, which releases into it.
+    const access = try access_hub.Hub.create(std.testing.allocator, shards.len);
+    defer access.destroy();
     var boot: ShardBoot = .{
         .runtime = &runtime,
         .shards = &shards,
+        .access = access,
         .health = &health,
         .namespaces = namespaces,
         .data_dir = data_dir,

@@ -45,6 +45,9 @@ pub const Flag = enum(u5) {
     /// Shard 0 published a namespace's quota: the shard's walk binds it.
     /// It only wakes the shard, which reads the table's epoch.
     quota_published,
+    /// Shard 0 published an access copy to this shard's slot; or, to shard
+    /// 0, a shard installed one while an admin answer waits on it.
+    access_published,
 
     pub fn bit(self: Flag) u32 {
         return @as(u32, 1) << @backingInt(self);

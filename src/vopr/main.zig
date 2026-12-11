@@ -38,6 +38,9 @@
 //!        [--plant=NAME]             undo the fix a regression seed guards (`src/plant.zig`)
 //!        [--family-mutant=NAME]     plant a family mutant (`families.Mutant`):
 //!                                   the run must fail
+//!        [--access]                 beside any slice: a share of the ops
+//!                                   access entries, each checked against
+//!                                   the copy shards authorize against
 //!        [--catching-up]            namespace creates, and nodes that fall
 //!                                   behind on applying and win elections
 //!        [--txn-limits]             each node has its own limit on the KV
@@ -85,6 +88,7 @@ const Args = struct {
     /// The fix this run undoes (`src/plant.zig`), for a seed's undo check.
     plant: src.plant.Plant = .none,
     catching_up: bool = false,
+    access: bool = false,
     txn_limits: bool = false,
     /// Run this many groups on one node, through the mailbox, instead of
     /// one replicated group (0: one group, as always).
@@ -116,7 +120,7 @@ const Args = struct {
 fn usage() void {
     std.debug.print(
         "usage: vopr [--seed=N] [--iterations=K] [--seed-timeout=SECS] [--jobs=N] [--out-dir=DIR] " ++
-            "[--skip=N,M,...] [--mode=volatile|persisted] [--small-ring] [--pending-reads] [--wipes] [--membership] [--byzantine] [--halts] [--actions] [--queues] [--consumer-groups] [--processing] [--workflows|--actions [--bulk-deletes]] [--kv-reaps] [--catching-up] [--txn-limits] [--groups=N] [--max-delivered=N] " ++
+            "[--skip=N,M,...] [--mode=volatile|persisted] [--small-ring] [--pending-reads] [--wipes] [--membership] [--byzantine] [--halts] [--actions] [--queues] [--consumer-groups] [--processing] [--workflows|--actions [--bulk-deletes]] [--kv-reaps] [--catching-up] [--access] [--txn-limits] [--groups=N] [--max-delivered=N] " ++
             "[--family-mutant=NAME] [--plant=NAME] [--scenario-out=PATH] [--scenario-in=PATH] [--verbose]\n",
         .{},
     );
@@ -165,6 +169,8 @@ fn parseArgs(argv: []const []const u8) !Args {
             args.plant = std.meta.stringToEnum(src.plant.Plant, arg["--plant=".len..]) orelse return error.Usage;
         } else if (std.mem.startsWith(u8, arg, "--family-mutant=")) {
             args.family_mutant = std.meta.stringToEnum(vopr.families.Mutant, arg["--family-mutant=".len..]) orelse return error.Usage;
+        } else if (std.mem.eql(u8, arg, "--access")) {
+            args.access = true;
         } else if (std.mem.eql(u8, arg, "--catching-up")) {
             args.catching_up = true;
         } else if (std.mem.startsWith(u8, arg, "--max-delivered=")) {
@@ -263,6 +269,7 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
     else
         Scenario.fromSeed(seed);
     if (args.volatile_mode) scenario.hard_state = .volatile_state;
+    if (args.access) scenario.access_percent = Scenario.accessPercent(scenario.seed);
     if (args.memory_gate) scenario.memory_share = if (args.actions) MEMORY_GATE_ACTIONS_SHARE else MEMORY_GATE_SHARE;
     if (args.bulk_deletes) {
         if (!args.workflows and !args.actions) return error.Usage;
@@ -292,6 +299,10 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
     }
     if (args.family_mutant.inProcessing() and scenario.processing_percent == 0) {
         std.debug.print("--family-mutant={t} is in the processing machine's jobs: run it with --processing, or a scenario with job entries\n", .{args.family_mutant});
+        std.process.exit(2);
+    }
+    if (args.family_mutant.inAccess() and scenario.access_percent == 0) {
+        std.debug.print("--family-mutant={t} is in the access machine: run it with --access\n", .{args.family_mutant});
         std.process.exit(2);
     }
     if (args.family_mutant.inQueues() and scenario.queue_percent == 0) {
@@ -377,6 +388,7 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
     if (scenario.hasTxnLimits()) printTxnCounts(s.txn);
     if (scenario.pending_read_permille > 0) std.debug.print("[vopr] pending reads served: {d}\n", .{s.pending_reads});
     if (scenario.namespace_creates) std.debug.print("[vopr] namespace creates: proposed={d} catching_up={d} refused={d} stale_host={d}; applied created={d} past_next={d} stale_id={d} (from ready leaders {d}) refused={d}\n", .{ s.ns_submits.proposed, s.ns_submits.catching_up, s.ns_submits.refused, s.ns_submits.stale_host, s.ns.created, s.ns.past_next, s.ns.stale_ids, s.ns_stale_from_ready, s.ns.refusals });
+    if (scenario.access_percent > 0) std.debug.print("[vopr] access entries: applied={d} refused={d} revokes={d} principal_deletes={d}\n", .{ s.access.applied, s.access.refused, s.access.revokes, s.access.principal_deletes });
     if (scenario.outsider_permille > 0) std.debug.print("[vopr] outsider sent {d} vote requests, {d} appends, {d} term checks\n", .{ sim.outsider_sent[0], sim.outsider_sent[1], sim.outsider_sent[2] });
     if (!s.ok) {
         var vbuf: [16384]u8 = undefined;
@@ -396,7 +408,7 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
                 "",
             });
         } else {
-            std.debug.print("[vopr] reproduce with: vopr --seed={d}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{
+            std.debug.print("[vopr] reproduce with: vopr --seed={d}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{
                 s.seed,
                 mutant,
                 if (args.actions) (if (args.bulk_deletes) " --actions --bulk-deletes" else " --actions") else "",
@@ -412,6 +424,7 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
                 if (args.byzantine) " --byzantine" else "",
                 if (args.halts) " --halts" else "",
                 if (args.catching_up) " --catching-up" else "",
+                if (args.access) " --access" else "",
                 if (args.txn_limits) " --txn-limits" else "",
                 if (args.volatile_mode) " --mode=volatile" else "",
                 if (args.memory_gate) " --memory-gate" else "",
@@ -764,6 +777,7 @@ fn spawnChild(allocator: std.mem.Allocator, args: Args, seed: u64, log_path: []c
     var plant_arg: [64]u8 = undefined;
     if (args.plant != .none) try argv.append(allocator, try std.fmt.bufPrint(&plant_arg, "--plant={t}", .{args.plant}));
     if (args.catching_up) try argv.append(allocator, "--catching-up");
+    if (args.access) try argv.append(allocator, "--access");
     if (args.txn_limits) try argv.append(allocator, "--txn-limits");
     var groups_arg: [16]u8 = undefined;
     if (args.groups > 0) try argv.append(allocator, try std.fmt.bufPrint(&groups_arg, "--groups={d}", .{args.groups}));

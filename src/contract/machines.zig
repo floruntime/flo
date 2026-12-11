@@ -23,7 +23,7 @@ const targets = [_]machine.Machine{
 
 pub const Channels = @import("channels.zig").Channels(&targets);
 
-pub const list = targets ++ [_]machine.Machine{ Channels.machine, @import("../processing/sinks_machine.zig").machine, @import("../namespace/machine.zig").machine, @import("../workflow/defs_machine.zig").machine };
+pub const list = targets ++ [_]machine.Machine{ Channels.machine, @import("../processing/sinks_machine.zig").machine, @import("../namespace/machine.zig").machine, @import("../access/machine.zig").machine, @import("../workflow/defs_machine.zig").machine };
 
 /// Families only a test machine writes: no production family may take
 /// their ids either, so the check below sees them too.
@@ -59,6 +59,7 @@ const machine_files = [_]struct { []const u8, []const u8 }{
     .{ "channels", "src/contract/channels.zig" },
     .{ "processing", "src/processing/sinks_machine.zig" },
     .{ "namespaces", "src/namespace/machine.zig" },
+    .{ "access", "src/access/machine.zig" },
     .{ "workflow definitions", "src/workflow/defs_machine.zig" },
 };
 
