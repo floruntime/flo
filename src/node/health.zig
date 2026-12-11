@@ -268,6 +268,9 @@ pub const NodeHealth = struct {
     /// The client listener is up. Until it is, nothing serves, whatever the
     /// shards say.
     accepting: Atomic(bool) = .init(false),
+    /// Directories this start found open to other users (the data
+    /// directory's root, then each shard's) and made owner-only.
+    data_dir_tightened: Atomic(u32) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator, node_id: u32, shard_count: usize) !NodeHealth {
         const shards = try allocator.alloc(ShardSlot, shard_count);
@@ -308,7 +311,11 @@ pub const NodeHealth = struct {
                 try w.print("{d}", .{id.load(.monotonic)});
             }
         }
-        try w.writeAll("],\"shards\":[");
+        try w.writeByte(']');
+        // Shown once any was, so a node that started tight stays quiet.
+        const tightened = self.data_dir_tightened.load(.monotonic);
+        if (tightened > 0) try w.print(",\"data_dir_tightened\":{d}", .{tightened});
+        try w.writeAll(",\"shards\":[");
         for (self.shards, 0..) |*s, i| {
             if (i > 0) try w.writeByte(',');
             const state = s.get();
