@@ -448,6 +448,8 @@ pub const Shard = struct {
     tick_flush_ms: u64 = 0,
     slow_tick_warn_ms: u64 = 0,
     slow_ticks_unsaid: u32 = 0,
+    /// Connections found owed something as the loop stopped.
+    stop_noted: u32 = 0,
 
     /// Opcode → handler routing table.
     dispatcher: Dispatcher,
@@ -4406,13 +4408,36 @@ pub const Shard = struct {
     /// target stood as it was given up: was the request there unread, was
     /// the target asleep, did an answer wait here unread. Ids and counts.
     fn describeExpired(self: *Shard, slot: ReplyPool.Slot, now: u64) void {
-        const target = (self.peer_mailboxes orelse return)[slot.target];
-        const me: u8 = @intCast(self.id);
+        const v = self.expiredView(slot, now) orelse return;
         log.warn("shard {d}: oldest unanswered: conn {d} request {d}, op {d}, writes={}, to shard {d}, taken {d} ms ago, answered={}; shard {d} then: inbox {d} pending, asleep={}, this shard's unread share {d} of {d}; this shard's replies pending {d}", .{
-            self.id,                         slot.conn_id,                            slot.request_id, slot.op,                              slot.writes,
-            slot.target,                     now -| slot.taken_ms,                    slot.answered,   slot.target,                          target.inbox.pendingSeqCst(),
-            target.wake.idle.load(.seq_cst), target.shares[me].unread.load(.seq_cst), target.share,    self.mailbox.replies.pendingSeqCst(),
+            self.id,         slot.conn_id,   slot.request_id, slot.op,           slot.writes,
+            slot.target,     v.age_ms,       slot.answered,   slot.target,       v.inbox_pending,
+            v.target_asleep, v.share_unread, v.share,         v.replies_pending,
         });
+    }
+
+    /// What `describeExpired` says of a slot's target. Another shard's
+    /// rings are read with the any-thread accessors only.
+    const ExpiredView = struct {
+        age_ms: u64,
+        inbox_pending: usize,
+        target_asleep: bool,
+        share_unread: u16,
+        share: u16,
+        replies_pending: usize,
+    };
+
+    fn expiredView(self: *Shard, slot: ReplyPool.Slot, now: u64) ?ExpiredView {
+        const target = (self.peer_mailboxes orelse return null)[slot.target];
+        const me: u8 = @intCast(self.id);
+        return .{
+            .age_ms = now -| slot.taken_ms,
+            .inbox_pending = target.inbox.pending(),
+            .target_asleep = target.wake.idle.load(.seq_cst),
+            .share_unread = target.shares[me].unread.load(.seq_cst),
+            .share = target.share,
+            .replies_pending = self.mailbox.replies.pending(),
+        };
     }
 
     /// A leader whose clock and stamps disagree by more than a clock should
@@ -8068,6 +8093,7 @@ pub const Shard = struct {
             }
         }
         if (unsaid > 0) log.warn("shard {d}: at stop, {d} more connections were owed something", .{ self.id, unsaid });
+        self.stop_noted = said + unsaid;
     }
 
     /// This shard's writes from `conn` waiting for commit.
@@ -8105,18 +8131,22 @@ pub const Shard = struct {
         if (!outstanding) return false;
         if (!say) return true;
         const now = nowMs();
-        const reason = if (conn.waiting) |w| @tagName(w.reason) else "none";
-        const target: i32 = if (conn.waiting) |w| w.target else -1;
-        const head_ms: i64 = if (conn.head_since_ms) |t| @intCast(now -| t) else -1;
+        var hb: [96]u8 = undefined;
+        const head = if (conn.waiting) |w|
+            std.fmt.bufPrint(&hb, "its head waits for {s} on shard {d}", .{ @tagName(w.reason), w.target }) catch "its head waits"
+        else
+            "nothing at its head waits";
+        var wb: [48]u8 = undefined;
+        const waited = if (conn.head_since_ms) |t| std.fmt.bufPrint(&wb, ", {d} ms", .{now -| t}) catch "" else "";
         const src = self.reactor.sourceOf(fd);
         const want_read = if (src) |r| r.interests.readable else false;
         const want_write = if (src) |r| r.interests.writable else false;
         const open_ms = @import("stdx").time.milliTimestamp() -| conn.connected_at;
-        log.warn("shard {d}: at stop, conn {d} (fd {d}): waiting {s} on shard {d}, head waited {d} ms; open {d} ms, {d} events; kernel {d} bytes unread, buffer {d}, unsent {d}; {d} writes waiting for commit; reads_held={} reads_paused={} forwards_in_flight={d} blocking_in_flight={d} reentries_held={d} ns_asks={d}; reactor interests read={} write={}", .{
-            self.id,         conn.id,                      fd,                      reason,                  target,              head_ms,
-            open_ms,         if (src) |r| r.events else 0, kernel_bytes,            buffered,                unsent,              commits,
-            conn.reads_held, conn.reads_paused,            conn.forwards_in_flight, conn.blocking_in_flight, conn.reentries_held, conn.ns_ask_count,
-            want_read,       want_write,
+        log.warn("shard {d}: at stop, conn {d} (fd {d}): {s}{s}; open {d} ms, {d} events; kernel {d} bytes unread, buffer {d}, unsent {d}; {d} writes waiting for commit; reads_held={} reads_paused={} forwards_in_flight={d} blocking_in_flight={d} reentries_held={d} ns_asks={d}; reactor interests read={} write={}", .{
+            self.id,             conn.id,                      fd,                head,                    waited,
+            open_ms,             if (src) |r| r.events else 0, kernel_bytes,      buffered,                unsent,
+            commits,             conn.reads_held,              conn.reads_paused, conn.forwards_in_flight, conn.blocking_in_flight,
+            conn.reentries_held, conn.ns_ask_count,            want_read,         want_write,
         });
         return true;
     }
@@ -17842,6 +17872,42 @@ test "Shard: a slow tick is said at most once a second, counting those it did no
     a.tick_poll_ms = 500;
     a.noteSlowTick(100, 500, 0);
     try std.testing.expectEqual(@as(u32, 0), a.slow_ticks_unsaid);
+}
+
+test "Shard: the at-stop lines see a connection as the stop found it, before its writes waiting for commit are answered" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    // Its one outstanding thing: a write waiting for commit, which the stop
+    // answers. Named after the answers, it would be owed nothing.
+    a.pending[0] = .{ .active = true, .index = std.math.maxInt(u64), .reply_to = .{ .socket = .{ .shard = 0, .fd = c.conn.fd, .conn_id = c.conn.id } }, .request_id = 9 };
+    a.pending_count = 1;
+    a.answerAtShutdown();
+    try std.testing.expectEqual(@as(usize, 0), a.pending_count);
+    try std.testing.expectEqual(@as(u32, 1), a.stop_noted);
+}
+
+test "Shard: an expired request's target is read with the any-thread accessors: its inbox, its sleep and this shard's share there" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    try std.testing.expectEqual(Mailbox.ShareSend.sent, b.mailbox.sendOnShareWhy(.{ .tag = .forward_request, .src_shard = 0 }));
+    const now = Shard.nowMs();
+    const slot: ReplyPool.Slot = .{ .active = true, .target = 1, .taken_ms = now -| 5_000 };
+    const v = a.expiredView(slot, now).?;
+    try std.testing.expectEqual(@as(u64, 5_000), v.age_ms);
+    try std.testing.expectEqual(@as(usize, 1), v.inbox_pending);
+    try std.testing.expectEqual(@as(u16, 1), v.share_unread);
+    try std.testing.expectEqual(b.mailbox.share, v.share);
+    try std.testing.expectEqual(@as(usize, 0), v.replies_pending);
+    a.describeExpired(slot, now);
+    var drained: [1]InboxMessage = undefined;
+    try std.testing.expectEqual(@as(usize, 1), b.mailbox.inbox.drain(&drained));
 }
 
 test "Shard: at stop, a connection with nothing outstanding is not named, and one with bytes the kernel holds unread is, whether or not its line is said" {

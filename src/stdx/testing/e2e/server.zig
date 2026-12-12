@@ -325,6 +325,7 @@ pub const ServerProcess = struct {
         const log_path = try std.fmt.allocPrint(allocator, "{s}/server.log", .{root});
         errdefer allocator.free(log_path);
         self.log_file_path = log_path;
+        noteLive(root);
 
         self.flo_binary = if (config.faults) try findFloFaultsBinary(allocator) else try findFloBinary(allocator);
 
@@ -799,35 +800,76 @@ pub const ServerProcess = struct {
     /// With `FLO_E2E_LOGS` set to a directory, keep the tail of this
     /// server's log there before its directory is removed, headed by the test
     /// that ran it (`FLO_E2E_TEST`, set by the e2e runner), so a CI run that
-    /// stalls leaves the servers' side of it. Best-effort.
+    /// stalls leaves the servers' side of it. Best-effort. For the e2e
+    /// harness only: CI uploads that directory as a public artifact, so it
+    /// must never be pointed at a production server's logs.
     fn keepLog(self: *Self) void {
-        const KEEP_BYTES: usize = 256 * 1024;
         const dir = std.c.getenv("FLO_E2E_LOGS") orelse return;
         const test_name = std.c.getenv("FLO_E2E_TEST") orelse "?";
-        // After a restart the earlier run (its stop) is in `server.log.prev`.
-        var prev_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const prev_path = std.fmt.bufPrint(&prev_buf, "{s}.prev", .{self.log_file_path}) catch return;
-        const prev = self.readLogAt(prev_path) catch return;
-        defer self.allocator.free(prev);
-        const logs = self.readLogs() catch return;
-        defer self.allocator.free(logs);
-        if (logs.len == 0 and prev.len == 0) return;
-        const tail = if (logs.len > KEEP_BYTES) logs[logs.len - KEEP_BYTES ..] else logs;
-        const prev_tail = if (prev.len > KEEP_BYTES) prev[prev.len - KEEP_BYTES ..] else prev;
         const run = std.fs.path.basename(std.fs.path.dirname(self.log_file_path) orelse return);
         var pb: [std.fs.max_path_bytes]u8 = undefined;
-        const path = std.fmt.bufPrint(&pb, "{s}/{s}.log", .{ std.mem.span(dir), run }) catch return;
-        const file = stdx.fs.createFileAbsolute(path, .{}) catch return;
-        defer stdx.fs.closeFile(file);
+        const path = std.fmt.bufPrintSentinel(&pb, "{s}/{s}.log", .{ std.mem.span(dir), run }, 0) catch return;
+        const out = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        if (out < 0) return;
+        defer _ = std.c.close(out);
         var hb: [1024]u8 = undefined;
-        const head = std.fmt.bufPrint(&hb, "test: {s}\nport: {d}\n", .{ std.mem.span(test_name), self.port }) catch return;
-        stdx.fs.writeAll(file, head) catch return;
-        if (prev_tail.len > 0) {
-            stdx.fs.writeAll(file, "=== previous run ===\n") catch return;
-            stdx.fs.writeAll(file, prev_tail) catch return;
-            stdx.fs.writeAll(file, "=== this run ===\n") catch return;
+        writeFd(out, std.fmt.bufPrint(&hb, "test: {s}\nport: {d}\n", .{ std.mem.span(test_name), self.port }) catch return);
+        // After a restart the earlier run (its stop) is in `server.log.prev`.
+        var prev_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.fmt.bufPrintSentinel(&prev_buf, "{s}.prev", .{self.log_file_path}, 0)) |prev| {
+            if (copyTail(out, prev, "=== previous run ===\n")) writeFd(out, "=== this run ===\n");
+        } else |_| {}
+        var cur_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cur = std.fmt.bufPrintSentinel(&cur_buf, "{s}", .{self.log_file_path}, 0) catch return;
+        _ = copyTail(out, cur, "");
+    }
+
+    /// The last `KEEP_LOG_BYTES` of the file at `path`, after `label`, read
+    /// by seeking, so a log of any size keeps its end. False when there is
+    /// no file or it is empty.
+    fn copyTail(out: std.c.fd_t, path: [:0]const u8, label: []const u8) bool {
+        const in = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (in < 0) return false;
+        defer _ = std.c.close(in);
+        const size = std.c.lseek(in, 0, std.c.SEEK.END);
+        if (size <= 0) return false;
+        const from = @max(0, size - @as(@TypeOf(size), KEEP_LOG_BYTES));
+        if (std.c.lseek(in, from, std.c.SEEK.SET) < 0) return false;
+        writeFd(out, label);
+        var buf: [16 * 1024]u8 = undefined;
+        while (true) {
+            const n = std.c.read(in, &buf, buf.len);
+            if (n <= 0) break;
+            writeFd(out, buf[0..@intCast(n)]);
         }
-        stdx.fs.writeAll(file, tail) catch return;
+        return true;
+    }
+
+    const KEEP_LOG_BYTES: usize = 256 * 1024;
+
+    fn writeFd(fd: std.c.fd_t, bytes: []const u8) void {
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const n = std.c.write(fd, bytes[at..].ptr, bytes.len - at);
+            if (n <= 0) return;
+            at += @intCast(n);
+        }
+    }
+
+    /// With `FLO_E2E_LOGS` set, note this server's directory and test in
+    /// `live.tsv` there as it is made. A test the runner kills at its
+    /// timeout never reaches `deinit`, so its directory and log are left;
+    /// CI collects the ones still there.
+    fn noteLive(root: []const u8) void {
+        const dir = std.c.getenv("FLO_E2E_LOGS") orelse return;
+        const test_name = std.c.getenv("FLO_E2E_TEST") orelse "?";
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&pb, "{s}/live.tsv", .{std.mem.span(dir)}, 0) catch return;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        var lb: [std.fs.max_path_bytes + 600]u8 = undefined;
+        writeFd(fd, std.fmt.bufPrint(&lb, "{s}\t{s}\n", .{ root, std.mem.span(test_name) }) catch return);
     }
 
     /// Print the tail of this server's captured log to stderr.

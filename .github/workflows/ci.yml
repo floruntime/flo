@@ -262,6 +262,17 @@ jobs:
         env:
           LOGS: ${{ runner.temp }}/server-logs
         run: |
+          # A test killed at its timeout never removed its server's
+          # directory: keep what those servers wrote.
+          if [ -f "$LOGS/live.tsv" ]; then
+            while IFS="$(printf '\t')" read -r root name; do
+              [ -f "$root/server.log" ] || continue
+              out="$LOGS/left-$(basename "$root").log"
+              { printf 'test: %s\n(its test never finished)\n' "$name"
+                [ -f "$root/server.log.prev" ] && { echo '=== previous run ==='; tail -c 262144 "$root/server.log.prev"; echo '=== this run ==='; }
+                tail -c 262144 "$root/server.log"; } > "$out"
+            done < "$LOGS/live.tsv"
+          fi
           hits=$(grep -l 'internal poll op' "$LOGS"/*.log 2>/dev/null || true)
           if [ -n "$hits" ]; then
             for f in $hits; do echo "::warning::$(head -1 "$f"): its server logged an internal poll op rejection"; done
