@@ -804,10 +804,16 @@ pub const ServerProcess = struct {
         const KEEP_BYTES: usize = 256 * 1024;
         const dir = std.c.getenv("FLO_E2E_LOGS") orelse return;
         const test_name = std.c.getenv("FLO_E2E_TEST") orelse "?";
+        // After a restart the earlier run (its stop) is in `server.log.prev`.
+        var prev_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const prev_path = std.fmt.bufPrint(&prev_buf, "{s}.prev", .{self.log_file_path}) catch return;
+        const prev = self.readLogAt(prev_path) catch return;
+        defer self.allocator.free(prev);
         const logs = self.readLogs() catch return;
         defer self.allocator.free(logs);
-        if (logs.len == 0) return;
+        if (logs.len == 0 and prev.len == 0) return;
         const tail = if (logs.len > KEEP_BYTES) logs[logs.len - KEEP_BYTES ..] else logs;
+        const prev_tail = if (prev.len > KEEP_BYTES) prev[prev.len - KEEP_BYTES ..] else prev;
         const run = std.fs.path.basename(std.fs.path.dirname(self.log_file_path) orelse return);
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "{s}/{s}.log", .{ std.mem.span(dir), run }) catch return;
@@ -816,6 +822,11 @@ pub const ServerProcess = struct {
         var hb: [1024]u8 = undefined;
         const head = std.fmt.bufPrint(&hb, "test: {s}\nport: {d}\n", .{ std.mem.span(test_name), self.port }) catch return;
         stdx.fs.writeAll(file, head) catch return;
+        if (prev_tail.len > 0) {
+            stdx.fs.writeAll(file, "=== previous run ===\n") catch return;
+            stdx.fs.writeAll(file, prev_tail) catch return;
+            stdx.fs.writeAll(file, "=== this run ===\n") catch return;
+        }
         stdx.fs.writeAll(file, tail) catch return;
     }
 

@@ -7910,6 +7910,7 @@ pub const Shard = struct {
     /// once every shard has answered what it holds, requests sent to other
     /// shards whose answer never came.
     fn answerAtShutdown(self: *Shard) void {
+        self.noteStuckConnections();
         self.resolvePending(SHUTTING_DOWN);
         for (&self.edge.waits) |*w| if (w.active) {
             self.deliverDeferredRefusal(w.reply_to, w.request_id, .unavailable, proto.notRun(SHUTTING_DOWN_NOT_RUN));
@@ -8035,17 +8036,10 @@ pub const Shard = struct {
     /// client has not read yet.
     fn flushAtShutdown(self: *Shard) void {
         const give_up = nowMs() + STOP_FLUSH_MS;
-        if (self.reactor.internal_op_failures > 0)
-            log.warn("shard {d}: at stop: {d} internal poll ops were rejected over this run", .{ self.id, self.reactor.internal_op_failures });
-        var said: u32 = 0;
-        var unsaid: u32 = 0;
         var it = self.connections.iterator();
         while (it.next()) |e| {
             const fd = e.key_ptr.*;
             const conn = e.value_ptr.*;
-            if (self.noteStuckAtStop(fd, conn, said < STOP_LINES_MAX)) {
-                if (said < STOP_LINES_MAX) said += 1 else unsaid += 1;
-            }
             self.refuseUnread(fd, conn);
             while (true) {
                 self.flushToClient(fd);
@@ -8057,6 +8051,39 @@ pub const Shard = struct {
             var rounds: u32 = 0;
             while (rounds < 64 and std.c.recv(fd, &unread, unread.len, std.c.MSG.DONTWAIT) > 0) : (rounds += 1) {}
         }
+    }
+
+    /// As the loop stops, before anything is answered: each connection still
+    /// owed something, as it stood, and whether the kernel rejected any of
+    /// the reactor's poll changes over the run.
+    fn noteStuckConnections(self: *Shard) void {
+        if (self.reactor.internal_op_failures > 0)
+            log.warn("shard {d}: at stop: {d} internal poll ops were rejected over this run", .{ self.id, self.reactor.internal_op_failures });
+        var said: u32 = 0;
+        var unsaid: u32 = 0;
+        var it = self.connections.iterator();
+        while (it.next()) |e| {
+            if (self.noteStuckAtStop(e.key_ptr.*, e.value_ptr.*, said < STOP_LINES_MAX)) {
+                if (said < STOP_LINES_MAX) said += 1 else unsaid += 1;
+            }
+        }
+        if (unsaid > 0) log.warn("shard {d}: at stop, {d} more connections were owed something", .{ self.id, unsaid });
+    }
+
+    /// This shard's writes from `conn` waiting for commit.
+    fn pendingFor(self: *const Shard, conn: *const Connection) u32 {
+        if (self.pending_count == 0) return 0;
+        var n: u32 = 0;
+        for (self.pending) |*slot| {
+            if (!slot.active) continue;
+            switch (slot.reply_to) {
+                .socket => |s| if (s.shard == self.id and s.fd == conn.fd and s.conn_id == conn.id) {
+                    n += 1;
+                },
+                .remote => {},
+            }
+        }
+        return n;
     }
 
     /// Connections named at stop, per shard; the rest are counted.
@@ -8071,7 +8098,8 @@ pub const Shard = struct {
         const kernel_bytes = unreadBytes(fd);
         const buffered = conn.read_buf.readable();
         const unsent = conn.write_buf.readable();
-        const outstanding = conn.waiting != null or conn.reads_held or conn.reads_paused or
+        const commits = self.pendingFor(conn);
+        const outstanding = commits > 0 or conn.waiting != null or conn.reads_held or conn.reads_paused or
             conn.forwards_in_flight > 0 or conn.reentries_held > 0 or conn.ns_ask_count > 0 or
             buffered > 0 or kernel_bytes > 0 or unsent > 0;
         if (!outstanding) return false;
@@ -8084,11 +8112,11 @@ pub const Shard = struct {
         const want_read = if (src) |r| r.interests.readable else false;
         const want_write = if (src) |r| r.interests.writable else false;
         const open_ms = @import("stdx").time.milliTimestamp() -| conn.connected_at;
-        log.warn("shard {d}: at stop, conn {d} (fd {d}): waiting {s} on shard {d}, head waited {d} ms; open {d} ms, {d} events; kernel {d} bytes unread, buffer {d}, unsent {d}; reads_held={} reads_paused={} forwards_in_flight={d} blocking_in_flight={d} reentries_held={d} ns_asks={d}; reactor interests read={} write={}", .{
-            self.id,           conn.id,                      fd,                      reason,              target,            head_ms,
-            open_ms,           if (src) |r| r.events else 0, kernel_bytes,            buffered,            unsent,            conn.reads_held,
-            conn.reads_paused, conn.forwards_in_flight,      conn.blocking_in_flight, conn.reentries_held, conn.ns_ask_count, want_read,
-            want_write,
+        log.warn("shard {d}: at stop, conn {d} (fd {d}): waiting {s} on shard {d}, head waited {d} ms; open {d} ms, {d} events; kernel {d} bytes unread, buffer {d}, unsent {d}; {d} writes waiting for commit; reads_held={} reads_paused={} forwards_in_flight={d} blocking_in_flight={d} reentries_held={d} ns_asks={d}; reactor interests read={} write={}", .{
+            self.id,         conn.id,                      fd,                      reason,                  target,              head_ms,
+            open_ms,         if (src) |r| r.events else 0, kernel_bytes,            buffered,                unsent,              commits,
+            conn.reads_held, conn.reads_paused,            conn.forwards_in_flight, conn.blocking_in_flight, conn.reentries_held, conn.ns_ask_count,
+            want_read,       want_write,
         });
         return true;
     }
