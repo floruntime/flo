@@ -115,6 +115,10 @@ pub const EventSource = struct {
     /// resets it; a long enough run means re-arming only spins, so the reactor
     /// gives up. Reset whenever the source is re-registered.
     neg_ends: u8 = 0,
+    /// Events reported for this source since it was registered: a stalled
+    /// connection's line at shutdown tells "never woken" from "woken, then
+    /// stuck". Wraps; only a change matters.
+    events: u32 = 0,
 };
 
 /// A fired event returned by poll().
@@ -326,6 +330,12 @@ pub const Reactor = struct {
         _ = self.sources.remove(fd);
     }
 
+    /// The live registration for `fd`, if any: its interests as the reactor
+    /// records them, and its event count. For diagnostics.
+    pub fn sourceOf(self: *const Self, fd: i32) ?EventSource {
+        return self.sources.get(fd);
+    }
+
     /// Modify event interests for an existing fd.
     pub fn modifyInterests(self: *Self, fd: i32, interests: Interests) !void {
         if (self.sources.getPtr(fd)) |source| {
@@ -530,7 +540,7 @@ pub const Reactor = struct {
                 continue;
             }
 
-            const source = self.sources.get(fd);
+            const source = self.sources.getPtr(fd);
             // Drop a stale event whose generation no longer matches the live
             // source — the fd was closed and reused since this kevent was armed.
             if (source) |s| {
@@ -542,6 +552,7 @@ pub const Reactor = struct {
             const tag = if (source) |s| s.tag else Tag.client_read;
             const udata = if (source) |s| s.user_data else 0;
 
+            if (source) |s| s.events +%= 1;
             const is_err = (kev.flags & posix.system.EV.ERROR) != 0;
             const is_eof = (kev.flags & posix.system.EV.EOF) != 0;
 
@@ -825,6 +836,7 @@ pub const Reactor = struct {
                 .hangup = (revents & linux.POLL.HUP) != 0,
             };
             if (event.readable or event.writable or event.err or event.hangup) {
+                source.events +%= 1;
                 // This CQE's one event: count <= start + (CQEs before it) < start + n.
                 assert(count < self.result_cache.len);
                 self.result_cache[count] = event;
@@ -942,6 +954,28 @@ pub const Reactor = struct {
 };
 
 // ── Tests ──
+
+test "Reactor: each event reported for a source is counted on it, and a source not woken counts none" {
+    const pipe = try @import("stdx").io.pipe();
+    defer {
+        _ = std.c.close(pipe[0]);
+        _ = std.c.close(pipe[1]);
+    }
+    const quiet = try @import("stdx").io.pipe();
+    defer {
+        _ = std.c.close(quiet[0]);
+        _ = std.c.close(quiet[1]);
+    }
+    var reactor = try Reactor.init(std.testing.allocator);
+    defer reactor.deinit();
+    try reactor.addSource(.{ .fd = pipe[0], .tag = .client_read, .interests = .{ .readable = true } });
+    try reactor.addSource(.{ .fd = quiet[0], .tag = .client_read, .interests = .{ .readable = true } });
+    _ = std.c.write(pipe[1], "X", 1);
+    _ = try reactor.poll(100);
+    try std.testing.expectEqual(@as(u32, 1), reactor.sourceOf(pipe[0]).?.events);
+    try std.testing.expectEqual(@as(u32, 0), reactor.sourceOf(quiet[0]).?.events);
+    try std.testing.expect(reactor.sourceOf(-1) == null);
+}
 
 test "Reactor: create and destroy" {
     const allocator = std.testing.allocator;

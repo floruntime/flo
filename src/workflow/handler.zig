@@ -164,6 +164,11 @@ pub const WorkflowHandler = struct {
     /// memory: a new term starts it empty.
     stepping: std.StringHashMapUnmanaged(u64) = .empty,
     stepping_term: u64 = 0,
+    /// The index of the call retry this leader logged for each run, by key,
+    /// owned, until it applies. The run's copy carries it too, but a copy
+    /// whose step isn't logged is dropped, and a retry forgotten with it
+    /// would be logged again each pass. Leader memory, kept with `stepping`.
+    call_retrying: std.StringHashMapUnmanaged(u64) = .empty,
     /// Runs not ended that wait on a call, by key, owned: indexed like
     /// `to_step`, so the duty's cost follows the work in flight.
     parked: std.StringHashMapUnmanaged(void) = .empty,
@@ -849,6 +854,7 @@ pub const WorkflowHandler = struct {
         }
         self.clearStepping();
         self.stepping.deinit(self.allocator);
+        self.call_retrying.deinit(self.allocator);
         while (self.timers.pop()) |t| self.allocator.free(t.ns_key);
         self.timers.deinit(self.allocator);
         self.clearPaced();
@@ -1851,6 +1857,46 @@ pub const WorkflowHandler = struct {
         var it = self.stepping.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.stepping.clearRetainingCapacity();
+        var rit = self.call_retrying.keyIterator();
+        while (rit.next()) |k| self.allocator.free(k.*);
+        self.call_retrying.clearRetainingCapacity();
+    }
+
+    /// What this leader logged and is yet to apply belongs to its term: a
+    /// new one starts from what applied.
+    fn syncLeaderTerm(self: *WorkflowHandler, shard: *const Shard) void {
+        if (self.stepping_term != shard.raft_node.current_term) {
+            self.clearStepping();
+            self.stepping_term = shard.raft_node.current_term;
+        }
+    }
+
+    /// Whether run `run_key` has a call retry this leader logged and is yet
+    /// to apply. One that applied is forgotten here.
+    fn callRetrying(self: *WorkflowHandler, shard: *const Shard, run_key: []const u8) bool {
+        self.syncLeaderTerm(shard);
+        const index = self.call_retrying.get(run_key) orelse return false;
+        if (index > shard.raft_node.last_applied) return true;
+        self.forgetCallRetry(run_key);
+        return false;
+    }
+
+    fn forgetCallRetry(self: *WorkflowHandler, run_key: []const u8) void {
+        if (self.call_retrying.fetchRemove(run_key)) |kv| self.allocator.free(kv.key);
+    }
+
+    /// Out of memory, it goes unrecorded: the step that logged the retry
+    /// still carries it, and only a refused step forgets it.
+    fn noteCallRetry(self: *WorkflowHandler, shard: *const Shard, run_key: []const u8, index: u64) void {
+        self.syncLeaderTerm(shard);
+        const gop = self.call_retrying.getOrPut(self.allocator, run_key) catch return;
+        if (!gop.found_existing) {
+            gop.key_ptr.* = self.allocator.dupe(u8, run_key) catch {
+                self.call_retrying.removeByPtr(gop.key_ptr);
+                return;
+            };
+        }
+        gop.value_ptr.* = index;
     }
 
     // ── SIGNAL ──────────────────────────────────────────────────────────
@@ -3241,7 +3287,7 @@ pub const WorkflowHandler = struct {
                     run.call_unregistered_noted = true;
                     self.addHistoryEvent(run, "action_not_registered", c.target, now_ms);
                 }
-                if (run.call_retry_index > shard.raft_node.last_applied) return false;
+                if (run.call_retry_index > shard.raft_node.last_applied or self.callRetrying(shard, run.ns_key)) return false;
                 const now_ns: u64 = @intCast(@max(now_ms, 0) *| std.time.ns_per_ms);
                 if (now_ns >= waitedOutNs(c, shard.actions_handler.missing_action_wait_ms)) return true;
                 const wait_ms = heldRetryMs(c.state, c.attempts);
@@ -3260,7 +3306,7 @@ pub const WorkflowHandler = struct {
                     run.call_over_budget_noted = true;
                     self.addHistoryEvent(run, "call_held_over_budget", c.outcome, now_ms);
                 }
-                if (run.call_retry_index > shard.raft_node.last_applied) return false;
+                if (run.call_retry_index > shard.raft_node.last_applied or self.callRetrying(shard, run.ns_key)) return false;
                 const now_ns: u64 = @intCast(@max(now_ms, 0) *| std.time.ns_per_ms);
                 const wait_ms = heldRetryMs(c.state, c.attempts);
                 if (now_ns < c.last_ns +| wait_ms * std.time.ns_per_ms or now_ms < run.call_retry_at_ms) return false;
@@ -3276,7 +3322,7 @@ pub const WorkflowHandler = struct {
                     run.call_over_quota_noted = true;
                     self.addHistoryEvent(run, "call_held_over_quota", c.outcome, now_ms);
                 }
-                if (run.call_retry_index > shard.raft_node.last_applied) return false;
+                if (run.call_retry_index > shard.raft_node.last_applied or self.callRetrying(shard, run.ns_key)) return false;
                 const now_ns: u64 = @intCast(@max(now_ms, 0) *| std.time.ns_per_ms);
                 const wait_ms = heldRetryMs(c.state, c.attempts);
                 if (now_ns < c.last_ns +| wait_ms * std.time.ns_per_ms or now_ms < run.call_retry_at_ms) return false;
@@ -3315,6 +3361,7 @@ pub const WorkflowHandler = struct {
         var buf: [ae.CallRetry.max_size]u8 = undefined;
         const payload = ae.CallRetry.encodeInto(&buf, .{ .ns = ns.int(), .slot = calls_mod.callerSlot(ns, run.workflow_name_owned), .run = action_rid }) catch return;
         run.call_retry_index = (proposeCharged(shard, ns, .step_call_retry, payload) catch return).index;
+        self.noteCallRetry(shard, run.ns_key, run.call_retry_index);
         if (shard.metrics_registry) |m| m.workflow.recordActionCallRetry();
         // A hold over memory or the quota was said once, when it started.
         if (c.state == .over_budget or c.state == .over_quota) return;
@@ -3582,6 +3629,12 @@ pub const WorkflowHandler = struct {
                         self.holdQuota(ns_key);
                         continue;
                     }
+                    // Its step would be refused for its history share: held
+                    // until that eases, logging nothing meanwhile.
+                    if (shard.historyWait(keyNamespace(ns_key)) != null) {
+                        self.holdTimer(.{ .ns = keyNamespace(ns_key) }, ns_key);
+                        continue;
+                    }
                     const run = (self.tryTakeRun(shard, ns_key) catch {
                         // Out of the dirty set already: looked at again.
                         self.indexKey(&self.call_dirty, ns_key);
@@ -3712,6 +3765,9 @@ pub const WorkflowHandler = struct {
     fn callWork(self: *WorkflowHandler, shard: *Shard, run_key: []const u8, now_ms: i64) CallWork {
         const rec = self.appliedRun(run_key) orelse return .none;
         if (rec.wait != .call or appliedStatus(rec).isTerminal()) return .none;
+        // Asked before any arm, so a retry that applied is forgotten however
+        // its call has moved since.
+        const retrying = self.callRetrying(shard, run_key);
         const ns = keyNamespace(run_key);
         // Gone: the step takes it as lost.
         const c = calls_mod.callOf(self.defsRead(), ns, calls_mod.callerSlot(ns, rec.workflow), rec.wait_on) orelse return .step;
@@ -3721,6 +3777,8 @@ pub const WorkflowHandler = struct {
             .no_action => {
                 const wait_ms = shard.actions_handler.missing_action_wait_ms;
                 if (!c.can_wait or wait_ms == 0) return .step;
+                // A retry logged and not applied: its apply moves the call.
+                if (retrying) return .none;
                 // Counters that won't decode end the run when taken.
                 const p = progress_mod.Progress.decode(rec.progress) catch return .step;
                 if (!p.call_unregistered_noted) return .step;
@@ -3736,6 +3794,7 @@ pub const WorkflowHandler = struct {
             },
             .over_budget => {
                 if (!c.can_wait and c.kind == .action) return .step;
+                if (retrying) return .none;
                 const p = progress_mod.Progress.decode(rec.progress) catch return .step;
                 if (!p.call_over_budget_noted) return .step;
                 if (p.call_retry_index > shard.raft_node.last_applied) return .none;
@@ -3746,6 +3805,7 @@ pub const WorkflowHandler = struct {
             },
             .over_quota => {
                 // Always waits, `can_wait` or not (`callSettled`).
+                if (retrying) return .none;
                 const p = progress_mod.Progress.decode(rec.progress) catch return .step;
                 if (!p.call_over_quota_noted) return .step;
                 if (p.call_retry_index > shard.raft_node.last_applied) return .none;
@@ -4158,10 +4218,7 @@ pub const WorkflowHandler = struct {
 
     /// The rev this leader logged a step of `run_key` at, in this term.
     pub fn steppingAt(self: *WorkflowHandler, shard: *const Shard, run_key: []const u8) ?u64 {
-        if (self.stepping_term != shard.raft_node.current_term) {
-            self.clearStepping();
-            self.stepping_term = shard.raft_node.current_term;
-        }
+        self.syncLeaderTerm(shard);
         return self.stepping.get(run_key);
     }
 
@@ -5880,6 +5937,7 @@ pub const WorkflowHandler = struct {
             unindexKey(self, &self.parked, run_key);
             unindexKey(self, &self.call_dirty, run_key);
             self.dropCallTimer(run_key);
+            self.forgetCallRetry(run_key);
             return;
         };
         const live = !appliedStatus(run).isTerminal();
@@ -5891,6 +5949,7 @@ pub const WorkflowHandler = struct {
             unindexKey(self, &self.parked, run_key);
             unindexKey(self, &self.call_dirty, run_key);
             self.dropCallTimer(run_key);
+            self.forgetCallRetry(run_key);
         }
         if (live and (run.wait == .timer or (run.wait == .signal and run.wait_due_ms > 0))) self.armTimer(run_key, run.wait_due_ms);
         if (t == .workflow_start) {
@@ -7597,6 +7656,291 @@ test "step executor: a call asked for again waits while its action's outbox has 
     shard.outbox_caps = .{};
     handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, @import("stdx").time.milliTimestamp());
     try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
+}
+
+/// Run `key` waiting on a call whose action isn't registered, applied, with
+/// a wait long enough that only its retries are due.
+fn retryDueRun(handler: *WorkflowHandler, shard: *Shard, actions: *ActionsHandler, key: []const u8, run_id: []const u8) void {
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = handler;
+    actions.missing_action_wait_ms = 600_000;
+    createTestDef(handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
+    createTestRun(handler, key, run_id, "test-wf");
+    handler.advanceWorkflow(shard, key);
+    settleTest(shard);
+}
+
+/// How many call retries are logged after `from`.
+fn retriesSince(shard: *Shard, from: u64) usize {
+    var n: usize = 0;
+    var i = from + 1;
+    while (i <= shard.raft_node.log.lastIndex()) : (i += 1) {
+        const e = shard.raft_node.log.getEntry(i) orelse continue;
+        if (e.header.entry_type == @backingInt(entry_mod.EntryType.step_call_retry)) n += 1;
+    }
+    return n;
+}
+
+/// One look at `key` as the call pass takes it, its step refused: the copy
+/// goes, logging nothing. True when it stepped.
+fn refusedCallPass(handler: *WorkflowHandler, shard: *Shard, key: []const u8, now_ms: i64) !bool {
+    switch (handler.callWork(shard, key, now_ms)) {
+        .step => {
+            const run = handler.takeRun(shard, key).?;
+            try testing.expect(!handler.callSettled(shard, run, run.pending_action_run_id_owned.?, now_ms));
+            handler.dropRun(key);
+            return true;
+        },
+        else => return false,
+    }
+}
+
+test "step executor: a call's retry is logged once while its step is refused, until it applies" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-r");
+    retryDueRun(&handler, &shard, &actions, key, "run-r");
+    var registry = std.meta.Child(std.meta.Child(@TypeOf(shard.metrics_registry))).init(allocator);
+    defer registry.deinit();
+    shard.metrics_registry = &registry;
+    defer shard.metrics_registry = null;
+    const due = @import("stdx").time.milliTimestamp() + 60_000;
+    const before = shard.raft_node.log.lastIndex();
+    // Nothing applies meanwhile: one pass steps and retries, the rest wait.
+    var stepped: usize = 0;
+    for (0..50) |_| {
+        if (try refusedCallPass(&handler, &shard, key, due)) stepped += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), stepped);
+    try testing.expectEqual(@as(usize, 1), retriesSince(&shard, before));
+    try testing.expectEqual(@as(u64, 1), registry.workflow.action_call_retries_total.load(.monotonic));
+    // The pass that next looks at it leaves it out of every set: nothing
+    // to wake for until the retry applies.
+    handler.checkPendingActionsAt(&shard, due);
+    try testing.expect(!handler.call_dirty.contains(key));
+    try testing.expect(handler.call_timer.get(key) == null);
+    try testing.expectEqual(@as(usize, 0), handler.timers.count());
+    try testing.expectEqual(@as(usize, 1), retriesSince(&shard, before));
+    // Asked directly, the step waits for it and proposes nothing.
+    const run = handler.takeRun(&shard, key).?;
+    const logged = shard.raft_node.log.lastIndex();
+    try testing.expect(!handler.callSettled(&shard, run, run.pending_action_run_id_owned.?, due));
+    try testing.expectEqual(logged, shard.raft_node.log.lastIndex());
+    handler.dropRun(key);
+    // Applied: forgotten. Its note is still to log, and the next retry
+    // waits for its backoff.
+    settleTest(&shard);
+    const applied = shard.raft_node.log.lastIndex();
+    for (0..10) |_| _ = try refusedCallPass(&handler, &shard, key, @import("stdx").time.milliTimestamp());
+    try testing.expectEqual(@as(usize, 0), retriesSince(&shard, applied));
+    try testing.expectEqual(@as(usize, 0), handler.call_retrying.count());
+}
+
+test "step executor: a call's retry is logged once while apply lags behind the pass" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-l");
+    retryDueRun(&handler, &shard, &actions, key, "run-l");
+    const due = @import("stdx").time.milliTimestamp() + 60_000;
+    const before = shard.raft_node.log.lastIndex();
+    for (0..50) |_| handler.checkPendingActionsAt(&shard, due);
+    try testing.expectEqual(@as(usize, 1), retriesSince(&shard, before));
+}
+
+test "step executor: a new term asks again for a retry not applied, once; one applied, not at all" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-t");
+    retryDueRun(&handler, &shard, &actions, key, "run-t");
+    const due = @import("stdx").time.milliTimestamp() + 60_000;
+    var before = shard.raft_node.log.lastIndex();
+    try testing.expect(try refusedCallPass(&handler, &shard, key, due));
+    // A later term starts from what applied: the retry is asked for once more.
+    shard.raft_node.current_term += 1;
+    for (0..10) |_| _ = try refusedCallPass(&handler, &shard, key, due);
+    try testing.expectEqual(@as(usize, 2), retriesSince(&shard, before));
+    // Both applied, then a later term again: nothing more is due yet.
+    settleTest(&shard);
+    shard.raft_node.current_term += 1;
+    before = shard.raft_node.log.lastIndex();
+    for (0..10) |_| _ = try refusedCallPass(&handler, &shard, key, @import("stdx").time.milliTimestamp());
+    try testing.expectEqual(@as(usize, 0), retriesSince(&shard, before));
+}
+
+test "step executor: a run's retry record goes when the run ends, and an applied one doesn't hold its next call" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-e");
+    retryDueRun(&handler, &shard, &actions, key, "run-e");
+    const due = @import("stdx").time.milliTimestamp() + 60_000;
+    try testing.expect(try refusedCallPass(&handler, &shard, key, due));
+    try testing.expectEqual(@as(usize, 1), handler.call_retrying.count());
+    // It ends with the retry in flight: both apply, and nothing is kept.
+    const run = handler.takeRun(&shard, key).?;
+    handler.completeRun(&shard, key, run, .failed, "ended under test", due);
+    _ = handler.commitRun(&shard, key);
+    settleTest(&shard);
+    try testing.expectEqual(@as(usize, 0), handler.call_retrying.count());
+    // A record of a retry already applied, as a reused key could find: it
+    // holds nothing back, and goes when asked.
+    handler.noteCallRetry(&shard, key, shard.raft_node.last_applied);
+    try testing.expect(!handler.callRetrying(&shard, key));
+    try testing.expectEqual(@as(usize, 0), handler.call_retrying.count());
+}
+
+test "step executor: a retry asked for at the start of a new term is kept for that term" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-n");
+    retryDueRun(&handler, &shard, &actions, key, "run-n");
+    const due = @import("stdx").time.milliTimestamp() + 60_000;
+    // Taken, then the term moves under it: the retry is the first thing
+    // the new term records.
+    const run = handler.takeRun(&shard, key).?;
+    const rid = run.pending_action_run_id_owned.?;
+    shard.raft_node.current_term += 1;
+    const before = shard.raft_node.log.lastIndex();
+    handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, due);
+    handler.dropRun(key);
+    for (0..10) |_| _ = try refusedCallPass(&handler, &shard, key, due);
+    try testing.expectEqual(@as(usize, 1), retriesSince(&shard, before));
+}
+
+test "step executor: a retry whose propose fails leaves no record and is asked for again" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-f");
+    retryDueRun(&handler, &shard, &actions, key, "run-f");
+    const due = @import("stdx").time.milliTimestamp() + 60_000;
+    const before = shard.raft_node.log.lastIndex();
+    // Not leading for the moment: the propose fails.
+    const role = shard.raft_node.role;
+    shard.raft_node.role = .follower;
+    try testing.expect(try refusedCallPass(&handler, &shard, key, due));
+    shard.raft_node.role = role;
+    try testing.expectEqual(@as(usize, 0), retriesSince(&shard, before));
+    try testing.expectEqual(@as(usize, 0), handler.call_retrying.count());
+    // Leading again: asked for, once.
+    for (0..10) |_| _ = try refusedCallPass(&handler, &shard, key, due);
+    try testing.expectEqual(@as(usize, 1), retriesSince(&shard, before));
+}
+
+test "step executor: a call answered with its retry in flight resumes the run, and its next call retries once" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-d");
+    retryDueRun(&handler, &shard, &actions, key, "run-d");
+    const due = @import("stdx").time.milliTimestamp() + 60_000;
+    try testing.expect(try refusedCallPass(&handler, &shard, key, due));
+    try testing.expectEqual(@as(usize, 1), handler.call_retrying.count());
+    // Its action registers; the retry applies, the call starts, and its
+    // worker answers.
+    registerTestAction(&shard, "step-a");
+    settleTest(&shard);
+    const rid = handler.appliedRun(key).?.wait_on;
+    completeTestAction(&shard, rid);
+    handler.checkPendingActions(&shard);
+    settleTest(&shard);
+    // On to step-b's call, whose action isn't registered: nothing kept of
+    // the first call's retry.
+    try testing.expectEqual(@as(usize, 0), handler.call_retrying.count());
+    try testing.expect(!std.mem.eql(u8, rid, handler.appliedRun(key).?.wait_on));
+    const before = shard.raft_node.log.lastIndex();
+    for (0..10) |_| _ = try refusedCallPass(&handler, &shard, key, due);
+    try testing.expectEqual(@as(usize, 1), retriesSince(&shard, before));
+}
+
+test "step executor: a deleted run's retry record goes with it" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-x");
+    retryDueRun(&handler, &shard, &actions, key, "run-x");
+    const run = handler.takeRun(&shard, key).?;
+    handler.completeRun(&shard, key, run, .failed, "ended under test", 0);
+    _ = handler.commitRun(&shard, key);
+    settleTest(&shard);
+    // A record left for it, as a retry in flight would leave one.
+    handler.noteCallRetry(&shard, key, shard.raft_node.last_applied + 100);
+    const r = handler.appliedRun(key).?;
+    const d: runs_machine.Delete = .{ .workflow = r.workflow, .idem = r.idempotency_key, .created_ns = r.created_ns };
+    var del_buf: [128]u8 = undefined;
+    var out: Result = .{};
+    try handler.applyDirect(.workflow_run_delete, 0, key, d.encode(&del_buf).?, 8, &out);
+    try testing.expect(out.refused() == null);
+    try testing.expect(handler.appliedRun(key) == null);
+    try testing.expectEqual(@as(usize, 0), handler.call_retrying.count());
+}
+
+test "step executor: a call due while its namespace's history share is held waits on that hold, logging nothing" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    const key = testKey(.default, "run-h");
+    retryDueRun(&handler, &shard, &actions, key, "run-h");
+    // Another run's signals fill the history lane past its cap.
+    shard.outbox_caps.other.channel = 64;
+    const other = testKey(.default, "run-o");
+    createTestRun(&handler, other, "run-o", "test-wf");
+    signalTestRun(&handler, other, 4, 1000);
+    try testing.expect(shard.historyWait(.default) != null);
+    const due = @import("stdx").time.milliTimestamp() + 60_000;
+    const before = shard.raft_node.log.lastIndex();
+    for (0..20) |_| handler.checkPendingActionsAt(&shard, due);
+    try testing.expectEqual(before, shard.raft_node.log.lastIndex());
+    try testing.expectEqual(@as(usize, 1), handler.holdCount(.{ .ns = .default }));
+    try testing.expect(!handler.call_dirty.contains(key));
+    // Drained, and the outbox given room: released, and asked for once.
+    settleTest(&shard);
+    shard.outbox_caps = .{};
+    try testing.expect(shard.historyWait(.default) == null);
+    const drained = shard.raft_node.log.lastIndex();
+    for (0..20) |_| handler.checkPendingActionsAt(&shard, due);
+    try testing.expectEqual(@as(usize, 1), retriesSince(&shard, drained));
 }
 
 test "step executor: missing action yields target_not_found" {
