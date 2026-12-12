@@ -441,6 +441,13 @@ pub const Shard = struct {
     slots_expired: u64 = 0,
     expire_warn_ms: u64 = 0,
     stamp_warn_ms: u64 = 0,
+    /// This tick's time in the reactor's poll and in segment flushes, for
+    /// the slow-tick line; when that line was last said and how many slow
+    /// ticks it has not named since.
+    tick_poll_ms: u64 = 0,
+    tick_flush_ms: u64 = 0,
+    slow_tick_warn_ms: u64 = 0,
+    slow_ticks_unsaid: u32 = 0,
 
     /// Opcode → handler routing table.
     dispatcher: Dispatcher,
@@ -1606,6 +1613,8 @@ pub const Shard = struct {
     /// sealed under the current commit index.
     pub fn flushSegmentToDisk(self: *Shard) !void {
         const dl = self.durable_log orelse return;
+        const started = nowMs();
+        defer self.tick_flush_ms += nowMs() -| started;
         try self.rebufferGap(dl.writer);
         const tip = dl.writer.last_index;
         try dl.flush(self.raft_node.commit_index);
@@ -4357,10 +4366,13 @@ pub const Shard = struct {
             count: u64 = 0,
             /// Expired per target, to name the one with the most.
             per_target: [@import("../config/server.zig").MAX_SHARDS]u32 = @splat(0),
+            /// The one taken longest ago, to describe.
+            oldest: ?ReplyPool.Slot = null,
             pub fn late(ctx: *@This(), slot: ReplyPool.Slot) void {
                 if (slot.gather) |part| return ctx.shard.gatherPartLate(slot, part);
                 ctx.count += 1;
                 ctx.per_target[slot.target] += 1;
+                if (ctx.oldest == null or slot.taken_ms < ctx.oldest.?.taken_ms) ctx.oldest = slot;
                 if (ctx.shard.shard_metrics) |sm| sm.recordCrossShardTimeout();
                 const conn = ctx.shard.forwardAnswered(slot) orelse return;
                 const after = slot.answer_after_ms / 1000;
@@ -4387,6 +4399,20 @@ pub const Shard = struct {
         const worst = std.mem.indexOfMax(u32, &gone.per_target);
         log.warn("shard {d}: since the last report, {d} client requests to other shards went unanswered past their deadline (most in this sweep: {d}, to shard {d}); their clients were told", .{ self.id, self.slots_expired, gone.per_target[worst], worst });
         self.slots_expired = 0;
+        if (gone.oldest) |o| self.describeExpired(o, now);
+    }
+
+    /// The oldest request of a sweep that went unanswered, and where its
+    /// target stood as it was given up: was the request there unread, was
+    /// the target asleep, did an answer wait here unread. Ids and counts.
+    fn describeExpired(self: *Shard, slot: ReplyPool.Slot, now: u64) void {
+        const target = (self.peer_mailboxes orelse return)[slot.target];
+        const me: u8 = @intCast(self.id);
+        log.warn("shard {d}: oldest unanswered: conn {d} request {d}, op {d}, writes={}, to shard {d}, taken {d} ms ago, answered={}; shard {d} then: inbox {d} pending, asleep={}, this shard's unread share {d} of {d}; this shard's replies pending {d}", .{
+            self.id,                         slot.conn_id,                            slot.request_id, slot.op,                              slot.writes,
+            slot.target,                     now -| slot.taken_ms,                    slot.answered,   slot.target,                          target.inbox.pendingSeqCst(),
+            target.wake.idle.load(.seq_cst), target.shares[me].unread.load(.seq_cst), target.share,    self.mailbox.replies.pendingSeqCst(),
+        });
     }
 
     /// A leader whose clock and stamps disagree by more than a clock should
@@ -7522,6 +7548,7 @@ pub const Shard = struct {
     /// Run one iteration of the event loop (for testing).
     pub fn tick(self: *Shard, timeout_ms: u32) !usize {
         self.apply_tick_spent = 0;
+        self.tick_flush_ms = 0;
         self.in_tick = true;
         defer self.in_tick = false;
         // Lazily register acceptor pipe with reactor on first tick
@@ -7543,10 +7570,12 @@ pub const Shard = struct {
         // Only a tick that may sleep announces it; only one that did has a
         // wake to take back and a pipe to empty.
         const may_sleep = timeout_ms > 0 and self.mailbox.prepareSleep();
+        const poll_started = nowMs();
         const events = self.reactor.poll(if (may_sleep) timeout_ms else 0) catch |err| {
             if (may_sleep) self.mailbox.wake.woke();
             return err;
         };
+        self.tick_poll_ms = nowMs() -| poll_started;
         if (may_sleep) self.mailbox.wake.woke();
         if (self.shard_metrics) |sm| sm.recordReactorLoop();
 
@@ -7801,7 +7830,9 @@ pub const Shard = struct {
         while (!self.stop_requested.load(.acquire)) {
             // Connections re-queued while the last tick settled run next.
             const slicing = if (self.snapshot_window) |w| w.slices_left > 0 else false;
-            _ = self.tick(self.loopTimeoutMs(slicing)) catch |err| {
+            const asked = self.loopTimeoutMs(slicing);
+            const tick_started = nowMs();
+            const events = self.tick(asked) catch |err| {
                 // A shard whose tick keeps failing serves nothing: say so,
                 // not once per tick, and do not spin a core while it lasts.
                 const now = nowMs();
@@ -7818,6 +7849,7 @@ pub const Shard = struct {
                 @import("stdx").time.sleep(10 * std.time.ns_per_ms);
                 continue;
             };
+            self.noteSlowTick(asked, nowMs() -| tick_started, events);
             if (failing) {
                 failing = false;
                 log.info("shard {d}: ticking again", .{self.id});
@@ -7826,6 +7858,25 @@ pub const Shard = struct {
 
         log.debug("Shard {d} reactor loop exited", .{self.id});
         self.answerAtShutdown();
+    }
+
+    /// A tick that ran this long, beyond any sleep it asked for, held every
+    /// client of the shard that long.
+    const SLOW_TICK_MS: u64 = 250;
+
+    /// Say a slow tick, at most once a second: where its time went.
+    fn noteSlowTick(self: *Shard, asked_ms: u32, took_ms: u64, events: usize) void {
+        const slept = @min(self.tick_poll_ms, asked_ms);
+        if (took_ms -| slept < SLOW_TICK_MS) return;
+        const now = nowMs();
+        if (now -| self.slow_tick_warn_ms < std.time.ms_per_s) {
+            self.slow_ticks_unsaid +|= 1;
+            return;
+        }
+        self.slow_tick_warn_ms = now;
+        const rest = took_ms -| self.tick_poll_ms -| self.tick_flush_ms;
+        log.warn("shard {d}: slow tick: {d} ms (poll {d} ms of {d} ms asked, segment flush {d} ms, the rest {d} ms; {d} events; {d} more slow ticks since the last line)", .{ self.id, took_ms, self.tick_poll_ms, asked_ms, self.tick_flush_ms, rest, events, self.slow_ticks_unsaid });
+        self.slow_ticks_unsaid = 0;
     }
 
     /// Signal the shard to stop; safe from any thread.
@@ -7984,10 +8035,17 @@ pub const Shard = struct {
     /// client has not read yet.
     fn flushAtShutdown(self: *Shard) void {
         const give_up = nowMs() + STOP_FLUSH_MS;
+        if (self.reactor.internal_op_failures > 0)
+            log.warn("shard {d}: at stop: {d} internal poll ops were rejected over this run", .{ self.id, self.reactor.internal_op_failures });
+        var said: u32 = 0;
+        var unsaid: u32 = 0;
         var it = self.connections.iterator();
         while (it.next()) |e| {
             const fd = e.key_ptr.*;
             const conn = e.value_ptr.*;
+            if (self.noteStuckAtStop(fd, conn, said < STOP_LINES_MAX)) {
+                if (said < STOP_LINES_MAX) said += 1 else unsaid += 1;
+            }
             self.refuseUnread(fd, conn);
             while (true) {
                 self.flushToClient(fd);
@@ -7999,6 +8057,40 @@ pub const Shard = struct {
             var rounds: u32 = 0;
             while (rounds < 64 and std.c.recv(fd, &unread, unread.len, std.c.MSG.DONTWAIT) > 0) : (rounds += 1) {}
         }
+    }
+
+    /// Connections named at stop, per shard; the rest are counted.
+    const STOP_LINES_MAX: u32 = 32;
+
+    /// A connection with anything outstanding at stop gets one line, when
+    /// `say`: what it waits for first, then what the shard and the reactor
+    /// hold for it. True when it had something outstanding. Ids and counts
+    /// only.
+    fn noteStuckAtStop(self: *Shard, fd: i32, conn: *Connection, say: bool) bool {
+        if (conn.closing) return false;
+        const kernel_bytes = unreadBytes(fd);
+        const buffered = conn.read_buf.readable();
+        const unsent = conn.write_buf.readable();
+        const outstanding = conn.waiting != null or conn.reads_held or conn.reads_paused or
+            conn.forwards_in_flight > 0 or conn.reentries_held > 0 or conn.ns_ask_count > 0 or
+            buffered > 0 or kernel_bytes > 0 or unsent > 0;
+        if (!outstanding) return false;
+        if (!say) return true;
+        const now = nowMs();
+        const reason = if (conn.waiting) |w| @tagName(w.reason) else "none";
+        const target: i32 = if (conn.waiting) |w| w.target else -1;
+        const head_ms: i64 = if (conn.head_since_ms) |t| @intCast(now -| t) else -1;
+        const src = self.reactor.sourceOf(fd);
+        const want_read = if (src) |r| r.interests.readable else false;
+        const want_write = if (src) |r| r.interests.writable else false;
+        const open_ms = @import("stdx").time.milliTimestamp() -| conn.connected_at;
+        log.warn("shard {d}: at stop, conn {d} (fd {d}): waiting {s} on shard {d}, head waited {d} ms; open {d} ms, {d} events; kernel {d} bytes unread, buffer {d}, unsent {d}; reads_held={} reads_paused={} forwards_in_flight={d} blocking_in_flight={d} reentries_held={d} ns_asks={d}; reactor interests read={} write={}", .{
+            self.id,           conn.id,                      fd,                      reason,              target,            head_ms,
+            open_ms,           if (src) |r| r.events else 0, kernel_bytes,            buffered,            unsent,            conn.reads_held,
+            conn.reads_paused, conn.forwards_in_flight,      conn.blocking_in_flight, conn.reentries_held, conn.ns_ask_count, want_read,
+            want_write,
+        });
+        return true;
     }
 
     /// Every complete request a connection sent that this shard never read,
@@ -17698,6 +17790,46 @@ test "Shard: a request forwarded to another shard is answered on the asker's rep
     _ = a.drainInbox();
     a.flushToClient(c.conn.fd);
     try std.testing.expect(std.c.read(c.pair[1], &out, out.len) < 0);
+}
+
+test "Shard: a slow tick is said at most once a second, counting those it did not name; a tick that only slept as asked is not slow" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    // Slept the 100 ms it asked for, and little else: not slow.
+    a.tick_poll_ms = 100;
+    a.tick_flush_ms = 0;
+    a.noteSlowTick(100, 120, 0);
+    try std.testing.expectEqual(@as(u64, 0), a.slow_tick_warn_ms);
+    // 300 ms beyond its sleep: said, then the next within the second only counted.
+    a.noteSlowTick(100, 400, 3);
+    const said_at = a.slow_tick_warn_ms;
+    try std.testing.expect(said_at != 0);
+    a.noteSlowTick(0, 300, 0);
+    try std.testing.expectEqual(@as(u32, 1), a.slow_ticks_unsaid);
+    try std.testing.expectEqual(said_at, a.slow_tick_warn_ms);
+    // A poll that overran its asked timeout is slow too.
+    a.slow_tick_warn_ms -|= std.time.ms_per_s;
+    a.tick_poll_ms = 500;
+    a.noteSlowTick(100, 500, 0);
+    try std.testing.expectEqual(@as(u32, 0), a.slow_ticks_unsaid);
+}
+
+test "Shard: at stop, a connection with nothing outstanding is not named, and one with bytes the kernel holds unread is, whether or not its line is said" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    try std.testing.expect(!a.noteStuckAtStop(c.conn.fd, c.conn, true));
+    try std.testing.expectEqual(@as(isize, 3), std.c.write(c.pair[1], "abc", 3));
+    try std.testing.expect(a.noteStuckAtStop(c.conn.fd, c.conn, false));
+    try std.testing.expect(a.noteStuckAtStop(c.conn.fd, c.conn, true));
+    c.conn.closing = true;
+    try std.testing.expect(!a.noteStuckAtStop(c.conn.fd, c.conn, true));
+    c.conn.closing = false;
 }
 
 test "Shard: an answer the other shard could not send, a request no slot is left for, and one not answered by its deadline each reach the client once, and the slot comes back" {
