@@ -80,6 +80,33 @@ test "e2e/http: namespaces list endpoint" {
     try testing.expect(resp.isJson());
 }
 
+test "e2e/http: the console lists namespaces from the node's own table, and creates none" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .dashboard_enabled = true },
+    });
+    defer ctx.deinit();
+    // Created over the admin socket and never written to, so only the
+    // node's namespace table knows it.
+    try ctx.exec(&.{ "namespace", "create", "ops" });
+
+    var http = try ctx.createDashboardHttp();
+    defer http.deinit();
+    var list = try http.get("/api/v1/namespaces");
+    defer list.deinit();
+    try testing.expectEqual(@as(u16, 200), list.status);
+    try testing.expect(list.bodyContains("\"name\":\"ops\""));
+    try testing.expect(list.bodyContains("\"name\":\"default\""));
+    // Names and the console's own counts only: nothing of the catalog's.
+    try testing.expect(!list.bodyContains("quota"));
+
+    var create = try http.post("/api/v1/namespaces", "{\"name\":\"made-by-console\"}");
+    defer create.deinit();
+    try testing.expectEqual(@as(u16, 405), create.status);
+    var info = try ctx.cli.run(&.{ "namespace", "info", "made-by-console" });
+    defer info.deinit();
+    try testing.expectEqual(@as(u8, 1), info.exit_code);
+}
+
 test "e2e/http: streams list endpoint" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
         .server = .{ .dashboard_enabled = true },

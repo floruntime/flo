@@ -186,7 +186,7 @@ test "e2e/admin_socket_cli: a node named by --data-dir or --config whose socket 
     try testing.expect(!hasLine(s.stdout, "onlive"));
 }
 
-test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_ENDPOINT, else this user's node at the default data directory, else a node ./flo.toml names; a killed node's socket is an error" {
+test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_ENDPOINT, which refuse it, never to this user's node; else this user's node at the default data directory, else a node ./flo.toml names; a killed node's socket is an error" {
     const allocator = testing.allocator;
     const home = try homeDir(allocator, "bare");
     defer removeHome(allocator, home);
@@ -213,7 +213,9 @@ test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_END
         try testing.expect(hasLine(r.stdout, "onmine"));
         try testing.expect(!hasLine(r.stdout, "onother"));
     }
-    // The environment names a server: its client port, over the socket.
+    // The environment names a server: its client port, which refuses the
+    // catalog. Nothing goes to this user's node instead: a create there
+    // would have made the namespace.
     var port_buf: [8]u8 = undefined;
     const port = try std.fmt.bufPrint(&port_buf, "{d}", .{other.getPort()});
     var ep_buf: [32]u8 = undefined;
@@ -221,11 +223,24 @@ test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_END
     for ([_][2][]const u8{ .{ "FLO_PORT", port }, .{ "FLO_ENDPOINT", ep } }) |kv| {
         var env = try envFor(allocator, home, &.{kv});
         defer env.deinit();
+        for ([_][]const []const u8{ list, &.{ "namespace", "create", "via-env" } }) |args| {
+            var r = try cli.runRawIn(args, &env, home);
+            defer r.deinit();
+            try testing.expect(r.exit_code != 0);
+            try testing.expect(!hasLine(r.stdout, "onother"));
+            try testing.expect(!hasLine(r.stdout, "onmine"));
+            try testing.expect(r.stderrContains("unauthorized: this op is served only on the node's admin socket"));
+            const asked = try std.fmt.allocPrint(allocator, "Asked the client port at {s}, named by {s}. Run it on the node's host, as the user its server runs as, with --data-dir <its data dir> or --config <its flo.toml>.", .{ ep, kv[0] });
+            defer allocator.free(asked);
+            try testing.expect(r.stderrContains(asked));
+        }
+    }
+    {
+        var env = try envFor(allocator, home, &.{});
+        defer env.deinit();
         var r = try cli.runRawIn(list, &env, home);
         defer r.deinit();
-        try testing.expectEqual(@as(u8, 0), r.exit_code);
-        try testing.expect(hasLine(r.stdout, "onother"));
-        try testing.expect(!hasLine(r.stdout, "onmine"));
+        try testing.expect(!hasLine(r.stdout, "via-env"));
     }
     // A flo.toml in the working directory names the node instead.
     {
@@ -258,4 +273,45 @@ test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_END
         defer allocator.free(want);
         try testing.expect(r.stderrContains(want));
     }
+}
+
+test "e2e/admin_socket_cli: the namespace catalog and the cluster's state are refused on the client port, naming the admin socket; the socket serves them" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", "ops" });
+    var port_buf: [8]u8 = undefined;
+    const port = try std.fmt.bufPrint(&port_buf, "{d}", .{ctx.getPort()});
+    const refused = [_][]const []const u8{
+        &.{ "namespace", "list", "--port", port },
+        &.{ "namespace", "info", "ops", "--port", port },
+        &.{ "namespace", "create", "late", "--port", port },
+        &.{ "namespace", "delete", "ops", "--port", port },
+        &.{ "cluster", "status", "--port", port },
+        &.{ "cluster", "members", "--port", port },
+    };
+    for (refused) |args| {
+        errdefer std.debug.print("flo {s} {s}\n", .{ args[0], args[1] });
+        var r = try ctx.cli.runRaw(args);
+        defer r.deinit();
+        try testing.expect(r.exit_code != 0);
+        try testing.expect(std.mem.indexOf(u8, r.stderr, "unauthorized: this op is served only on the node's admin socket") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "ops") == null);
+    }
+    // Nothing was created; the socket still answers.
+    var late = try ctx.cli.run(&.{ "namespace", "info", "late" });
+    defer late.deinit();
+    try testing.expectEqual(@as(u8, 1), late.exit_code);
+    var list = try ctx.cli.run(&.{ "namespace", "list" });
+    defer list.deinit();
+    try testing.expectEqual(@as(u8, 0), list.exit_code);
+    try testing.expect(std.mem.indexOf(u8, list.stdout, "ops") != null);
+    var status = try ctx.cli.run(&.{ "cluster", "status" });
+    defer status.deinit();
+    try testing.expectEqual(@as(u8, 0), status.exit_code);
+    // A first write still makes its namespace: that goes shard to shard,
+    // not over the catalog.
+    try ctx.exec(&.{ "kv", "set", "k", "v", "-n", "by-write" });
+    var made = try ctx.cli.run(&.{ "namespace", "info", "by-write" });
+    defer made.deinit();
+    try testing.expectEqual(@as(u8, 0), made.exit_code);
 }

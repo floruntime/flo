@@ -122,7 +122,7 @@ fn runCreate(ctx: *commander.Context) commander.Error!void {
     var result = client_mod.namespace.create(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
 
-    try outcome.check(ctx, result);
+    try admin.check(ctx, result);
 
     ctx.print("Created namespace: {s}\n", .{name});
 }
@@ -136,7 +136,7 @@ fn runDelete(ctx: *commander.Context) commander.Error!void {
     var result = client_mod.namespace.delete(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
 
-    try outcome.check(ctx, result);
+    try admin.check(ctx, result);
 
     ctx.print("Deleted namespace: {s}\n", .{name});
 }
@@ -161,7 +161,7 @@ fn runList(ctx: *commander.Context) commander.Error!void {
     while (true) {
         var result = client_mod.namespace.list(&client, cursor) catch |err| return outcome.requestFailed(ctx, err);
         defer result.deinit();
-        try outcome.check(ctx, result);
+        try admin.check(ctx, result);
 
         var diag: schema.Diagnostic = .{};
         const page = namespace_ops.op("namespace.list").response.decodeAll(result.data, &diag) catch return outcome.malformed(ctx, "namespace.list answer");
@@ -237,7 +237,7 @@ fn runAlter(ctx: *commander.Context) commander.Error!void {
     try admin.connectSocket(ctx, &client, path);
     var result = client_mod.namespace.alter(&client, name, quota.mode, quota.bytes) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
-    try outcome.check(ctx, result);
+    try admin.check(ctx, result);
     ctx.print("OK\n", .{});
 }
 
@@ -250,7 +250,7 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
     var result = client_mod.namespace.info(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
 
-    try outcome.check(ctx, result);
+    try admin.check(ctx, result);
 
     var diag: schema.Diagnostic = .{};
     const info = namespace_ops.op("namespace.info").response.decodeAll(result.data, &diag) catch return outcome.malformed(ctx, "namespace.info answer");

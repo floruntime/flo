@@ -57,7 +57,7 @@ pub fn getQueues(allocator: Allocator, query_string: ?[]const u8, ctx: *Dashboar
         try namespaces.put(arena.allocator(), ns, {});
     } else {
         try namespaces.put(arena.allocator(), "default", {});
-        namespaces_api.readNamespaceNames(&reader, arena.allocator(), &namespaces) catch |err|
+        namespaces_api.putNamespaceNames(ctx, arena.allocator(), &namespaces) catch |err|
             return try loopback.readFailed(allocator, "queue list", err);
     }
 

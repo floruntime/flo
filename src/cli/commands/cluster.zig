@@ -166,7 +166,7 @@ fn ask(ctx: *commander.Context, to: admin.Target, op: proto.OpCode, value: []con
     var client = try admin.openTarget(ctx, to);
     defer client.deinit();
     var response = client.sendRequest(op, "", "", value) catch |err| return outcome.requestFailed(ctx, err);
-    outcome.check(ctx, response) catch |err| {
+    admin.check(ctx, response) catch |err| {
         response.deinit();
         return err;
     };
@@ -362,7 +362,7 @@ fn sendAdmin(ctx: *commander.Context, path: []const u8, op: proto.OpCode, value:
     defer client.deinit();
     try admin.connectSocket(ctx, &client, path);
     var response = client.sendRequest(op, "", "", value) catch |err| return outcome.requestFailed(ctx, err);
-    outcome.check(ctx, response) catch |err| {
+    admin.check(ctx, response) catch |err| {
         response.deinit();
         return err;
     };

@@ -9,6 +9,7 @@ const outcome = @import("outcome.zig");
 const cli_config = @import("config.zig");
 const server_cmd = @import("commands/server.zig");
 const Client = @import("client/mod.zig").Client;
+const Response = @import("client/base.zig").Response;
 
 /// The flags a command that may go to the admin socket takes, to name the
 /// node whose socket it is.
@@ -27,6 +28,11 @@ pub const WHERE_HELP =
     \\socket of this user's is there; else 127.0.0.1:9000. A socket a
     \\killed node left behind is an error, "no server listens on the
     \\admin socket", never a fall back to a client port.
+    \\
+    \\A client port refuses these commands: only the node's own admin
+    \\socket serves them. So --endpoint/--port, FLO_ENDPOINT and FLO_PORT
+    \\get that refusal; run the command on the node's host instead, as the
+    \\user its server runs as, with --data-dir or --config.
 ;
 
 pub const Target = union(enum) {
@@ -55,6 +61,26 @@ pub fn target(ctx: *commander.Context, buf: []u8) commander.Error!Target {
     const path = try server_cmd.adminSocketPath(ctx, buf);
     if (named or ownSocketAt(path, std.c.geteuid())) return .{ .socket = try usable(ctx, path) };
     return .{ .endpoint = cli_config.getEndpoint(ctx) };
+}
+
+/// Says why the server refused `resp`, as `outcome.check` does. A client
+/// port's refusal of these commands also says which server was asked and
+/// what chose it, and where to run the command instead.
+pub fn check(ctx: *commander.Context, resp: Response) commander.Error!void {
+    if (resp.status == .ok) return;
+    const err = outcome.refused(ctx, resp);
+    if (resp.reason() == .admin_only) {
+        const by = if (ctx.flagChanged("endpoint") or ctx.flagChanged("port"))
+            "--endpoint/--port"
+        else if (stdx.io.getenv("FLO_ENDPOINT") != null)
+            "FLO_ENDPOINT"
+        else if (stdx.io.getenv("FLO_PORT") != null)
+            "FLO_PORT"
+        else
+            "the default endpoint";
+        ctx.printErr("Asked the client port at {s}, named by {s}. Run it on the node's host, as the user its server runs as, with --data-dir <its data dir> or --config <its flo.toml>.\n", .{ cli_config.getEndpoint(ctx), by });
+    }
+    return err;
 }
 
 /// A client connected to where `target` says, which the caller deinits.
