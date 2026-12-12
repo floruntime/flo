@@ -5820,7 +5820,7 @@ pub const WorkflowHandler = struct {
 
     /// Namespace `ns`'s part bound on this shard, 0 for none.
     fn boundPart(self: *const WorkflowHandler, ns: NamespaceId) u64 {
-        return if (@import("../settings/machine.zig").boundQuota(self.defsRead(), ns)) |q| q.part_bytes else 0;
+        return @import("../settings/machine.zig").heldPart(self.defsRead(), ns) orelse 0;
     }
 
     fn shardOf(self: *const WorkflowHandler) u16 {
@@ -10108,6 +10108,7 @@ test "parked runs held by a step in flight don't keep one whose call settled fro
     handler.store = &shard.defaultPartition().store;
     handler.history = shard.stream_handler;
     shard.workflow_handler = &handler;
+    noQuotaForTest(&shard.defaultPartition().store);
     actions.missing_action_wait_ms = 3_600_000;
     createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
     // More than a pass visits, each parked and each with a step in flight
@@ -10583,6 +10584,7 @@ fn walkAll(handler: *WorkflowHandler, workflow: []const u8, search: []const u8, 
 test "list runs: a search matching one run past the walk bound answers a page of none with more, and the next page finds it" {
     var handler = WorkflowHandler.init(testing.allocator);
     defer handler.deinit();
+    noQuotaForTest(&handler.own_store);
     // The one that matches is the oldest, behind more than a page reads.
     try createTestRunAt(&handler, "needle", "wf", 1, .running);
     var id: [16]u8 = undefined;
@@ -10909,6 +10911,7 @@ test "workflow leader caches: a large store is built over several ticks, and the
     defer handler.deinit();
     const defs = WorkflowHandler.DEFS_PER_TICK + 1;
     const runs = WorkflowHandler.RUNS_PER_TICK + 1;
+    noQuotaForTest(&handler.own_store);
     var name_buf: [32]u8 = undefined;
     for (0..defs) |i| try createTestScheduled(&handler, try std.fmt.bufPrint(&name_buf, "wf-{d}", .{i}));
     for (0..runs) |i| try createTestRunAt(&handler, try std.fmt.bufPrint(&name_buf, "r-{d}", .{i}), "wf-0", 0, .running);
@@ -12159,6 +12162,12 @@ test "workflow quota: a step at its namespace's quota is held without a copy, as
     try testing.expectEqual(@as(usize, 0), handler.holdCount(quota));
     try testing.expectEqual(@as(u64, 0), handler.quota_held_runs);
     try testing.expect(!handler.quota_eased.any());
+}
+
+/// The default namespace's quota bound to none, for a test that holds more
+/// run history than a namespace with no part bound yet may.
+fn noQuotaForTest(store: *Store) void {
+    hq.setForTest(store, .default, @import("../settings/machine.zig").NO_QUOTA, 0) catch unreachable;
 }
 
 fn quotaTestHandler(handler: *WorkflowHandler, shard: *Shard) void {

@@ -128,6 +128,26 @@ pub fn bindForTest(store: *@import("../contract/store.zig").Store, share: u64) !
     } else store.link(BindFam.ID, try store.allocRecord(k), try store.allocator.dupe(u8, bytes));
 }
 
+/// The part a namespace is held to on a shard before its first bind
+/// applies: the default quota split over the most shards a node may have,
+/// so never more than a default part a bind writes. A constant, because
+/// apply can't know the node's shard count, which is config.
+pub const UNBOUND_PART: u64 = 40 << 20;
+
+comptime {
+    const default = @import("../namespace/machine.zig").DEFAULT_HISTORY_QUOTA;
+    const shards = @import("../config/server.zig").MAX_SHARDS;
+    std.debug.assert(UNBOUND_PART == std.math.divCeil(u64, default, shards) catch unreachable);
+}
+
+/// The part namespace `ns` is held to on the store `read` reads: its bound
+/// part, `UNBOUND_PART` before its first bind, or null when its quota is
+/// none (`NO_QUOTA`).
+pub fn heldPart(read: view_mod.ReadView, ns: NamespaceId) ?u64 {
+    const bound = boundQuota(read, ns) orelse return UNBOUND_PART;
+    return if (bound.part_bytes == NO_QUOTA) null else bound.part_bytes;
+}
+
 /// Namespace `ns`'s quota part bound on the store `read` reads, or null for
 /// none bound yet. A part of `NO_QUOTA` is a bound none.
 pub fn boundQuota(read: view_mod.ReadView, ns: NamespaceId) ?QuotaPart.Value {
