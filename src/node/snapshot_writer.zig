@@ -31,8 +31,11 @@ const log = stdx.log;
 pub const SLICE_BYTES: usize = 256 << 10;
 /// A piece's size: one file, one write and fsync.
 pub const PIECE_BYTES: usize = 8 << 20;
-/// Pieces encoded and not yet on disk. At it the encode waits for the
-/// disk, so a window holds this much beyond the store, whatever its size.
+/// Pieces encoded and not yet on disk, the one being filled included. At
+/// it the encode waits for the disk. A writer fills `MAX_IN_FLIGHT /
+/// PIECE_BYTES` buffers that it allocates once a snapshot and uses again
+/// for each piece, so a snapshot holds this much beyond the store,
+/// whatever the store's size, and frees it when its last write is back.
 pub const MAX_IN_FLIGHT: u64 = 64 << 20;
 /// How long a tick encodes for.
 pub const ENCODE_NS: u64 = 5 * std.time.ns_per_ms;
@@ -45,6 +48,10 @@ pub const FLOOR_RATE: u64 = 256 << 20;
 /// After this many bars passed over in a row, the next is tried whatever
 /// the estimate says: an estimate that is too low corrects itself.
 pub const REPROBE_BARS: u32 = 8;
+/// Each snapshot abandoned for time doubles the bars passed over before
+/// the next try, up to this many: a try that fails holds writes for the
+/// whole window, so a store that stays too large is tried less and less.
+pub const REPROBE_BARS_MOST: u32 = 64;
 /// Kept free on top of the stores and the pieces' page cache.
 pub const MEMORY_MARGIN: u64 = 64 << 20;
 
@@ -148,7 +155,9 @@ const Job = struct {
 
     const Kind = union(enum) {
         begin: u64,
-        piece: struct { s: u64, number: u32, body: []u8 },
+        /// `buf` is one of the writer's buffers; the piece is its first
+        /// `len` bytes.
+        piece: struct { s: u64, number: u32, buf: []u8, len: usize },
         /// A piece read back before the root; `check` is the root job's.
         check: struct { check: *files.Check, number: u32 },
         /// Queued after its pieces' checks; frees `check`.
@@ -162,8 +171,8 @@ const Job = struct {
         const done: files.Error!void = switch (job.kind) {
             .begin => |s| files.begin(job.allocator, job.dir, s),
             .piece => |p| write: {
-                job.crc = checksum_mod.checksum(p.body);
-                break :write files.writePiece(job.dir, job.shard_id, p.s, p.number, p.body);
+                job.crc = checksum_mod.checksum(p.buf[0..p.len]);
+                break :write files.writePiece(job.dir, job.shard_id, p.s, p.number, p.buf[0..p.len]);
             },
             .check => |k| files.checkPiece(job.allocator, job.dir, k.check, k.number),
             .root => |r| files.putRoot(job.allocator, job.dir, r.check, r.bytes, .never),
@@ -174,9 +183,10 @@ const Job = struct {
         };
     }
 
+    /// A piece's buffer is the writer's: it takes it back first.
     fn free(job: *Job) void {
         switch (job.kind) {
-            .piece => |p| job.allocator.free(p.body),
+            .piece => {},
             .root => |r| {
                 r.check.destroy(job.allocator);
                 job.allocator.free(r.bytes);
@@ -219,9 +229,10 @@ const Snap = struct {
     flush_asked: bool = false,
     root_queued: bool = false,
 
+    /// Its piece's buffer has gone back to the writer.
     fn deinit(self: *Snap, a: Allocator) void {
+        std.debug.assert(self.piece.capacity == 0);
         self.enc.deinit();
-        self.piece.deinit(a);
         self.pieces.deinit(a);
         a.free(self.config);
         a.free(self.term_runs);
@@ -256,6 +267,12 @@ pub const Writer = struct {
     /// before the first.
     rate: u64 = 0,
     skipped_in_a_row: u32 = 0,
+    /// Bars passed over before one is tried anyway.
+    reprobe_bars: u32 = REPROBE_BARS,
+    /// Piece buffers not in use, and how many are: being filled or in a
+    /// write. Together never more than `buffers()`.
+    pool: std.ArrayListUnmanaged([]u8) = .empty,
+    pool_out: u32 = 0,
     stats: Stats = .{},
     last_skip: LastSkip = .{},
     last_root: u64 = 0,
@@ -275,9 +292,15 @@ pub const Writer = struct {
 
     /// The bulk thread has stopped: nothing else touches a job.
     pub fn deinit(self: *Writer) void {
-        if (self.cur) |snap| snap.deinit(self.allocator);
-        for (self.jobs.items) |job| job.free();
+        if (self.cur) |snap| self.close(snap);
+        for (self.jobs.items) |job| {
+            if (job.kind == .piece) self.giveBuffer(job.kind.piece.buf);
+            job.free();
+        }
         self.jobs.deinit(self.allocator);
+        std.debug.assert(self.pool_out == 0);
+        self.freePool();
+        self.pool.deinit(self.allocator);
         self.allocator.free(self.dir);
     }
 
@@ -305,7 +328,7 @@ pub const Writer = struct {
         // Every `REPROBE_BARS`th skipped bar tries a store past the
         // ceiling anyway: the rate behind the ceiling may be stale. Never
         // one memory can't hold: trying that costs the node, not a window.
-        const probe = self.skipped_in_a_row + 1 >= REPROBE_BARS;
+        const probe = self.skipped_in_a_row + 1 >= self.reprobe_bars;
         if (!probe and size > self.ceilingBytes()) return self.skipped(.too_large, cap.s, size, cap.log_bytes);
         if (limits.stores +| size +| MEMORY_MARGIN > limits.memory / 10 * 8) {
             if (probe) self.skipped_in_a_row = 0;
@@ -315,7 +338,7 @@ pub const Writer = struct {
 
         const snap = self.open(now_ms, store, cap) catch return .out_of_memory;
         self.queue(snap.id, .{ .begin = cap.s }) catch {
-            snap.deinit(self.allocator);
+            self.close(snap);
             return .out_of_memory;
         };
         snap.outstanding += 1;
@@ -417,6 +440,14 @@ pub const Writer = struct {
         const t0 = self.clock_ns();
         while (true) {
             if (!self.roomToEncode(snap)) return .waiting;
+            if (snap.piece.capacity == 0) {
+                const buf = self.takeBuffer() catch {
+                    snap.failed = error.OutOfMemory;
+                    self.end(.failed, now_ms);
+                    return .ended;
+                };
+                snap.piece = .initBuffer(buf);
+            }
             const got = snap.enc.next(&snap.piece, self.piece_bytes, SLICE_BYTES) catch {
                 snap.failed = error.OutOfMemory;
                 self.end(.failed, now_ms);
@@ -440,7 +471,47 @@ pub const Writer = struct {
     }
 
     fn roomToEncode(self: *const Writer, snap: *const Snap) bool {
-        return snap.in_flight + snap.piece.items.len < self.max_in_flight;
+        if (snap.in_flight + snap.piece.items.len >= self.max_in_flight) return false;
+        return snap.piece.capacity > 0 or self.pool.items.len > 0 or self.pool_out < self.buffers();
+    }
+
+    /// How many piece buffers a snapshot may hold at once.
+    fn buffers(self: *const Writer) u32 {
+        return @intCast(@max(1, self.max_in_flight / self.piece_bytes));
+    }
+
+    /// A buffer for the next piece; the caller checked there is one.
+    fn takeBuffer(self: *Writer) Allocator.Error![]u8 {
+        try self.pool.ensureTotalCapacity(self.allocator, self.buffers());
+        const buf = self.pool.pop() orelse try self.allocator.alloc(u8, self.piece_bytes);
+        self.pool_out += 1;
+        return buf;
+    }
+
+    /// A buffer whose piece is on disk, or never will be. Kept for the
+    /// snapshot's next piece; with no snapshot in hand it is freed.
+    fn giveBuffer(self: *Writer, buf: []u8) void {
+        self.pool_out -= 1;
+        if (self.cur == null or self.pool.items.len == self.pool.capacity) return self.allocator.free(buf);
+        self.pool.appendAssumeCapacity(buf);
+    }
+
+    fn freePool(self: *Writer) void {
+        for (self.pool.items) |buf| self.allocator.free(buf);
+        self.pool.clearRetainingCapacity();
+    }
+
+    /// The snapshot in hand is over: its buffer goes back, and it is freed.
+    fn close(self: *Writer, snap: *Snap) void {
+        if (snap.piece.capacity > 0) {
+            const buf = snap.piece.allocatedSlice();
+            snap.piece = .empty;
+            self.cur = null;
+            self.giveBuffer(buf);
+        }
+        self.cur = null;
+        self.freePool();
+        snap.deinit(self.allocator);
     }
 
     /// Whether the open window's next step has something to encode now.
@@ -467,13 +538,14 @@ pub const Writer = struct {
     fn queuePiece(self: *Writer, snap: *Snap) Allocator.Error!void {
         try snap.pieces.ensureUnusedCapacity(self.allocator, 1);
         try self.jobs.ensureUnusedCapacity(self.allocator, 1);
-        const body = try snap.piece.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(body);
         const number: u32 = @intCast(snap.pieces.items.len);
-        try self.queue(snap.id, .{ .piece = .{ .s = snap.s, .number = number, .body = body } });
+        const len = snap.piece.items.len;
+        try self.queue(snap.id, .{ .piece = .{ .s = snap.s, .number = number, .buf = snap.piece.allocatedSlice(), .len = len } });
+        // The job has the buffer now.
+        snap.piece = .empty;
         // Its checksum comes back with the job.
-        snap.pieces.appendAssumeCapacity(.{ .len = body.len, .crc = 0 });
-        snap.in_flight += body.len;
+        snap.pieces.appendAssumeCapacity(.{ .len = len, .crc = 0 });
+        snap.in_flight += len;
         snap.outstanding += 1;
     }
 
@@ -521,6 +593,7 @@ pub const Writer = struct {
                 continue;
             }
             self.back(job, now_ms);
+            if (job.kind == .piece) self.giveBuffer(job.kind.piece.buf);
             job.free();
         }
         self.jobs.items.len = kept;
@@ -541,7 +614,7 @@ pub const Writer = struct {
         switch (job.kind) {
             .begin, .check, .drop => {},
             .piece => |p| {
-                snap.in_flight -= p.body.len;
+                snap.in_flight -= p.len;
                 snap.pieces.items[p.number].crc = job.crc;
             },
             .root => {
@@ -551,8 +624,8 @@ pub const Writer = struct {
                 self.last_root_ms = now_ms;
                 self.bars_since_root = 0;
                 log.info("shard {d}: snapshot at bar {d} written: {d} bytes in {d} piece(s)", .{ self.shard_id, snap.s, snap.enc.bytes, snap.pieces.items.len });
-                snap.deinit(self.allocator);
-                self.cur = null;
+                self.reprobe_bars = REPROBE_BARS;
+                self.close(snap);
             },
         }
     }
@@ -668,6 +741,7 @@ pub const Writer = struct {
             .too_slow => {
                 self.stats.abandoned += 1;
                 self.measure(snap, now_ms);
+                self.reprobe_bars = @min(self.reprobe_bars *| 2, REPROBE_BARS_MOST);
                 log.warn("shard {d}: abandoned the snapshot at bar {d}: {d} of {d} bytes encoded in the {d} ms a snapshot may hold writes; nothing is reclaimed until one completes", .{ self.shard_id, snap.s, snap.enc.bytes, snap.enc.store.encodedBytes(), self.window_ms });
             },
             .failed => self.stats.failed += 1,
@@ -678,8 +752,7 @@ pub const Writer = struct {
             if (job.snap == snap.id) job.cancel.store(true, .release);
         }
         const s = snap.s;
-        snap.deinit(self.allocator);
-        self.cur = null;
+        self.close(snap);
         self.drop(s, s);
         self.pump();
     }
@@ -950,8 +1023,11 @@ test "snapshot writer: at the in-flight cap the encode stops, a job's completion
     while (t.w.step(t.now) == .working) {}
     try testing.expectEqual(Writer.Step.waiting, t.w.step(t.now));
     const snap = t.w.cur.?;
-    try testing.expect(snap.in_flight + snap.piece.items.len >= t.w.max_in_flight);
-    try testing.expect(snap.in_flight <= t.w.max_in_flight + t.w.piece_bytes);
+    // Every buffer is in a write; nothing is held past them.
+    try testing.expectEqual(t.w.buffers(), t.w.pool_out);
+    try testing.expectEqual(@as(usize, 0), t.w.pool.items.len);
+    try testing.expectEqual(@as(usize, 0), snap.piece.capacity);
+    try testing.expect(snap.in_flight <= t.w.max_in_flight);
     const encoded = snap.enc.bytes;
 
     try bulk.start();
@@ -1298,4 +1374,151 @@ test "snapshot writer: a deletion that could not be queued for want of memory is
     try testing.expectEqual(@as(?u64, null), t.w.owed_cut);
     try testing.expect(!t.w.busy());
     try testing.expect(!try t.exists("{d:0>20}", .{@as(u64, 100)}));
+}
+
+/// An allocator that passes through and keeps the most bytes it had out.
+const Peak = struct {
+    backing: Allocator,
+    live: usize = 0,
+    most: usize = 0,
+
+    fn allocator(self: *Peak) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn grew(self: *Peak, by: usize) void {
+        self.live += by;
+        self.most = @max(self.most, self.live);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Peak = @ptrCast(@alignCast(ctx));
+        const got = self.backing.rawAlloc(len, alignment, ra) orelse return null;
+        self.grew(len);
+        return got;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *Peak = @ptrCast(@alignCast(ctx));
+        if (!self.backing.rawResize(memory, alignment, new_len, ra)) return false;
+        self.live -= memory.len;
+        self.grew(new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *Peak = @ptrCast(@alignCast(ctx));
+        const got = self.backing.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        self.live -= memory.len;
+        self.grew(new_len);
+        return got;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Peak = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ra);
+        self.live -= memory.len;
+    }
+};
+
+test "snapshot writer: a snapshot of a store many times the in-flight cap allocates the cap in piece buffers and little else, and gives it all back when its root is written" {
+    var t: T = undefined;
+    try t.init(4000, 1000);
+    defer t.deinit();
+    var peak: Peak = .{ .backing = testing.allocator };
+    t.w.deinit();
+    t.w = try Writer.init(peak.allocator(), 3, 7, 87, t.path);
+    t.w.piece_bytes = 64 << 10;
+    t.w.max_in_flight = 256 << 10;
+    var bulk = try bulk_io.BulkTasks.init();
+    defer bulk.deinit();
+    t.w.bulk = &bulk;
+    const idle = peak.live;
+    peak.most = idle;
+
+    try testing.expect(t.store.encodedBytes() > 12 * t.w.max_in_flight);
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(100, null), T.ROOMY));
+    var waits: u32 = 0;
+    while (true) {
+        const got = t.w.step(t.now);
+        try testing.expect(t.w.pool_out + t.w.pool.items.len <= t.w.buffers());
+        if (got == .closed) break;
+        try testing.expect(got != .ended);
+        if (got == .waiting) {
+            // One write comes back, as the thread would bring it.
+            waits += 1;
+            try testing.expect(bulk.runOne());
+            t.w.reap(t.now);
+        }
+    }
+    try testing.expect(waits > 12);
+    while (bulk.runOne()) {}
+    t.w.reap(t.now);
+    try testing.expectEqual(Writer.Want.nothing, t.w.advance(t.now, .{ .index = 100, .flushes = null }));
+    while (bulk.runOne()) {}
+    t.w.reap(t.now);
+    try testing.expectEqual(@as(u64, 100), t.w.last_root);
+
+    // The cap, and beside it the jobs, the piece list, the root being
+    // checked and one piece read back: nothing that grows with the store.
+    const most = peak.most - idle;
+    try testing.expect(most >= t.w.max_in_flight);
+    try testing.expect(most <= t.w.max_in_flight + 2 * t.w.piece_bytes + (64 << 10));
+    // The buffers went back when the root did.
+    try testing.expectEqual(@as(u32, 0), t.w.pool_out);
+    try testing.expectEqual(@as(usize, 0), t.w.pool.items.len);
+    try testing.expect(peak.live <= idle + (4 << 10));
+}
+
+test "snapshot writer: each snapshot abandoned for time doubles the bars before the next try, up to the most, and one that completes starts the count again" {
+    var t: T = undefined;
+    try t.init(4000, 1000);
+    defer t.deinit();
+    t.w.piece_bytes = 64 << 10;
+    t.w.max_in_flight = 512 << 10;
+    // Writes that never come back: each try encodes to the cap and times out.
+    var bulk = try bulk_io.BulkTasks.init();
+    defer bulk.deinit();
+    t.w.bulk = &bulk;
+
+    var tried: [5]u32 = undefined;
+    var tries: usize = 0;
+    var bar: u32 = 0;
+    while (tries < tried.len) {
+        bar += 1;
+        try testing.expect(bar < 400);
+        t.now += 10_000;
+        while (bulk.runOne()) {}
+        t.w.reap(t.now);
+        const skip = t.w.begin(t.now, &t.store, t.cap(bar, null), T.ROOMY);
+        if (skip) |why| {
+            try testing.expectEqual(Skip.too_large, why);
+            continue;
+        }
+        tried[tries] = bar;
+        tries += 1;
+        while (t.w.step(t.now) == .working) {}
+        try testing.expectEqual(Writer.Step.ended, t.w.step(t.now + t.w.window_ms));
+    }
+    try testing.expectEqual(@as(u64, tried.len), t.w.stats.abandoned);
+    // 16, 32, 64 bars apart, then 64 again.
+    try testing.expectEqual(@as(u32, 2 * REPROBE_BARS), tried[1] - tried[0]);
+    try testing.expectEqual(@as(u32, 4 * REPROBE_BARS), tried[2] - tried[1]);
+    try testing.expectEqual(REPROBE_BARS_MOST, tried[3] - tried[2]);
+    try testing.expectEqual(REPROBE_BARS_MOST, tried[4] - tried[3]);
+
+    // A snapshot that completes: the next store too large is tried after
+    // the usual count.
+    while (bulk.runOne()) {}
+    t.w.reap(t.now);
+    t.w.rate = 0;
+    t.w.skipped_in_a_row = 0;
+    t.w.bulk = null;
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(bar + 1, null), T.ROOMY));
+    try testing.expectEqual(Writer.Step.closed, t.encode());
+    t.w.reap(t.now);
+    _ = t.w.advance(t.now, .{ .index = bar + 1, .flushes = null });
+    t.w.reap(t.now);
+    try testing.expectEqual(@as(u64, bar + 1), t.w.last_root);
+    try testing.expectEqual(REPROBE_BARS, t.w.reprobe_bars);
 }

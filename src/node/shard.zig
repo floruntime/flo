@@ -6783,6 +6783,14 @@ pub const Shard = struct {
         };
     }
 
+    /// Whether apply is held just now, at a snapshot's bar: what commits
+    /// waits to apply until the hold ends. A duty that proposes from
+    /// applied state on a timer, or new work each pass, asks this first:
+    /// while it is true the state it reads isn't moving.
+    pub fn applyHeld(self: *const Shard) bool {
+        return self.snapshot_window != null;
+    }
+
     /// Applied only moves back at a cut of the log: a snapshot above it is
     /// of entries the log no longer holds, so it gets no root, and one it
     /// has is deleted.
@@ -6918,6 +6926,26 @@ pub const Shard = struct {
         // Suspended at a bar: after the flush, so a sync leader still makes
         // its writes durable and commits them; they apply on resume. Replies
         // held for entries at or below the bar go now.
+        //
+        // While it is held (up to the snapshot's deadline) every leader
+        // duty still runs, deciding from applied state that isn't moving.
+        // None goes through one gate; each has its own:
+        //  - An entry in flight is remembered and waited for: KV reap,
+        //    workflow steps (first steps, resumes, timers, paced runs),
+        //    child starts, schedules (one a slot), the budget rows and
+        //    binds, the quota bind, queue, group and action expiry, group
+        //    clean, a pipeline's sink batch, channel unparks. A channel
+        //    inbound moves its mark at propose; a hand-back leaves its
+        //    list. These propose once and wait however long the hold.
+        //  - Nothing remembered, only an interval longer than the hold:
+        //    stream retention trims and reclaim (every 10 s), the sweep of
+        //    finished calls (every 60 s). A channel trim is taken as lost
+        //    after a second and proposed again.
+        //  - New work each pass, bounded by the outstanding cap alone: a
+        //    stream trigger's starts, and steps of distinct runs. A busy
+        //    one fills the cap, and client writes are refused until the
+        //    hold ends.
+        // A duty added without one of these proposes every tick here.
         if (self.snapshot_window != null) {
             if (self.replies_held > 0) self.releaseReplies();
             return true;
@@ -38897,7 +38925,7 @@ test "Shard: with snapshots off a bar holds nothing and writes nothing; with the
     const part = sh.defaultPartition();
     try std.testing.expectEqual(part.last_bar, s);
     try std.testing.expectEqual(s, sh.raft_node.last_applied);
-    try std.testing.expect(sh.snapshot_window.?.writing);
+    try std.testing.expect(sh.applyHeld() and sh.snapshot_window.?.writing);
     const at_bar = SnapTest.sums(&sh);
     var at_counts: [contract_store.MAX_FAMILIES]u64 = undefined;
     for (&at_counts, 0..) |*count, fam| count.* = part.store.family(@intCast(fam)).count;
@@ -39286,14 +39314,14 @@ test "Shard: while a snapshot being written holds apply, the reap and step dutie
     @import("stdx").time.sleep(3 * std.time.ns_per_ms);
 
     const s = (try t.writeToBar(&sh, 40)).?;
-    try std.testing.expect(sh.snapshot_window.?.writing);
+    try std.testing.expect(sh.applyHeld() and sh.snapshot_window.?.writing);
     const from = r.log.lastIndex() + 1;
     var reaps: usize = 0;
     var steps: usize = 0;
     for (0..300) |i| {
         _ = Shard.kvReapTask(&sh);
         _ = try sh.tick(0);
-        try std.testing.expect(sh.snapshot_window != null);
+        try std.testing.expect(sh.applyHeld());
         try std.testing.expectEqual(s, r.last_applied);
         if (i == 20) {
             reaps = entriesOf(&sh, .kv_reap, from);
@@ -39305,6 +39333,8 @@ test "Shard: while a snapshot being written holds apply, the reap and step dutie
     try std.testing.expectEqual(reaps, entriesOf(&sh, .kv_reap, from));
     try std.testing.expectEqual(@as(usize, 1), steps);
     try std.testing.expectEqual(@as(usize, 1), entriesOf(&sh, .workflow_step, from));
+    // The binds the tick itself drives: one of each in flight at most.
+    for ([_]entry_mod.EntryType{ .settings_quota_bind, .settings_budget_bind, .settings_budget_clean }) |bind| try std.testing.expect(entriesOf(&sh, bind, from) <= 1);
     // What 300 ticks of duties left outstanding is nowhere near the cap.
     try std.testing.expect(r.log.lastIndex() - r.last_applied < 32);
     _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "client", "v");
@@ -39312,7 +39342,7 @@ test "Shard: while a snapshot being written holds apply, the reap and step dutie
     // The window ends; all of it applies.
     sh.snapshot_writer.?.cur.?.deadline_ms = Shard.nowMs();
     _ = try sh.tick(0);
-    try std.testing.expect(sh.snapshot_window == null);
+    try std.testing.expect(!sh.applyHeld());
     _ = sh.applyCommitted();
     try std.testing.expectEqual(r.commit_index, r.last_applied);
     try std.testing.expect(r.last_applied > s);

@@ -65,10 +65,34 @@ fn makeDirAt(at: c.fd_t, name: [*:0]const u8, made: *bool) Error!c.fd_t {
     return fd;
 }
 
-fn sync(fd: c.fd_t) Error!void {
+/// What reached the disk, as a test reads it back: the order of these is
+/// what makes a root that can be read a snapshot that is whole.
+pub const Step = enum {
+    piece_synced,
+    /// The snapshot's own directory, `<index>/`.
+    snapshot_dir_synced,
+    root_tmp_synced,
+    root_renamed,
+    /// `snapshots/`.
+    snapshots_dir_synced,
+    shard_dir_synced,
+    snapshot_removed,
+};
+
+/// Tests only: where each step is noted as it happens.
+pub var test_steps: ?*std.ArrayListUnmanaged(Step) = null;
+
+fn did(step: Step) void {
+    if (!@import("builtin").is_test) return;
+    const steps = test_steps orelse return;
+    steps.append(std.testing.allocator, step) catch @panic("out of memory noting a step");
+}
+
+fn sync(fd: c.fd_t, what: Step) Error!void {
     while (c.fsync(fd) != 0) {
         if (std.posix.errno(@as(c_int, -1)) != .INTR) return failed();
     }
+    did(what);
 }
 
 fn writeAll(fd: c.fd_t, bytes: []const u8) Error!void {
@@ -85,13 +109,13 @@ fn writeAll(fd: c.fd_t, bytes: []const u8) Error!void {
 
 /// A new file `name` under `dir` holding `parts`, on disk when this
 /// returns. Never an existing file, never through a link.
-fn putFile(dir: c.fd_t, name: [*:0]const u8, parts: []const []const u8) Error!void {
+fn putFile(dir: c.fd_t, name: [*:0]const u8, parts: []const []const u8, what: Step) Error!void {
     const fd = c.openat(dir, name, c.O{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, FILE_MODE);
     if (fd < 0) return failed();
     defer _ = c.close(fd);
     if (c.fchmod(fd, FILE_MODE) != 0) return failed();
     for (parts) |p| try writeAll(fd, p);
-    try sync(fd);
+    try sync(fd, what);
 }
 
 /// The whole of `name` under `dir`, which must be exactly `len` bytes.
@@ -137,7 +161,7 @@ const Open = struct {
         var made = false;
         const snaps = try makeDirAt(shard, snapshot.DIR, &made);
         errdefer _ = c.close(snaps);
-        if (made) try sync(shard);
+        if (made) try sync(shard, .shard_dir_synced);
         return .{ .shard = shard, .snaps = snaps };
     }
 
@@ -216,6 +240,15 @@ fn list(a: Allocator, snaps: c.fd_t) Error![]Listed {
     return out.toOwnedSlice(a);
 }
 
+/// `removeAt` for a directory a new snapshot needs gone. One it can't
+/// remove stops every snapshot on the shard, so the line names it.
+fn clear(snaps: c.fd_t, shard_dir: []const u8, name: [:0]const u8) Error!void {
+    removeAt(snaps, name) catch |err| {
+        if (err == error.NotOurs) log.err("{s}/{s}/{s} holds something a snapshot didn't put there, and can't be removed; no snapshot is written on this shard until it is. Look at what it holds and remove the directory by hand", .{ shard_dir, snapshot.DIR, name });
+        return err;
+    };
+}
+
 /// Before a snapshot at `s` writes its first piece: its directory, empty,
 /// and no other left without a root. A crash between a snapshot's pieces
 /// and its root leaves such a directory, which nothing names.
@@ -224,19 +257,19 @@ pub fn begin(a: Allocator, shard_dir: []const u8, s: u64) Error!void {
     defer o.deinit();
     var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
     const name = snapshot.dirName(&nb, s);
-    try removeAt(o.snaps, name);
+    try clear(o.snaps, shard_dir, name);
     const listed = try list(a, o.snaps);
     defer a.free(listed);
     for (listed) |l| {
         if (l.rooted) continue;
         var ob: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
-        try removeAt(o.snaps, snapshot.dirName(&ob, l.s));
+        try clear(o.snaps, shard_dir, snapshot.dirName(&ob, l.s));
     }
     var made = false;
     const dir = try makeDirAt(o.snaps, name, &made);
     _ = c.close(dir);
     if (!made) return error.NotOurs;
-    try sync(o.snaps);
+    try sync(o.snaps, .snapshots_dir_synced);
 }
 
 /// Piece `number` of the snapshot at `s`, on disk when this returns.
@@ -248,7 +281,7 @@ pub fn writePiece(shard_dir: []const u8, shard_id: u16, s: u64, number: u32, bod
     defer _ = c.close(dir);
     var pb: [snapshot.PIECE_NAME_LEN + 1]u8 = undefined;
     const header = snapshot.pieceHeader(shard_id, s, number, body);
-    try putFile(dir, snapshot.pieceName(&pb, number), &.{ &header, body });
+    try putFile(dir, snapshot.pieceName(&pb, number), &.{ &header, body }, .piece_synced);
 }
 
 /// Where a test stops `writeRoot`, as a crash there would.
@@ -329,15 +362,16 @@ pub fn putRoot(a: Allocator, shard_dir: []const u8, check: *Check, root_bytes: [
     // The pieces' names, on disk before the root that names them: the
     // read-back above went through the page cache, and a root must never
     // outlive a piece's directory entry.
-    try sync(dir);
+    try sync(dir, .snapshot_dir_synced);
     // One left by a crash mid-write.
     if (c.unlinkat(dir, snapshot.ROOT_TMP, 0) != 0 and std.posix.errno(@as(c_int, -1)) != .NOENT) return failed();
-    try putFile(dir, snapshot.ROOT_TMP, &.{root_bytes});
+    try putFile(dir, snapshot.ROOT_TMP, &.{root_bytes}, .root_tmp_synced);
     if (stop == .before_rename) return;
     if (c.renameat(dir, snapshot.ROOT_TMP, dir, snapshot.ROOT) != 0) return failed();
+    did(.root_renamed);
     if (stop == .before_dir_sync) return;
-    try sync(dir);
-    try sync(o.snaps);
+    try sync(dir, .snapshot_dir_synced);
+    try sync(o.snaps, .snapshots_dir_synced);
     if (stop == .before_retire) return;
 
     // The two newest with a root stay: this one and the one before it.
@@ -354,12 +388,14 @@ pub fn putRoot(a: Allocator, shard_dir: []const u8, check: *Check, root_bytes: [
             continue;
         }
         var ob: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
-        removeAt(o.snaps, snapshot.dirName(&ob, l.s)) catch |err| {
+        if (removeAt(o.snaps, snapshot.dirName(&ob, l.s))) {
+            did(.snapshot_removed);
+        } else |err| {
             // The new root stands; what is left is taken at the next one.
             log.warn("{s}: could not delete the old snapshot at {d}: {s}", .{ shard_dir, l.s, @errorName(err) });
-        };
+        }
     }
-    try sync(o.snaps);
+    try sync(o.snaps, .snapshots_dir_synced);
 }
 
 /// Deletes every snapshot whose index is in `from..=through`, with or
@@ -373,8 +409,9 @@ pub fn drop(a: Allocator, shard_dir: []const u8, from: u64, through: u64) Error!
         if (l.s < from or l.s > through) continue;
         var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
         try removeAt(o.snaps, snapshot.dirName(&nb, l.s));
+        did(.snapshot_removed);
     }
-    try sync(o.snaps);
+    try sync(o.snaps, .snapshots_dir_synced);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -656,4 +693,61 @@ test "snapshot files: a root's pieces are checked one a call, in order; one out 
     try testing.expect(!try td.exists("snapshots/00000000000000000040/root", .{}));
     try putRoot(a, td.path, check, bytes, .never);
     try testing.expect(try td.exists("snapshots/00000000000000000040/root", .{}));
+}
+
+test "snapshot files: each piece is synced as it is written; the root goes down after its directory is synced, is synced before its rename, and its directory and snapshots/ are synced before an older snapshot is deleted" {
+    const a = testing.allocator;
+    var td = try TestDir.init();
+    defer td.deinit();
+    var steps: std.ArrayListUnmanaged(Step) = .empty;
+    defer steps.deinit(a);
+    test_steps = &steps;
+    defer test_steps = null;
+
+    // The first on a shard: snapshots/ is new, so the shard's directory
+    // is synced for its name, then snapshots/ for the snapshot's.
+    a.free(try testSnapshot(&td, 10, 1, .never));
+    try testing.expectEqualSlices(Step, &.{ .shard_dir_synced, .snapshots_dir_synced }, steps.items[0..2]);
+    a.free(try testSnapshot(&td, 20, 2, .never));
+
+    // The third, whole: with two before it, it deletes the oldest.
+    steps.clearRetainingCapacity();
+    const bytes = try testSnapshot(&td, 30, 3, .never);
+    defer a.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const pieces = (try snapshot.decodeRoot(arena.allocator(), bytes)).pieces.len;
+    try testing.expect(pieces >= 3);
+    try testing.expectEqual(Step.snapshots_dir_synced, steps.items[0]);
+    for (steps.items[1 .. 1 + pieces]) |step| try testing.expectEqual(Step.piece_synced, step);
+    try testing.expectEqualSlices(Step, &.{
+        .snapshot_dir_synced,
+        .root_tmp_synced,
+        .root_renamed,
+        .snapshot_dir_synced,
+        .snapshots_dir_synced,
+        .snapshot_removed,
+        .snapshots_dir_synced,
+    }, steps.items[1 + pieces ..]);
+    try testing.expect(!try td.exists("snapshots/00000000000000000010", .{}));
+
+    // A deletion is synced too.
+    steps.clearRetainingCapacity();
+    try drop(a, td.path, 30, 30);
+    try testing.expectEqualSlices(Step, &.{ .snapshot_removed, .snapshots_dir_synced }, steps.items);
+}
+
+test "snapshot files: a directory without a root that holds something else stops the next snapshot, and stays as it was" {
+    const a = testing.allocator;
+    var td = try TestDir.init();
+    defer td.deinit();
+    try begin(a, td.path, 10);
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const stray = try td.z(&buf, "snapshots/00000000000000000010/notes.txt", .{});
+    const fd = c.open(stray, c.O{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c.mode_t, 0o600));
+    try testing.expect(fd >= 0);
+    _ = c.close(fd);
+    try testing.expectError(error.NotOurs, begin(a, td.path, 20));
+    try testing.expect(try td.exists("snapshots/00000000000000000010/notes.txt", .{}));
+    try testing.expect(!try td.exists("snapshots/00000000000000000020", .{}));
 }
