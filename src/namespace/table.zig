@@ -72,8 +72,9 @@ pub const Names = struct {
         return .{ .published_table = t };
     }
 
-    /// The name published as `id`, or null.
+    /// The name published as `id`, or null: never the system namespace's.
     pub fn nameOf(self: Names, id: Id) ?[]const u8 {
+        if (id == SYSTEM) return null;
         return self.published_table.nameOf(id);
     }
 
@@ -336,6 +337,9 @@ test "namespace table: the names view lists every published name but the system'
         for (got[0..n]) |g| seen = seen or std.mem.eql(u8, g, want);
         try std.testing.expect(seen);
     }
+    // Asked for the system namespace's name outright: none.
+    try std.testing.expect(t.nameOf(SYSTEM) != null);
+    try std.testing.expect(Names.of(t).nameOf(SYSTEM) == null);
     // A reader holding the view reaches the table only through names:
     // none of the table's other calls is on it.
     inline for (.{ "quotaOf", "quotaEpoch", "publishQuota", "lookup", "publish", "notePublished", "publishedIndex", "destroy" }) |other| {

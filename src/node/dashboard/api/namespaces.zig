@@ -401,17 +401,20 @@ fn inTest(source: []const u8, at: usize) bool {
     return std.mem.indexOf(u8, source[open..at], "\n}\n") == null;
 }
 
-test "dashboard: the console reads namespace names only, never a quota, usage or the catalog ops" {
+test "dashboard: the console reads namespace names only, never a quota, usage, the catalog ops or the cluster ops" {
     // It authenticates no one, so it may learn which namespaces exist and
     // nothing else of the catalog: not through the table behind the names
     // view, and not by asking the client port.
     const stdx = @import("stdx");
     const a = std.testing.allocator;
     const forbidden = [_][]const u8{
-        "published_table", "quotaOf",         "quotaEpoch",       "publishQuota",
-        "ns_table.Table",  "table.Table",     "namespace.info",   "namespace_info",
-        "namespace.list",  "namespace_list",  "namespace.create", "namespace_create",
-        "namespace.alter", "namespace_alter", "history.usage",    "history_quota",
+        "published_table",  "quotaOf",          "quotaEpoch",       "publishQuota",
+        "ns_table.Table",   "table.Table",      "namespace.info",   "namespace_info",
+        "namespace.list",   "namespace_list",   "namespace.create", "namespace_create",
+        "namespace.alter",  "namespace_alter",  "history.usage",    "history_quota",
+        "namespace.delete", "namespace_delete", "cluster.status",   "cluster_status",
+        "cluster.members",  "cluster_members",  "cluster.promote",  "cluster_promote",
+        "cluster.remove",   "cluster_remove",   "repair_skip",      "cluster.repair",
     };
     var stack: std.ArrayListUnmanaged([]const u8) = .empty;
     defer {

@@ -20,19 +20,20 @@ pub const DATA_DIR_FLAG_HELP = "The node's data directory (overrides the config)
 pub const WHERE_HELP =
     \\
     \\
-    \\Where it goes: --endpoint/--port ask that server's client port.
-    \\Otherwise --config/--data-dir name a node, asked on its admin
-    \\socket. Otherwise FLO_ENDPOINT/FLO_PORT name a server's client port.
+    \\Only a node's own admin socket serves these commands. Where it goes:
+    \\--config/--data-dir name a node, asked on its admin socket.
     \\Otherwise the node a flo.toml in this directory names, or with none
     \\this user's node at ~/.flo/data, asked on its admin socket when a
-    \\socket of this user's is there; else 127.0.0.1:9000. A socket a
-    \\killed node left behind is an error, "no server listens on the
-    \\admin socket", never a fall back to a client port.
+    \\socket of this user's is there; else 127.0.0.1:9000, whose client
+    \\port refuses them. A socket a killed node left behind is an error,
+    \\"no server listens on the admin socket", never a fall back to a
+    \\client port.
     \\
-    \\A client port refuses these commands: only the node's own admin
-    \\socket serves them. So --endpoint/--port, FLO_ENDPOINT and FLO_PORT
-    \\get that refusal; run the command on the node's host instead, as the
-    \\user its server runs as, with --data-dir or --config.
+    \\--endpoint/--port, and FLO_ENDPOINT/FLO_PORT when no
+    \\--config/--data-dir is given, name a server's client port: the
+    \\command is refused here and nothing is sent. --config/--data-dir
+    \\outrank FLO_ENDPOINT/FLO_PORT. Run it on the node's host instead,
+    \\as the user its server runs as, with --data-dir or --config.
 ;
 
 pub const Target = union(enum) {
@@ -54,32 +55,42 @@ pub const Target = union(enum) {
 /// is there, so a stopped one is an error rather than another server's
 /// answer. `buf` holds the socket's path.
 pub fn target(ctx: *commander.Context, buf: []u8) commander.Error!Target {
-    if (ctx.flagChanged("endpoint") or ctx.flagChanged("port")) return .{ .endpoint = cli_config.getEndpoint(ctx) };
+    try refuseNamedEndpoint(ctx);
     const named = ctx.flagChanged("config") or ctx.flagChanged("data-dir");
-    if (!named and (stdx.io.getenv("FLO_ENDPOINT") != null or stdx.io.getenv("FLO_PORT") != null))
-        return .{ .endpoint = cli_config.getEndpoint(ctx) };
     const path = try server_cmd.adminSocketPath(ctx, buf);
     if (named or ownSocketAt(path, std.c.geteuid())) return .{ .socket = try usable(ctx, path) };
     return .{ .endpoint = cli_config.getEndpoint(ctx) };
 }
 
-/// Says why the server refused `resp`, as `outcome.check` does. A client
-/// port's refusal of these commands also says which server was asked and
-/// what chose it, and where to run the command instead.
+/// What names a client endpoint for this command: the flags, or the
+/// environment when no node is named. Null when nothing does.
+fn endpointNamer(ctx: *commander.Context) ?[]const u8 {
+    if (ctx.flagChanged("endpoint") or ctx.flagChanged("port")) return "--endpoint/--port";
+    if (ctx.flagChanged("config") or ctx.flagChanged("data-dir")) return null;
+    if (stdx.io.getenv("FLO_ENDPOINT") != null) return "FLO_ENDPOINT";
+    if (stdx.io.getenv("FLO_PORT") != null) return "FLO_PORT";
+    return null;
+}
+
+/// The one rule every command here keeps, checked where each finds its
+/// node (`target`, `socketPath`): a client endpoint named for it is refused
+/// before anything is sent. A client port would refuse it anyway, and one
+/// the environment names must never fall through to this user's own node.
+fn refuseNamedEndpoint(ctx: *commander.Context) commander.Error!void {
+    const by = endpointNamer(ctx) orelse return;
+    return outcome.localRefusal(ctx, "only a node's admin socket serves this command, and {s}, named by {s}, is a server's client port; nothing was sent. " ++ RUN_ON_NODE, .{ cli_config.getEndpoint(ctx), by });
+}
+
+const RUN_ON_NODE = "Run it on the node's host, as the user its server runs as, with --data-dir <its data dir> or --config <its flo.toml>.";
+
+/// Says why the server refused `resp`, as `outcome.check` does. The default
+/// endpoint's refusal of these commands also says it was asked, and where to
+/// run the command instead.
 pub fn check(ctx: *commander.Context, resp: Response) commander.Error!void {
     if (resp.status == .ok) return;
     const err = outcome.refused(ctx, resp);
-    if (resp.reason() == .admin_only) {
-        const by = if (ctx.flagChanged("endpoint") or ctx.flagChanged("port"))
-            "--endpoint/--port"
-        else if (stdx.io.getenv("FLO_ENDPOINT") != null)
-            "FLO_ENDPOINT"
-        else if (stdx.io.getenv("FLO_PORT") != null)
-            "FLO_PORT"
-        else
-            "the default endpoint";
-        ctx.printErr("Asked the client port at {s}, named by {s}. Run it on the node's host, as the user its server runs as, with --data-dir <its data dir> or --config <its flo.toml>.\n", .{ cli_config.getEndpoint(ctx), by });
-    }
+    if (resp.reason() == .admin_only)
+        ctx.printErr("Asked the client port at {s}, the default endpoint: no admin socket of this user's was found. " ++ RUN_ON_NODE ++ "\n", .{cli_config.getEndpoint(ctx)});
     return err;
 }
 
@@ -103,6 +114,7 @@ pub fn openTarget(ctx: *commander.Context, to: Target) commander.Error!Client {
 /// The admin socket's path from --config/--data-dir, refused when it is
 /// past what a Unix socket path holds: the node started without it then.
 pub fn socketPath(ctx: *commander.Context, buf: []u8) commander.Error![]const u8 {
+    try refuseNamedEndpoint(ctx);
     return usable(ctx, try server_cmd.adminSocketPath(ctx, buf));
 }
 

@@ -1,8 +1,9 @@
-//! The namespace catalog (create, delete, list, info) and the cluster's
-//! state (status, members) go to a node's admin socket when the node is
-//! named by --config or --data-dir, and to a server's client port when
-//! --endpoint or --port names one. Each test names the node by the config
-//! its server wrote, which says where its admin socket is.
+//! The namespace catalog and the cluster's commands go to a node's admin
+//! socket, named by --config or --data-dir or found as this user's own. A
+//! client endpoint named for them, by --endpoint/--port or by
+//! FLO_ENDPOINT/FLO_PORT with no node named, is refused before anything is
+//! sent. Each test names the node by the config its server wrote, which
+//! says where its admin socket is.
 
 const std = @import("std");
 const testing = std.testing;
@@ -55,7 +56,7 @@ test "e2e/admin_socket_cli: the namespace catalog and cluster status go to the a
     try testing.expect(status.stdoutContains(address));
 }
 
-test "e2e/admin_socket_cli: --endpoint sends the catalog to that server's client port, even beside --config" {
+test "e2e/admin_socket_cli: --endpoint is refused for the catalog, sending nothing, even beside --config" {
     const allocator = testing.allocator;
     const server = try started(allocator, .{});
     defer server.deinit();
@@ -65,7 +66,7 @@ test "e2e/admin_socket_cli: --endpoint sends the catalog to that server's client
     var r = try raw(cli, &.{ "namespace", "list", "--config", server.adminConfig().?, "--endpoint", "127.0.0.1:1" });
     defer r.deinit();
     try testing.expect(r.exit_code != 0);
-    try testing.expect(r.stderrContains("can't reach flo at 127.0.0.1:1"));
+    try testing.expect(r.stderrContains("127.0.0.1:1, named by --endpoint/--port, is a server's client port; nothing was sent"));
 }
 
 test "e2e/admin_socket_cli: under --dev a first write creates a namespace, and namespace create goes over the admin socket" {
@@ -186,7 +187,7 @@ test "e2e/admin_socket_cli: a node named by --data-dir or --config whose socket 
     try testing.expect(!hasLine(s.stdout, "onlive"));
 }
 
-test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_ENDPOINT, which refuse it, never to this user's node; else this user's node at the default data directory, else a node ./flo.toml names; a killed node's socket is an error" {
+test "e2e/admin_socket_cli: a command naming no node is refused for FLO_PORT or FLO_ENDPOINT, sending nothing, never to this user's node; else this user's node at the default data directory, else a node ./flo.toml names; a killed node's socket is an error" {
     const allocator = testing.allocator;
     const home = try homeDir(allocator, "bare");
     defer removeHome(allocator, home);
@@ -213,9 +214,10 @@ test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_END
         try testing.expect(hasLine(r.stdout, "onmine"));
         try testing.expect(!hasLine(r.stdout, "onother"));
     }
-    // The environment names a server: its client port, which refuses the
-    // catalog. Nothing goes to this user's node instead: a create there
-    // would have made the namespace.
+    // The environment names a server's client port: every command here is
+    // refused before anything is sent. Nothing goes to this user's node
+    // instead: a create or an alter there would show, and a cluster change
+    // would be answered by it.
     var port_buf: [8]u8 = undefined;
     const port = try std.fmt.bufPrint(&port_buf, "{d}", .{other.getPort()});
     var ep_buf: [32]u8 = undefined;
@@ -223,16 +225,24 @@ test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_END
     for ([_][2][]const u8{ .{ "FLO_PORT", port }, .{ "FLO_ENDPOINT", ep } }) |kv| {
         var env = try envFor(allocator, home, &.{kv});
         defer env.deinit();
-        for ([_][]const []const u8{ list, &.{ "namespace", "create", "via-env" } }) |args| {
+        const commands = [_][]const []const u8{
+            list,
+            &.{ "namespace", "create", "via-env" },
+            &.{ "namespace", "alter", "default", "--history-quota", "2GiB" },
+            &.{ "cluster", "promote", "7" },
+            &.{ "cluster", "remove", "7", "--yes" },
+            &.{ "cluster", "repair", "skip", "--index", "5" },
+        };
+        for (commands) |args| {
+            errdefer std.debug.print("{s}: flo {s} {s}\n", .{ kv[0], args[0], args[1] });
             var r = try cli.runRawIn(args, &env, home);
             defer r.deinit();
             try testing.expect(r.exit_code != 0);
-            try testing.expect(!hasLine(r.stdout, "onother"));
-            try testing.expect(!hasLine(r.stdout, "onmine"));
-            try testing.expect(r.stderrContains("unauthorized: this op is served only on the node's admin socket"));
-            const asked = try std.fmt.allocPrint(allocator, "Asked the client port at {s}, named by {s}. Run it on the node's host, as the user its server runs as, with --data-dir <its data dir> or --config <its flo.toml>.", .{ ep, kv[0] });
-            defer allocator.free(asked);
-            try testing.expect(r.stderrContains(asked));
+            try testing.expectEqual(@as(usize, 0), r.stdout.len);
+            const refused = try std.fmt.allocPrint(allocator, "Error: only a node's admin socket serves this command, and {s}, named by {s}, is a server's client port; nothing was sent. Run it on the node's host, as the user its server runs as, with --data-dir <its data dir> or --config <its flo.toml>.\n", .{ ep, kv[0] });
+            defer allocator.free(refused);
+            // That line alone: no server answered anything.
+            try testing.expectEqualStrings(refused, r.stderr);
         }
     }
     {
@@ -241,6 +251,10 @@ test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_END
         var r = try cli.runRawIn(list, &env, home);
         defer r.deinit();
         try testing.expect(!hasLine(r.stdout, "via-env"));
+        var info = try cli.runRawIn(&.{ "namespace", "info", "default", "-o", "json" }, &env, home);
+        defer info.deinit();
+        try testing.expectEqual(@as(u8, 0), info.exit_code);
+        try testing.expect(std.mem.indexOf(u8, info.stdout, "2147483648") == null);
     }
     // A flo.toml in the working directory names the node instead.
     {
@@ -275,7 +289,7 @@ test "e2e/admin_socket_cli: a command naming no node goes to FLO_PORT or FLO_END
     }
 }
 
-test "e2e/admin_socket_cli: the namespace catalog and the cluster's state are refused on the client port, naming the admin socket; the socket serves them" {
+test "e2e/admin_socket_cli: the namespace catalog and the cluster's commands are refused for a client port, sending nothing; the socket serves them" {
     var ctx = try stdx.testing.TestContext.init(testing.allocator);
     defer ctx.deinit();
     try ctx.exec(&.{ "namespace", "create", "ops" });
@@ -286,15 +300,19 @@ test "e2e/admin_socket_cli: the namespace catalog and the cluster's state are re
         &.{ "namespace", "info", "ops", "--port", port },
         &.{ "namespace", "create", "late", "--port", port },
         &.{ "namespace", "delete", "ops", "--port", port },
+        &.{ "namespace", "alter", "ops", "--history-quota", "2GiB", "--port", port },
         &.{ "cluster", "status", "--port", port },
         &.{ "cluster", "members", "--port", port },
+        &.{ "cluster", "promote", "7", "--port", port },
+        &.{ "cluster", "remove", "7", "--yes", "--port", port },
+        &.{ "cluster", "repair", "skip", "--index", "5", "--port", port },
     };
     for (refused) |args| {
         errdefer std.debug.print("flo {s} {s}\n", .{ args[0], args[1] });
         var r = try ctx.cli.runRaw(args);
         defer r.deinit();
         try testing.expect(r.exit_code != 0);
-        try testing.expect(std.mem.indexOf(u8, r.stderr, "unauthorized: this op is served only on the node's admin socket") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stderr, "named by --endpoint/--port, is a server's client port; nothing was sent") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "ops") == null);
     }
     // Nothing was created; the socket still answers.

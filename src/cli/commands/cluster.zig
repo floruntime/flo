@@ -42,8 +42,9 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
         .longAbout(
             \\Manage and monitor the Flo cluster.
             \\
-            \\These commands interact with the distributed cluster, querying
-            \\any node which will forward requests to the leader as needed.
+            \\These commands go to a member's own admin socket, run on its
+            \\host. A membership change is carried to the leader and answered
+            \\once it commits.
         ++ admin.WHERE_HELP)
         .subcommand(
             commander.newBuilder(allocator)
@@ -312,7 +313,6 @@ fn runMembers(ctx: *commander.Context) commander.Error!void {
 }
 
 fn runPromote(ctx: *commander.Context) commander.Error!void {
-    try refuseClientEndpoint(ctx);
     if (ctx.args.len == 0) {
         return outcome.usage(ctx, "give the id of a replica to promote: flo cluster promote <id>...", .{});
     }
@@ -326,7 +326,6 @@ fn runPromote(ctx: *commander.Context) commander.Error!void {
 }
 
 fn runRemove(ctx: *commander.Context) commander.Error!void {
-    try refuseClientEndpoint(ctx);
     if (ctx.args.len != 1) {
         return outcome.usage(ctx, "give one node id: flo cluster remove <id> [--yes]", .{});
     }
@@ -334,15 +333,6 @@ fn runRemove(ctx: *commander.Context) commander.Error!void {
     var value: [wire.Remove.SIZE]u8 = undefined;
     try sendChange(ctx, .cluster_remove, (wire.Remove{ .id = id, .yes = ctx.getBool("yes") }).encode(&value));
     ctx.print("node {d} removed; it cannot rejoin under that id\n", .{id});
-}
-
-/// promote, remove and repair administer the node over its admin socket, so a
-/// client endpoint names the wrong thing. `-e/--endpoint` (and its `-p/--port`
-/// shorthand) is a persistent root flag the admin path doesn't read, so refuse
-/// it rather than silently sending the change to the local node's socket.
-fn refuseClientEndpoint(ctx: *commander.Context) commander.Error!void {
-    if (ctx.flagChanged("endpoint") or ctx.flagChanged("port"))
-        return outcome.usage(ctx, "-e/--endpoint and -p/--port name a server to talk to, but this command goes to a node's admin socket; name the node with --config/--data-dir and run it on a member", .{});
 }
 
 /// Send a membership change to the node's admin socket; it carries it to the
@@ -370,7 +360,6 @@ fn sendAdmin(ctx: *commander.Context, path: []const u8, op: proto.OpCode, value:
 }
 
 fn runRepairSkip(ctx: *commander.Context) commander.Error!void {
-    try refuseClientEndpoint(ctx);
     const index = ctx.getUint("index") orelse 0;
     if (index == 0) return outcome.usage(ctx, "--index is required: the entry the cluster halted at (flo cluster members shows it, as HALTED AT)", .{});
     const reason = ctx.getString("reason") orelse "";

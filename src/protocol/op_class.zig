@@ -160,7 +160,9 @@ const infos = blk: {
     }
     // A missing capability on a server op would leave it open to every
     // client, so it must not compile; one that guards the node must not
-    // be on an op a namespace's tenant reaches.
+    // be on an op a namespace's tenant reaches. This keys on scope alone:
+    // an operator's op declared namespace-scoped would compile open, so
+    // the tenant ops are also listed by name in a test below.
     for (out, 0..) |maybe, code| {
         const info = maybe orelse continue;
         if (info.scope == .server and info.capability == null) @compileError(std.fmt.comptimePrint("server-scoped op 0x{x} has no capability: give it one in op_class.capabilities", .{code}));
@@ -254,4 +256,121 @@ test "op class: the hand-coded ops' node, server and origin sets are exactly the
         // when its code is past the node's own families.
         try std.testing.expectEqual(@backingInt(op) <= ops.Family.range(.cluster).hi, info.scope == .server);
     }
+}
+
+test "op class: the ops with no capability, open to a namespace's tenant, are exactly these" {
+    const expect = [_][]const u8{
+        "system_walk_page",
+        "system_holds_run",
+        "system_runs_page",
+        "system_history_quota",
+        "kv_put",
+        "kv_get",
+        "kv_mget",
+        "kv_delete",
+        "kv_scan",
+        "kv_history",
+        "kv_incr",
+        "kv_json_get",
+        "kv_json_set",
+        "kv_json_del",
+        "kv_begin_txn",
+        "kv_commit_txn",
+        "kv_rollback_txn",
+        "kv_expire",
+        "kv_exists",
+        "stream_append",
+        "stream_read",
+        "stream_trim",
+        "stream_info",
+        "stream_list",
+        "stream_create",
+        "stream_alter",
+        "stream_delete",
+        "stream_group_create",
+        "stream_group_join",
+        "stream_group_leave",
+        "stream_group_read",
+        "stream_group_ack",
+        "stream_group_claim",
+        "stream_group_pending",
+        "stream_group_configure_sweeper",
+        "stream_group_nack",
+        "stream_group_touch",
+        "stream_group_info",
+        "stream_group_delete",
+        "stream_group_list",
+        "stream_group_members",
+        "stream_group_steal",
+        "stream_group_dlq_list",
+        "stream_group_dlq_requeue",
+        "stream_group_dlq_delete",
+        "queue_enqueue",
+        "queue_stats",
+        "queue_purge",
+        "queue_peek",
+        "queue_dequeue",
+        "queue_complete",
+        "queue_fail",
+        "queue_touch",
+        "queue_dlq_list",
+        "queue_dlq_requeue",
+        "queue_dlq_delete",
+        "queue_list",
+        "ts_write",
+        "ts_read",
+        "ts_query",
+        "ts_floql",
+        "ts_list",
+        "ts_delete",
+        "ts_retention",
+        "ts_info",
+        "action_register",
+        "action_invoke",
+        "action_status",
+        "action_list",
+        "action_list_runs",
+        "action_delete",
+        "action_await",
+        "action_complete",
+        "action_fail",
+        "action_touch",
+        "action_deliver",
+        "action_info",
+        "action_history",
+        "action_run_delete",
+        "action_runs_delete",
+        "worker_register",
+        "worker_heartbeat",
+        "worker_deregister",
+        "worker_list",
+        "worker_info",
+        "worker_drain",
+        "workflow_create",
+        "workflow_start",
+        "workflow_signal",
+        "workflow_cancel",
+        "workflow_status",
+        "workflow_history",
+        "workflow_list_runs",
+        "workflow_get_definition",
+        "workflow_disable",
+        "workflow_enable",
+        "workflow_list_definitions",
+        "workflow_run_delete",
+        "workflow_runs_delete",
+        "processing_submit",
+        "processing_stop",
+        "processing_cancel",
+        "processing_status",
+        "processing_list",
+        "processing_remove",
+    };
+    var got: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer got.deinit(std.testing.allocator);
+    inline for (@typeInfo(proto.OpCode).@"enum".field_names) |name| {
+        if (of(@backingInt(@field(proto.OpCode, name))).?.capability == null) try got.append(std.testing.allocator, name);
+    }
+    try std.testing.expectEqual(expect.len, got.items.len);
+    for (expect, got.items) |e, g| try std.testing.expectEqualStrings(e, g);
 }

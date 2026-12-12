@@ -19137,7 +19137,8 @@ const HeldForwardTest = struct {
         return null;
     }
 
-    /// A client creates `name`; member 2 acks it, and shard 0 publishes it.
+    /// The operator creates `name` on the admin socket; member 2 acks it,
+    /// and shard 0 publishes it.
     fn create(t: *HeldForwardTest, name: []const u8) !void {
         t.shard.runRequest(t.conn, try ParkTest.request(.namespace_create, 50, "", name, "", ""), .admin);
         try ParkTest.ack(&t.shard);

@@ -84,8 +84,7 @@ test "e2e/cli: a global flag given before the command applies to every command f
         try testing.expectEqual(@as(usize, 0), r.stderr.len);
     }
 
-    // The catalog too goes where -e given first says: that client port,
-    // which refuses it.
+    // The catalog is refused for the client port -e given first names.
     {
         var r = try ctx.cli.runRaw(&.{ "-e", endpoint, "ns", "ls" });
         defer r.deinit();
