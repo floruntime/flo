@@ -115,7 +115,7 @@ pub const Marker = struct {
     pub fn open(shard_dir: []const u8, shard: u16) !Marker {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ shard_dir, FILENAME }, 0);
-        const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
+        const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
         if (fd < 0) return error.MarkerOpenFailed;
         var m: Marker = .{ .fd = fd, .shard = shard };
         m.resumed();
