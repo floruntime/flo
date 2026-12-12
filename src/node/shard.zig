@@ -6783,10 +6783,9 @@ pub const Shard = struct {
         };
     }
 
-    /// Whether apply is held just now, at a snapshot's bar: what commits
-    /// waits to apply until the hold ends. A duty that proposes from
-    /// applied state on a timer, or new work each pass, asks this first:
-    /// while it is true the state it reads isn't moving.
+    /// True while a snapshot holds apply at its bar: what commits waits to
+    /// apply until the hold ends, so applied state isn't moving. For
+    /// producers that must not propose into a hold.
     pub fn applyHeld(self: *const Shard) bool {
         return self.snapshot_window != null;
     }

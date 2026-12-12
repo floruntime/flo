@@ -286,6 +286,9 @@ pub const Writer = struct {
     /// up, and one snapshot by its bar.
     owed_cut: ?u64 = null,
     owed_one: ?u64 = null,
+    /// Tries at an owed deletion that found no memory. The first is logged,
+    /// and the count when one goes through: a try is made every tick.
+    owed_misses: u32 = 0,
 
     pub fn init(allocator: Allocator, shard_id: u16, node_id: u32, format: u32, shard_dir: []const u8) Allocator.Error!Writer {
         return .{ .allocator = allocator, .shard_id = shard_id, .node_id = node_id, .format = format, .dir = try allocator.dupe(u8, shard_dir) };
@@ -772,7 +775,8 @@ pub const Writer = struct {
                 // which deletes every directory without a root.
                 self.owed_one = from;
             }
-            log.warn("shard {d}: out of memory deleting snapshots {d}..{d}; it is tried again", .{ self.shard_id, from, through });
+            if (self.owed_misses == 0) log.warn("shard {d}: out of memory deleting snapshots {d}..{d}; it is tried again each tick", .{ self.shard_id, from, through });
+            self.owed_misses +|= 1;
         };
     }
 
@@ -784,6 +788,10 @@ pub const Writer = struct {
         if (self.owed_one) |s| {
             self.owed_one = null;
             self.drop(s, s);
+        }
+        if (self.owed_misses > 0 and self.owed_cut == null and self.owed_one == null) {
+            log.info("shard {d}: the snapshot deletion owed is queued, after {d} tries without memory", .{ self.shard_id, self.owed_misses });
+            self.owed_misses = 0;
         }
     }
 
@@ -1364,6 +1372,13 @@ test "snapshot writer: a deletion that could not be queued for want of memory is
     const real = t.w.allocator;
     t.w.allocator = failing.allocator();
     t.w.cut(50, t.now);
+    try testing.expectEqual(@as(u32, 1), t.w.owed_misses);
+    // Still none: each tick tries, and only counts.
+    for (0..20) |_| {
+        failing.fail_index = failing.alloc_index;
+        t.w.reap(t.now);
+    }
+    try testing.expectEqual(@as(u32, 21), t.w.owed_misses);
     t.w.allocator = real;
     try testing.expectEqual(@as(?u64, 51), t.w.owed_cut);
     try testing.expectEqual(@as(u64, 0), t.w.last_root);
@@ -1373,6 +1388,7 @@ test "snapshot writer: a deletion that could not be queued for want of memory is
     t.w.reap(t.now);
     t.w.reap(t.now);
     try testing.expectEqual(@as(?u64, null), t.w.owed_cut);
+    try testing.expectEqual(@as(u32, 0), t.w.owed_misses);
     try testing.expect(!t.w.busy());
     try testing.expect(!try t.exists("{d:0>20}", .{@as(u64, 100)}));
 }
