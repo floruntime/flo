@@ -212,6 +212,10 @@ jobs:
           name: dashboard-dist
           path: src/node/dashboard/dist
 
+      # The reactor's io_uring behaviour depends on the kernel; record it.
+      - name: Kernel
+        run: uname -r
+
       # A hung test is killed at --test-timeout and fails by name, about three
       # times the slowest test (list paging, 34 s on CI). The fault e2e files
       # spawn the flo-faults binary, which build.zig builds as a test-e2e
@@ -224,10 +228,12 @@ jobs:
           # Pacing e2e fail, rather than skip their end-at-window check, when a
           # run they sample laps under its rate (tests/e2e/workflow_pacing_test.zig).
           FLO_E2E_REQUIRE_PACE: "1"
+          # Each server keeps its log's tail here, headed by its test.
+          FLO_E2E_LOGS: ${{ runner.temp }}/server-logs
           OUT: ${{ runner.temp }}/shard
         run: |
           set +e -o pipefail
-          mkdir -p "$OUT"
+          mkdir -p "$OUT" "$FLO_E2E_LOGS"
           zig build test-e2e -De2e-shard="$SHARD" --test-timeout 300s --summary all 2>&1 | tee build.log
           status=$?
           grep '^Build Summary:' build.log | tail -1 > "$OUT/summary.txt"
@@ -249,6 +255,26 @@ jobs:
           name: e2e-test-times-${{ strategy.job-index }}
           path: ${{ runner.temp }}/shard/
           if-no-files-found: ignore
+      # A failed shard: the servers' logs, and whether any of them saw the
+      # kernel reject an internal poll op (a reactor cause, or not).
+      - name: Server logs
+        if: failure()
+        env:
+          LOGS: ${{ runner.temp }}/server-logs
+        run: |
+          hits=$(grep -l 'internal poll op' "$LOGS"/*.log 2>/dev/null || true)
+          if [ -n "$hits" ]; then
+            for f in $hits; do echo "::warning::$(head -1 "$f"): its server logged an internal poll op rejection"; done
+          else
+            echo "No server logged an internal poll op rejection."
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-server-logs-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/server-logs/
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The required check. It fails unless every shard passed, the shards are
   # exactly 1..N of one N, their tests add up to the whole suite, and their

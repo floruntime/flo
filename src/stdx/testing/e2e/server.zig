@@ -359,6 +359,7 @@ pub const ServerProcess = struct {
         // Stop the server if it runs, awaited or not: its log thread reads
         // this struct until it is joined.
         self.stop();
+        self.keepLog();
 
         self.allocator.free(self.flo_binary);
         self.allocator.free(self.config_file);
@@ -794,6 +795,29 @@ pub const ServerProcess = struct {
     // =========================================================================
     // Server Log Access
     // =========================================================================
+
+    /// With `FLO_E2E_LOGS` set to a directory, keep the tail of this
+    /// server's log there before its directory is removed, headed by the test
+    /// that ran it (`FLO_E2E_TEST`, set by the e2e runner), so a CI run that
+    /// stalls leaves the servers' side of it. Best-effort.
+    fn keepLog(self: *Self) void {
+        const KEEP_BYTES: usize = 256 * 1024;
+        const dir = std.c.getenv("FLO_E2E_LOGS") orelse return;
+        const test_name = std.c.getenv("FLO_E2E_TEST") orelse "?";
+        const logs = self.readLogs() catch return;
+        defer self.allocator.free(logs);
+        if (logs.len == 0) return;
+        const tail = if (logs.len > KEEP_BYTES) logs[logs.len - KEEP_BYTES ..] else logs;
+        const run = std.fs.path.basename(std.fs.path.dirname(self.log_file_path) orelse return);
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&pb, "{s}/{s}.log", .{ std.mem.span(dir), run }) catch return;
+        const file = stdx.fs.createFileAbsolute(path, .{}) catch return;
+        defer stdx.fs.closeFile(file);
+        var hb: [1024]u8 = undefined;
+        const head = std.fmt.bufPrint(&hb, "test: {s}\nport: {d}\n", .{ std.mem.span(test_name), self.port }) catch return;
+        stdx.fs.writeAll(file, head) catch return;
+        stdx.fs.writeAll(file, tail) catch return;
+    }
 
     /// Print the tail of this server's captured log to stderr.
     ///
