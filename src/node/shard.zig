@@ -6772,12 +6772,23 @@ pub const Shard = struct {
     /// is durable through its bar, flushing the log for it once.
     fn advanceSnapshot(self: *Shard) void {
         const w = &(self.snapshot_writer orelse return);
+        // Before any root: this is reached from a flush and from a tick
+        // with no window, on a shard that may have stopped applying.
+        self.cutSnapshots();
         if (w.advance(nowMs(), self.snapshotDurable()) != .flush) return;
         // The flush calls back here when it lands.
         self.flushSegmentToDisk() catch |err| {
             self.noteFlushFailed();
             log.warn("shard {d}: the flush a snapshot waits for failed: {s}; its root is written at the next flush that lands (persist_failures={d})", .{ self.id, @errorName(err), self.persist_failures });
         };
+    }
+
+    /// Applied only moves back at a cut of the log: a snapshot above it is
+    /// of entries the log no longer holds, so it gets no root, and one it
+    /// has is deleted.
+    fn cutSnapshots(self: *Shard) void {
+        const w = &(self.snapshot_writer orelse return);
+        if (w.high > self.raft_node.last_applied) w.cut(self.raft_node.last_applied, nowMs());
     }
 
     /// The window's snapshot gets no root.
@@ -6882,12 +6893,8 @@ pub const Shard = struct {
         // over it (after an async-flush rewind, say) would make it neither
         // its own history nor the group's, so it stays as it was.
         if (self.applying or self.offline != null or self.replica.diverged) return true;
-        // Applied only moves back at a cut of the log: a snapshot above it
-        // is of entries the log no longer holds. Here, before applied moves
-        // on again and hides it.
-        if (self.snapshot_writer) |*w| {
-            if (w.high > self.raft_node.last_applied) w.cut(self.raft_node.last_applied, nowMs());
-        }
+        // Here, before applied moves on again and hides a cut.
+        self.cutSnapshots();
         // With sync durability a leader's writes commit only once on disk:
         // flushing first lets what that commits apply now. Before any return
         // below: a halted leader's own repair skip, or a write while a read
@@ -39197,4 +39204,116 @@ test "Shard: a snapshot window whose writes are stuck doesn't keep the loop awak
     // Its begin and its delete are still queued behind the stuck thread;
     // nothing waited for them.
     try std.testing.expect(w.busy());
+}
+
+test "Shard: a snapshot whose pieces are down and whose root waits for the log gets no root once the log is cut below its bar, though the shard has stopped applying and a flush lands" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.async_flush, true);
+    defer sh.deinit();
+    const r = sh.raft_node;
+    // No flush of the shard's own for the root: it waits for the next.
+    const s = (try t.writeToBar(&sh, 20)).?;
+    const w = &sh.snapshot_writer.?;
+    var steps: u32 = 0;
+    while (sh.snapshot_window != null) : (steps += 1) {
+        try std.testing.expect(steps < 1000);
+        if (w.busy()) w.reap(Shard.nowMs());
+        if (w.step(Shard.nowMs()) == .closed) sh.snapshot_window = null;
+    }
+    while (w.busy()) w.reap(Shard.nowMs());
+    try std.testing.expect(w.cur != null);
+    try std.testing.expect(!w.cur.?.root_queued);
+    try std.testing.expect(try t.exists("/{d:0>20}", .{s}));
+
+    // The log is cut below the bar and the member is found diverged: apply
+    // returns before it looks at anything.
+    const applied = r.last_applied;
+    r.last_applied = s - 1;
+    sh.replica.diverged = true;
+    _ = sh.applyCommitted();
+    try std.testing.expect(w.cur != null);
+    // The log grows past the bar again and a flush lands: the root's hour.
+    try sh.flushSegmentToDisk();
+    sh.stepSnapshotWindow();
+    while (w.busy()) sh.stepSnapshotWindow();
+    try std.testing.expect(w.cur == null);
+    try std.testing.expectEqual(@as(u64, 0), w.last_root);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.written);
+    try std.testing.expect(!try t.exists("/{d:0>20}", .{s}));
+    sh.replica.diverged = false;
+    r.last_applied = applied;
+}
+
+test "Shard: while a snapshot being written holds apply, the reap and step duties propose once and wait, tick after tick, and a client's write is still taken" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.sync, true);
+    defer sh.deinit();
+    const r = sh.raft_node;
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    const conn = try sh.addConnection(pair[0]);
+    // Writes that never come back: the window holds to its deadline.
+    var bulk = try BulkTasks.init();
+    defer bulk.deinit();
+    sh.attachBulkTasks(&bulk);
+    sh.snapshot_writer.?.max_in_flight = 0;
+
+    // Work for both duties, applied before the bar: keys that expire at
+    // once, and a run that hasn't taken its first step.
+    for (0..3) |i| {
+        var key = TEST_KV_K.* ++ [_]u8{ 't', '0' + @as(u8, @intCast(i)) };
+        var pb: [128]u8 = undefined;
+        _ = try r.propose(.kv_put, entry_mod.Flags.NONE, try kv_entries.Put.encodeInto(&pb, .{ .key = &key, .value = "gone", .ttl_ms = 1, .condition = .always, .cas_version = null }));
+    }
+    _ = sh.applyCommitted();
+    var buf: [2048]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    const def =
+        \\{"kind":"Workflow","name":"flow","version":"1.0.0",
+        \\"start":{"wait_for_signal":{"type":"go"},"transitions":{"success":"flo.Completed"}}}
+    ;
+    try ParkTest.send(&sh, conn, .workflow_create, 1, "flow", def);
+    try ParkTest.responses(&sh, conn, pair[1], &buf, &one);
+    try ParkTest.send(&sh, conn, .workflow_start, 2, "flow", "");
+    try ParkTest.responses(&sh, conn, pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    try std.testing.expectEqual(@as(u32, 1), sh.workflow_handler.to_step.count());
+    @import("stdx").time.sleep(3 * std.time.ns_per_ms);
+
+    const s = (try t.writeToBar(&sh, 40)).?;
+    try std.testing.expect(sh.snapshot_window.?.writing);
+    const from = r.log.lastIndex() + 1;
+    var reaps: usize = 0;
+    var steps: usize = 0;
+    for (0..300) |i| {
+        _ = Shard.kvReapTask(&sh);
+        _ = try sh.tick(0);
+        try std.testing.expect(sh.snapshot_window != null);
+        try std.testing.expectEqual(s, r.last_applied);
+        if (i == 20) {
+            reaps = entriesOf(&sh, .kv_reap, from);
+            steps = entriesOf(&sh, .workflow_step, from);
+        }
+    }
+    // One pass of each, proposed in the first ticks and never again.
+    try std.testing.expect(reaps >= 1 and reaps <= Shard.KV_REAP_BATCHES);
+    try std.testing.expectEqual(reaps, entriesOf(&sh, .kv_reap, from));
+    try std.testing.expectEqual(@as(usize, 1), steps);
+    try std.testing.expectEqual(@as(usize, 1), entriesOf(&sh, .workflow_step, from));
+    // What 300 ticks of duties left outstanding is nowhere near the cap.
+    try std.testing.expect(r.log.lastIndex() - r.last_applied < 32);
+    _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "client", "v");
+
+    // The window ends; all of it applies.
+    sh.snapshot_writer.?.cur.?.deadline_ms = Shard.nowMs();
+    _ = try sh.tick(0);
+    try std.testing.expect(sh.snapshot_window == null);
+    _ = sh.applyCommitted();
+    try std.testing.expectEqual(r.commit_index, r.last_applied);
+    try std.testing.expect(r.last_applied > s);
 }

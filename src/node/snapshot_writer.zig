@@ -264,6 +264,10 @@ pub const Writer = struct {
     /// The highest bar this process started a snapshot at: a cut below it
     /// has snapshots to delete.
     high: u64 = 0,
+    /// Deletions that could not be queued: every snapshot from this index
+    /// up, and one snapshot by its bar.
+    owed_cut: ?u64 = null,
+    owed_one: ?u64 = null,
 
     pub fn init(allocator: Allocator, shard_id: u16, node_id: u32, format: u32, shard_dir: []const u8) Allocator.Error!Writer {
         return .{ .allocator = allocator, .shard_id = shard_id, .node_id = node_id, .format = format, .dir = try allocator.dupe(u8, shard_dir) };
@@ -298,9 +302,14 @@ pub const Writer = struct {
         };
 
         const size = store.encodedBytes();
-        if (self.skipped_in_a_row + 1 < REPROBE_BARS) {
-            if (size > self.ceilingBytes()) return self.skipped(.too_large, cap.s, size, cap.log_bytes);
-            if (limits.stores +| size +| MEMORY_MARGIN > limits.memory / 10 * 8) return self.skipped(.memory, cap.s, size, cap.log_bytes);
+        // Every `REPROBE_BARS`th skipped bar tries a store past the
+        // ceiling anyway: the rate behind the ceiling may be stale. Never
+        // one memory can't hold: trying that costs the node, not a window.
+        const probe = self.skipped_in_a_row + 1 >= REPROBE_BARS;
+        if (!probe and size > self.ceilingBytes()) return self.skipped(.too_large, cap.s, size, cap.log_bytes);
+        if (limits.stores +| size +| MEMORY_MARGIN > limits.memory / 10 * 8) {
+            if (probe) self.skipped_in_a_row = 0;
+            return self.skipped(.memory, cap.s, size, cap.log_bytes);
         }
         self.skipped_in_a_row = 0;
 
@@ -499,7 +508,7 @@ pub const Writer = struct {
     /// Whether any job is out or waiting to go: the shard takes them back
     /// each tick while so.
     pub fn busy(self: *const Writer) bool {
-        return self.jobs.items.len > 0;
+        return self.jobs.items.len > 0 or self.owed_cut != null or self.owed_one != null;
     }
 
     /// Takes back the jobs that are done.
@@ -515,6 +524,7 @@ pub const Writer = struct {
             job.free();
         }
         self.jobs.items.len = kept;
+        self.retryOwed();
         self.pump();
     }
 
@@ -670,11 +680,37 @@ pub const Writer = struct {
         const s = snap.s;
         snap.deinit(self.allocator);
         self.cur = null;
-        self.queue(0, .{ .drop = .{ .from = s, .through = s } }) catch {
-            // Left without a root: the next snapshot's begin deletes it.
-            log.warn("shard {d}: out of memory deleting the snapshot at bar {d}; the next snapshot deletes it", .{ self.shard_id, s });
-        };
+        self.drop(s, s);
         self.pump();
+    }
+
+    /// Queues the deletion of the snapshots in `from..=through`. Out of
+    /// memory, it is owed and `reap` tries again: a root above a cut must
+    /// not stay because one allocation failed.
+    fn drop(self: *Writer, from: u64, through: u64) void {
+        self.queue(0, .{ .drop = .{ .from = from, .through = through } }) catch {
+            if (through == std.math.maxInt(u64)) {
+                // Cuts only ever go lower: the lowest covers the rest.
+                self.owed_cut = @min(self.owed_cut orelse from, from);
+            } else {
+                // One snapshot that got no root. A second owed before the
+                // first is retried is left to the next snapshot's begin,
+                // which deletes every directory without a root.
+                self.owed_one = from;
+            }
+            log.warn("shard {d}: out of memory deleting snapshots {d}..{d}; it is tried again", .{ self.shard_id, from, through });
+        };
+    }
+
+    fn retryOwed(self: *Writer) void {
+        if (self.owed_cut) |from| {
+            self.owed_cut = null;
+            self.drop(from, std.math.maxInt(u64));
+        }
+        if (self.owed_one) |s| {
+            self.owed_one = null;
+            self.drop(s, s);
+        }
     }
 
     /// The shard's applied index fell to `applied`: the log was cut there.
@@ -686,9 +722,7 @@ pub const Writer = struct {
         }
         if (self.last_root > applied) self.last_root = 0;
         self.high = applied;
-        self.queue(0, .{ .drop = .{ .from = applied + 1, .through = std.math.maxInt(u64) } }) catch {
-            log.warn("shard {d}: out of memory deleting snapshots above the cut at {d}", .{ self.shard_id, applied });
-        };
+        self.drop(applied + 1, std.math.maxInt(u64));
         self.pump();
     }
 };
@@ -1210,6 +1244,58 @@ test "snapshot writer: a root's pieces are read back as jobs of their own ahead 
     runAll(&t.w, &bulk);
     try testing.expectEqual(@as(u64, 0), t.w.last_root);
     try testing.expectEqual(@as(u64, 0), t.w.stats.written);
+    try testing.expect(!t.w.busy());
+    try testing.expect(!try t.exists("{d:0>20}", .{@as(u64, 100)}));
+}
+
+test "snapshot writer: the bar that tries a store past the ceiling still passes one memory can't hold, and counts on from it" {
+    var t: T = undefined;
+    try t.init(40, 300);
+    defer t.deinit();
+    const size = t.store.encodedBytes();
+    // Room for the stores already held and the margin, not for this one.
+    const tight: Limits = .{ .memory = (MEMORY_MARGIN + size) / 8 * 10, .stores = size };
+    var bar: u64 = 10;
+    for (0..REPROBE_BARS) |_| {
+        try testing.expectEqual(@as(?Skip, .memory), t.w.begin(t.now, &t.store, t.cap(bar, null), tight));
+        bar += 10;
+    }
+    try testing.expectEqual(@as(u64, REPROBE_BARS), t.w.stats.skipped_memory);
+    try testing.expect(t.w.cur == null);
+    try testing.expect(!t.w.busy());
+    // The count started again at the bar that tried: the next try is a
+    // full round away, not the very next bar.
+    try testing.expectEqual(@as(u32, 1), t.w.skipped_in_a_row);
+    // With room, the same store is taken.
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(bar, null), T.ROOMY));
+}
+
+test "snapshot writer: a deletion that could not be queued for want of memory is owed, and made the next time jobs are taken back" {
+    var t: T = undefined;
+    try t.init(40, 300);
+    defer t.deinit();
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(100, null), T.ROOMY));
+    try testing.expectEqual(Writer.Step.closed, t.encode());
+    t.w.reap(t.now);
+    _ = t.w.advance(t.now, .{ .index = 100, .flushes = null });
+    t.w.reap(t.now);
+    try testing.expectEqual(@as(u64, 100), t.w.last_root);
+    try testing.expect(try t.exists("{d:0>20}/root", .{@as(u64, 100)}));
+
+    // The log is cut below the root with no memory to say so.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const real = t.w.allocator;
+    t.w.allocator = failing.allocator();
+    t.w.cut(50, t.now);
+    t.w.allocator = real;
+    try testing.expectEqual(@as(?u64, 51), t.w.owed_cut);
+    try testing.expectEqual(@as(u64, 0), t.w.last_root);
+    try testing.expect(t.w.busy());
+    try testing.expect(try t.exists("{d:0>20}/root", .{@as(u64, 100)}));
+
+    t.w.reap(t.now);
+    t.w.reap(t.now);
+    try testing.expectEqual(@as(?u64, null), t.w.owed_cut);
     try testing.expect(!t.w.busy());
     try testing.expect(!try t.exists("{d:0>20}", .{@as(u64, 100)}));
 }

@@ -505,6 +505,13 @@ pub const Runtime = struct {
         };
     }
 
+    /// Only a server that runs alone writes snapshots. A member's would
+    /// have to agree with its group's, and be installed on a member that
+    /// fell behind it: neither is built.
+    fn snapshotsFit(role: shard_mod.ClusterRole, snapshots: server_config.Snapshots) error{SnapshotsNeedLoneNode}!void {
+        if (role != .single and snapshots != .off) return error.SnapshotsNeedLoneNode;
+    }
+
     /// Stops the snapshot thread, as the bulk thread is stopped: before the
     /// shards whose jobs it holds are freed.
     fn freeBulkTasks(self: *Runtime) void {
@@ -801,12 +808,10 @@ pub const Runtime = struct {
             log.err("cluster: a cluster replicates one shard for now; leave shards (or --shards) at its default or set 1 (this node has {d})", .{self.shard_count});
             return error.ClusterNeedsOneShard;
         }
-        // A member's snapshot would have to agree with its group's, and be
-        // installed on a member that fell behind it: neither is built.
-        if (shard0_role != .single and self.config.snapshots != .off) {
+        snapshotsFit(shard0_role, self.config.snapshots) catch |err| {
             log.err("cluster: [storage] snapshots = \"{s}\" is for a server that runs alone; a cluster member doesn't write snapshots yet. Remove the line, or set it to \"off\"", .{@tagName(self.config.snapshots)});
-            return error.SnapshotsNeedLoneNode;
-        }
+            return err;
+        };
         var raft_config = RaftNodeConfig.fromFailover(self.config.cluster_failover_timeout_ms);
         raft_config.durable_commits = self.config.durability == .sync;
         raft_config.self_counts_when_durable = self.config.durability == .sync;
@@ -2029,4 +2034,11 @@ test "Runtime: a cluster member's shutdown writes nothing to its metrics after f
     a_up = false;
     try std.testing.expectEqual(@as(usize, 2), poison.kept_n);
     try std.testing.expect(poison.untouched());
+}
+
+test "Runtime: a cluster member, first or joining, is refused snapshots; a server alone takes them, and any role takes off" {
+    try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.bootstrap, .write));
+    try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.join, .write));
+    try Runtime.snapshotsFit(.single, .write);
+    for ([_]shard_mod.ClusterRole{ .single, .bootstrap, .join }) |role| try Runtime.snapshotsFit(role, .off);
 }

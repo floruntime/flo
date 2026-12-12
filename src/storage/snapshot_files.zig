@@ -127,7 +127,9 @@ const Open = struct {
         @memcpy(z[0..shard_dir.len], shard_dir);
         z[shard_dir.len] = 0;
         // The shard's own directory is the operator's to place: a link in
-        // its path is theirs.
+        // its path is theirs. This one open follows links and relies on
+        // the data directory being owner-only; everything under it is
+        // opened from its parent and follows none.
         const shard = c.openat(c.AT.FDCWD, &z, c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
         if (shard < 0) return failed();
         errdefer _ = c.close(shard);
@@ -324,6 +326,10 @@ pub fn putRoot(a: Allocator, shard_dir: []const u8, check: *Check, root_bytes: [
     const dir = try openDirAt(o.snaps, snapshot.dirName(&nb, root.s));
     defer _ = c.close(dir);
 
+    // The pieces' names, on disk before the root that names them: the
+    // read-back above went through the page cache, and a root must never
+    // outlive a piece's directory entry.
+    try sync(dir);
     // One left by a crash mid-write.
     if (c.unlinkat(dir, snapshot.ROOT_TMP, 0) != 0 and std.posix.errno(@as(c_int, -1)) != .NOENT) return failed();
     try putFile(dir, snapshot.ROOT_TMP, &.{root_bytes});
