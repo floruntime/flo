@@ -61,13 +61,15 @@ pub const Bucket = struct {
 /// Starts a second a namespace may make on a shard, and how many at once;
 /// and the same for the shard's namespaces together. Node config, read only
 /// by the leader deciding (`[workflows] start_rate` and the rest).
-/// Provisional: a tree of runs paced at the most `max_lap_rate` (256) allows
-/// starts at most that rate after a burst of 17, which the namespace's rate
-/// must admit.
+/// A tree of runs paced at the most `max_lap_rate` (256) starts at most that
+/// rate after a burst of 17, which the namespace's rate must admit. Each
+/// burst is one second of its rate: a refused start takes no token, so a
+/// client that backs off between resends gets at most a burst each time,
+/// and one backing off up to a second then still gets its whole rate.
 pub const DEFAULT_RATE: u32 = 256;
-pub const DEFAULT_BURST: u32 = 32;
+pub const DEFAULT_BURST: u32 = DEFAULT_RATE;
 pub const DEFAULT_SHARD_RATE: u32 = 1024;
-pub const DEFAULT_SHARD_BURST: u32 = 128;
+pub const DEFAULT_SHARD_BURST: u32 = DEFAULT_SHARD_RATE;
 /// The most a rate or burst may be: a burst in thousandths fits a u32.
 pub const MAX_SETTING: u32 = 1_000_000;
 
@@ -190,6 +192,22 @@ test "start rate: a logged bucket round-trips, and unreadable bytes read as none
     try testing.expectEqual(@as(?u32, null), decode(buf[0..4]));
     buf[0] = VERSION + 1;
     try testing.expectEqual(@as(?u32, null), decode(&buf));
+}
+
+test "start rate: by default a client resending every second gets its namespace's whole rate" {
+    const l: Limits = .{};
+    var sh = Shard.init(0);
+    var ns: Ns = .{ .bucket = .{ .tokens_milli = 0, .since_ms = 0 } };
+    // Idle a second at a time, then everything asked at once: what a
+    // backing-off client sees. The shard's bucket, empty at ready, refills
+    // faster and never runs short.
+    var now: i64 = 0;
+    for (0..3) |_| {
+        now += 1000;
+        var took: u32 = 0;
+        while (decide(&sh, &ns, now, l) == .take) took += 1;
+        try testing.expectEqual(l.nsRate(), took);
+    }
 }
 
 test "start rate: a namespace starts at its rate after its burst" {

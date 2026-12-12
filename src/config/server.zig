@@ -869,10 +869,10 @@ pub fn generateDefaultConfig() []const u8 {
     \\# trigger, schedule or child start waits for room. No namespace runs
     \\# above the shard's rate below. Set them the same on every node.
     \\# start_rate = 256
-    \\# start_burst = 32
+    \\# start_burst = 256
     \\# How fast every namespace together may start runs on a shard.
     \\# shard_start_rate = 1024
-    \\# shard_start_burst = 128
+    \\# shard_start_burst = 1024
     \\
     \\[kv]
     \\# What one transaction may hold: ops, 1 to 256, and key and value bytes,

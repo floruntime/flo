@@ -533,8 +533,7 @@ fn pageAll(fd: std.c.fd_t, limit: u32, search: []const u8, seen: []usize, out: [
 }
 
 test "e2e/list: a thousand long-named runs page through every shard by room, each once, and a search matching five finds each once" {
-    // A thousand starts back to back; this tests paging, not the start rate.
-    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = WIDE_SHARDS, .extra_config = stdx.testing.NO_START_LIMIT } });
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = WIDE_SHARDS } });
     defer ctx.deinit();
     for (0..MANY_WORKFLOWS) |w| {
         var def_buf: [256]u8 = undefined;
