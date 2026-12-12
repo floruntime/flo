@@ -52,8 +52,9 @@ pub const REPROBE_BARS: u32 = 8;
 /// the next try, up to this many: a try that fails holds writes for the
 /// whole window, so a store that stays too large is tried less and less.
 pub const REPROBE_BARS_MOST: u32 = 64;
-/// Kept free on top of the stores and the pieces' page cache.
-pub const MEMORY_MARGIN: u64 = 64 << 20;
+/// Kept free on top of the stores and the pieces' page cache: the piece
+/// buffers, the one piece read back for its check, and some over.
+pub const MEMORY_MARGIN: u64 = MAX_IN_FLIGHT + PIECE_BYTES + (8 << 20);
 
 /// Why a bar was passed with no snapshot started.
 pub const Skip = enum {
