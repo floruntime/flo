@@ -36,14 +36,85 @@ pub fn openFile(sub_path: []const u8, options: Dir.OpenFileOptions) File.OpenErr
     return cwd().openFile(io(), sub_path, options);
 }
 
-/// Create (or truncate) a file relative to cwd.
-pub fn createFile(sub_path: []const u8, flags: Dir.CreateFileOptions) File.OpenError!File {
-    return cwd().createFile(io(), sub_path, flags);
+/// The mode a file is created with unless its caller asks for another:
+/// owner only. A data directory holds every namespace's data and the node's
+/// settings; nothing another local user runs needs to read it.
+pub const OWNER_FILE: File.Permissions = .fromMode(0o600);
+/// The mode a directory is created with: owner only.
+pub const OWNER_DIR: File.Permissions = .fromMode(0o700);
+
+/// `flags` with owner-only permissions unless the caller named its own:
+/// std's default (0o666 under the umask) is what's replaced.
+fn ownerOnly(flags: Dir.CreateFileOptions) Dir.CreateFileOptions {
+    var f = flags;
+    if (f.permissions == .default_file) f.permissions = OWNER_FILE;
+    return f;
 }
 
-/// Make a directory tree relative to cwd (succeeds if it already exists).
+/// Create (or truncate) a file relative to cwd, owner-only unless `flags`
+/// names other permissions.
+pub fn createFile(sub_path: []const u8, flags: Dir.CreateFileOptions) File.OpenError!File {
+    return cwd().createFile(io(), sub_path, ownerOnly(flags));
+}
+
+/// Make a directory tree relative to cwd (succeeds if it already exists),
+/// each directory it makes owner-only.
 pub fn makePath(sub_path: []const u8) Dir.CreateDirPathError!void {
-    return cwd().createDirPath(io(), sub_path);
+    _ = try cwd().createDirPathStatus(io(), sub_path, OWNER_DIR);
+}
+
+/// What making a directory owner-only came to.
+pub const Tightened = enum {
+    /// No group or other access to begin with.
+    already,
+    /// Group or other had access, and now has none.
+    made,
+    /// Group or other may still have access: the directory couldn't be
+    /// read, belongs to another user (and is left as it is), the chmod
+    /// failed, or it reported success on a file system that doesn't keep
+    /// modes.
+    failed,
+};
+
+/// Whether a directory whose Meta is `before` (null when it couldn't be
+/// read) is to be chmod-ed by a process running as `euid`: only one open
+/// to others that this user owns. Another user's directory is never
+/// changed, even by root.
+pub fn tightenWanted(before: ?Meta, euid: u32) bool {
+    const b = before orelse return false;
+    return b.mode & 0o077 != 0 and b.uid == euid;
+}
+
+/// What a tightening came to, from the directory's Meta before it (null
+/// when it couldn't be read), whether the chmod ran and reported success,
+/// and the Meta read again after it. Only the second read says the chmod
+/// took.
+pub fn tightenOutcome(before: ?Meta, chmod_ok: bool, after: ?Meta) Tightened {
+    const b = before orelse return .failed;
+    if (b.mode & 0o077 == 0) return .already;
+    if (!chmod_ok) return .failed;
+    const a = after orelse return .failed;
+    return if (a.mode & 0o077 == 0) .made else .failed;
+}
+
+/// Make `dir_path` owner-only if it isn't and `euid` owns it, and read it
+/// back to see that it is. Only this directory, never what it holds.
+pub fn tightenDir(dir_path: []const u8, euid: u32) Tightened {
+    return tightenDirReading(dir_path, euid, statMeta);
+}
+
+/// `tightenDir`, with the read that follows the chmod passed in, so a test
+/// can show a chmod that took no effect is counted as failed.
+fn tightenDirReading(dir_path: []const u8, euid: u32, comptime reread: fn ([*:0]const u8) error{Unexpected}!?Meta) Tightened {
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (dir_path.len >= buf.len) return .failed;
+    @memcpy(buf[0..dir_path.len], dir_path);
+    buf[dir_path.len] = 0;
+    const before = statMeta(&buf) catch null;
+    if (!tightenWanted(before, euid)) return tightenOutcome(before, false, null);
+    const chmod_ok = std.c.chmod(&buf, 0o700) == 0;
+    const after = if (chmod_ok) reread(&buf) catch null else null;
+    return tightenOutcome(before, chmod_ok, after);
 }
 
 /// Delete a file relative to cwd.
@@ -122,9 +193,10 @@ pub fn openFileAbsolute(absolute_path: []const u8, options: Dir.OpenFileOptions)
     return Dir.openFileAbsolute(io(), absolute_path, options);
 }
 
-/// Create (or truncate) a file by absolute path.
+/// Create (or truncate) a file by absolute path, owner-only unless `flags`
+/// names other permissions.
 pub fn createFileAbsolute(absolute_path: []const u8, flags: Dir.CreateFileOptions) File.OpenError!File {
-    return Dir.createFileAbsolute(io(), absolute_path, flags);
+    return Dir.createFileAbsolute(io(), absolute_path, ownerOnly(flags));
 }
 
 /// Delete a file by absolute path.
@@ -197,7 +269,7 @@ fn syncDirAt(base: Dir, sub_path: []const u8) SyncDirError!void {
 /// an execute-only home directory does not give. Covers one level: create
 /// nested durable directories one call per level, outermost first.
 pub fn makePathDurable(sub_path: []const u8) (Dir.CreateDirPathError || SyncDirError)!void {
-    const status = try cwd().createDirPathStatus(io(), sub_path, .default_dir);
+    const status = try cwd().createDirPathStatus(io(), sub_path, OWNER_DIR);
     if (status == .created) try syncDir(path.dirname(sub_path) orelse ".");
 }
 
@@ -361,21 +433,142 @@ pub const Meta = struct {
     }
 };
 
-/// `path`'s Meta, or null when nothing is there.
+/// `path`'s Meta, or null when nothing is there. A symlink is itself.
 pub fn lstatMeta(at: [*:0]const u8) error{Unexpected}!?Meta {
+    return metaAt(at, true);
+}
+
+/// `path`'s Meta, or null when nothing is there. A symlink is what it names.
+pub fn statMeta(at: [*:0]const u8) error{Unexpected}!?Meta {
+    return metaAt(at, false);
+}
+
+fn metaAt(at: [*:0]const u8, nofollow: bool) error{Unexpected}!?Meta {
     const builtin = @import("builtin");
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var buf: linux.Statx = undefined;
-        if (std.c.statx(std.c.AT.FDCWD, at, std.c.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .CTIME = true }, &buf) != 0) {
+        if (std.c.statx(std.c.AT.FDCWD, at, if (nofollow) std.c.AT.SYMLINK_NOFOLLOW else 0, .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .CTIME = true }, &buf) != 0) {
             return if (std.posix.errno(@as(c_int, -1)) == .NOENT) null else error.Unexpected;
         }
         return .{ .dev = (@as(u64, buf.dev_major) << 32) | buf.dev_minor, .ino = buf.ino, .mode = buf.mode, .uid = buf.uid, .ctime_ns = @as(i128, buf.ctime.sec) * std.time.ns_per_s + buf.ctime.nsec };
     }
     var st: std.c.Stat = undefined;
-    if (std.c.fstatat(std.c.AT.FDCWD, at, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) {
+    if (std.c.fstatat(std.c.AT.FDCWD, at, &st, if (nofollow) std.c.AT.SYMLINK_NOFOLLOW else 0) != 0) {
         return if (std.posix.errno(@as(c_int, -1)) == .NOENT) null else error.Unexpected;
     }
     const ct = st.ctime();
     return .{ .dev = @intCast(st.dev), .ino = @intCast(st.ino), .mode = @intCast(st.mode), .uid = @intCast(st.uid), .ctime_ns = @as(i128, ct.sec) * std.time.ns_per_s + ct.nsec };
+}
+
+/// A path's permission bits.
+fn modeOf(p: []const u8) !u32 {
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    @memcpy(buf[0..p.len], p);
+    buf[p.len] = 0;
+    const meta = (try statMeta(&buf)) orelse return error.StatFailed;
+    return meta.mode & 0o777;
+}
+
+test "createFile and makePath make owner-only files and directories unless the caller names other permissions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    // A test process keeps its umask (022 here), so only the default can
+    // make these owner-only.
+    const dir = try std.fmt.bufPrint(&b, "{s}/a/b", .{root});
+    try makePath(dir);
+    try std.testing.expectEqual(@as(u32, 0o700), try modeOf(dir));
+    var fb: [std.fs.max_path_bytes]u8 = undefined;
+    const f = try std.fmt.bufPrint(&fb, "{s}/f", .{dir});
+    (try createFile(f, .{})).close(io());
+    try std.testing.expectEqual(@as(u32, 0o600), try modeOf(f));
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const d = try std.fmt.bufPrint(&db, "{s}/durable", .{root});
+    try makePathDurable(d);
+    try std.testing.expectEqual(@as(u32, 0o700), try modeOf(d));
+    // A caller that names its permissions gets them.
+    var gb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = try std.fmt.bufPrint(&gb, "{s}/shared", .{root});
+    (try createFile(g, .{ .permissions = .fromMode(0o644) })).close(io());
+    try std.testing.expectEqual(@as(u32, 0o644), try modeOf(g));
+}
+
+test "tightenDir makes a directory others could enter owner-only, says so, and leaves an owner-only one be" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const d = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}/loose", .{tmp.sub_path});
+    try makePath(d);
+    var zb: [std.fs.max_path_bytes:0]u8 = undefined;
+    @memcpy(zb[0..d.len], d);
+    zb[d.len] = 0;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&zb, 0o755));
+    try std.testing.expectEqual(Tightened.made, tightenDir(d, std.c.geteuid()));
+    try std.testing.expectEqual(@as(u32, 0o700), try modeOf(d));
+    try std.testing.expectEqual(Tightened.already, tightenDir(d, std.c.geteuid()));
+    var mb: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqual(Tightened.failed, tightenDir(try std.fmt.bufPrint(&mb, "{s}/missing", .{d}), std.c.geteuid()));
+}
+
+test "tightenDir leaves another user's open directory as it is, and counts a chmod a second read does not confirm as failed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const d = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}/loose", .{tmp.sub_path});
+    try makePath(d);
+    var zb: [std.fs.max_path_bytes:0]u8 = undefined;
+    @memcpy(zb[0..d.len], d);
+    zb[d.len] = 0;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&zb, 0o755));
+    // Owned by someone else: not touched.
+    try std.testing.expectEqual(Tightened.failed, tightenDir(d, std.c.geteuid() +% 1));
+    try std.testing.expectEqual(@as(u32, 0o755), try modeOf(d));
+    // The chmod runs, but the read after it still sees the directory open.
+    const StillOpen = struct {
+        fn read(at: [*:0]const u8) error{Unexpected}!?Meta {
+            var m = (try statMeta(at)) orelse return null;
+            m.mode |= 0o055;
+            return m;
+        }
+    };
+    try std.testing.expectEqual(Tightened.failed, tightenDirReading(d, std.c.geteuid(), StillOpen.read));
+}
+
+test "tightenOutcome counts a directory made owner-only only when a second read shows it is" {
+    const dir = 0o040000;
+    const open: Meta = .{ .dev = 1, .ino = 2, .mode = dir | 0o755, .uid = 501, .ctime_ns = 0 };
+    var closed = open;
+    closed.mode = dir | 0o700;
+    try std.testing.expectEqual(Tightened.already, tightenOutcome(closed, false, null));
+    try std.testing.expectEqual(Tightened.made, tightenOutcome(open, true, closed));
+    // The chmod failed.
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, false, null));
+    // It reported success on a file system that doesn't keep modes.
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, true, open));
+    for ([_]u32{ 0o770, 0o707, 0o710, 0o701, 0o750, 0o705 }) |bits| {
+        var still = open;
+        still.mode = dir | bits;
+        try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, true, still));
+    }
+    // Neither read worked.
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(null, false, null));
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, true, null));
+}
+
+test "tightenWanted chmods only a directory open to others that this user owns, root included" {
+    const dir = 0o040000;
+    const open: Meta = .{ .dev = 1, .ino = 2, .mode = dir | 0o755, .uid = 501, .ctime_ns = 0 };
+    try std.testing.expect(tightenWanted(open, 501));
+    // Another user's directory, even to root: left as it is, and counted
+    // as not made owner-only.
+    try std.testing.expect(!tightenWanted(open, 502));
+    try std.testing.expect(!tightenWanted(open, 0));
+    try std.testing.expectEqual(Tightened.failed, tightenOutcome(open, false, null));
+    var closed = open;
+    closed.mode = dir | 0o700;
+    try std.testing.expect(!tightenWanted(closed, 501));
+    try std.testing.expect(!tightenWanted(null, 501));
 }

@@ -594,6 +594,12 @@ pub const ServerMetrics = struct {
     /// create for (a lost log tail): that data is out of reach. /status
     /// lists them.
     namespace_ids_unknown: Atomic(u64) = Atomic(u64).init(0),
+    /// Directories this start found open to other users (the data
+    /// directory's root and its shards') and made owner-only.
+    data_dir_tightened: Atomic(u64) = Atomic(u64).init(0),
+    /// Directories this start found open to other users and could not make
+    /// owner-only.
+    data_dir_left_open: Atomic(u64) = Atomic(u64).init(0),
     /// Server start timestamp (ms)
     start_time_ms: i64,
 
@@ -658,6 +664,8 @@ pub const ServerMetrics = struct {
         connections_rejected_total: u64,
         queue_cap_mismatch_total: u64,
         namespace_ids_unknown: u64,
+        data_dir_tightened: u64,
+        data_dir_left_open: u64,
         uptime_seconds: u64,
     };
 
@@ -672,6 +680,8 @@ pub const ServerMetrics = struct {
             .connections_rejected_total = self.connections_rejected_total.load(.monotonic),
             .queue_cap_mismatch_total = self.queue_cap_mismatch_total.load(.monotonic),
             .namespace_ids_unknown = self.namespace_ids_unknown.load(.monotonic),
+            .data_dir_tightened = self.data_dir_tightened.load(.monotonic),
+            .data_dir_left_open = self.data_dir_left_open.load(.monotonic),
             .uptime_seconds = self.uptimeSeconds(),
         };
     }
@@ -1898,6 +1908,14 @@ fn writeServerMetrics(writer: anytype, snapshot: ServerMetrics.Snapshot) !void {
     try writer.print("# HELP flo_namespace_ids_unknown Namespace ids other shards hold data under that shard 0's log has no create for; /status lists them\n", .{});
     try writer.print("# TYPE flo_namespace_ids_unknown gauge\n", .{});
     try writer.print("flo_namespace_ids_unknown {d}\n", .{snapshot.namespace_ids_unknown});
+
+    try writer.print("# HELP flo_data_dir_tightened Directories of the data directory (its root and its shards') this start found open to other users and made owner-only\n", .{});
+    try writer.print("# TYPE flo_data_dir_tightened gauge\n", .{});
+    try writer.print("flo_data_dir_tightened {d}\n", .{snapshot.data_dir_tightened});
+
+    try writer.print("# HELP flo_data_dir_left_open Directories of the data directory this start found open to other users and could not make owner-only\n", .{});
+    try writer.print("# TYPE flo_data_dir_left_open gauge\n", .{});
+    try writer.print("flo_data_dir_left_open {d}\n", .{snapshot.data_dir_left_open});
 
     // Uptime
     try writer.print("# HELP flo_uptime_seconds Server uptime in seconds\n", .{});

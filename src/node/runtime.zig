@@ -208,6 +208,33 @@ pub fn adminSocketUnsafe(file: stdx.fs.Meta, uid: u32) ?[]const u8 {
     return null;
 }
 
+/// Make `dir` owner-only, saying so when group or other could get in, and
+/// louder when it may still be open. Only the directory itself.
+pub fn tightenDataDir(dir: []const u8) stdx.fs.Tightened {
+    const t = stdx.fs.tightenDir(dir, std.c.geteuid());
+    switch (t) {
+        .already => {},
+        .made => log.warn("{s} was readable by other users; it is now owner-only (0700)", .{dir}),
+        .failed => log.err("could not make {s} owner-only (0700): other local users may be able to read it. It must be this user's own directory, on a file system that keeps modes", .{dir}),
+    }
+    return t;
+}
+
+/// Directories this start made owner-only, and those it couldn't: counted
+/// apart in /status and /metrics.
+pub const DirsTightened = struct {
+    made: u32 = 0,
+    failed: u32 = 0,
+
+    pub fn add(self: *DirsTightened, t: stdx.fs.Tightened) void {
+        switch (t) {
+            .already => {},
+            .made => self.made += 1,
+            .failed => self.failed += 1,
+        }
+    }
+};
+
 /// Take the data dir's lock, or refuse if another server holds it. The lock
 /// is the OS's (flock), so it goes when the holder exits, however it exits.
 pub fn lockDataDir(data_dir: []const u8) !stdx.fs.File {
@@ -406,6 +433,9 @@ pub const Runtime = struct {
     /// Held for the runtime's life: a second server on the same data dir
     /// would interleave writes to the same segments and manifest.
     data_dir_lock: ?stdx.fs.File,
+    /// Directories this start found open to other users, the data
+    /// directory's root then each shard's: made owner-only, or not.
+    data_dir_tightened: DirsTightened = .{},
 
     /// The client port this runtime bound: the configured one, or the one
     /// the OS picked for port 0. 0 before `start` binds it.
@@ -637,7 +667,8 @@ pub const Runtime = struct {
         @import("reactor.zig").Reactor.warnIfOldKernel();
 
         // A directory refused for its format, or as not Flo's, is left as
-        // it was found: without the lock file, if this start made it.
+        // it was found: without the lock file, if this start made it, and
+        // with its mode.
         const lock_was_there = lockFileExists(data_dir);
         self.data_dir_lock = try lockDataDir(data_dir);
 
@@ -653,6 +684,11 @@ pub const Runtime = struct {
             if (data_format.isRefusal(err) and !lock_was_there) removeLockFile(data_dir);
             return err;
         };
+        // Owner-only, as everything this process makes in it is, once it's
+        // known to be a Flo data directory: one another local user could
+        // read was made by an older build, or by hand. Said, and counted in
+        // /status, not refused.
+        self.data_dir_tightened.add(tightenDataDir(data_dir));
         try manifest.ensureTopology(
             self.allocator,
             data_dir,
@@ -770,6 +806,8 @@ pub const Runtime = struct {
             self.allocator.destroy(node_health);
             return err;
         };
+        node_health.data_dir_tightened.store(self.data_dir_tightened.made, .monotonic);
+        node_health.data_dir_left_open.store(self.data_dir_tightened.failed, .monotonic);
         self.health = node_health;
         try self.startHttp(bind_ip);
         if (self.on_listening) |l| l.f(l.ctx, self.ports());
@@ -824,6 +862,17 @@ pub const Runtime = struct {
         errdefer self.stopHttp();
         self.shards = shards;
         const shards_created = shards.len;
+        for (shards) |*s| switch (s.data_dir_tightened) {
+            .already => {},
+            .made => _ = node_health.data_dir_tightened.fetchAdd(1, .monotonic),
+            .failed => _ = node_health.data_dir_left_open.fetchAdd(1, .monotonic),
+        };
+        // Copied once every shard's directory is counted: the exporter
+        // started before the shards did.
+        if (self.metrics_registry) |m| {
+            m.server.data_dir_tightened.store(node_health.data_dir_tightened.load(.monotonic), .monotonic);
+            m.server.data_dir_left_open.store(node_health.data_dir_left_open.load(.monotonic), .monotonic);
+        }
         // Every replay has finished on the workers above, and no shard
         // thread has started: shard 0 reads the others' maps safely.
         try shard_mod.raiseNamespaceIdFloor(shards);

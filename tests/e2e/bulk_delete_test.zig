@@ -238,8 +238,7 @@ fn endWorkflowRuns(cluster: *ClusterContext, node: usize, ns: []const u8, wf: []
 }
 
 test "e2e/workflow/cluster: four concurrent runs-delete of one workflow, sent to the leader, delete every run once, none stops early, and the log takes no batch twice" {
-    // 252 starts back to back; this tests runs-delete, not the start rate.
-    var cluster = try ClusterContext.init(testing.allocator, .{ .node_config = @splat(stdx.testing.NO_START_LIMIT) });
+    var cluster = try ClusterContext.init(testing.allocator, .{});
     defer cluster.deinit();
     errdefer cluster.printLogs();
     var attempt: usize = 0;
