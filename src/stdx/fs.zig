@@ -100,6 +100,12 @@ pub fn tightenOutcome(before: ?Meta, chmod_ok: bool, after: ?Meta) Tightened {
 /// Make `dir_path` owner-only if it isn't and `euid` owns it, and read it
 /// back to see that it is. Only this directory, never what it holds.
 pub fn tightenDir(dir_path: []const u8, euid: u32) Tightened {
+    return tightenDirReading(dir_path, euid, statMeta);
+}
+
+/// `tightenDir`, with the read that follows the chmod passed in, so a test
+/// can show a chmod that took no effect is counted as failed.
+fn tightenDirReading(dir_path: []const u8, euid: u32, comptime reread: fn ([*:0]const u8) error{Unexpected}!?Meta) Tightened {
     var buf: [std.fs.max_path_bytes:0]u8 = undefined;
     if (dir_path.len >= buf.len) return .failed;
     @memcpy(buf[0..dir_path.len], dir_path);
@@ -107,7 +113,7 @@ pub fn tightenDir(dir_path: []const u8, euid: u32) Tightened {
     const before = statMeta(&buf) catch null;
     if (!tightenWanted(before, euid)) return tightenOutcome(before, false, null);
     const chmod_ok = std.c.chmod(&buf, 0o700) == 0;
-    const after = if (chmod_ok) statMeta(&buf) catch null else null;
+    const after = if (chmod_ok) reread(&buf) catch null else null;
     return tightenOutcome(before, chmod_ok, after);
 }
 
@@ -505,6 +511,30 @@ test "tightenDir makes a directory others could enter owner-only, says so, and l
     try std.testing.expectEqual(Tightened.already, tightenDir(d, std.c.geteuid()));
     var mb: [std.fs.max_path_bytes]u8 = undefined;
     try std.testing.expectEqual(Tightened.failed, tightenDir(try std.fmt.bufPrint(&mb, "{s}/missing", .{d}), std.c.geteuid()));
+}
+
+test "tightenDir leaves another user's open directory as it is, and counts a chmod a second read does not confirm as failed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const d = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}/loose", .{tmp.sub_path});
+    try makePath(d);
+    var zb: [std.fs.max_path_bytes:0]u8 = undefined;
+    @memcpy(zb[0..d.len], d);
+    zb[d.len] = 0;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&zb, 0o755));
+    // Owned by someone else: not touched.
+    try std.testing.expectEqual(Tightened.failed, tightenDir(d, std.c.geteuid() +% 1));
+    try std.testing.expectEqual(@as(u32, 0o755), try modeOf(d));
+    // The chmod runs, but the read after it still sees the directory open.
+    const StillOpen = struct {
+        fn read(at: [*:0]const u8) error{Unexpected}!?Meta {
+            var m = (try statMeta(at)) orelse return null;
+            m.mode |= 0o055;
+            return m;
+        }
+    };
+    try std.testing.expectEqual(Tightened.failed, tightenDirReading(d, std.c.geteuid(), StillOpen.read));
 }
 
 test "tightenOutcome counts a directory made owner-only only when a second read shows it is" {
