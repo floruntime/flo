@@ -1,7 +1,8 @@
 //! The e2e test runner: Zig's default runner (the build-server protocol, and
 //! a plain loop when run by hand), minus fuzzing, plus one thing it lacks:
 //! with `FLO_TEST_TIMES` set to a path, each test appends
-//! `<milliseconds>\t<test name>\n` there. Shards are balanced on those times;
+//! `<milliseconds>\t<test name>\n` there, and each test's name is in
+//! `FLO_E2E_TEST` while it runs (for the servers' kept logs). Shards are balanced on those times;
 //! the build server measures them too but shows them only in its web UI.
 //! Keep the protocol in step with lib/compiler/test_runner.zig on a Zig bump.
 const builtin = @import("builtin");
@@ -52,6 +53,7 @@ fn runTest(init: std.process.Init.Minimal, test_fn: std.builtin.TestFn) struct {
         .environ = init.environ,
     });
     log_err_count = 0;
+    nameTest(test_fn.name);
     const started = Io.Clock.awake.now(runner_io);
     const status: Status = if (test_fn.func()) |_| .pass else |err| switch (err) {
         error.SkipZigTest => .skip,
@@ -64,6 +66,18 @@ fn runTest(init: std.process.Init.Minimal, test_fn: std.builtin.TestFn) struct {
     recordTime(test_fn.name, @intCast(@divTrunc(elapsed.nanoseconds, std.time.ns_per_ms)));
     testing.io_instance.deinit();
     return .{ .status = status, .leaks = testing.allocator_instance.deinit() };
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// The test running, for the servers it starts to head their kept logs
+/// with (`FLO_E2E_LOGS`).
+fn nameTest(name: []const u8) void {
+    var buf: [512:0]u8 = undefined;
+    const n = @min(name.len, buf.len);
+    @memcpy(buf[0..n], name[0..n]);
+    buf[n] = 0;
+    _ = setenv("FLO_E2E_TEST", &buf, 1);
 }
 
 /// One O_APPEND write per test, so a runner the build restarts after a crash
