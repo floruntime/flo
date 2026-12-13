@@ -48,6 +48,9 @@ pub const Flag = enum(u5) {
     /// Shard 0 published an access copy to this shard's slot; or, to shard
     /// 0, a shard installed one while an admin answer waits on it.
     access_published,
+    /// A snapshot write the bulk I/O thread made for this shard is back.
+    /// It only wakes the shard, which takes its jobs back each tick.
+    snapshot_io,
 
     pub fn bit(self: Flag) u32 {
         return @as(u32, 1) << @backingInt(self);
