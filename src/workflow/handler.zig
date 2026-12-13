@@ -6984,6 +6984,9 @@ fn createTestShard(actions: *ActionsHandler) !Shard {
     shard.diverged_damage = null;
     shard.offline_published = .init(false);
     shard.snapshot_window = null;
+    shard.snapshot_writer = null;
+    shard.snapshot_flushes = 0;
+    shard.snapshot_memory = 0;
     shard.hold_sync_flush = false;
     shard.test_bar = 0;
     shard.snapshot_skips_leader_not_ready = 0;
