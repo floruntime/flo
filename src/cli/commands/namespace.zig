@@ -122,7 +122,7 @@ fn runCreate(ctx: *commander.Context) commander.Error!void {
     var result = client_mod.namespace.create(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
 
-    try outcome.check(ctx, result);
+    try admin.check(ctx, result);
 
     ctx.print("Created namespace: {s}\n", .{name});
 }
@@ -136,7 +136,7 @@ fn runDelete(ctx: *commander.Context) commander.Error!void {
     var result = client_mod.namespace.delete(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
 
-    try outcome.check(ctx, result);
+    try admin.check(ctx, result);
 
     ctx.print("Deleted namespace: {s}\n", .{name});
 }
@@ -161,7 +161,7 @@ fn runList(ctx: *commander.Context) commander.Error!void {
     while (true) {
         var result = client_mod.namespace.list(&client, cursor) catch |err| return outcome.requestFailed(ctx, err);
         defer result.deinit();
-        try outcome.check(ctx, result);
+        try admin.check(ctx, result);
 
         var diag: schema.Diagnostic = .{};
         const page = namespace_ops.op("namespace.list").response.decodeAll(result.data, &diag) catch return outcome.malformed(ctx, "namespace.list answer");
@@ -226,8 +226,6 @@ fn runAlter(ctx: *commander.Context) commander.Error!void {
     const quota = parseQuota(text) catch return outcome.usage(ctx, "--history-quota is a number of bytes above 0 and below 2^64 - 1 (optionally with KiB, MiB, GiB or TiB), none, or default", .{});
     // It administers the node: the client port refuses it, so it goes over
     // the node's admin socket, which carries it to shard 0's leader.
-    if (ctx.flagChanged("endpoint") or ctx.flagChanged("port"))
-        return outcome.usage(ctx, "-e/--endpoint and -p/--port name a server to talk to, but this command goes to a node's admin socket; name the node with --config/--data-dir and run it on a member", .{});
     if (ctx.flagChanged("namespace"))
         return outcome.usage(ctx, "-n/--namespace isn't read here: the namespace to alter is the name given, as in flo namespace alter myapp", .{});
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -237,7 +235,7 @@ fn runAlter(ctx: *commander.Context) commander.Error!void {
     try admin.connectSocket(ctx, &client, path);
     var result = client_mod.namespace.alter(&client, name, quota.mode, quota.bytes) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
-    try outcome.check(ctx, result);
+    try admin.check(ctx, result);
     ctx.print("OK\n", .{});
 }
 
@@ -250,7 +248,7 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
     var result = client_mod.namespace.info(&client, name) catch |err| return outcome.requestFailed(ctx, err);
     defer result.deinit();
 
-    try outcome.check(ctx, result);
+    try admin.check(ctx, result);
 
     var diag: schema.Diagnostic = .{};
     const info = namespace_ops.op("namespace.info").response.decodeAll(result.data, &diag) catch return outcome.malformed(ctx, "namespace.info answer");
@@ -284,9 +282,10 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
             var it = info.shards.iterator();
             while (it.next() catch return outcome.malformed(ctx, "namespace.info answer")) |s| {
                 var b: [8][24]u8 = undefined;
+                var pb: [40]u8 = undefined;
                 table.addRow(&.{
                     std.fmt.bufPrint(&b[0], "{d}", .{s.shard}) catch unreachable,
-                    if (!s.bound) "not bound" else if (s.part_bytes) |p| bytesText(&b[1], p) else "none",
+                    if (s.part_bytes) |p| (if (s.bound) bytesText(&b[1], p) else std.fmt.bufPrint(&pb, "{s} (until bound)", .{bytesText(&b[1], p)}) catch unreachable) else "none",
                     bytesText(&b[2], s.usage_bytes),
                     bytesText(&b[6], s.in_flight_bytes),
                     bytesText(&b[4], s.reserved_workflow_bytes +| s.reserved_action_bytes),

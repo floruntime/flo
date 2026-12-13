@@ -2458,6 +2458,29 @@ test "actions machine: at its namespace's quota a direct invoke is refused histo
     try testing.expect(std.mem.startsWith(u8, own.refusal.message, "limit: ns 1 run reserve "));
 }
 
+test "actions machine: with no part bound, direct invokes are refused history_quota at the unbound part, and a bound quota of none admits" {
+    var t = TestActions.init(testing.allocator);
+    defer t.deinit();
+    try register(&t, 3);
+    var id: [8]u8 = undefined;
+    const each = history_reserve.action(4, id.len, 3, 0, 0, 0, false);
+    var admitted: u64 = 0;
+    var refused: ?Result = null;
+    // Bounded: with nothing ever refused, it stops and fails below.
+    while (refused == null and admitted < 4096) : (admitted += 1) {
+        _ = std.fmt.bufPrint(&id, "{d:0>8}", .{admitted}) catch unreachable;
+        const r = try t.apply(.action_invoke, ae.Invoke.Value{ .ns = DEFAULT, .action = "send", .run = &id, .input = "in", .labels = null, .source = .direct, .caller_run = null, .caller_workflow = null }, (admitted + 1) * ms);
+        if (r.refused() != null) refused = r;
+    }
+    try testing.expect(refused != null);
+    admitted -= 1;
+    try testing.expectEqual(settings.UNBOUND_PART / each, admitted);
+    try testing.expectEqual(Reason.history_quota, refused.?.refused().?.refusal.reason);
+    try hq.setForTest(&t.store, .default, settings.NO_QUOTA, 0);
+    _ = std.fmt.bufPrint(&id, "{d:0>8}", .{admitted + 1}) catch unreachable;
+    try invoke(&t, &id, (admitted + 2) * ms);
+}
+
 fn applyCall(t: *TestActions, body: ae.Invoke.Value, stamp: u64) !Result {
     const ce = @import("../protocol/channel_entries.zig");
     const a = t.scratch.child_allocator;

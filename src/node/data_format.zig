@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 87;
+pub const CURRENT: u32 = 88;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -341,9 +341,13 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // in a new family (`workflow.start_rate`). A log from before carries
     // none.
     .{ .format = 86, .segment_version = 49, .entries = 0x1268e70788883c86 },
+    // A namespace with no quota part bound yet is held to a fixed part at
+    // apply, where it admitted everything before: a log from before could
+    // apply differently.
+    .{ .format = 87, .segment_version = 49, .entries = 0x1268e70788883c86 },
     // The access family: principals, keys and grants on shard 0 (entries
     // 0xB0-0xB7; families `access.*`).
-    .{ .format = 87, .segment_version = 50, .entries = 0x1a42ada48d4b74a4 },
+    .{ .format = 88, .segment_version = 50, .entries = 0x1a42ada48d4b74a4 },
 };
 
 comptime {
@@ -353,6 +357,8 @@ comptime {
     // under the old floor would apply differently. Pinned, so such a change
     // fails here and takes a format row.
     std.debug.assert(@import("../budget/history_reserve.zig").PART_FLOOR == 214_905);
+    // So is the part a namespace is held to before its first bind.
+    std.debug.assert(@import("../settings/machine.zig").UNBOUND_PART == 53 << 20);
 }
 
 comptime {

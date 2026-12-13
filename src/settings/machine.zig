@@ -69,7 +69,8 @@ pub const BindFam = view_mod.Family(68, "settings.bind", .shard, Stored(Bind));
 /// A namespace's part of its run-history quota on this shard, as its leader
 /// last bound it from shard 0's publish at `published_index`: none is
 /// `NO_QUOTA`, kept as a row so a stale bind can't bring an older quota
-/// back. Absent until the namespace's first bind: no quota then.
+/// back. Absent until the namespace's first bind, which holds it to
+/// `UNBOUND_PART` until then.
 pub const QuotaPart = Record(&.{
     .{ .name = "part_bytes", .T = Int(u64) },
     .{ .name = "published_index", .T = Int(u64) },
@@ -126,6 +127,32 @@ pub fn bindForTest(store: *@import("../contract/store.zig").Store, share: u64) !
     if (store.find(BindFam.ID, k)) |node| {
         store.replace(BindFam.ID, node, try store.allocator.dupe(u8, bytes));
     } else store.link(BindFam.ID, try store.allocRecord(k), try store.allocator.dupe(u8, bytes));
+}
+
+/// The part a namespace is held to on a shard before its first bind
+/// applies, a MiB-rounded 53 MiB: the larger of the default quota split
+/// over the most shards a node may have, and a default start burst of runs
+/// at the longest names. A namespace's first burst is never refused for a
+/// bind that hasn't landed yet. A constant, because apply can't know the
+/// node's shard count, which is config. On a node with many shards a bound
+/// default part is smaller, so until its bind lands a namespace is looser.
+pub const UNBOUND_PART: u64 = 53 << 20;
+
+comptime {
+    const default = @import("../namespace/machine.zig").DEFAULT_HISTORY_QUOTA;
+    const shards = @import("../config/server.zig").MAX_SHARDS;
+    const burst = @import("../workflow/start_rate.zig").DEFAULT_BURST;
+    const run = @import("../budget/history_reserve.zig").WORKFLOW_MOST;
+    const most = @max(std.math.divCeil(u64, default, shards) catch unreachable, burst * run);
+    std.debug.assert(UNBOUND_PART == (std.math.divCeil(u64, most, 1 << 20) catch unreachable) << 20);
+}
+
+/// The part namespace `ns` is held to on the store `read` reads: its bound
+/// part, `UNBOUND_PART` before its first bind, or null when its quota is
+/// none (`NO_QUOTA`).
+pub fn heldPart(read: view_mod.ReadView, ns: NamespaceId) ?u64 {
+    const bound = boundQuota(read, ns) orelse return UNBOUND_PART;
+    return if (bound.part_bytes == NO_QUOTA) null else bound.part_bytes;
 }
 
 /// Namespace `ns`'s quota part bound on the store `read` reads, or null for

@@ -37,8 +37,8 @@ pub const MAX_SHARDS: u32 = @import("../config/server.zig").MAX_SHARDS;
 /// One shard's part of a namespace's run-history quota and what it holds.
 pub const ShardQuota = Record(&.{
     .{ .name = "shard", .T = Int(u16), .doc = "The shard" },
-    .{ .name = "bound", .T = schema.Bool, .doc = "Whether its leader has bound a part here yet; none is enforced until it has" },
-    .{ .name = "part_bytes", .T = Optional(Int(u64)), .doc = "Its part of the quota, bytes; none when the quota is off or not yet bound" },
+    .{ .name = "bound", .T = schema.Bool, .doc = "Whether its leader has bound a part here yet; until it has, the namespace is held to the fixed unbound part" },
+    .{ .name = "part_bytes", .T = Optional(Int(u64)), .doc = "The part it is held to here, bytes: its bound part, or the unbound part before its first bind; none when its quota is none" },
     .{ .name = "usage_bytes", .T = Int(u64), .doc = "The run history its rows reference here, bytes" },
     .{ .name = "orphans", .T = Int(u32), .doc = "Deleted runs whose history couldn't be dropped, still counted in usage" },
     .{ .name = "orphan_bytes", .T = Int(u64), .doc = "Their bytes" },

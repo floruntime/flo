@@ -75,7 +75,6 @@ test "e2e/cli: a global flag given before the command applies to every command f
         .{ .args = &.{ "-e", endpoint, "-n", "early", "worker", "list" }, .want = "(no workers)" },
         .{ .args = &.{ "-e", endpoint, "-n", "early", "workflow", "list" }, .want = "(no workflows)" },
         .{ .args = &.{ "-e", endpoint, "-n", "early", "processing", "list" }, .want = "(no " },
-        .{ .args = &.{ "-e", endpoint, "ns", "ls" }, .want = "early" },
     };
     for (reads_first) |read| {
         var r = try ctx.cli.runRaw(read.args);
@@ -83,6 +82,14 @@ test "e2e/cli: a global flag given before the command applies to every command f
         if (r.stdoutCount(read.want) == 0) std.debug.print("{s} {s}: {s}{s}\n", .{ read.args[4], read.args[5], r.stdout, r.stderr });
         try testing.expect(r.stdoutCount(read.want) >= 1);
         try testing.expectEqual(@as(usize, 0), r.stderr.len);
+    }
+
+    // The catalog is refused for the client port -e given first names.
+    {
+        var r = try ctx.cli.runRaw(&.{ "-e", endpoint, "ns", "ls" });
+        defer r.deinit();
+        try testing.expect(r.exit_code != 0);
+        try testing.expect(r.stderrContains("named by --endpoint/--port"));
     }
 
     // -o json given first shapes the answer.

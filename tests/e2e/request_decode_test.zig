@@ -10,12 +10,21 @@ const proto = @import("src").protocol.proto;
 const Reply = struct { status: u8, data: []const u8 };
 
 fn rawCall(ctx: *stdx.testing.TestContext, op: proto.OpCode, namespace: []const u8, key: []const u8, value: []const u8, out: []u8) !Reply {
+    return rawCallOver(ctx, false, op, namespace, key, value, out);
+}
+
+/// The same, on the node's admin socket when `admin`: where the namespace
+/// catalog is served.
+fn rawCallOver(ctx: *stdx.testing.TestContext, admin: bool, op: proto.OpCode, namespace: []const u8, key: []const u8, value: []const u8, out: []u8) !Reply {
     const header = proto.RequestHeader.init(op, 7);
     const req: proto.Request = .{ .header = header, .namespace = namespace, .key = key, .value = value, .options = "" };
     const buf = try testing.allocator.alloc(u8, @sizeOf(proto.RequestHeader) + 10 + namespace.len + key.len + value.len);
     defer testing.allocator.free(buf);
     const bytes = try req.serialize(buf);
-    const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
+    const fd = if (admin)
+        (try stdx.net.unixConnect(ctx.server.admin_socket)).handle
+    else
+        try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     var sent: usize = 0;
     while (sent < bytes.len) {
@@ -45,7 +54,7 @@ fn alive(ctx: *stdx.testing.TestContext) !void {
     try testing.expectEqualStrings("yes", (try kv_ops.op("kv.get").response.decodeAll(r.data, &diag)).value);
 }
 
-const Case = struct { name: []const u8, op: proto.OpCode, ns: []const u8 = "", key: []const u8, value: []const u8, status: proto.StatusCode };
+const Case = struct { name: []const u8, op: proto.OpCode, ns: []const u8 = "", key: []const u8, value: []const u8, status: proto.StatusCode, admin: bool = false };
 
 test "e2e/decode: requests whose lengths or types don't fit are answered, and the node keeps serving" {
     var ctx = try stdx.testing.TestContext.init(testing.allocator);
@@ -64,11 +73,11 @@ test "e2e/decode: requests whose lengths or types don't fit are answered, and th
         .{ .name = "json_set", .op = .kv_json_set, .key = "k", .value = &.{ 0xfe, 0xff }, .status = .bad_request },
         // An unknown worker type.
         .{ .name = "worker", .op = .worker_register, .key = "w", .value = &.{2}, .status = .bad_request },
-        .{ .name = "info", .op = .namespace_info, .key = stdx.repeat("a", 129), .value = "", .status = .bad_request },
+        .{ .name = "info", .op = .namespace_info, .key = stdx.repeat("a", 129), .value = "", .status = .bad_request, .admin = true },
     };
     var out: [4096]u8 = undefined;
     for (cases) |c| {
-        const r = rawCall(ctx, c.op, c.ns, c.key, c.value, &out) catch |err| {
+        const r = rawCallOver(ctx, c.admin, c.op, c.ns, c.key, c.value, &out) catch |err| {
             std.debug.print("case {s}: {}\n", .{ c.name, err });
             return err;
         };

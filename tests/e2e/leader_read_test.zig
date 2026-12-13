@@ -27,6 +27,11 @@ const Conn = struct {
         return .{ .fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, port, 2000) };
     }
 
+    /// The node's admin socket, where its cluster state is answered.
+    fn openAdmin(path: []const u8) !Conn {
+        return .{ .fd = (try stdx.net.unixConnect(path)).handle };
+    }
+
     fn close(self: *Conn) void {
         _ = std.c.close(self.fd);
     }
@@ -92,11 +97,13 @@ const Conn = struct {
 fn round(cluster: *ClusterContext, n: usize) !void {
     var conns: [3]?Conn = .{ null, null, null };
     defer for (&conns) |*c| if (c.*) |*open| open.close();
+    var admins: [3]?Conn = .{ null, null, null };
+    defer for (&admins) |*c| if (c.*) |*open| open.close();
     var tries: usize = 0;
     const old: usize = found: while (true) : (tries += 1) {
         if (tries == 400) return error.NoLeader;
-        for (&conns, 0..) |*c, i| {
-            if (c.* == null) c.* = Conn.open(cluster.getServer(i).?.getPort()) catch null;
+        for (&admins, 0..) |*c, i| {
+            if (c.* == null) c.* = Conn.openAdmin(cluster.getServer(i).?.admin_socket) catch null;
             const conn = if (c.*) |*open| open else continue;
             const s = conn.status() catch continue;
             if (s.status == @backingInt(proto.StatusCode.ok) and s.role == ROLE_LEADER) break :found i;
@@ -117,16 +124,22 @@ fn round(cluster: *ClusterContext, n: usize) !void {
     cluster.killNode(old);
     conns[old].?.close();
     conns[old] = null;
+    if (admins[old]) |*a| a.close();
+    admins[old] = null;
 
     const deadline = stdx.time.milliTimestamp() + 30_000;
     while (stdx.time.milliTimestamp() < deadline) {
         for (&conns, 0..) |*c, i| {
             const conn = if (c.*) |*open| open else continue;
+            if (admins[i] == null) admins[i] = Conn.openAdmin(cluster.getServer(i).?.admin_socket) catch null;
+            const admin = if (admins[i]) |*open| open else continue;
             // A follower may lag, so only a read between two answers of
-            // leading, in one term, says what a leader answered.
-            const before = conn.status() catch continue;
+            // leading, in one term, says what a leader answered: the
+            // answers come one after another, so two connections order
+            // them as one would.
+            const before = admin.status() catch continue;
             const got = conn.get(key) catch continue;
-            const after = conn.status() catch continue;
+            const after = admin.status() catch continue;
             const led = before.role == ROLE_LEADER and after.role == ROLE_LEADER and before.term == after.term;
             if (!led) continue;
             if (got.found) return cluster.restartNode(old);

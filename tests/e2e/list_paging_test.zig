@@ -54,7 +54,11 @@ fn queueEntry(d: []const u8, pos: *usize) []const u8 {
 }
 
 fn listPage(ctx: *stdx.testing.TestContext, op: proto.OpCode, cursor: []const u8, out: []u8) ![]const u8 {
-    const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
+    // The namespace catalog is the operator's, on the admin socket.
+    const fd = if (op == .namespace_list)
+        (try stdx.net.unixConnect(ctx.server.admin_socket)).handle
+    else
+        try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     return listPageOn(fd, op, 2, cursor, out);
 }

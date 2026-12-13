@@ -44,15 +44,29 @@ pub const Refused = struct {
     refusal: proto.Refusal,
 };
 
-/// Whether `principal` may run `req`. An op that administers the node
-/// runs only from its admin socket, or as a request already authorized
-/// at an edge: one a peer forwarded over its authenticated link, or one
-/// held here for a leader. Everyone may run every other op, until clients
-/// authenticate; then this is the one function that changes.
+/// Whether `principal` may run `req`, by its op's capability. The
+/// namespace catalog and the node's own state and membership run only
+/// from the admin socket, or as a request already authorized at an edge:
+/// one a peer forwarded over its authenticated link, or one held here for
+/// a leader. Everyone may run every other op, until clients authenticate;
+/// then this is the one function that changes.
 pub fn authorize(principal: Principal, origin: Origin, req: proto.Request) union(enum) { ok: Authorized, refused: Refused } {
-    if (adminOnly(req.header.op_code)) switch (origin) {
-        .admin, .peer, .held => {},
-        .client, .shard => return .{ .refused = .{ .status = .unauthorized, .refusal = .{ .reason = .admin_only, .ran = .no, .message = ADMIN_ONLY_MESSAGE } } },
+    // A code with no class has no handler either (a test over the shard's
+    // registrations holds that), so it is answered as an unknown op, which
+    // is what a newer client needs from an older node.
+    const capability = if (op_class.of(req.header.op_code)) |info| info.capability else null;
+    if (capability) |c| switch (c) {
+        // An internal op from a client is answered as unknown, by
+        // `internalFromClient`, wherever that would be answered.
+        .open, .internal => {},
+        .operator, .node_admin => switch (origin) {
+            .admin => {},
+            // Until clients authenticate, a peer's forward or a request
+            // held here was authorized at its edge. Once principals are
+            // carried, this asks for an admin principal instead.
+            .peer, .held => {},
+            .client, .shard => return .{ .refused = .{ .status = .unauthorized, .refusal = .{ .reason = .admin_only, .ran = .no, .message = ADMIN_ONLY_MESSAGE } } },
+        },
     };
     return .{ .ok = .{ .op = req.header.op_code, .principal = principal, .origin = origin, .seal = .{} } };
 }
@@ -76,19 +90,6 @@ pub fn internalFromClient(op: u16, origin: Origin) bool {
 }
 
 pub const ADMIN_ONLY_MESSAGE = "unauthorized: this op is served only on the node's admin socket (admin.sock in its data directory, unless [admin] socket places it elsewhere); run the command on the node itself";
-
-/// Ops that administer the node rather than its data: membership, the
-/// repair, and the table's admin ops. They run from the admin socket (or
-/// carried from a peer), never from an anonymous client.
-///
-/// A code with no class isn't admin-only: it has no handler either (a test
-/// over the shard's registrations holds that), so it is answered as an
-/// unknown op, which is what a newer client needs from an older node. A
-/// gate that grants on class must instead refuse a code with none.
-fn adminOnly(op: u16) bool {
-    const info = op_class.of(op) orelse return false;
-    return info.class == .admin;
-}
 
 /// What makes an Authorized without `authorize`, or reaches a handler
 /// around `Dispatcher.dispatch`: matched with whitespace removed, so
@@ -243,70 +244,49 @@ test "run: no file but this one makes an Authorized, and none but the dispatcher
     try std.testing.expect(files > 100);
 }
 
-test "run: an admin op runs only from the admin socket or as a request already authorized at an edge" {
-    const admin_req: proto.Request = .{ .header = proto.RequestHeader.init(.cluster_repair_skip, 1), .namespace = "", .key = "", .value = "" };
-    const data_req: proto.Request = .{ .header = proto.RequestHeader.init(.cluster_status, 2), .namespace = "", .key = "", .value = "" };
-    inline for (.{ Origin.admin, Origin.peer, Origin.held }) |o| try std.testing.expect(authorize(.anonymous, o, admin_req) == .ok);
-    inline for (.{ Origin.client, Origin.shard }) |o| {
-        const r = authorize(.anonymous, o, admin_req).refused;
-        try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
-        try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
+test "run: the namespace catalog and the node's state run only from the admin socket or as a request already authorized at an edge" {
+    for ([_]proto.OpCode{ .namespace_create, .namespace_delete, .namespace_list, .namespace_info, .namespace_alter, .cluster_status, .cluster_members, .cluster_promote, .cluster_remove, .cluster_repair_skip }) |op| {
+        errdefer std.debug.print("op {s}\n", .{@tagName(op)});
+        const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "orders", .value = "" };
+        inline for (.{ Origin.admin, Origin.peer, Origin.held }) |o| try std.testing.expect(authorize(.anonymous, o, req) == .ok);
+        inline for (.{ Origin.client, Origin.shard }) |o| {
+            const r = authorize(.anonymous, o, req).refused;
+            try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
+            try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
+            try std.testing.expectEqualStrings(ADMIN_ONLY_MESSAGE, r.refusal.message);
+        }
     }
-    inline for (@typeInfo(Origin).@"enum".field_names) |name| try std.testing.expect(authorize(.anonymous, @field(Origin, name), data_req) == .ok);
+    // Liveness, and what a shard asks shard 0 for, aren't the catalog.
+    for ([_]proto.OpCode{ .ping, .namespace_ensure, .namespace_published }) |op| {
+        const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "", .value = "" };
+        inline for (@typeInfo(Origin).@"enum".field_names) |name| try std.testing.expect(authorize(.anonymous, @field(Origin, name), req) == .ok);
+    }
 }
 
-test "run: a namespace's quota is set only from the admin socket or as a request already authorized at an edge" {
-    const alter: proto.Request = .{ .header = proto.RequestHeader.init(.namespace_alter, 1), .namespace = "", .key = "orders", .value = "" };
-    inline for (.{ Origin.admin, Origin.peer, Origin.held }) |o| try std.testing.expect(authorize(.anonymous, o, alter) == .ok);
-    inline for (.{ Origin.client, Origin.shard }) |o| {
-        const r = authorize(.anonymous, o, alter).refused;
-        try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
-        try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
-    }
-    // Its info stays open.
-    const info: proto.Request = .{ .header = proto.RequestHeader.init(.namespace_info, 2), .namespace = "", .key = "orders", .value = "" };
-    try std.testing.expect(authorize(.anonymous, .client, info) == .ok);
-}
-
-test "run: across the whole cluster page, only the reads are open to a client" {
+test "run: across the whole cluster page, nothing is open to a client" {
     // The cluster ops (0x030–0x04F) are hand-coded, classed in op_class;
-    // a new one without a class doesn't compile. Walk the page so one
-    // classed anything but admin, other than the two reads, fails this
-    // test. Only `cluster_status` and `cluster_members` may answer a client.
-    const open = [_]u16{ @backingInt(proto.OpCode.cluster_status), @backingInt(proto.OpCode.cluster_members) };
+    // a new one without a capability doesn't compile. Walk the page so one
+    // given anything but node_admin fails this test.
     var op: u16 = 0x030;
     while (op <= 0x04F) : (op += 1) {
         var h = proto.RequestHeader.init(.cluster_status, 1);
         h.op_code = op;
         const req: proto.Request = .{ .header = h, .namespace = "", .key = "", .value = "" };
-        var is_open = false;
-        for (open) |o| {
-            if (op == o) is_open = true;
-        }
-        if (is_open) {
-            try std.testing.expect(authorize(.anonymous, .client, req) == .ok);
-            continue;
-        }
-        if (adminOnly(op)) {
-            // A membership change or the repair: refused from a client,
-            // carried from the admin socket or a peer.
+        if (op_class.of(op) != null) {
+            // The cluster's state, membership or the repair: refused from a
+            // client, carried from the admin socket or a peer.
+            try std.testing.expectEqual(op_class.Capability.node_admin, op_class.of(op).?.capability.?);
             const r = authorize(.anonymous, .client, req).refused;
             try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
             inline for (.{ Origin.admin, Origin.peer, Origin.held }) |o|
                 try std.testing.expect(authorize(.anonymous, o, req) == .ok);
         } else {
-            // Not a read and not admin-only — so it must be an *unused* code,
-            // or it would fall open to an anonymous client. A defined op added
-            // here (e.g. a probe at 0x035) is caught by this: classify it as a
-            // read or admin-only. OpCode is non-exhaustive, so `tagName` (not
-            // `fromInt`) tells a declared op from a bare value. The gate passes
-            // an unused code; dispatch answers it as unknown.
+            // No class, so it must be an *unused* code: OpCode is
+            // non-exhaustive, so `tagName` (not `fromInt`) tells a declared op
+            // from a bare value. The gate passes an unused code; dispatch
+            // answers it as unknown.
             try std.testing.expect(std.enums.tagName(proto.OpCode, @fromBackingInt(op)) == null);
             try std.testing.expect(authorize(.anonymous, .client, req) == .ok);
         }
     }
-    // Named so the gate can't be narrowed without noticing.
-    try std.testing.expect(adminOnly(@backingInt(proto.OpCode.cluster_promote)));
-    try std.testing.expect(adminOnly(@backingInt(proto.OpCode.cluster_remove)));
-    try std.testing.expect(adminOnly(@backingInt(proto.OpCode.cluster_repair_skip)));
 }

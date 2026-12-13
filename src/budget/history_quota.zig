@@ -103,13 +103,12 @@ pub const Arm = enum {
 
 /// Null when `ns`'s part on this shard admits what `view` stages, its own
 /// reserve `own` raised already in `Own`, its machine's family; otherwise
-/// the figures it would pass. No part bound (before the first bind) or none
-/// admits everything.
+/// the figures it would pass. Before its first bind it is held to
+/// `settings.UNBOUND_PART`; a quota of none admits everything.
 pub fn verdict(comptime Own: type, view: *View, ns: NamespaceId, own: u64, arm: Arm) persistence.ApplyError!?Over {
     const Other = if (Own == WorkflowReserved) ActionReserved else WorkflowReserved;
     const read: ReadView = .{ .store = view.store };
-    const part = (settings.boundQuota(read, ns) orelse return null).part_bytes;
-    if (part == settings.NO_QUOTA) return null;
+    const part = settings.heldPart(read, ns) orelse return null;
     const use = inFlightIn(view, ns);
     const reserved = (try reservedIn(Own, view, ns)) +| reservedOf(Other, read, ns);
     const over: Over = .{ .use = use, .reserved = reserved, .part = part, .own = own };
@@ -123,8 +122,7 @@ pub fn verdict(comptime Own: type, view: *View, ns: NamespaceId, own: u64, arm: 
 /// store alone. It can race a chunk landing between the read and the
 /// apply, so the apply's refusal stays handled.
 pub fn preCheck(read: ReadView, ns: NamespaceId, own: u64) ?Over {
-    const part = (settings.boundQuota(read, ns) orelse return null).part_bytes;
-    if (part == settings.NO_QUOTA) return null;
+    const part = settings.heldPart(read, ns) orelse return null;
     const use = inFlight(read, ns);
     const reserved = reservedOf(WorkflowReserved, read, ns) +| reservedOf(ActionReserved, read, ns) +| own;
     const over: Over = .{ .use = use, .reserved = reserved, .part = part, .own = own };
@@ -144,8 +142,7 @@ pub fn preCheck(read: ReadView, ns: NamespaceId, own: u64) ?Over {
 /// part mark the namespace eased (`Store.Eased`), which is what asks its
 /// holds again.
 pub fn atUsage(read: ReadView, ns: NamespaceId) bool {
-    const part = (settings.boundQuota(read, ns) orelse return false).part_bytes;
-    if (part == settings.NO_QUOTA) return false;
+    const part = settings.heldPart(read, ns) orelse return false;
     return inFlight(read, ns) >= part;
 }
 
@@ -226,6 +223,13 @@ pub fn setForTest(store: *@import("../contract/store.zig").Store, ns: NamespaceI
     try putRaw(store, hm.UsageFam.ID, k, try hm.Usage.encodeInto(&ub, .{ .bytes = use, .orphans = 0, .orphan_bytes = 0 }));
 }
 
+/// A test's store with `ns`'s usage set to `use` and no part bound.
+pub fn setUsageForTest(store: *@import("../contract/store.zig").Store, ns: NamespaceId, use: u64) !void {
+    var kb: [4]u8 = undefined;
+    var ub: [hm.Usage.max_size]u8 = undefined;
+    try putRaw(store, hm.UsageFam.ID, key(&kb, ns), try hm.Usage.encodeInto(&ub, .{ .bytes = use, .orphans = 0, .orphan_bytes = 0 }));
+}
+
 /// A test's store with `ns`'s reserve in `F` set to `bytes`, as its machine
 /// would leave it.
 pub fn setReservedForTest(comptime F: type, store: *@import("../contract/store.zig").Store, ns: NamespaceId, bytes: u64) !void {
@@ -259,6 +263,38 @@ test "history quota: a leader's check sums both machines' reserves and its own a
     try setForTest(&store, .default, 1000, 1000);
     try testing.expect(preCheck(read, .default, 0) != null);
     try testing.expect(atUsage(read, .default));
+}
+
+test "history quota: a namespace with no part bound yet is held to the unbound part; a quota of none admits everything" {
+    var store = @import("../contract/store.zig").Store.init(testing.allocator);
+    defer store.deinit();
+    const read: ReadView = .{ .store = &store };
+    const unbound = settings.UNBOUND_PART;
+    // Nothing bound: its first starts are judged against the unbound part.
+    try testing.expect(preCheck(read, .default, unbound) == null);
+    try testing.expectEqual(unbound, preCheck(read, .default, unbound + 1).?.part);
+    try setUsageForTest(&store, .default, unbound);
+    try testing.expect(atUsage(read, .default));
+    try testing.expect(preCheck(read, .default, 0) != null);
+    // Its operator's quota of none, bound: admits everything.
+    try setForTest(&store, .default, settings.NO_QUOTA, unbound);
+    try testing.expect(!atUsage(read, .default));
+    try testing.expect(preCheck(read, .default, unbound * 4) == null);
+}
+
+test "history quota: a part bound below the unbound one tightens the namespace when it binds" {
+    var store = @import("../contract/store.zig").Store.init(testing.allocator);
+    defer store.deinit();
+    const read: ReadView = .{ .store = &store };
+    const small: u64 = 1 << 20;
+    // Admitted under the unbound part, past what its own quota will be.
+    try setUsageForTest(&store, .default, 2 * small);
+    try testing.expect(!atUsage(read, .default));
+    // Its bind applies: at usage now, so its steps wait and starts are
+    // refused until its history drops under the part.
+    try setForTest(&store, .default, small, 2 * small);
+    try testing.expect(atUsage(read, .default));
+    try testing.expect(preCheck(read, .default, 0) != null);
 }
 
 test "history quota: a namespace's in-flight history is its usage and its own untaken lane bytes; another namespace's, landed, untaken or staged, moves nothing of it" {

@@ -63,8 +63,7 @@ pub fn handleRequest(
 
     // ── namespaces ──────────────────────────────────────────
     if (std.mem.eql(u8, path, "namespaces")) {
-        try only(method, &.{ .GET, .POST });
-        if (method == .POST) return namespaces.createNamespace(allocator, body, ctx);
+        try only(method, &.{.GET});
         return namespaces.getNamespaces(allocator, ctx);
     }
     if (std.mem.startsWith(u8, path, "namespaces/")) {

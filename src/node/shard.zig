@@ -11936,11 +11936,11 @@ test "namespace.info: a shard that can't say its part fails the info whole, neve
     const ca = try TestClient.open(a);
     defer _ = std.c.close(ca.pair[1]);
     // Created on shard 0, not yet published: shard 1 can't name it.
-    a.runRequest(ca.conn, try ParkTest.request(.namespace_create, 1, "", "gx", "", ""), .client);
+    a.runRequest(ca.conn, try ParkTest.request(.namespace_create, 1, "", "gx", "", ""), .admin);
     _ = a.applyCommitted();
     try std.testing.expect(two.namespaces.lookup("gx") == null);
     var out: [1024]u8 = undefined;
-    a.runRequest(ca.conn, try ParkTest.request(.namespace_info, 2, "", "gx", "", ""), .client);
+    a.runRequest(ca.conn, try ParkTest.request(.namespace_info, 2, "", "gx", "", ""), .admin);
     for (0..8) |_| for (&two.shards) |*s| {
         _ = s.drainInbox();
     };
@@ -14593,7 +14593,7 @@ test "Shard: a read held while shard 0 says whether its namespace is published, 
     var kbuf: [16]u8 = undefined;
     const k = try keyOn(b, nextNamespaceId(a), 0, &kbuf);
     // Created on shard 0, not yet published: shard 1 asks shard 0.
-    a.runRequest(ca.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .client);
+    a.runRequest(ca.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .admin);
     _ = a.applyCommitted();
     var body: [64]u8 = undefined;
     b.runRequest(c.conn, edgeGet(&body, 8, "xs", k), .client);
@@ -14623,7 +14623,7 @@ test "Shard: a read shard 0 held at its edge, whose share on its key's shard is 
     defer _ = std.c.close(c.pair[1]);
     var kbuf: [16]u8 = undefined;
     const k = try keyOn(a, nextNamespaceId(a), 1, &kbuf);
-    a.runRequest(c.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .client);
+    a.runRequest(c.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .admin);
     _ = a.applyCommitted();
     var body: [64]u8 = undefined;
     a.runRequest(c.conn, edgeGet(&body, 8, "xs", k), .client);
@@ -14694,7 +14694,7 @@ test "Shard: a read across shards started from shard 0's answer, its share spent
     const id = nextNamespaceId(a);
     const k0 = try keyOn(b, id, 0, &k0buf);
     const k1 = try keyOn(b, id, 1, &k1buf);
-    a.runRequest(ca.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .client);
+    a.runRequest(ca.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .admin);
     _ = a.applyCommitted();
     var body: [128]u8 = undefined;
     b.runRequest(c.conn, .{ .header = proto.RequestHeader.init(.kv_mget, 8), .namespace = "xs", .key = "", .value = try mget_mod.pieceBody(&body, &.{ k0, k1 }) }, .client);
@@ -19540,9 +19540,10 @@ const HeldForwardTest = struct {
         return null;
     }
 
-    /// A client creates `name`; member 2 acks it, and shard 0 publishes it.
+    /// The operator creates `name` on the admin socket; member 2 acks it,
+    /// and shard 0 publishes it.
     fn create(t: *HeldForwardTest, name: []const u8) !void {
-        t.shard.runRequest(t.conn, try ParkTest.request(.namespace_create, 50, "", name, "", ""), .client);
+        t.shard.runRequest(t.conn, try ParkTest.request(.namespace_create, 50, "", name, "", ""), .admin);
         try ParkTest.ack(&t.shard);
         t.shard.namespace_handler.settle(&t.shard);
         try std.testing.expect(t.shard.namespace_handler.table.lookup(name) != null);
@@ -21079,7 +21080,12 @@ const ParkTest = struct {
 
     fn send(sh: *Shard, c: *Connection, op: proto.OpCode, id: u64, key: []const u8, value: []const u8) !void {
         // Named as decoding names it: a parked request is decoded again when answered.
-        sh.runRequest(c, try request(op, id, proto.DEFAULT_NAMESPACE, key, value, ""), .client);
+        // The catalog comes from the admin socket, where it is served.
+        const from: run_mod.Origin = if (@import("../protocol/op_class.zig").of(@backingInt(op))) |info| (if (info.capability) |cap| switch (cap) {
+            .operator, .node_admin => .admin,
+            .open, .internal => .client,
+        } else .client) else .client;
+        sh.runRequest(c, try request(op, id, proto.DEFAULT_NAMESPACE, key, value, ""), from);
     }
 
     /// Every response the shard has for `c`, flushed and read from `fd`
@@ -21355,7 +21361,7 @@ test "Shard: a create not on disk by its deadline is answered unavailable, once"
     const conn = try shard.addConnection(pair[0]);
 
     // Proposed, never committed: the peer doesn't answer.
-    shard.runRequest(conn, try ParkTest.request(.namespace_create, 50, "", "late", "", ""), .client);
+    shard.runRequest(conn, try ParkTest.request(.namespace_create, 50, "", "late", "", ""), .admin);
     const nh = shard.namespace_handler;
     try std.testing.expectEqual(@as(usize, 1), nh.waiters.items.len);
     nh.settle(&shard);
@@ -21392,7 +21398,7 @@ test "Shard: a write to a new namespace holds its room before it commits, so wri
     const conn = try shard.addConnection(pair[0]);
 
     // An explicit create in flight holds its name and id as a write's does.
-    shard.runRequest(conn, try ParkTest.request(.namespace_create, 42, "", "explicit", "", ""), .client);
+    shard.runRequest(conn, try ParkTest.request(.namespace_create, 42, "", "explicit", "", ""), .admin);
     try std.testing.expect(shard.namespace_handler.pending_creates.contains("explicit"));
     try ParkTest.ack(&shard);
     try std.testing.expect(!shard.namespace_handler.pending_creates.contains("explicit"));
@@ -23690,7 +23696,7 @@ test "Shard: a new leader refuses plain reads until it has applied earlier terms
     // What reads no projection still answers.
     shard.runRequest(c.conn, .{ .header = proto.RequestHeader.init(.ping, 4), .namespace = "", .key = "", .value = "" }, .client);
     try std.testing.expectEqual(@as(u8, @backingInt(proto.StatusCode.ok)), (try nextAnswer(c, &shard, &out)).header.status);
-    shard.runRequest(c.conn, .{ .header = proto.RequestHeader.init(.cluster_status, 5), .namespace = "", .key = "", .value = "" }, .client);
+    shard.runRequest(c.conn, .{ .header = proto.RequestHeader.init(.cluster_status, 5), .namespace = "", .key = "", .value = "" }, .admin);
     try std.testing.expectEqual(@as(u8, @backingInt(proto.StatusCode.ok)), (try nextAnswer(c, &shard, &out)).header.status);
 
     // Ready, both answer what the log holds.
@@ -23867,7 +23873,7 @@ test "Shard: a leader still applying earlier terms answers a repair, a worker an
     }
 
     // Its own refusal, naming what didn't happen.
-    shard.runRequest(c.other, try ParkTest.request(.namespace_create, 6, "", "fresh", "", ""), .client);
+    shard.runRequest(c.other, try ParkTest.request(.namespace_create, 6, "", "fresh", "", ""), .admin);
     const refused = try c.otherAnswer();
     try std.testing.expectEqual(@backingInt(proto.StatusCode.unavailable), refused.header.status);
     try std.testing.expectEqualStrings(handler_mod.NamespaceHandler.CATCHING_UP_MESSAGE, (try refused.refused()).message);
@@ -24946,7 +24952,7 @@ test "Shard: a namespace create is published, and answered, only once its segmen
         defer _ = std.c.close(pair[1]);
         const conn = try shard.addConnection(pair[0]);
 
-        shard.runRequest(conn, try ParkTest.request(.namespace_create, 1, "", "orders", "", ""), .client);
+        shard.runRequest(conn, try ParkTest.request(.namespace_create, 1, "", "orders", "", ""), .admin);
         _ = shard.applyCommitted();
         const nh = shard.namespace_handler;
         // Applied, so shard 0 knows it; not on disk, so nothing else does,
@@ -24998,7 +25004,7 @@ test "Shard: a restart puts every namespace its log created in the table before 
         defer _ = std.c.close(pair[1]);
         const conn = try shard.addConnection(pair[0]);
         for (0..N) |i| {
-            shard.runRequest(conn, try ParkTest.request(.namespace_create, @intCast(i + 1), "", try std.fmt.bufPrint(&name_buf, "ns{d}", .{i}), "", ""), .client);
+            shard.runRequest(conn, try ParkTest.request(.namespace_create, @intCast(i + 1), "", try std.fmt.bufPrint(&name_buf, "ns{d}", .{i}), "", ""), .admin);
             _ = shard.applyCommitted();
         }
         shard.namespace_handler.settle(&shard);
@@ -25063,8 +25069,8 @@ test "Shard: a second create of a name being created waits for the first, and is
     var two: [2]proto.Response = undefined;
 
     // The first create's outcome never comes: this node stops leading.
-    shard.runRequest(conn, try ParkTest.request(.namespace_create, 1, "", "team", "", ""), .client);
-    shard.runRequest(conn, try ParkTest.request(.namespace_create, 2, "", "team", "", ""), .client);
+    shard.runRequest(conn, try ParkTest.request(.namespace_create, 1, "", "team", "", ""), .admin);
+    shard.runRequest(conn, try ParkTest.request(.namespace_create, 2, "", "team", "", ""), .admin);
     try std.testing.expect(conn.response_deferred);
     shard.namespace_handler.forgetImplicitCreates(&shard);
     try ParkTest.responses(&shard, conn, pair[1], &buf, &two);
@@ -25076,8 +25082,8 @@ test "Shard: a second create of a name being created waits for the first, and is
     try ParkTest.ack(&shard);
     shard.namespace_handler.settle(&shard);
     // This time it applies: the first made it, the second finds it there.
-    shard.runRequest(conn, try ParkTest.request(.namespace_create, 3, "", "crew", "", ""), .client);
-    shard.runRequest(conn, try ParkTest.request(.namespace_create, 4, "", "crew", "", ""), .client);
+    shard.runRequest(conn, try ParkTest.request(.namespace_create, 3, "", "crew", "", ""), .admin);
+    shard.runRequest(conn, try ParkTest.request(.namespace_create, 4, "", "crew", "", ""), .admin);
     for (0..2) |_| {
         try ParkTest.ack(&shard);
         shard.namespace_handler.settle(&shard);
@@ -26980,6 +26986,7 @@ test "actions: the store is read again a chunk a tick, waking for times that pas
     try t.init();
     defer t.deinit();
     const actions = t.shard.actions_handler;
+    try @import("../budget/history_quota.zig").setForTest(&t.shard.defaultPartition().store, .default, settings_machine.NO_QUOTA, 0);
     _ = actions.expireDue(&t.shard);
     _ = try applyActionEntry(&t.shard, .action_register, testRegister("act"), 1, 1);
     // Ready runs due a second apart, in key order: three chunks.
@@ -27023,6 +27030,7 @@ test "actions: a dropped time that comes due wakes on its own tick, not when a r
     try t.init();
     defer t.deinit();
     const actions = t.shard.actions_handler;
+    try @import("../budget/history_quota.zig").setForTest(&t.shard.defaultPartition().store, .default, settings_machine.NO_QUOTA, 0);
     _ = actions.expireDue(&t.shard);
     _ = try applyActionEntry(&t.shard, .action_register, testRegister("act"), 1, 1);
     _ = try applyActionEntry(&t.shard, .action_register, testRegister("zzz"), 2, 1);
@@ -27713,9 +27721,10 @@ const AdminTest = struct {
         _ = std.c.close(self.pipe_fds[1]);
     }
 
-    /// Send `op` with `value` from a client; return the one answer.
+    /// Send `op` with `value` from the admin socket, where these ops are
+    /// served; return the one answer.
     fn ask(self: *AdminTest, op: proto.OpCode, value: []const u8, buf: []u8) !proto.Response {
-        return self.askFrom(.client, op, value, buf);
+        return self.askFrom(.admin, op, value, buf);
     }
 
     /// Send `op` with `value` from `origin`; return the one answer.
@@ -32073,7 +32082,7 @@ test "Shard: requests held at shard 0's edge until their namespace publishes run
     defer _ = std.c.close(c.pair[1]);
     var out: [2048]u8 = undefined;
     // Applied on shard 0, not yet published to the node's table.
-    a.runRequest(c.conn, try ParkTest.request(.namespace_create, 1, "", "fresh", "", ""), .client);
+    a.runRequest(c.conn, try ParkTest.request(.namespace_create, 1, "", "fresh", "", ""), .admin);
     _ = a.applyCommitted();
     try std.testing.expect(two.namespaces.lookup("fresh") == null);
     var bodies: [3][64]u8 = undefined;
@@ -32112,7 +32121,7 @@ fn twoShardsWithXsKey(data_dir: []const u8, key_buf: *[8]u8) ![]const u8 {
     const a = &two.shards[0];
     const c = try TestClient.open(a);
     defer _ = std.c.close(c.pair[1]);
-    a.runRequest(c.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .client);
+    a.runRequest(c.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .admin);
     two.settle();
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), (try nextAnswer(c, a, &out)).header.status);
     const id = two.namespaces.lookup("xs").?;
@@ -33998,6 +34007,7 @@ test "Shard: a stream trigger whose shard is capped while apply is suspended kee
     try t.init();
     defer t.deinit();
     const sh = &t.shard;
+    try @import("../budget/history_quota.zig").setForTest(&sh.defaultPartition().store, .default, settings_machine.NO_QUOTA, 0);
     const r = sh.raft_node;
     var buf: [2048]u8 = undefined;
     var one: [1]proto.Response = undefined;
