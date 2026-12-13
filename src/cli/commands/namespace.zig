@@ -284,9 +284,10 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
             var it = info.shards.iterator();
             while (it.next() catch return outcome.malformed(ctx, "namespace.info answer")) |s| {
                 var b: [8][24]u8 = undefined;
+                var pb: [40]u8 = undefined;
                 table.addRow(&.{
                     std.fmt.bufPrint(&b[0], "{d}", .{s.shard}) catch unreachable,
-                    if (!s.bound) "not bound" else if (s.part_bytes) |p| bytesText(&b[1], p) else "none",
+                    if (s.part_bytes) |p| (if (s.bound) bytesText(&b[1], p) else std.fmt.bufPrint(&pb, "{s} (until bound)", .{bytesText(&b[1], p)}) catch unreachable) else "none",
                     bytesText(&b[2], s.usage_bytes),
                     bytesText(&b[6], s.in_flight_bytes),
                     bytesText(&b[4], s.reserved_workflow_bytes +| s.reserved_action_bytes),

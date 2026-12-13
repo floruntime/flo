@@ -355,7 +355,7 @@ comptime {
     // fails here and takes a format row.
     std.debug.assert(@import("../budget/history_reserve.zig").PART_FLOOR == 214_905);
     // So is the part a namespace is held to before its first bind.
-    std.debug.assert(@import("../settings/machine.zig").UNBOUND_PART == 40 << 20);
+    std.debug.assert(@import("../settings/machine.zig").UNBOUND_PART == 53 << 20);
 }
 
 comptime {

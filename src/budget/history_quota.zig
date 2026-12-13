@@ -224,7 +224,7 @@ pub fn setForTest(store: *@import("../contract/store.zig").Store, ns: NamespaceI
 }
 
 /// A test's store with `ns`'s usage set to `use` and no part bound.
-fn setUsageForTest(store: *@import("../contract/store.zig").Store, ns: NamespaceId, use: u64) !void {
+pub fn setUsageForTest(store: *@import("../contract/store.zig").Store, ns: NamespaceId, use: u64) !void {
     var kb: [4]u8 = undefined;
     var ub: [hm.Usage.max_size]u8 = undefined;
     try putRaw(store, hm.UsageFam.ID, key(&kb, ns), try hm.Usage.encodeInto(&ub, .{ .bytes = use, .orphans = 0, .orphan_bytes = 0 }));

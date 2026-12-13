@@ -5875,7 +5875,8 @@ pub const WorkflowHandler = struct {
         }
     }
 
-    /// Namespace `ns`'s part bound on this shard, 0 for none.
+    /// The part namespace `ns` is held to on this shard, the unbound part
+    /// before its first bind; 0 for a quota of none, which is never held.
     fn boundPart(self: *const WorkflowHandler, ns: NamespaceId) u64 {
         return @import("../settings/machine.zig").heldPart(self.defsRead(), ns) orelse 0;
     }
