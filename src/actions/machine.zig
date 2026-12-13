@@ -140,6 +140,8 @@ pub const Run = Record(&.{
     // Once it ended with a holder longer than `HOLDER_KEPT`, the whole
     // holder's hash, the record keeping its first `HOLDER_KEPT` bytes: a
     // resent report from it still answers as the first did. Zero otherwise.
+    // Like `result_hash`, a recognition aid, not a credential: the delivery
+    // token is what a report must hold.
     .{ .name = "holder_hash", .T = Int(u64) },
 });
 
@@ -541,11 +543,11 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             // reserve; charged once admitted.
             const r = try invokeReserveOf(view.arena, p);
             if (try run_share.verdict(view, .of(p.ns), r)) |o| {
-                if (!call) return run_share.refuse(out, view, .of(p.ns), o);
+                if (!call) return run_share.refuse(out, view, o);
                 try view.rollback(mark);
                 run_share.count(view.store, o);
                 var wb: [160]u8 = undefined;
-                return replyWhy(view, p, .over_quota, run_share.why(&wb, .of(p.ns), if (view.store.place) |pl| pl.group else 0, o));
+                return replyWhy(view, p, .over_quota, run_share.why(&wb, if (view.store.place) |pl| pl.group else 0, o));
             }
             new.share_reserve = @intCast(r);
             try view.put(Runs, rk, .{ .v = new });

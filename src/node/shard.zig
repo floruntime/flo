@@ -7248,6 +7248,18 @@ pub const Shard = struct {
             .budget_bytes = budget,
         }) catch return;
         self.bind_pending = proposeOrNull(raft, .settings_budget_bind, bytes);
+        if (self.bind_pending != null) warnSmallRunGuarantee(self.id, share);
+    }
+
+    /// Said once a bind: a share so small each namespace is guaranteed
+    /// less than the smallest run, so one holding nothing may be refused
+    /// once the shard's run budget is full.
+    fn warnSmallRunGuarantee(id: u16, share: u64) void {
+        const run_share = @import("../budget/run_share.zig");
+        const smallest = @import("../workflow/runs_machine.zig").startReserve(.default, "", "", "", "");
+        const g = if (run_share.limitsFor(share)) |l| l.always else 0;
+        if (g >= smallest) return;
+        log.warn("shard {d}: a memory share of {d} bytes guarantees each namespace {d} bytes of runs, less than one run ({d}); a namespace holding none may be refused while the shard's run budget is full", .{ id, share, g, smallest });
     }
 
     pub const quotaPart = quota_walk.part;

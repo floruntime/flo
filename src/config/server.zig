@@ -873,6 +873,15 @@ pub fn generateDefaultConfig() []const u8 {
     \\# How fast every namespace together may start runs on a shard.
     \\# shard_start_rate = 1024
     \\# shard_start_burst = 1024
+    \\# Runs, live and completed, are kept until deleted. On each shard they
+    \\# may hold a third of its memory share; one namespace an eighth of that
+    \\# (at least 4 MiB). A start past either is refused until runs are
+    \\# deleted. Every namespace is always let hold 1/4112 of that third:
+    \\# below about 24 MiB of share per shard that is less than one run, so
+    \\# a namespace holding none may be refused while the shard's run memory is full.
+    \\# Only run records are bounded so: one namespace's data (kv, streams,
+    \\# queues, a live run's input, signals and outputs) can still fill a
+    \\# shard's memory, and other namespaces' writes there are refused.
     \\
     \\[kv]
     \\# What one transaction may hold: ops, 1 to 256, and key and value bytes,

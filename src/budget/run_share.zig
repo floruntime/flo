@@ -12,16 +12,32 @@
 //! - `C`, the shard's run budget, is `RUN_SHARE_PERMILLE` of its bound
 //!   memory share; at 0 there is no bound here, only the gate.
 //! - `K = min(max(C / 8, FLOOR), C)`, a namespace's limit;
-//!   `G = C / MAX_LIVE`, what every namespace may always hold.
+//!   `G = C / CAPACITY`, what every namespace may always hold: `CAPACITY`
+//!   counts every id the namespace table can hold, the reserved ones too,
+//!   so `N`, the namespaces holding runs, is at most `CAPACITY`.
 //! - Admitted iff `own + r <= G`, or `T + r <= C` and `own + r <= K`.
 //!
 //! So `T - sum(min(own, G)) <= C` after every apply: an admission by the
 //! first lane raises both sides alike, one by the second leaves `T <= C`,
 //! and every later move lowers `T` by as much as the sum or more. Hence
-//! `T <= C + N * G <= 2C`. One kind of move raises it: the history rows a
-//! lost fold or a lost drop leaves (`history_machine.zig`), which the
-//! history machine charges as they stay, never a client's doing. With
-//! `L` their bytes, the bound is `T <= 2C + L`.
+//! `T <= C + N * G <= 2C`. One kind of move raises it: history rows left
+//! outside any run's reserve, which the history machine charges as they
+//! stay (`history_machine.zig`). They come only from an operator's repair
+//! skips: online, the admin `cluster_repair_skip`; offline, `flo server
+//! repair skip`. Nothing else skips a message. A run is left that way only
+//! when the skip takes every retry of its last fold (it ends at its live
+//! rows) or of its drop (it keeps its rows, marked orphaned, and chunks
+//! landing after grow them). With `L` their bytes, the bound is
+//! `T <= 2C + L`.
+//!
+//! All of this is for one `C`. A re-bind to a smaller share, or the first
+//! bind after admissions while unbound, can leave `T - sum(min(own, G))`
+//! above the new `C`: nothing is taken back, and admissions are refused
+//! until deletes bring it under. The VOPR binds once, before the first
+//! entry, so its rule holds `C` fixed.
+//!
+//! A namespace's delete, when it exists, must take its row off the total
+//! and remove the row, as its runs' deletes would.
 //!
 //! Every input is the bind row and this family as the entry stages them,
 //! so every replica and replay reaches the same verdict.
@@ -154,13 +170,18 @@ pub const Limits = struct {
 };
 
 pub fn limits(read: ReadView) ?Limits {
-    const bound = (settings.boundShare(read) orelse return null).share_bytes;
+    return limitsFor((settings.boundShare(read) orelse return null).share_bytes);
+}
+
+/// The figures a bound share of `bound` bytes gives; null when its budget
+/// is 0.
+pub fn limitsFor(bound: u64) ?Limits {
     const c = bound / 1000 * RUN_SHARE_PERMILLE + bound % 1000 * RUN_SHARE_PERMILLE / 1000;
     if (c == 0) return null;
     return .{
         .budget = c,
         .limit = @min(@max(c / LIMIT_PARTS, FLOOR), c),
-        .always = c / ns_table.MAX_LIVE,
+        .always = c / ns_table.CAPACITY,
     };
 }
 
@@ -220,6 +241,19 @@ pub fn preCheck(read: ReadView, ns: NamespaceId, r: u64) ?Over {
     return judge(l, h.own, h.total, r);
 }
 
+/// How many reserves of `r` in `ns` the rule admits one after another, as
+/// committed: null when nothing is bound. Each lane's test only fails
+/// later as both figures rise, so the count is the longer lane's.
+pub fn roomFor(read: ReadView, ns: NamespaceId, r: u64) ?u64 {
+    const l = limits(read) orelse return null;
+    if (plant.is(.share_admits_over)) return null;
+    const h = heldOf(read, ns);
+    const each = @max(r, 1);
+    const always = (l.always -| h.own) / each;
+    const shared = @min((l.budget -| h.total) / each, (l.limit -| h.own) / each);
+    return @max(always, shared);
+}
+
 /// Whether the rule, as committed, refuses a reserve of `r` in `ns`: for a
 /// model, from the figures, so a verdict that admits past them is caught.
 pub fn wouldRefuse(read: ReadView, ns: NamespaceId, r: u64) ?Over {
@@ -230,10 +264,10 @@ pub fn wouldRefuse(read: ReadView, ns: NamespaceId, r: u64) ?Over {
 
 /// The client's refusal of a start or invoke past a bound, counted by
 /// which. It names only the namespace's own bytes.
-pub fn refuse(out: *persistence.Result, view: *const View, ns: NamespaceId, o: Over) void {
+pub fn refuse(out: *persistence.Result, view: *const View, o: Over) void {
     count(view.store, o);
     var buf: [persistence.Result.MESSAGE_MAX]u8 = undefined;
-    out.refuse(.limit, .memory_share, why(&buf, ns, if (view.store.place) |pl| pl.group else 0, o));
+    out.refuse(.limit, .memory_share, why(&buf, if (view.store.place) |pl| pl.group else 0, o));
 }
 
 /// One refusal more, by which bound.
@@ -245,9 +279,10 @@ pub fn count(store: *@import("../contract/store.zig").Store, o: Over) void {
 }
 
 /// What a refusal says, for a client or a parent's call.
-pub fn why(buf: []u8, ns: NamespaceId, shard: u16, o: Over) []const u8 {
+/// The caller knows the namespace it named, so it isn't said.
+pub fn why(buf: []u8, shard: u16, o: Over) []const u8 {
     return switch (o.kind) {
-        .own => std.fmt.bufPrint(buf, "limit: ns {d} holds {d} bytes of runs, its limit here: delete runs to start more", .{ ns.int(), o.own }) catch "limit: the namespace's runs are at its limit here: delete runs to start more",
+        .own => std.fmt.bufPrint(buf, "limit: this namespace holds {d} bytes of runs, its limit here: delete runs to start more", .{o.own}) catch "limit: this namespace's runs are at its limit here: delete runs to start more",
         .full => std.fmt.bufPrint(buf, "limit: shard {d}'s memory for runs is full: delete runs or retry later", .{shard}) catch "limit: the shard's memory for runs is full: delete runs or retry later",
     };
 }
@@ -314,7 +349,7 @@ pub fn rowsRule(store: *const @import("../contract/store.zig").Store, sums: *con
 
 /// Why `T - sum(min(own, G)) <= C` doesn't hold, the charges lost folds
 /// and drops left (`left`) taken off both; null if it does or nothing is
-/// bound. A VOPR rule.
+/// bound. A VOPR rule, for a share bound once and never re-bound.
 pub fn boundRule(store: *const @import("../contract/store.zig").Store, left: *const Sums) ?[]const u8 {
     const read: ReadView = .{ .store = @constCast(store) };
     const l = limits(read) orelse return null;
@@ -357,7 +392,7 @@ pub fn totalRule(store: *const @import("../contract/store.zig").Store) ?[]const 
 
 test "run share: a namespace is admitted within what it may always hold, or within its limit while the shard has room; the limit is an eighth of the budget, raised to the floor and held to the budget" {
     // A budget of 256 MiB: the limit is an eighth of it.
-    const big: Limits = .{ .budget = 256 << 20, .limit = 32 << 20, .always = (256 << 20) / ns_table.MAX_LIVE };
+    const big: Limits = .{ .budget = 256 << 20, .limit = 32 << 20, .always = (256 << 20) / ns_table.CAPACITY };
     try std.testing.expect(judge(big, 0, 0, 1000) == null);
     try std.testing.expectEqual(Over.Kind.own, judge(big, big.limit - 999, 0, 1000).?.kind);
     try std.testing.expect(judge(big, big.limit - 1000, 0, 1000) == null);
@@ -506,7 +541,10 @@ test "run share fills: with the budget full a light namespace starts up to what 
     const r = l.always / 4;
     for (0..8) |i| _ = try f.fill(@intCast(100 + i), r * 64, 1 << 20);
     try std.testing.expectEqual(Over.Kind.own, (try f.start(100, r * 64)).?.kind);
-    try std.testing.expect(f.total() + r * 64 > l.budget);
+    // Eight limits fall short of the budget by its rounding: a ninth takes
+    // what is left.
+    _ = try f.fill(99, r, 1 << 20);
+    try std.testing.expect(f.total() + r > l.budget);
     try std.testing.expectEqual(@as(usize, 4), try f.fill(7, r, 100));
     try std.testing.expectEqual(Over.Kind.full, (try f.start(7, r)).?.kind);
     try f.delete(7, 2 * r);
@@ -561,7 +599,29 @@ test "run share fills: every namespace the shard may hold at what it may always 
     const l = f.limitsOf();
     const r = l.always / 2;
     for (0..8) |i| _ = try f.fill(@intCast(100 + i), r * 256, 1 << 20);
-    for (0..ns_table.MAX_LIVE - 8) |i| try std.testing.expectEqual(@as(usize, 2), try f.fill(@intCast(10_000 + i), r, 10));
+    _ = try f.fill(99, r, 1 << 20);
+    for (0..ns_table.CAPACITY - 9) |i| try std.testing.expectEqual(@as(usize, 2), try f.fill(@intCast(10_000 + i), r, 10));
     try f.holds();
-    try std.testing.expect(f.total() > l.budget + (ns_table.MAX_LIVE - 8) * l.always - l.always);
+    try std.testing.expect(f.total() > l.budget + (ns_table.CAPACITY - 9) * l.always - l.always);
+    try std.testing.expect(f.total() <= 2 * l.budget);
+}
+
+test "run share: the room for reserves one after another is what the rule admits in turn" {
+    const l: Limits = .{ .budget = 10_000, .limit = 4_000, .always = 300 };
+    for ([_][3]u64{ .{ 0, 0, 100 }, .{ 250, 9_000, 100 }, .{ 3_950, 5_000, 100 }, .{ 0, 9_990, 7 }, .{ 0, 0, 5_000 } }) |c| {
+        const own0 = c[0];
+        const total0 = c[1];
+        const r = c[2];
+        const always = (l.always -| own0) / r;
+        const shared = @min((l.budget -| total0) / r, (l.limit -| own0) / r);
+        const room = @max(always, shared);
+        var own = own0;
+        var total = total0;
+        var n: u64 = 0;
+        while (judgeFigures(l, own, total, r) == null) : (n += 1) {
+            own += r;
+            total += r;
+        }
+        try std.testing.expectEqual(room, n);
+    }
 }

@@ -241,8 +241,9 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
     eb[1..9].* = ownerHash(h.owner);
     out.addRangeIn(fam, h.ns, &eb) catch unreachable;
     try out.addIn(UsageFam.ID, h.ns, "");
-    // A fold or a drop may move what a lost fold or drop left.
-    if (typeOf(e) != .history_chunk) try run_share.addKeys(out, h.ns);
+    // Any of them may move what a lost fold or drop left: a chunk landing
+    // on an orphaned run adds a row it keeps.
+    try run_share.addKeys(out, h.ns);
 }
 
 fn familyId(f: he.Family) u16 {
@@ -281,12 +282,12 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     // and would key rows a move of that slot couldn't find.
     if (router.nsKeySlot(h.ns, h.owner) != msg.slot) return error.Halt;
     const before = usageBytes(view, h.ns);
-    const was = try leftOf(view, e, h);
+    const was = try leftOf(view, h);
     try switch (h.family) {
         .workflow => applyIn(Workflows, view, e, msg, h),
         .action => applyIn(Actions, view, e, msg, h),
     };
-    try moveLeft(view, e, h, was);
+    try moveLeft(view, h, was);
     easedBy(view, h.ns, before, e.payload.len);
 }
 
@@ -554,12 +555,12 @@ fn skipped(view: *View, e: *const Entry, _: []const u8) ApplyError!void {
     const msg = view.message orelse return;
     const h = headOfEntry(e) orelse return;
     const before = usageBytes(view, h.ns);
-    const was = try leftOf(view, e, h);
+    const was = try leftOf(view, h);
     try switch (h.family) {
         .workflow => skippedIn(Workflows, view, e, msg, h),
         .action => skippedIn(Actions, view, e, msg, h),
     };
-    try moveLeft(view, e, h, was);
+    try moveLeft(view, h, was);
     easedBy(view, h.ns, before, e.payload.len);
 }
 
@@ -579,16 +580,15 @@ fn skipped(view: *View, e: *const Entry, _: []const u8) ApplyError!void {
 // namespace's runs without an admission, and the bound states them apart.
 
 /// What `h`'s incarnation's left rows charge, as `view` stages them.
-fn leftOf(view: *View, e: *const Entry, h: Head) ApplyError!u64 {
-    if (typeOf(e) == .history_chunk) return 0;
+fn leftOf(view: *View, h: Head) ApplyError!u64 {
     return switch (h.family) {
         .workflow => leftIn(Workflows, view, h),
         .action => leftIn(Actions, view, h),
     };
 }
 
-fn moveLeft(view: *View, e: *const Entry, h: Head, was: u64) ApplyError!void {
-    const now = try leftOf(view, e, h);
+fn moveLeft(view: *View, h: Head, was: u64) ApplyError!void {
+    const now = try leftOf(view, h);
     if (now > was) try run_share.move(view, h.ns, now - was, 0);
     if (now < was) try run_share.move(view, h.ns, 0, was - now);
 }
@@ -1627,6 +1627,17 @@ test "history usage: an orphaned run's mark grows with the chunks and folds that
     const u = usageOf(t.read(), r.ns);
     try testing.expectEqual(u.bytes, u.orphan_bytes);
     try expectUsageRule(&t);
+    // Its runs are charged every row it keeps, those landed after the mark
+    // too; a later drop takes them all off, nothing past them.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var left: run_share.Sums = .empty;
+    try leftSums(&t.store, arena.allocator(), &left);
+    try testing.expectEqual(left.get(r.ns.int()).?, run_share.heldOf(t.read(), r.ns).own);
+    try t.dropOf(r, 0);
+    try t.pump();
+    try testing.expectEqual(@as(u64, 0), run_share.heldOf(t.read(), r.ns).own);
+    try testing.expectEqual(@as(u64, 0), t.store.share_drift);
 }
 
 test "history usage: an ended row put over one already there (a second final chunk) takes the first's bytes off, so none count twice" {

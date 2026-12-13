@@ -1222,14 +1222,14 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // it holds, never more than a reserve.
     const reserve = startReserve(n.ns, n.run, run.workflow, run.version, run.idempotency_key);
     if (try run_share.verdict(view, n.ns, reserve)) |o| {
-        if (!s.isChild()) return run_share.refuse(out, view, n.ns, o);
+        if (!s.isChild()) return run_share.refuse(out, view, o);
         try view.rollback(mark);
         var wb: [160]u8 = undefined;
-        const k = parent_key orelse return run_share.refuse(out, view, n.ns, o);
-        const p = (try view.get(Parents, k)) orelse return run_share.refuse(out, view, n.ns, o);
+        const k = parent_key orelse return run_share.refuse(out, view, o);
+        const p = (try view.get(Parents, k)) orelse return run_share.refuse(out, view, o);
         // Answered, not refused: counted here, once.
         run_share.count(view.store, o);
-        try reply(view, n.ns, n.run, p.v.parent_slot, .over_quota, run_share.why(&wb, n.ns, if (view.store.place) |pl| pl.group else 0, o));
+        try reply(view, n.ns, n.run, p.v.parent_slot, .over_quota, run_share.why(&wb, if (view.store.place) |pl| pl.group else 0, o));
         try view.delete(Parents, k);
         out.putInt(u8, 0);
         return;
