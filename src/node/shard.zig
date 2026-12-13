@@ -9547,6 +9547,10 @@ pub const Shard = struct {
             // resumed) may have more in its socket than its buffer shows:
             // it is read at this settle, and walked next pass.
             if (conn.closing or conn.peer_closed or conn.resume_queued) continue;
+            // The deadlines keep the client port's slots free. An admin
+            // connection takes none, and an operator's command may take as
+            // long as it takes.
+            if (conn.admin) continue;
             // From the buffer, not the stamp alone: a stamp left by a path
             // that emptied the buffer some other way is never trusted.
             if (conn.write_buf.readable() == 0) {
@@ -25193,6 +25197,20 @@ test "Shard: a request begun before its reads are held for a held request of its
     try std.testing.expect(t.conn.frame_since_ms == null);
     DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t));
     try std.testing.expect(!t.conn.closing);
+}
+
+test "Shard: an admin connection is closed for neither deadline" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.conn.admin = true;
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(81), @sizeOf(proto.RequestHeader) + 3);
+    t.shard.readFromClient(t.conn.fd);
+    _ = t.conn.queueWrite("answers nobody reads");
+    DeadlineTest.walkAt(&t, 0);
+    DeadlineTest.walkAt(&t, @max(WRITE_STALL_MS, DeadlineTest.timeout(&t)) * 2);
+    try std.testing.expect(!t.conn.closing);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.receive_timeouts + t.shard.write_stalls);
 }
 
 test "Shard: a deadline pass that comes late closes nothing; the next one, on time, does" {
