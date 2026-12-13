@@ -6787,6 +6787,7 @@ pub const Shard = struct {
             .last_bar = part.last_bar,
             .bar_bytes = part.bar_bytes,
             .bar_counted_through = part.bar_counted_through,
+            .bar_state_bytes = part.bar_state_bytes,
             .config_index = config_index,
             .config_term = config_term,
             .config = config,
@@ -34982,6 +34983,7 @@ test "Shard: two replicas applying the same log find the same bars, the state a 
         part.wireProjections();
         var last: u64 = 0;
         var since: u64 = 0;
+        var at_last: u64 = 0;
         for (&entries) |*e| {
             var out: persistence_mod.Result = .{};
             out.reset(e);
@@ -34989,11 +34991,13 @@ test "Shard: two replicas applying the same log find the same bars, the state a 
             const res = applyEntryCore(&part, null, e, &out);
             try std.testing.expect(res == .applied);
             // A bar is the first index whose bytes since the last reach the
-            // larger of the minimum and the state before it.
+            // larger of the minimum and the state's size when the last fell.
             since += entry_mod.HEADER_SIZE + e.payload.len;
-            const threshold = @max(600, before);
+            const threshold = @max(600, at_last);
             try std.testing.expectEqual(since >= threshold, part.last_bar != last);
             if (part.last_bar != last) {
+                at_last = before;
+                try std.testing.expectEqual(before, part.bar_state_bytes);
                 since = 0;
                 last = part.last_bar;
                 bars[r][found[r]] = last;
@@ -35022,6 +35026,7 @@ test "Shard: boot replay finds the same bars as live apply did, and the same byt
     defer t.deinit();
     var live_last: u64 = 0;
     var live_bytes: u64 = 0;
+    var live_state: u64 = 0;
     var live_applied: u64 = 0;
     {
         var shard = try t.open();
@@ -35040,23 +35045,41 @@ test "Shard: boot replay finds the same bars as live apply did, and the same byt
         const part = shard.defaultPartition();
         live_last = part.last_bar;
         live_bytes = part.bar_bytes;
+        live_state = part.bar_state_bytes;
         live_applied = shard.raft_node.last_applied;
         try std.testing.expect(live_last > 0);
+        // KV state was there when the last bar fell.
+        try std.testing.expect(live_state > 0);
         try shard.flushSegmentToDisk();
     }
     var shard = try t.open();
     defer shard.deinit();
-    shard.applyDeferredTail();
+    // Replay alone, before this node applies anything of its own: live's
+    // last bar, and the state's size live measured the next one by.
     try std.testing.expectEqual(live_last, shard.defaultPartition().last_bar);
+    try std.testing.expectEqual(live_state, shard.defaultPartition().bar_state_bytes);
+    shard.applyDeferredTail();
     // The reopened node applies entries of its own past what live did (its
-    // term's no-op): the count is live's plus theirs.
-    var extra: u64 = 0;
+    // term's no-op). They count on from live's bytes, against what live
+    // measured the next bar by: the state's size when the last fell, not the
+    // size replay ended with.
+    var last = live_last;
+    var bytes = live_bytes;
     var i = live_applied + 1;
     while (i <= shard.raft_node.last_applied) : (i += 1) {
         const e = shard.raft_node.log.getEntry(i).?;
-        extra += entry_mod.HEADER_SIZE + e.payload.len;
+        bytes += entry_mod.HEADER_SIZE + e.payload.len;
+        if (bytes >= @max(@as(u64, 500), live_state)) {
+            // One bar at most in so few entries.
+            try std.testing.expectEqual(live_last, last);
+            last = i;
+            bytes = 0;
+        }
     }
-    try std.testing.expectEqual(live_bytes + extra, shard.defaultPartition().bar_bytes);
+    const part = shard.defaultPartition();
+    try std.testing.expectEqual(last, part.last_bar);
+    try std.testing.expectEqual(bytes, part.bar_bytes);
+    if (last == live_last) try std.testing.expectEqual(live_state, part.bar_state_bytes);
 }
 
 /// Writes a message to `a`'s outbox as a sender's apply does: staged on a
@@ -39804,6 +39827,7 @@ test "Shard: replicas that applied the same log write snapshots with one digest,
             .last_bar = s,
             .bar_bytes = part.bar_bytes,
             .bar_counted_through = part.bar_counted_through,
+            .bar_state_bytes = part.bar_state_bytes,
             .term_runs = &.{.{ .first_index = 1, .term = 1 }},
             .log_bytes = &part.log_bytes,
             .flushes = null,
@@ -39980,7 +40004,9 @@ test "Shard: while a snapshot being written holds apply, the reap and step dutie
     try std.testing.expect(r.log.lastIndex() - r.last_applied < 32);
     _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "client", "v");
 
-    // The window ends; all of it applies.
+    // The window ends; all of it applies. No bar among what waited: this
+    // state is small, and the next would fall within it and hold again.
+    Partition.test_bar_min_bytes = 1 << 30;
     sh.snapshot_writer.?.cur.?.deadline_ms = Shard.nowMs();
     _ = try sh.tick(0);
     try std.testing.expect(!sh.applyHeld());

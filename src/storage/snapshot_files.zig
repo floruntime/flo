@@ -491,6 +491,7 @@ fn testSnapshot(td: *const TestDir, s: u64, salt: u8, stop: StopAt) ![]u8 {
         .last_bar = s,
         .bar_bytes = 0,
         .bar_counted_through = s,
+        .bar_state_bytes = 0,
         .config_index = 0,
         .config_term = 0,
         .config = "",
