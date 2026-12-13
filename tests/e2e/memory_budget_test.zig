@@ -465,3 +465,109 @@ test "e2e/memory_budget: past its share a shard refuses a signal, but takes one 
     }
     try testing.expect(done);
 }
+
+/// A workflow `wf` in `ns` whose runs wait for a signal, and a run of it
+/// started then cancelled: one completed run. Returns the run's start
+/// result, or null when the start was refused (its result in `refused`).
+fn endOneRun(ctx: *stdx.testing.TestContext, ns: []const u8, wf: []const u8, refused: *?stdx.testing.CommandResult, ids: *std.ArrayList([]u8)) !bool {
+    var r = try ctx.execResult(&.{ "workflow", "start", wf, "{}", "-o", "json", "-n", ns });
+    if (r.exit_code != 0) {
+        refused.* = r;
+        return false;
+    }
+    defer r.deinit();
+    const parsed = try std.json.parseFromSlice(struct { run_id: []const u8 }, testing.allocator, r.stdout, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try ctx.exec(&.{ "workflow", "cancel", parsed.value.run_id, "-n", ns });
+    try ids.append(testing.allocator, try testing.allocator.dupe(u8, parsed.value.run_id));
+    return true;
+}
+
+fn createWaitingWorkflow(ctx: *stdx.testing.TestContext, ns: []const u8, wf: []const u8) !void {
+    var yb: [512]u8 = undefined;
+    const def = try std.fmt.bufPrint(&yb,
+        \\kind: Workflow
+        \\name: {s}
+        \\version: 1.0.0
+        \\start:
+        \\  wait_for_signal:
+        \\    type: proceed
+        \\  transitions:
+        \\    success: flo.Completed
+        \\
+    , .{wf});
+    var fb: [64]u8 = undefined;
+    const path = try stdx.testing.writeTempYaml(testing.allocator, def, try std.fmt.bufPrint(&fb, "completed-share-{s}-{s}.yaml", .{ ns, wf }));
+    defer stdx.testing.cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", ns });
+}
+
+test "e2e/memory_budget: a namespace whose completed runs hold their share is refused memory_share on a start; its data writes and another namespace's starts are taken, and deletes let it start again" {
+    const env: []const [2][]const u8 = &.{.{ src.node.test_faults.SHARE_ENV, "262144" }};
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .dashboard_enabled = true, .metrics_enabled = true, .faults = true },
+        .env = env,
+    });
+    defer ctx.deinit();
+    var http = try ctx.createDashboardHttp();
+    defer http.deinit();
+    for (0..100) |_| {
+        var resp = try http.get("/api/v1/metrics");
+        defer resp.deinit();
+        if (std.mem.indexOf(u8, resp.body, "\"share_bytes\":262144") != null) break;
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    } else return error.ShareNeverBound;
+    try ctx.exec(&.{ "namespace", "create", "heavy" });
+    try ctx.exec(&.{ "namespace", "create", "light" });
+    try createWaitingWorkflow(ctx, "heavy", "hw");
+    try createWaitingWorkflow(ctx, "light", "lw");
+
+    var ids: std.ArrayList([]u8) = .empty;
+    defer {
+        for (ids.items) |id| testing.allocator.free(id);
+        ids.deinit(testing.allocator);
+    }
+    var refused: ?stdx.testing.CommandResult = null;
+    defer if (refused) |*r| r.deinit();
+    // A third of the share is the shard's completed-run budget, and the one
+    // namespace holding runs may hold all of it: tens of runs.
+    while (ids.items.len < 400) if (!try endOneRun(ctx, "heavy", "hw", &refused, &ids)) break;
+    const r = refused orelse return error.NeverRefused;
+    try testing.expectEqual(@as(u8, 3), r.exit_code);
+    try testing.expect(r.stderrContains("[limit/memory_share]"));
+    try testing.expect(r.stderrContains("delete runs to start more"));
+    try testing.expect(ids.items.len > 10);
+    // Its data writes are the gate's, not the share's.
+    try ctx.exec(&.{ "kv", "set", "k", "v", "-n", "heavy" });
+    var got = try ctx.execResult(&.{ "kv", "get", "k", "-n", "heavy" });
+    defer got.deinit();
+    try testing.expect(std.mem.indexOf(u8, got.stdout, "v") != null);
+    // Another namespace starts, and ends, a run.
+    var light_ids: std.ArrayList([]u8) = .empty;
+    defer {
+        for (light_ids.items) |id| testing.allocator.free(id);
+        light_ids.deinit(testing.allocator);
+    }
+    var light_refused: ?stdx.testing.CommandResult = null;
+    defer if (light_refused) |*lr| lr.deinit();
+    try testing.expect(try endOneRun(ctx, "light", "lw", &light_refused, &light_ids));
+    // The operator sees the shard's figures.
+    var metrics = try ctx.createMetricsHttp();
+    defer metrics.deinit();
+    // Refreshed on the shard's tick: asked until it shows.
+    for (0..100) |i| {
+        var resp = try metrics.get("/status");
+        defer resp.deinit();
+        if (std.mem.indexOf(u8, resp.body, "\"namespaces\":2,\"refusals\":1}") != null) break;
+        if (i == 99) {
+            std.debug.print("status: {s}\n", .{resp.body});
+            return error.CompletedRunsNeverShown;
+        }
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    }
+    // Deletes bring it under: it starts again.
+    for (ids.items[0..4]) |id| try ctx.exec(&.{ "workflow", "run-delete", id, "-n", "heavy" });
+    var again = try ctx.execResult(&.{ "workflow", "start", "hw", "{}", "-n", "heavy" });
+    defer again.deinit();
+    try testing.expectEqual(@as(u8, 0), again.exit_code);
+}

@@ -1567,6 +1567,8 @@ pub const WorkflowHandler = struct {
         // Its namespace's completed runs here hold their share: refused
         // now, as apply would, so it spends no start token and logs nothing.
         if (run_share.verdict(self.defsRead(), req.ns_id)) |o| {
+            // Counted with the refusals at apply, on this node.
+            shard.defaultPartition().store.share_refusals += 1;
             var mb: [persistence_mod.Result.MESSAGE_MAX]u8 = undefined;
             shard.sendRefusal(conn, req.header.request_id, .limit, .{ .reason = .memory_share, .ran = .no, .message = run_share.why(&mb, req.ns_id, shard.id, o) });
             return null;
