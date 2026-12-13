@@ -417,3 +417,46 @@ test "e2e/connections: clients that are answered and close free their connection
     stdx.time.sleep(std.time.ns_per_s);
     try testing.expectEqual(baseline, try connectionsNow(server.getMetricsPort()));
 }
+
+test "e2e/connections: a request not sent in full in time is refused and closed; a silent connection is kept" {
+    const allocator = testing.allocator;
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .extra_config = "[server]\nrequest_receive_timeout_ms = 1000\n" });
+    defer server.deinit();
+    try server.start();
+    const port = server.getPort();
+
+    var builder = RequestBuilder.init(allocator);
+    var body: [64]u8 = undefined;
+    const request = builder.build(proto.OpCode.kv_get, "default", "a-key", try kv_ops.plainGetBody(&body), "");
+    var frame: [256]u8 = undefined;
+    const whole = try request.serialize(&frame);
+
+    const silent = try connectKept(port);
+    defer _ = c.close(silent);
+    const cut = try connectKept(port);
+    defer _ = c.close(cut);
+    const header = @sizeOf(proto.RequestHeader);
+    try testing.expectEqual(@as(isize, header + 3), c.write(cut, whole.ptr, header + 3));
+
+    // Refused with its request id, then closed, within the second's walk.
+    var got: [512]u8 = undefined;
+    var total: usize = 0;
+    var ended = false;
+    for (0..600) |_| {
+        const n = c.read(cut, got[total..].ptr, got.len - total);
+        if (n == 0) {
+            ended = true;
+            break;
+        }
+        if (n > 0) total += @intCast(n) else stdx.time.sleep(10 * std.time.ns_per_ms);
+    }
+    try testing.expect(ended);
+    const resp = try proto.Response.parse(got[0..total]);
+    try testing.expectEqual(request.header.request_id, resp.header.request_id);
+    try testing.expectEqual(@backingInt(proto.StatusCode.bad_request), resp.header.status);
+    try testing.expectEqualStrings("bad request: request not received in full in time", (try resp.refused()).message);
+
+    // Nothing sent: no deadline.
+    try testing.expect(!closedByServer(silent));
+    try expectKvServes(allocator, server);
+}

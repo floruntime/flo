@@ -130,6 +130,8 @@ pub const RuntimeConfig = struct {
     /// value is used as given. Over it, a new connection is accepted and closed
     /// at once rather than held.
     max_connections: u32 = 0,
+    /// `[server] request_receive_timeout_ms`: each shard's receive deadline.
+    request_receive_timeout_ms: u32 = 15_000,
     /// With async_flush, refuse new writes once flushing has been failing for
     /// this many seconds, or this many MiB sit unflushed — rather than ack more
     /// writes that aren't on disk. 0 on either disables that bound. No effect
@@ -1448,6 +1450,7 @@ const ShardBoot = struct {
                     .async_flush_bound_ms = @as(u64, rt.config.async_flush_bound_seconds) * 1000,
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
                     .snapshots = rt.config.snapshots == .write,
+                    .request_receive_timeout_ms = rt.config.request_receive_timeout_ms,
                 },
             )) |shard| {
                 self.shards[i] = shard;

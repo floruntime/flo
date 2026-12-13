@@ -748,6 +748,15 @@ pub const Shard = struct {
     /// unflushed write anyway.
     async_flush_bound_ms: u64,
     async_flush_bound_bytes: u64,
+    /// How long a client may take to send the rest of a request it has
+    /// begun, counted while its reads are on (`checkDeadlines`).
+    request_receive_timeout_ms: u64,
+    /// When `checkDeadlines` next walks the connections.
+    deadline_check_ms: u64 = 0,
+    /// Connections closed for a request not sent in full in time, or for
+    /// answers left untaken for `WRITE_STALL_MS`.
+    receive_timeouts: u64 = 0,
+    write_stalls: u64 = 0,
 
     /// Where the Raft node persists its term and vote (null if ephemeral).
     hard_state_store: ?*HardStateStore,
@@ -1042,6 +1051,8 @@ pub const Shard = struct {
         async_flush_bound_bytes: u64 = 0,
         /// `[storage] snapshots = "write"`: a snapshot at each bar.
         snapshots: bool = false,
+        /// `[server] request_receive_timeout_ms`.
+        request_receive_timeout_ms: u64 = DEFAULT_REQUEST_RECEIVE_TIMEOUT_MS,
 
         fn cancelled(self: Boot) bool {
             const cancel = self.cancel orelse return false;
@@ -1572,6 +1583,7 @@ pub const Shard = struct {
             // an unflushed write, so there is nothing to hold back.
             .async_flush_bound_ms = if (durability == .async_flush) boot.async_flush_bound_ms else 0,
             .async_flush_bound_bytes = if (durability == .async_flush) boot.async_flush_bound_bytes else 0,
+            .request_receive_timeout_ms = boot.request_receive_timeout_ms,
             .join_first_asked_ms = 0,
             .join_warned_ms = 0,
             .join_refused_warn_ms = 0,
@@ -9025,6 +9037,7 @@ pub const Shard = struct {
 
     /// Try to parse and dispatch request(s) from a connection's read buffer.
     fn processRequests(self: *Shard, fd: i32, conn: *Connection) void {
+        defer noteFrameClock(conn, nowMs());
         self.runRequests(fd, conn);
         // Read again once the request it waited on has gone or been refused.
         if (conn.reads_held and conn.waiting == null and conn.reentries_held == 0 and !conn.reads_paused and !conn.closing) {
@@ -9104,6 +9117,9 @@ pub const Shard = struct {
             const consumed = header_size + req.header.payload_length;
             conn.read_buf.consume(consumed);
             conn.give_up_bytes -|= consumed;
+            // Taken whole: what comes next starts a clock of its own.
+            conn.frame_spent_ms = 0;
+            conn.frame_since_ms = null;
 
             // Dispatch request, detecting if the handler sent a response
             const queued_before = conn.bytes_queued - conn.deferred_queued;
@@ -9159,6 +9175,7 @@ pub const Shard = struct {
         conn.reads_held = false; // interest is this pause's now
         conn.paused_progress_ms = @import("stdx").time.monotonicMs();
         self.paused_count += 1;
+        noteFrameClock(conn, conn.paused_progress_ms);
         self.reactor.modifyInterests(fd, .{ .readable = false, .writable = true }) catch self.noteArmFailure("interest", fd);
     }
 
@@ -9169,6 +9186,7 @@ pub const Shard = struct {
         const held = conn.reentries_held > 0;
         conn.reads_held = held;
         self.paused_count -= 1;
+        noteFrameClock(conn, nowMs());
         // A client that closed its side is never read again.
         self.reactor.modifyInterests(fd, .{ .readable = !held and !conn.peer_closed, .writable = conn.hasPendingWrites() }) catch self.noteArmFailure("interest", fd);
         // What it had already sent runs at the end of the tick, not inside
@@ -9222,6 +9240,7 @@ pub const Shard = struct {
         std.debug.assert(conn.waiting == null);
         conn.waiting = w;
         self.setReason(conn, w.reason);
+        noteFrameClock(conn, nowMs());
         // A request waiting for the first time joins the back of the line; one
         // that lost the room it was resumed for keeps its place.
         if (conn.head_since_ms == null) {
@@ -9450,6 +9469,7 @@ pub const Shard = struct {
     /// connection had buffered once its answers drained or it stalled.
     fn settleConnections(self: *Shard) void {
         self.liftStalledPauses();
+        self.checkDeadlines(nowMs());
         if (self.pending_cancels.items.len > 0) self.sendPendingCancels();
         self.resumeReentries();
         self.resumeWaiting();
@@ -9479,6 +9499,77 @@ pub const Shard = struct {
         self.countPaused();
     }
 
+    /// Keep `conn`'s receive clock: it counts only while the head of its
+    /// read buffer is an incomplete request and its reads are on, so time
+    /// it spends paused or held for its own whole requests is never
+    /// charged to it. The walk calls it too, so a state no caller noted is
+    /// put right within a pass.
+    fn noteFrameClock(conn: *Connection, now: u64) void {
+        const partial = conn.read_buf.readable() > 0 and !holdsWholeRequest(conn);
+        if (!partial) {
+            conn.frame_spent_ms = 0;
+            conn.frame_since_ms = null;
+            return;
+        }
+        const gated = conn.reads_paused or conn.reads_held or conn.waiting != null or
+            conn.reentries_held > 0 or conn.peer_closed or conn.closing;
+        if (conn.frame_since_ms) |since| {
+            if (gated) {
+                conn.frame_spent_ms +|= now -| since;
+                conn.frame_since_ms = null;
+            }
+        } else if (!gated) conn.frame_since_ms = now;
+    }
+
+    /// Once a second, close what holds a slot with nothing coming:
+    /// a request begun and not sent in full within
+    /// `request_receive_timeout_ms` of reads being on, and answers no byte
+    /// of which was taken for `WRITE_STALL_MS`. A connection whose client
+    /// closed its side has its linger instead. Marked here, closed by the
+    /// settle's close loop.
+    fn checkDeadlines(self: *Shard, now: u64) void {
+        if (now < self.deadline_check_ms) return;
+        self.deadline_check_ms = now + DEADLINE_CHECK_MS;
+        var it = self.connections.iterator();
+        while (it.next()) |entry| {
+            const fd = entry.key_ptr.*;
+            const conn = entry.value_ptr.*;
+            if (conn.closing or conn.peer_closed) continue;
+            // From the buffer, not the stamp alone: a stamp left by a path
+            // that emptied the buffer some other way is never trusted.
+            if (conn.write_buf.readable() == 0) {
+                conn.write_progress_ms = 0;
+            } else if (conn.write_progress_ms == 0) {
+                conn.write_progress_ms = now;
+            } else if (now -| conn.write_progress_ms >= WRITE_STALL_MS) {
+                self.write_stalls += 1;
+                log.info("shard {d}: closing connection {d}: its answers went untaken for {d} s", .{ self.id, conn.id, WRITE_STALL_MS / 1000 });
+                self.markClosing(fd);
+                continue;
+            }
+            noteFrameClock(conn, now);
+            const since = conn.frame_since_ms orelse continue;
+            if (conn.frame_spent_ms +| (now -| since) < self.request_receive_timeout_ms) continue;
+            self.refuseUnfinished(fd, conn);
+        }
+    }
+
+    /// A request not sent in full in time: say so if the header came (its
+    /// request id), then close.
+    fn refuseUnfinished(self: *Shard, fd: i32, conn: *Connection) void {
+        self.receive_timeouts += 1;
+        const header_size = @sizeOf(proto.RequestHeader);
+        var head: [header_size]u8 = undefined;
+        var request_id: u64 = 0;
+        if (conn.read_buf.copyOut(&head) == header_size) {
+            const h = std.mem.bytesToValue(proto.RequestHeader, &head);
+            if (h.magic == proto.MAGIC and !h.foreign()) request_id = h.request_id;
+        }
+        self.sendRefusal(conn, request_id, .bad_request, .{ .reason = .malformed, .ran = .no, .message = "bad request: request not received in full in time" });
+        self.flushToClient(fd);
+        self.markClosing(fd);
+    }
+
     /// The client closed its side (a read of 0). It is still answered:
     /// what it sent whole has run, and what is out for it comes back. Then
     /// `settlePeerClosed` closes it. A trailing partial request can never
@@ -9489,6 +9580,9 @@ pub const Shard = struct {
         std.debug.assert(!conn.peer_closed);
         conn.peer_closed = true;
         conn.peer_closed_at_ms = nowMs();
+        // Its linger is the only clock it has now.
+        conn.frame_spent_ms = 0;
+        conn.frame_since_ms = null;
         // Every read runs what it completed before the next, and a gate stops
         // reading, so only a partial request is left here. A whole one would
         // be a request dropped unanswered.
@@ -10608,6 +10702,18 @@ pub const FORWARD_TIMEOUT_MS: u64 = 5000;
 /// side and then waits longer than this for a blocking read or long poll is
 /// not supported: it is closed here, like one that left.
 pub const PEER_CLOSED_LINGER_MS: u64 = FORWARD_TIMEOUT_MS + 3_000;
+
+/// `[server] request_receive_timeout_ms` when it isn't set.
+pub const DEFAULT_REQUEST_RECEIVE_TIMEOUT_MS: u64 = 15_000;
+
+/// How long a connection may hold answers its client takes none of before
+/// it is closed. A client that reads at all, however slowly, resets it;
+/// one parked on a long poll has nothing unsent.
+pub const WRITE_STALL_MS: u64 = 30_000;
+
+/// How often `checkDeadlines` walks the connections: the resolution of
+/// both deadlines.
+const DEADLINE_CHECK_MS: u64 = 1_000;
 
 /// Peer-closed connections whose tables `settlePeerClosed` walks a pass.
 pub const PEER_CLOSED_SCANS_PER_PASS: usize = 16;
@@ -24979,6 +25085,199 @@ test "Shard: a client waiting for room that closes its side still has every requ
     try std.testing.expectEqual(@as(usize, 3), got);
     try std.testing.expectEqualSlices(u64, &.{ 700, 701, 702 }, &ids);
     try std.testing.expectEqual(@as(u64, 0), a.peer_closed_owed);
+}
+
+const DeadlineTest = struct {
+    /// The deadline walk as if `ms` from now: each call walks.
+    fn walkAt(t: *ReadTest, ms: u64) void {
+        t.shard.deadline_check_ms = 0;
+        t.shard.checkDeadlines(Shard.nowMs() + ms);
+    }
+
+    fn timeout(t: *ReadTest) u64 {
+        return t.shard.request_receive_timeout_ms;
+    }
+
+    /// The one answer the client got, by its request id and status.
+    fn refusal(t: *ReadTest, buf: []u8) !proto.Response {
+        var total: usize = 0;
+        while (true) {
+            const n = std.c.recv(t.pair[1], buf[total..].ptr, buf.len - total, std.c.MSG.DONTWAIT);
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        return proto.Response.parse(buf[0..total]);
+    }
+};
+
+test "Shard: a request begun and not sent in full in time is refused with its id, and its connection closed" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(77), @sizeOf(proto.RequestHeader) + 3);
+    t.shard.readFromClient(fd);
+    DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t) - 1_000);
+    try std.testing.expect(!t.conn.closing);
+    DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t));
+    try std.testing.expect(t.conn.closing);
+    try std.testing.expectEqual(@as(u64, 1), t.shard.receive_timeouts);
+    var buf: [512]u8 = undefined;
+    const r = try DeadlineTest.refusal(&t, &buf);
+    try std.testing.expectEqual(@as(u64, 77), r.header.request_id);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), r.header.status);
+    try std.testing.expectEqualStrings("bad request: request not received in full in time", (try r.refused()).message);
+    try std.testing.expectEqual(proto.Reason.malformed, (try r.refused()).reason);
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+}
+
+test "Shard: a request begun with less than its header is refused with no id when its time runs out" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(77), 5);
+    t.shard.readFromClient(t.conn.fd);
+    DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t));
+    try std.testing.expect(t.conn.closing);
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqual(@as(u64, 0), (try DeadlineTest.refusal(&t, &buf)).header.request_id);
+}
+
+test "Shard: a request's time is its own: bytes that keep coming don't extend it, and the next request starts afresh" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    const wire = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(1));
+    defer std.testing.allocator.free(wire);
+    // Its first part, then more of it: still the first part's clock.
+    _ = std.c.write(t.pair[1], wire.ptr, 10);
+    t.shard.readFromClient(fd);
+    t.conn.frame_spent_ms = DeadlineTest.timeout(&t) - 1;
+    _ = std.c.write(t.pair[1], wire[10..].ptr, 5);
+    t.shard.readFromClient(fd);
+    try std.testing.expectEqual(DeadlineTest.timeout(&t) - 1, t.conn.frame_spent_ms);
+    // The rest, and part of the next: the first is taken, the second's clock
+    // starts at nothing.
+    const next = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(2));
+    defer std.testing.allocator.free(next);
+    _ = std.c.write(t.pair[1], wire[15..].ptr, wire.len - 15);
+    _ = std.c.write(t.pair[1], next.ptr, 10);
+    t.shard.readFromClient(fd);
+    try std.testing.expectEqual(@as(u64, 0), t.conn.frame_spent_ms);
+    DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t) - 1_000);
+    try std.testing.expect(!t.conn.closing);
+}
+
+test "Shard: a silent connection, and one parked on a blocking read, are never closed for time" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    DeadlineTest.walkAt(&t, 10 * DeadlineTest.timeout(&t));
+    try std.testing.expect(!t.conn.closing);
+    // Parked on a read: its request taken whole, nothing unsent.
+    try std.testing.expect(t.shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = t.conn.replyTo(), .request_id = 5, .key = "not-there-yet", .timeout_ms = 300_000 }));
+    DeadlineTest.walkAt(&t, 2 * WRITE_STALL_MS);
+    try std.testing.expect(!t.conn.closing);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.receive_timeouts + t.shard.write_stalls);
+}
+
+test "Shard: a request begun before its reads were paused isn't charged for the pause, and is once they resume" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(1), 10);
+    t.shard.readFromClient(fd);
+    t.shard.pauseReads(fd, t.conn);
+    try std.testing.expect(t.conn.frame_since_ms == null);
+    DeadlineTest.walkAt(&t, 3 * DeadlineTest.timeout(&t));
+    try std.testing.expect(!t.conn.closing);
+    t.shard.resumeReads(fd, t.conn);
+    try std.testing.expect(t.conn.frame_since_ms != null);
+    DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t));
+    try std.testing.expect(t.conn.closing);
+}
+
+test "Shard: a whole request held unrun behind a wait or a held request is never closed for time" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.shard.request_receive_timeout_ms = 1_000;
+    const wire = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(1));
+    defer std.testing.allocator.free(wire);
+    _ = t.conn.read_buf.write(wire);
+    t.conn.reentries_held = 1;
+    DeadlineTest.walkAt(&t, 60_000);
+    try std.testing.expect(!t.conn.closing);
+    t.conn.reentries_held = 0;
+    t.conn.waiting = .{ .reason = @fromBackingInt(@intCast(0)), .target = 0, .blocking = false };
+    DeadlineTest.walkAt(&t, 60_000);
+    try std.testing.expect(!t.conn.closing);
+    t.conn.waiting = null;
+    t.conn.read_buf.consume(t.conn.read_buf.readable());
+}
+
+test "Shard: a half-closed client's unfinished request is left to its linger" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(1), 10);
+    t.conn.forwards_in_flight = 1;
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expect(t.conn.peer_closed);
+    DeadlineTest.walkAt(&t, 2 * WRITE_STALL_MS);
+    try std.testing.expect(!t.conn.closing);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.receive_timeouts + t.shard.write_stalls);
+    t.conn.forwards_in_flight = 0;
+}
+
+test "Shard: answers a client takes none of for 30 s close its connection; one that takes a little now and then keeps it" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    _ = t.conn.queueWrite("answers nobody reads");
+    try std.testing.expect(t.conn.write_progress_ms != 0);
+    // It takes a byte now and then: kept.
+    DeadlineTest.walkAt(&t, WRITE_STALL_MS - 1_000);
+    try std.testing.expect(!t.conn.closing);
+    t.conn.consumeWritten(1);
+    DeadlineTest.walkAt(&t, WRITE_STALL_MS - 1_000);
+    try std.testing.expect(!t.conn.closing);
+    // Then none, past the stall: closed, through the deferred close.
+    DeadlineTest.walkAt(&t, WRITE_STALL_MS);
+    try std.testing.expect(t.conn.closing);
+    try std.testing.expectEqual(@as(u64, 1), t.shard.write_stalls);
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+}
+
+test "Shard: a stalled writer whose pause was lifted still counts toward the stall" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    _ = t.conn.queueWrite("answers nobody reads");
+    t.shard.pauseReads(fd, t.conn);
+    t.conn.pacing_off = true;
+    t.shard.resumeReads(fd, t.conn);
+    DeadlineTest.walkAt(&t, WRITE_STALL_MS);
+    try std.testing.expect(t.conn.closing);
+}
+
+test "Shard: a half-closed client with answers unsent is left to its linger, not the stall" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(t.conn.fd);
+    _ = t.conn.queueWrite("answers nobody reads");
+    DeadlineTest.walkAt(&t, WRITE_STALL_MS);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.write_stalls);
+    try std.testing.expect(!t.conn.closing);
 }
 
 test "Shard: part of a request, then the rest, is answered and the connection stays open" {
