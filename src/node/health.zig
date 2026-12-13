@@ -119,6 +119,57 @@ pub const Removal = struct {
     }
 };
 
+/// One shard's snapshot writer, as its thread last published it. Numbers
+/// only: a namespace is its id, never its name.
+pub const Snapshots = struct {
+    on: Atomic(bool) = .init(false),
+    /// The bar of the last root written since the server started (0 for
+    /// none), how long ago, and the bars seen since.
+    last_root: Atomic(u64) = .init(0),
+    root_age_ms: Atomic(u64) = .init(0),
+    bars_since_root: Atomic(u64) = .init(0),
+    written: Atomic(u64) = .init(0),
+    /// Windows that reached their deadline; writes that failed; snapshots
+    /// dropped when the shard stopped applying or its log was cut.
+    abandoned: Atomic(u64) = .init(0),
+    failed: Atomic(u64) = .init(0),
+    dropped: Atomic(u64) = .init(0),
+    skipped_busy: Atomic(u64) = .init(0),
+    skipped_too_large: Atomic(u64) = .init(0),
+    skipped_memory: Atomic(u64) = .init(0),
+    /// The last bar passed for the store's size: 0 for none.
+    skip_bar: Atomic(u64) = .init(0),
+    skip_memory: Atomic(bool) = .init(false),
+    skip_store_bytes: Atomic(u64) = .init(0),
+    skip_ceiling_bytes: Atomic(u64) = .init(0),
+    skip_top_ns: Atomic(u64) = .init(0),
+
+    fn write(self: *const Snapshots, w: anytype) !void {
+        if (!self.on.load(.monotonic)) return;
+        try w.print(",\"snapshots\":{{\"last_root\":{d},\"root_age_ms\":{d},\"bars_since_root\":{d},\"written\":{d},\"abandoned\":{d},\"failed\":{d},\"dropped\":{d},\"skipped\":{{\"busy\":{d},\"too_large\":{d},\"memory\":{d}}}", .{
+            self.last_root.load(.monotonic),
+            self.root_age_ms.load(.monotonic),
+            self.bars_since_root.load(.monotonic),
+            self.written.load(.monotonic),
+            self.abandoned.load(.monotonic),
+            self.failed.load(.monotonic),
+            self.dropped.load(.monotonic),
+            self.skipped_busy.load(.monotonic),
+            self.skipped_too_large.load(.monotonic),
+            self.skipped_memory.load(.monotonic),
+        });
+        const bar = self.skip_bar.load(.monotonic);
+        if (bar > 0) try w.print(",\"last_skip\":{{\"bar\":{d},\"reason\":\"{s}\",\"store_bytes\":{d},\"ceiling_bytes\":{d},\"top_log_namespace_id\":{d}}}", .{
+            bar,
+            if (self.skip_memory.load(.monotonic)) "memory" else "too_large",
+            self.skip_store_bytes.load(.monotonic),
+            self.skip_ceiling_bytes.load(.monotonic),
+            self.skip_top_ns.load(.monotonic),
+        });
+        try w.writeAll("}");
+    }
+};
+
 pub const ShardSlot = struct {
     /// Shard 0's last committed clean budget, in bytes (0 before one is):
     /// every shard's leader binds its share from it. Written on shard 0's slot.
@@ -168,6 +219,11 @@ pub const ShardSlot = struct {
     snapshot_skipped_leader_not_ready: Atomic(u64) = .init(0),
     /// The bar apply is suspended at, and for how long in ms; 0 with none.
     snapshot_bar: Atomic(u64) = .init(0),
+    /// The shard's snapshots, when it writes them.
+    snapshots: Snapshots = .{},
+    /// The encoded bytes of the shard's store: what a snapshot of it
+    /// writes, and what stays resident while another shard writes its own.
+    store_bytes: Atomic(u64) = .init(0),
     /// Snapshot bars: the last one's index (0 before the first), the logical
     /// bytes applied since, and how many more bring the next.
     bar_last: Atomic(u64) = .init(0),
@@ -340,6 +396,7 @@ pub const NodeHealth = struct {
             if (skipped > 0) try w.print(",\"snapshot_skipped_leader_not_ready\":{d}", .{skipped});
             const bar_threshold = s.bar_threshold.load(.monotonic);
             if (bar_threshold > 0) try w.print(",\"bars\":{{\"last\":{d},\"bytes\":{d},\"threshold\":{d}}}", .{ s.bar_last.load(.monotonic), s.bar_bytes.load(.monotonic), bar_threshold });
+            try s.snapshots.write(w);
             const rc = s.reclaim.get();
             if (rc.finished_ms > 0) {
                 try w.print(",\"reclaim\":{{\"through\":{d},\"binding\":\"{s}\",\"view\":\"{s}\",\"pinned_bytes\":{d},\"pass_age_ms\":{d}", .{ rc.through, Reclaim.termName(rc), Reclaim.roleName(rc), rc.pinned_bytes, @import("stdx").time.monotonicMs() -| rc.finished_ms });
@@ -752,4 +809,53 @@ test "health: /status shows a shard's reclaim view once a pass published it, wit
 fn laneName(byte: u8) []const u8 {
     const lane = @import("../contract/channels.zig").Lane.from(byte) orelse return "unknown";
     return @tagName(lane);
+}
+
+test "health: /status shows a shard's snapshots when it writes them, the last bar passed for size by numbers alone, and nothing on a shard that writes none" {
+    var h = try NodeHealth.init(testing.allocator, 1, 2);
+    defer h.deinit(testing.allocator);
+    h.accepting.store(true, .release);
+    const sn = &h.shards[0].snapshots;
+    sn.on.store(true, .monotonic);
+    sn.last_root.store(900, .monotonic);
+    sn.root_age_ms.store(1500, .monotonic);
+    sn.bars_since_root.store(2, .monotonic);
+    sn.written.store(3, .monotonic);
+    sn.abandoned.store(1, .monotonic);
+    sn.skipped_too_large.store(2, .monotonic);
+    sn.skip_bar.store(1100, .monotonic);
+    sn.skip_store_bytes.store(5 << 30, .monotonic);
+    sn.skip_ceiling_bytes.store(1 << 30, .monotonic);
+    sn.skip_top_ns.store(7, .monotonic);
+    h.shards[0].publish(.ok, .leader, 10, 10);
+    h.shards[1].publish(.ok, .leader, 10, 10);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.writeStatus(&out.writer, null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const s = parsed.value.object.get("shards").?.array.items[0].object.get("snapshots").?.object;
+    try testing.expectEqual(@as(i64, 900), s.get("last_root").?.integer);
+    try testing.expectEqual(@as(i64, 1500), s.get("root_age_ms").?.integer);
+    try testing.expectEqual(@as(i64, 2), s.get("bars_since_root").?.integer);
+    try testing.expectEqual(@as(i64, 3), s.get("written").?.integer);
+    try testing.expectEqual(@as(i64, 1), s.get("abandoned").?.integer);
+    try testing.expectEqual(@as(i64, 2), s.get("skipped").?.object.get("too_large").?.integer);
+    const skip = s.get("last_skip").?.object;
+    try testing.expectEqual(@as(i64, 1100), skip.get("bar").?.integer);
+    try testing.expectEqualStrings("too_large", skip.get("reason").?.string);
+    try testing.expectEqual(@as(i64, 5 << 30), skip.get("store_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 1 << 30), skip.get("ceiling_bytes").?.integer);
+    // The namespace by its id: every other value here is a number too.
+    try testing.expectEqual(@as(i64, 7), skip.get("top_log_namespace_id").?.integer);
+    var it = skip.iterator();
+    while (it.next()) |kv| {
+        if (!std.mem.eql(u8, kv.key_ptr.*, "reason")) try testing.expect(kv.value_ptr.* == .integer);
+    }
+    sn.skip_memory.store(true, .monotonic);
+    out.clearRetainingCapacity();
+    try h.writeStatus(&out.writer, null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"reason\":\"memory\"") != null);
+    try testing.expect(parsed.value.object.get("shards").?.array.items[1].object.get("snapshots") == null);
 }

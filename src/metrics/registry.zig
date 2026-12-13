@@ -800,6 +800,11 @@ pub const Reclaim = struct {
     }
 };
 
+/// Why a bar was passed with no snapshot started, as its metric labels it.
+pub const SNAPSHOT_SKIPS = [_][]const u8{ "busy", "too_large", "memory" };
+/// How a snapshot that was started ended.
+pub const SNAPSHOT_ENDS = [_][]const u8{ "written", "abandoned", "failed", "dropped", "superseded" };
+
 /// Per-shard metrics for the thread-per-shard architecture.
 ///
 /// Each CPU-pinned shard thread updates its own ShardMetrics instance via
@@ -940,6 +945,14 @@ pub const ShardMetrics = struct {
     /// Snapshot bars passed without a snapshot by a leader still applying
     /// earlier terms (cumulative).
     snapshot_skipped_leader_not_ready: Atomic(u64) = Atomic(u64).init(0),
+    /// Bars passed with no snapshot started, by `SNAPSHOT_SKIPS`' reason,
+    /// and snapshots started, by how they ended (`SNAPSHOT_ENDS`); all zero
+    /// on a shard that writes none.
+    snapshot_skipped: [SNAPSHOT_SKIPS.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
+    snapshot_ended: [SNAPSHOT_ENDS.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
+    /// Bars seen since the last root was written, and that root's age.
+    snapshot_bars_since_root: Atomic(u64) = Atomic(u64).init(0),
+    snapshot_root_age_ms: Atomic(u64) = Atomic(u64).init(0),
     /// Time-series points the shard holds, and the store bytes they take.
     ts_points: Atomic(u64) = Atomic(u64).init(0),
     ts_point_bytes: Atomic(u64) = Atomic(u64).init(0),
@@ -1238,6 +1251,10 @@ pub const ShardMetrics = struct {
         reactor_orphans_pending: u64,
         flushes_failing_for_ms: u64,
         snapshot_skipped_leader_not_ready: u64,
+        snapshot_skipped: [SNAPSHOT_SKIPS.len]u64,
+        snapshot_ended: [SNAPSHOT_ENDS.len]u64,
+        snapshot_bars_since_root: u64,
+        snapshot_root_age_ms: u64,
         ts_points: u64,
         ts_point_bytes: u64,
         pool_use_bytes: u64,
@@ -1327,6 +1344,18 @@ pub const ShardMetrics = struct {
             .reactor_orphans_pending = self.reactor_orphans_pending.load(.monotonic),
             .flushes_failing_for_ms = self.flushes_failing_for_ms.load(.monotonic),
             .snapshot_skipped_leader_not_ready = self.snapshot_skipped_leader_not_ready.load(.monotonic),
+            .snapshot_skipped = loads: {
+                var out: [SNAPSHOT_SKIPS.len]u64 = undefined;
+                for (&out, &self.snapshot_skipped) |*o, *m| o.* = m.load(.monotonic);
+                break :loads out;
+            },
+            .snapshot_ended = loads: {
+                var out: [SNAPSHOT_ENDS.len]u64 = undefined;
+                for (&out, &self.snapshot_ended) |*o, *m| o.* = m.load(.monotonic);
+                break :loads out;
+            },
+            .snapshot_bars_since_root = self.snapshot_bars_since_root.load(.monotonic),
+            .snapshot_root_age_ms = self.snapshot_root_age_ms.load(.monotonic),
             .ts_points = self.ts_points.load(.monotonic),
             .ts_point_bytes = self.ts_point_bytes.load(.monotonic),
             .pool_use_bytes = self.pool_use_bytes.load(.monotonic),
@@ -2306,6 +2335,10 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_reactor_orphans_pending{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.reactor_orphans_pending });
     try writer.print("flo_shard_flushes_failing_for_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ snap.shard_id, snap.flushes_failing_for_ms / 1000, snap.flushes_failing_for_ms % 1000 });
     try writer.print("flo_shard_snapshot_skipped_total{{shard_id=\"{d}\",reason=\"leader_not_ready\"}} {d}\n", .{ snap.shard_id, snap.snapshot_skipped_leader_not_ready });
+    for (SNAPSHOT_SKIPS, snap.snapshot_skipped) |reason, n| try writer.print("flo_shard_snapshot_skipped_total{{shard_id=\"{d}\",reason=\"{s}\"}} {d}\n", .{ snap.shard_id, reason, n });
+    for (SNAPSHOT_ENDS, snap.snapshot_ended) |result, n| try writer.print("flo_shard_snapshots_total{{shard_id=\"{d}\",result=\"{s}\"}} {d}\n", .{ snap.shard_id, result, n });
+    try writer.print("flo_shard_snapshot_bars_since_root{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.snapshot_bars_since_root });
+    try writer.print("flo_shard_snapshot_root_age_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ snap.shard_id, snap.snapshot_root_age_ms / 1000, snap.snapshot_root_age_ms % 1000 });
     try writer.print("flo_shard_ts_points{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.ts_points });
     try writer.print("flo_shard_ts_point_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.ts_point_bytes });
     try writer.print("flo_shard_pool_use_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.pool_use_bytes });

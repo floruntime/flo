@@ -132,6 +132,7 @@ const DurableLog = durable_log_mod.DurableLog;
 const CatchUp = @import("catch_up.zig").CatchUp;
 const DiskReads = @import("../stream/disk_reads.zig").DiskReads;
 const BulkIo = @import("../storage/bulk_io.zig").BulkIo;
+const BulkTasks = @import("../storage/bulk_io.zig").BulkTasks;
 const raft_log_mod = @import("../raft/log.zig");
 const RaftLog = raft_log_mod.RaftLog;
 const hard_state_mod = @import("../raft/hard_state.zig");
@@ -174,6 +175,8 @@ const log_bytes_mod = @import("../storage/log_bytes.zig");
 const memory_budget = @import("memory_budget.zig");
 const pool = @import("../budget/pool.zig");
 const host_memory = @import("host_memory.zig");
+const snapshot_writer = @import("snapshot_writer.zig");
+const data_format = @import("data_format.zig");
 const quota_walk = @import("../settings/quota_walk.zig");
 const settings_machine = @import("../settings/machine.zig");
 const contract_view = @import("../contract/view.zig");
@@ -805,11 +808,19 @@ pub const Shard = struct {
     /// serialized. Raft runs on, and commit advances; writes committed
     /// meanwhile wait in the pending table and are answered on resume.
     snapshot_window: ?SnapshotWindow = null,
+    /// Writes a snapshot at each bar; null unless `[storage] snapshots`
+    /// asks for them and the shard has a data directory.
+    snapshot_writer: ?snapshot_writer.Writer = null,
+    /// Flushes of the log that reached disk: a snapshot's root waits for
+    /// one after its window opened.
+    snapshot_flushes: u64 = 0,
+    /// What the node may use of memory, for a snapshot's up-front check.
+    snapshot_memory: u64 = 0,
     /// Set while a request's own apply runs: under sync durability its flush
     /// waits for the tick's apply pass, shared by every request read.
     hold_sync_flush: bool = false,
-    /// Tests only: the next bar. Bars proper come with snapshots; until then
-    /// a window opens only here, or at a test fault's entry.
+    /// Tests only: an index whose window opens with no snapshot behind it,
+    /// as a test fault's entry does.
     test_bar: u64 = 0,
     /// Bars a leader still applying earlier terms passed without a snapshot
     /// (cumulative): followers at the same bar take theirs, and this leader's
@@ -902,6 +913,23 @@ pub const Shard = struct {
     /// tick. Room for one entry per connection is reserved as each is
     /// added, so marking never fails.
     closing_fds: std.ArrayListUnmanaged(i32) = .empty,
+    /// Connections whose client closed its side (`notePeerClosed`), closed
+    /// once nothing of theirs is owed or at `PEER_CLOSED_LINGER_MS`. An entry
+    /// names the connection too: one closed another way leaves its entry,
+    /// and its fd may be reused. Reserved like `closing_fds`.
+    peer_closed_fds: std.ArrayListUnmanaged(ConnRef) = .empty,
+    /// Connections lately closed as owing nothing, and how many answers were
+    /// found owed to one anyway: at its close or arriving after. Nonzero is a
+    /// bug: an answer the drained check didn't count was dropped.
+    drained_closed: [16]ConnRef = @splat(.{ .fd = -1, .conn_id = 0 }),
+    drained_closed_next: u8 = 0,
+    peer_closed_owed: u64 = 0,
+    /// Whole requests dropped unrun at a client's close: a bug if nonzero.
+    peer_closed_dropped: u64 = 0,
+    /// Table walks by `settlePeerClosed`, for tests of its bound, and walks
+    /// at a client's close (`notePeerClosed`), one per connection.
+    peer_closed_scans: u64 = 0,
+    peer_closed_first_walks: u64 = 0,
     /// Paused or waiting connections to read again (`flushToClient`, the
     /// stall check, `resumeWaiting`);
     /// their buffered requests run at the end of the tick. The end of the
@@ -1012,6 +1040,8 @@ pub const Shard = struct {
         /// test carries no bound unless it asks for one.
         async_flush_bound_ms: u64 = 0,
         async_flush_bound_bytes: u64 = 0,
+        /// `[storage] snapshots = "write"`: a snapshot at each bar.
+        snapshots: bool = false,
 
         fn cancelled(self: Boot) bool {
             const cancel = self.cancel orelse return false;
@@ -1406,6 +1436,16 @@ pub const Shard = struct {
         // The block's own errdefer for the path ended with the block.
         errdefer if (shard_data_dir) |d| allocator.free(d);
 
+        var snapshots: ?snapshot_writer.Writer = null;
+        errdefer if (snapshots) |*w| w.deinit();
+        if (boot.snapshots) {
+            if (shard_data_dir) |dir| {
+                snapshots = try snapshot_writer.Writer.init(allocator, shard_id, node_id, data_format.CURRENT, dir);
+            } else {
+                log.warn("shard {d}: [storage] snapshots = \"write\" has no effect without a data directory", .{shard_id});
+            }
+        }
+
         // Feed every Raft log append to the segment writer from here on.
         // Attached after replay (a hook active during replay would re-buffer
         // every entry just read) and before bootstrap, so the noop that
@@ -1526,6 +1566,8 @@ pub const Shard = struct {
             .losses = losses,
             .health = boot.health,
             .node_health = boot.node_health,
+            .snapshot_writer = snapshots,
+            .snapshot_memory = if (snapshots != null) host_memory.detect().bytes else 0,
             // The bound only governs async_flush: sync and ephemeral never ack
             // an unflushed write, so there is nothing to hold back.
             .async_flush_bound_ms = if (durability == .async_flush) boot.async_flush_bound_ms else 0,
@@ -1622,6 +1664,9 @@ pub const Shard = struct {
         // Flushes are reaching disk again: end the failing run.
         self.flushes_failing_since_ms = 0;
         self.flushed_index = @max(self.flushed_index, tip);
+        // A snapshot whose pieces are down may have waited for this.
+        self.snapshot_flushes += 1;
+        self.advanceSnapshot();
     }
 
     /// The highest index this shard's crash can't lose: what a channel
@@ -2223,6 +2268,7 @@ pub const Shard = struct {
         self.handbacks.deinit(self.allocator);
         self.skips.deinit(self.allocator);
         self.closing_fds.deinit(self.allocator);
+        self.peer_closed_fds.deinit(self.allocator);
         self.resume_fds.deinit(self.allocator);
         self.waiting_fds.deinit(self.allocator);
         self.pending_cancels.deinit(self.allocator);
@@ -2236,6 +2282,12 @@ pub const Shard = struct {
             _ = std.c.close(fd);
         }
         self.connections.deinit(self.allocator);
+
+        // Before the last flush, which would hand a waiting snapshot's root
+        // to a bulk thread the runtime has stopped: no snapshot job runs
+        // now, and one with no root is deleted when the next begins.
+        if (self.snapshot_writer) |*w| w.deinit();
+        self.snapshot_writer = null;
 
         // Flush pending entries to segment file on shutdown
         self.flushSegmentToDisk() catch |err| {
@@ -2366,6 +2418,7 @@ pub const Shard = struct {
         // Stale entries for closed fds stay until the tick ends, so reserve
         // past them.
         try self.closing_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.closing_fds.items.len);
+        try self.peer_closed_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.peer_closed_fds.items.len);
         const resume_room = self.connections.count() + 1 + self.resume_fds.items.len;
         try self.resume_fds.ensureTotalCapacity(self.allocator, resume_room);
         try self.resume_running.ensureTotalCapacity(self.allocator, resume_room);
@@ -2400,6 +2453,17 @@ pub const Shard = struct {
         // reused it. A stale or duplicate close is then a no-op.
         if (self.connections.get(fd) == null) return;
         log.debug("Shard {d} closing connection: fd={d}", .{ self.id, fd });
+        if (self.connections.get(fd)) |conn| if (conn.drained_close) {
+            // Closed as owing nothing: what the drops below would find, and
+            // any answer that comes for it later, was missed.
+            const owed = self.owedTo(conn);
+            if (owed > 0) {
+                self.peer_closed_owed += owed;
+                log.err("shard {d}: connection {d} was closed as owing nothing with {d} still owed. This is a bug", .{ self.id, conn.id, owed });
+            }
+            self.drained_closed[self.drained_closed_next] = .{ .fd = fd, .conn_id = conn.id };
+            self.drained_closed_next = @intCast((@as(usize, self.drained_closed_next) + 1) % self.drained_closed.len);
+        };
         if (self.connections.get(fd)) |conn| self.waiter_pool.removeByConnection(@intCast(self.id), fd, conn.id, null, @ptrCast(self));
         if (self.forward_count > 0) {
             if (self.connections.get(fd)) |conn| self.dropForwardsFor(fd, conn.id);
@@ -3897,8 +3961,13 @@ pub const Shard = struct {
     /// The client a gather answers, if still connected.
     fn gatherClient(self: *Shard, e: *const Gathers.Entry) ?*Connection {
         if (e.reply_to != null) return null;
-        const conn = self.getConnection(e.fd) orelse return null;
-        return if (conn.id == e.conn_id) conn else null;
+        const conn = self.getConnection(e.fd) orelse {
+            self.noteGoneAnswer(e.fd, e.conn_id);
+            return null;
+        };
+        if (conn.id == e.conn_id) return conn;
+        self.noteGoneAnswer(e.fd, e.conn_id);
+        return null;
     }
 
     /// The gather is done: its client has one fewer request in flight, and
@@ -4338,8 +4407,14 @@ pub const Shard = struct {
     /// its deadline: the client, if still connected, has one fewer request
     /// in flight.
     fn forwardAnswered(self: *Shard, slot: ReplyPool.Slot) ?*Connection {
-        const conn = self.getConnection(slot.fd) orelse return null; // connection gone
-        if (conn.id != slot.conn_id) return null; // fd reused for a new connection
+        const conn = self.getConnection(slot.fd) orelse {
+            self.noteGoneAnswer(slot.fd, slot.conn_id);
+            return null; // connection gone
+        };
+        if (conn.id != slot.conn_id) {
+            self.noteGoneAnswer(slot.fd, slot.conn_id);
+            return null; // fd reused for a new connection
+        }
         conn.forwards_in_flight -|= 1;
         if (slot.class == .blocking) {
             const held = conn.blocking_slots[0..conn.blocking_in_flight];
@@ -5119,8 +5194,8 @@ pub const Shard = struct {
             .socket => |sock| sock,
             .remote => return,
         };
-        const conn = self.getConnection(s.fd) orelse return;
-        if (conn.id != s.conn_id) return;
+        const conn = self.getConnection(s.fd) orelse return self.noteGoneAnswer(s.fd, s.conn_id);
+        if (conn.id != s.conn_id) return self.noteGoneAnswer(s.fd, s.conn_id);
         const req = proto.Request.parse(bytes) catch unreachable; // serialized here
         const prev = self.reentry;
         self.reentry = Reentry.of(conn, req.header.request_id, since, origin, .rerun);
@@ -6232,6 +6307,13 @@ pub const Shard = struct {
             sm.stale_events_dropped.store(self.reactor.stale_events_dropped, .monotonic);
             sm.reactor_internal_op_failures.store(self.reactor.internal_op_failures, .monotonic);
             sm.snapshot_skipped_leader_not_ready.store(self.snapshot_skips_leader_not_ready, .monotonic);
+            if (self.snapshot_writer) |*w| {
+                const st = w.stats;
+                for (&sm.snapshot_skipped, [_]u64{ st.skipped_busy, st.skipped_too_large, st.skipped_memory }) |*m, n| m.store(n, .monotonic);
+                for (&sm.snapshot_ended, [_]u64{ st.written, st.abandoned, st.failed, st.dropped, st.superseded }) |*m, n| m.store(n, .monotonic);
+                sm.snapshot_bars_since_root.store(w.bars_since_root, .monotonic);
+                sm.snapshot_root_age_ms.store(if (w.last_root == 0) 0 else nowMs() -| w.last_root_ms, .monotonic);
+            }
             sm.ts_points.store(self.ts_handler.ts.pointCount(), .monotonic);
             sm.ts_point_bytes.store(self.ts_handler.ts.pointBytes(), .monotonic);
             sm.pool_use_bytes.store(pool.useOf(&self.defaultPartition().store), .monotonic);
@@ -6339,6 +6421,26 @@ pub const Shard = struct {
         const window = self.snapshot_window;
         slot.snapshot_bar.store(if (window) |w| w.s else 0, .monotonic);
         slot.snapshot_suspended_for_ms.store(if (window) |w| nowMs() -| w.opened_ms else 0, .monotonic);
+        slot.store_bytes.store(part.store.encodedBytes(), .monotonic);
+        if (self.snapshot_writer) |*w| {
+            const sn = &slot.snapshots;
+            sn.on.store(true, .monotonic);
+            sn.last_root.store(w.last_root, .monotonic);
+            sn.root_age_ms.store(if (w.last_root == 0) 0 else nowMs() -| w.last_root_ms, .monotonic);
+            sn.bars_since_root.store(w.bars_since_root, .monotonic);
+            sn.written.store(w.stats.written, .monotonic);
+            sn.abandoned.store(w.stats.abandoned, .monotonic);
+            sn.failed.store(w.stats.failed, .monotonic);
+            sn.dropped.store(w.stats.dropped, .monotonic);
+            sn.skipped_busy.store(w.stats.skipped_busy, .monotonic);
+            sn.skipped_too_large.store(w.stats.skipped_too_large, .monotonic);
+            sn.skipped_memory.store(w.stats.skipped_memory, .monotonic);
+            sn.skip_bar.store(w.last_skip.bar, .monotonic);
+            sn.skip_memory.store(w.last_skip.reason == .memory, .monotonic);
+            sn.skip_store_bytes.store(w.last_skip.store_bytes, .monotonic);
+            sn.skip_ceiling_bytes.store(w.last_skip.ceiling_bytes, .monotonic);
+            sn.skip_top_ns.store(w.last_skip.top_ns, .monotonic);
+        }
         slot.flushes_failing_for_ms.store(if (self.flushes_failing_since_ms == 0) 0 else nowMs() -| self.flushes_failing_since_ms, .monotonic);
         if (self.hard_state_store) |hs| {
             slot.hardstate_failures.store(hs.hardstate_failures, .monotonic);
@@ -6422,6 +6524,14 @@ pub const Shard = struct {
         const cu = self.catch_up orelse return;
         cu.bulk = bulk;
         cu.notify = .{ .ctx = self.mailbox, .done = catchUpReadDone };
+    }
+
+    /// From now on this shard's snapshots are written on `tasks`, which
+    /// must outlive this shard's thread.
+    pub fn attachBulkTasks(self: *Shard, tasks: *BulkTasks) void {
+        const w = if (self.snapshot_writer) |*w| w else return;
+        w.bulk = tasks;
+        w.notify = .{ .ctx = self.mailbox, .done = snapshotJobDone };
     }
 
     /// Stream payloads read from disk are back: the reads held on them are
@@ -6615,44 +6725,145 @@ pub const Shard = struct {
         return self.applyThrough(std.math.maxInt(u64));
     }
 
-    /// Whether the entry just applied is a bar, and if so how long a test
-    /// window holds (0 for none). Bars proper come with snapshots.
+    /// Whether apply stops at the entry just applied, and if so how long a
+    /// test window holds (0 for none): a bar when snapshots are written, a
+    /// test's index, or a test fault's entry.
     fn barAt(self: *Shard, e: *const entry_mod.Entry) ?u64 {
         if (self.test_bar != 0 and e.header.index == self.test_bar) return 0;
-        if (comptime BARS_OPEN_WINDOWS) {
-            if (self.defaultPartition().last_bar == e.header.index) return 0;
-        }
+        if (self.snapshot_writer != null and self.defaultPartition().last_bar == e.header.index) return 0;
         if (comptime build_options.test_faults) {
             if (@import("test_faults.zig").of(e) == .snapshot_window) return TEST_FAULT_WINDOW_MS;
         }
         return null;
     }
 
-    /// At bar `s`, just applied: suspend apply while the state at it is
+    /// At bar `e`, just applied: suspend apply while the state at it is
     /// serialized, unless this node leads and hasn't applied what earlier
     /// terms committed. Such a leader passes the bar with no snapshot: holding
     /// apply here could keep it from ever getting ready, and its followers
     /// take theirs. It snapshots again at the next bar, not later at this one.
     /// Returns whether apply is now suspended.
-    fn openSnapshotWindow(self: *Shard, s: u64, hold_ms: u64) bool {
+    fn openSnapshotWindow(self: *Shard, e: *const entry_mod.Entry, hold_ms: u64) bool {
+        const s = e.header.index;
+        const at_bar = self.snapshot_writer != null and self.defaultPartition().last_bar == s;
         if (self.leaderApplying()) {
             self.snapshot_skips_leader_not_ready += 1;
+            if (at_bar) self.snapshot_writer.?.bars_since_root += 1;
             log.warn("shard {d}: passed snapshot bar {d} without a snapshot: this leader is still applying what earlier terms committed ({d} so far); its next snapshot is at the next bar", .{ self.id, s, self.snapshot_skips_leader_not_ready });
             return false;
         }
         const now = nowMs();
-        self.snapshot_window = .{ .s = s, .opened_ms = now, .slices_left = TEST_BAR_SLICES, .hold_until_ms = if (hold_ms > 0) now + hold_ms else 0 };
+        const writing = at_bar and self.beginSnapshot(e, now);
+        // Passed over, and no test asked for a window here.
+        if (at_bar and !writing and self.test_bar != s and hold_ms == 0) return false;
+        self.snapshot_window = .{ .s = s, .opened_ms = now, .slices_left = if (writing) 0 else TEST_BAR_SLICES, .hold_until_ms = if (hold_ms > 0) now + hold_ms else 0, .writing = writing };
         return true;
     }
 
-    /// One tick of an open window: queue a slice, or, with none left, end it
-    /// and apply what committed meanwhile. A shard that stopped applying
-    /// (halted, offline, diverged) drops the window and its snapshot; its
-    /// own state holds apply from there.
+    /// Starts the snapshot at bar `e`: false when the writer passes it.
+    fn beginSnapshot(self: *Shard, e: *const entry_mod.Entry, now: u64) bool {
+        const w = &self.snapshot_writer.?;
+        const part = self.defaultPartition();
+        const raft = self.raft_node;
+        const s = e.header.index;
+        // The log's terms through the bar, and the newest membership at or
+        // below it: what was appended past the bar is not this state's.
+        const runs = raft.log.term_runs.items;
+        var run_count: usize = 0;
+        while (run_count < runs.len and runs[run_count].first_index <= s) run_count += 1;
+        var config_buf: [membership.MAX_SIZE]u8 = undefined;
+        var config: []const u8 = "";
+        var config_index: u64 = 0;
+        var config_term: u64 = 0;
+        for (raft.config_records[0..raft.config_record_count]) |*rec| {
+            if (rec.index > s or rec.index < config_index) continue;
+            config_index = rec.index;
+            config_term = rec.term;
+            config = membership.encode(&rec.config, &config_buf);
+        }
+        // Every shard's store stays resident while this one's pieces fill
+        // the page cache.
+        var stores: u64 = part.store.encodedBytes();
+        for (self.node_health, 0..) |*slot, id| {
+            if (id != self.id) stores +|= slot.store_bytes.load(.monotonic);
+        }
+        const skip = w.begin(now, &part.store, .{
+            .s = s,
+            .term = e.header.term,
+            .entry_crc = e.header.crc32c,
+            .applied_stamp = @max(raft.applied_stamp, e.header.timestamp_ns),
+            .last_bar = part.last_bar,
+            .bar_bytes = part.bar_bytes,
+            .bar_counted_through = part.bar_counted_through,
+            .config_index = config_index,
+            .config_term = config_term,
+            .config = config,
+            .term_runs = runs[0..run_count],
+            .log_bytes = &part.log_bytes,
+            .flushes = self.snapshotDurable().flushes,
+        }, .{ .memory = self.snapshot_memory, .stores = stores }) orelse return true;
+        switch (skip) {
+            .busy => log.warn("shard {d}: passed snapshot bar {d} without a snapshot: the last one's files are still being written ({d} so far)", .{ self.id, s, w.stats.skipped_busy }),
+            .too_large => log.err("shard {d}: passed snapshot bar {d} without a snapshot: its state is {d} MiB, and a snapshot may hold writes for {d} ms, about {d} MiB on this disk; no log is reclaimed on this shard while its state is this large (namespace id {d} has the most log, {d} MiB)", .{ self.id, s, w.last_skip.store_bytes >> 20, w.window_ms, w.last_skip.ceiling_bytes >> 20, w.last_skip.top_ns, w.last_skip.top_ns_bytes >> 20 }),
+            .memory => log.err("shard {d}: passed snapshot bar {d} without a snapshot: its state is {d} MiB, the node's stores hold {d} MiB, and writing it would not fit in the node's {d} MiB of memory; no log is reclaimed on this shard until it does (namespace id {d} has the most log, {d} MiB)", .{ self.id, s, w.last_skip.store_bytes >> 20, stores >> 20, self.snapshot_memory >> 20, w.last_skip.top_ns, w.last_skip.top_ns_bytes >> 20 }),
+            .out_of_memory => log.err("shard {d}: passed snapshot bar {d} without a snapshot: out of memory starting it", .{ self.id, s }),
+        }
+        return false;
+    }
+
+    /// How durable this shard's own log is, as a snapshot's root asks.
+    fn snapshotDurable(self: *const Shard) snapshot_writer.Durable {
+        const by_flush = self.durable_log != null and self.durability == .async_flush;
+        return .{ .index = self.channelDurable(), .flushes = if (by_flush) self.snapshot_flushes else null };
+    }
+
+    /// Writes the root of a snapshot whose pieces are on disk once the log
+    /// is durable through its bar, flushing the log for it once.
+    fn advanceSnapshot(self: *Shard) void {
+        const w = &(self.snapshot_writer orelse return);
+        // Before any root: this is reached from a flush and from a tick
+        // with no window, on a shard that may have stopped applying.
+        self.cutSnapshots();
+        if (w.advance(nowMs(), self.snapshotDurable()) != .flush) return;
+        // The flush calls back here when it lands.
+        self.flushSegmentToDisk() catch |err| {
+            self.noteFlushFailed();
+            log.warn("shard {d}: the flush a snapshot waits for failed: {s}; its root is written at the next flush that lands (persist_failures={d})", .{ self.id, @errorName(err), self.persist_failures });
+        };
+    }
+
+    /// True while a snapshot holds apply at its bar: what commits waits to
+    /// apply until the hold ends, so applied state isn't moving. For
+    /// producers that must not propose into a hold.
+    pub fn applyHeld(self: *const Shard) bool {
+        return self.snapshot_window != null;
+    }
+
+    /// Applied only moves back at a cut of the log: a snapshot above it is
+    /// of entries the log no longer holds, so it gets no root, and one it
+    /// has is deleted.
+    fn cutSnapshots(self: *Shard) void {
+        const w = &(self.snapshot_writer orelse return);
+        if (w.high > self.raft_node.last_applied) w.cut(self.raft_node.last_applied, nowMs());
+    }
+
+    /// The window's snapshot gets no root.
+    fn endSnapshot(self: *Shard, w: *const SnapshotWindow, why: snapshot_writer.End) void {
+        if (w.writing) self.snapshot_writer.?.end(why, nowMs());
+    }
+
+    /// One tick of an open window: encode some of the state, or, with it
+    /// all encoded, end the window and apply what committed meanwhile. A
+    /// shard that stopped applying (halted, offline, diverged) drops the
+    /// window and its snapshot; its own state holds apply from there.
     fn stepSnapshotWindow(self: *Shard) void {
-        const w = &(self.snapshot_window orelse return);
+        if (self.snapshot_writer) |*wr| {
+            if (wr.busy()) wr.reap(nowMs());
+        }
+        const w = &(self.snapshot_window orelse return self.advanceSnapshot());
         if (self.halted != null or self.offline != null or self.replica.diverged) {
             log.warn("shard {d}: dropped the snapshot at bar {d}: the shard stopped applying", .{ self.id, w.s });
+            self.endSnapshot(w, .dropped);
             self.snapshot_window = null;
             return;
         }
@@ -6660,6 +6871,7 @@ pub const Shard = struct {
         // the state at the bar is gone, and isn't what the group committed.
         if (self.raft_node.last_applied < w.s) {
             log.warn("shard {d}: dropped the snapshot at bar {d}: the log was cut below it", .{ self.id, w.s });
+            self.endSnapshot(w, .cut);
             self.snapshot_window = null;
             return;
         }
@@ -6669,8 +6881,19 @@ pub const Shard = struct {
         if (self.leaderApplying()) {
             self.snapshot_skips_leader_not_ready += 1;
             log.warn("shard {d}: dropped the snapshot at bar {d}: this node was elected leader while suspended; its next snapshot is at the next bar", .{ self.id, w.s });
+            self.endSnapshot(w, .dropped);
             self.snapshot_window = null;
             _ = self.applyCommitted();
+            return;
+        }
+        if (w.writing) {
+            switch (self.snapshot_writer.?.step(nowMs())) {
+                .working, .waiting => return,
+                .closed, .ended => {},
+            }
+            self.snapshot_window = null;
+            _ = self.applyCommitted();
+            self.advanceSnapshot();
             return;
         }
         if (w.slices_left > 0) {
@@ -6680,6 +6903,15 @@ pub const Shard = struct {
         if (nowMs() < w.hold_until_ms) return;
         self.snapshot_window = null;
         _ = self.applyCommitted();
+    }
+
+    /// Whether the open window has state to encode this tick: the loop
+    /// doesn't sleep. At the writer's in-flight cap it has none, and the
+    /// loop sleeps until a write is back or the window's deadline.
+    fn snapshotSlicing(self: *const Shard) bool {
+        const w = self.snapshot_window orelse return false;
+        if (w.writing) return self.snapshot_writer.?.encoding();
+        return w.slices_left > 0;
     }
 
     /// How long to wait between re-attempting a blocked read, so a block
@@ -6717,6 +6949,8 @@ pub const Shard = struct {
         // over it (after an async-flush rewind, say) would make it neither
         // its own history nor the group's, so it stays as it was.
         if (self.applying or self.offline != null or self.replica.diverged) return true;
+        // Here, before applied moves on again and hides a cut.
+        self.cutSnapshots();
         // With sync durability a leader's writes commit only once on disk:
         // flushing first lets what that commits apply now. Before any return
         // below: a halted leader's own repair skip, or a write while a read
@@ -6740,6 +6974,26 @@ pub const Shard = struct {
         // Suspended at a bar: after the flush, so a sync leader still makes
         // its writes durable and commits them; they apply on resume. Replies
         // held for entries at or below the bar go now.
+        //
+        // While it is held (up to the snapshot's deadline) every leader
+        // duty still runs, deciding from applied state that isn't moving.
+        // None goes through one gate; each has its own:
+        //  - An entry in flight is remembered and waited for: KV reap,
+        //    workflow steps (first steps, resumes, timers, paced runs),
+        //    child starts, schedules (one a slot), the budget rows and
+        //    binds, the quota bind, queue, group and action expiry, group
+        //    clean, a pipeline's sink batch, channel unparks. A channel
+        //    inbound moves its mark at propose; a hand-back leaves its
+        //    list. These propose once and wait however long the hold.
+        //  - Nothing remembered, only an interval longer than the hold:
+        //    stream retention trims and reclaim (every 10 s), the sweep of
+        //    finished calls (every 60 s). A channel trim is taken as lost
+        //    after a second and proposed again.
+        //  - New work each pass, bounded by the outstanding cap alone: a
+        //    stream trigger's starts, and steps of distinct runs. A busy
+        //    one fills the cap, and client writes are refused until the
+        //    hold ends.
+        // A duty added without one of these proposes every tick here.
         if (self.snapshot_window != null) {
             if (self.replies_held > 0) self.releaseReplies();
             return true;
@@ -6866,7 +7120,7 @@ pub const Shard = struct {
                             self.seal_skip = true;
                         }
                         if (self.barAt(&e)) |hold_ms| {
-                            if (self.openSnapshotWindow(next_idx, hold_ms)) break :drain;
+                            if (self.openSnapshotWindow(&e, hold_ms)) break :drain;
                         }
                     },
                     .absent => {
@@ -7883,8 +8137,11 @@ pub const Shard = struct {
         var failing = false;
         while (!self.stop_requested.load(.acquire)) {
             // Connections re-queued while the last tick settled run next.
-            const slicing = if (self.snapshot_window) |w| w.slices_left > 0 else false;
-            const asked = self.loopTimeoutMs(slicing);
+            var asked = self.loopTimeoutMs(self.snapshotSlicing());
+            // Never past a window's deadline: its abandon is this thread's.
+            if (self.snapshot_writer) |*wr| {
+                if (wr.deadlineMs()) |at| asked = @min(asked, @as(u32, @intCast(@max(@min(at -| nowMs(), 100), 1))));
+            }
             const tick_started = nowMs();
             const events = self.tick(asked) catch |err| {
                 // A shard whose tick keeps failing serves nothing: say so,
@@ -8712,16 +8969,20 @@ pub const Shard = struct {
     /// Read data from a client socket, parse request(s), and dispatch.
     fn readFromClient(self: *Shard, fd: i32) void {
         const conn = self.getConnection(fd) orelse return;
-        // A readable event comes when data arrives, not while it waits
-        // (io_uring polls are multishot). A read that filled the room it
-        // had may have left the rest of a request in the socket with
-        // nothing to announce it, so read again until a read comes back short.
+        // A readable event comes when the socket changes, not while it holds
+        // something (io_uring polls are multishot), and one report can cover
+        // data and the client's close together. So the socket is left unread
+        // only at EAGAIN, at a read of 0 (`notePeerClosed`), at a gate
+        // (paused, waiting, holding reentries, peer-closed or closing; each
+        // lift queues a resume that reads again), or at the read cap with a
+        // resume queued. A short read is not one of them: the close may be
+        // queued behind it, and nothing would announce it again.
         var reads: u32 = 0;
         while (true) {
             // A readable event can still arrive after a pause (same poll batch,
             // or an interest change not yet submitted); what it would read
             // could not drain, and would look like one oversized request.
-            if (conn.reads_paused or conn.closing or conn.waiting != null or conn.reentries_held > 0) return;
+            if (conn.reads_paused or conn.closing or conn.peer_closed or conn.waiting != null or conn.reentries_held > 0) return;
 
             // Read no more than the read buffer has room for: bytes read and
             // not kept would be requests silently lost.
@@ -8754,11 +9015,7 @@ pub const Shard = struct {
                 },
             };
             const n: usize = @intCast(rc);
-            if (n == 0) {
-                // EOF — peer closed
-                self.closeConnection(fd);
-                return;
-            }
+            if (n == 0) return self.notePeerClosed(fd, conn);
 
             if (self.metrics_registry) |m| m.server.recordBytesReceived(@intCast(n));
             if (self.shard_metrics) |sm| sm.recordBytesReceived(@intCast(n));
@@ -8774,7 +9031,8 @@ pub const Shard = struct {
             self.processRequests(fd, conn);
             // Closing is deferred, so the connection is still ours here.
             conn.shrinkReadBuffer();
-            if (n < room) return;
+            // Every read that returned data counts, short or full: a client
+            // whose bytes come a few at a time still gives way at the cap.
             reads += 1;
             if (reads == self.reads_per_event) {
                 // More may wait. It is read at the end of the tick, so one
@@ -8798,6 +9056,11 @@ pub const Shard = struct {
         self.runRequests(fd, conn);
         // Read again once the request it waited on has gone or been refused.
         if (conn.reads_held and conn.waiting == null and conn.reentries_held == 0 and !conn.reads_paused and !conn.closing) {
+            // Its client sent its last byte already: nothing is left to read.
+            if (conn.peer_closed) {
+                conn.reads_held = false;
+                return;
+            }
             self.reactor.modifyInterests(fd, .{ .readable = true, .writable = conn.hasPendingWrites() }) catch |err| {
                 log.err("shard {d}: could not read connection fd={d} again: {s}; closing it", .{ self.id, fd, @errorName(err) });
                 return self.markClosing(fd);
@@ -8934,7 +9197,8 @@ pub const Shard = struct {
         const held = conn.reentries_held > 0;
         conn.reads_held = held;
         self.paused_count -= 1;
-        self.reactor.modifyInterests(fd, .{ .readable = !held, .writable = conn.hasPendingWrites() }) catch self.noteArmFailure("interest", fd);
+        // A client that closed its side is never read again.
+        self.reactor.modifyInterests(fd, .{ .readable = !held and !conn.peer_closed, .writable = conn.hasPendingWrites() }) catch self.noteArmFailure("interest", fd);
         // What it had already sent runs at the end of the tick, not inside
         // whoever resumed it; its socket may hold more that announces
         // nothing, so it is queued even with nothing buffered.
@@ -9133,9 +9397,11 @@ pub const Shard = struct {
                 }
             }
             self.endWait(conn);
-            // A client that has gone is not answered, and what it sent is
-            // not run.
-            if (peerClosed(entry.fd)) {
+            // A client whose connection was reset is not answered, and what
+            // it sent is not run. One that only closed its side is: it runs
+            // what it holds, and reads its end of stream after
+            // (`notePeerClosed`).
+            if (peerReset(entry.fd)) {
                 self.markClosing(entry.fd);
                 continue;
             }
@@ -9161,14 +9427,12 @@ pub const Shard = struct {
         self.waiting_fds.shrinkRetainingCapacity(kept);
     }
 
-    /// Whether the client has gone: its end closed with nothing left to
-    /// read, or reset. A client that only stopped sending is gone too, as a
-    /// read of end-of-stream treats it (`readFromClient`).
-    fn peerClosed(fd: i32) bool {
+    /// Whether the connection was reset or failed. End of stream is not:
+    /// a client that closed its side still waits for its answers.
+    fn peerReset(fd: i32) bool {
         var byte: [1]u8 = undefined;
         const n = std.c.recv(fd, &byte, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
-        if (n == 0) return true;
-        if (n > 0) return false;
+        if (n >= 0) return false;
         return std.posix.errno(n) != .AGAIN;
     }
 
@@ -9233,12 +9497,146 @@ pub const Shard = struct {
         // What they proposed goes out at the next tick's pump; that tick
         // must not sleep first.
         if (ran and self.raft_node.role == .leader) self.more_work = true;
+        // Before the close loop, so a connection it marks closes this tick.
+        if (self.peer_closed_fds.items.len > 0) self.settlePeerClosed(nowMs());
         for (self.closing_fds.items) |fd| {
             const conn = self.getConnection(fd) orelse continue;
             if (conn.closing) self.closeConnection(fd);
         }
         self.closing_fds.clearRetainingCapacity();
         self.countPaused();
+    }
+
+    /// The client closed its side (a read of 0). It is still answered:
+    /// what it sent whole has run, and what is out for it comes back. Then
+    /// `settlePeerClosed` closes it. A trailing partial request can never
+    /// be finished, so it goes. Nothing is read from it again. With nothing
+    /// to write it has no poll, so a reset from the client is seen only by
+    /// the next write or at `PEER_CLOSED_LINGER_MS`.
+    fn notePeerClosed(self: *Shard, fd: i32, conn: *Connection) void {
+        std.debug.assert(!conn.peer_closed);
+        conn.peer_closed = true;
+        conn.peer_closed_at_ms = nowMs();
+        // Every read runs what it completed before the next, and a gate stops
+        // reading, so only a partial request is left here. A whole one would
+        // be a request dropped unanswered.
+        if (holdsWholeRequest(conn)) {
+            self.peer_closed_dropped += 1;
+            log.err("shard {d}: connection {d} closed its side with a whole request unrun; it was dropped. This is a bug", .{ self.id, conn.id });
+        }
+        conn.read_buf.consume(conn.read_buf.readable());
+        conn.shrinkReadBuffer();
+        // Most clients that close have been answered: walked once here,
+        // outside the per-pass budget, such a connection closes this tick.
+        // Only one still owed something waits in the list.
+        self.peer_closed_first_walks += 1;
+        if (conn.write_buf.readable() == 0 and self.owedTo(conn) == 0) {
+            conn.drained_close = true;
+            return self.markClosing(fd);
+        }
+        self.peer_closed_fds.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id });
+        self.reactor.modifyInterests(fd, .{ .readable = false, .writable = conn.hasPendingWrites() }) catch |err| {
+            log.err("shard {d}: could not stop reading connection fd={d}: {s}; closing it", .{ self.id, fd, @errorName(err) });
+            return self.markClosing(fd);
+        };
+    }
+
+    /// Close each peer-closed connection that is owed nothing and has
+    /// nothing left to send, or that has lingered its time. Marked, never
+    /// closed here: whoever flushed it last may still hold it.
+    ///
+    /// The linger and the connection's own counts are checked for every
+    /// entry on every pass. Only the walk of the shard's tables costs more,
+    /// so at most `PEER_CLOSED_SCANS_PER_PASS` connections are walked a
+    /// pass, the rest first next pass: many half-closed clients cost a pass
+    /// no more than a few, and each is still closed at its linger.
+    fn settlePeerClosed(self: *Shard, now: u64) void {
+        var kept: usize = 0;
+        var scans: usize = 0;
+        var first_unscanned: ?usize = null;
+        for (self.peer_closed_fds.items) |ref| {
+            const conn = self.getConnection(ref.fd) orelse continue;
+            if (conn.id != ref.conn_id or !conn.peer_closed or conn.closing) continue;
+            if (now -| conn.peer_closed_at_ms >= PEER_CLOSED_LINGER_MS) {
+                self.markClosing(ref.fd);
+                continue;
+            }
+            const owed_here = conn.write_buf.readable() > 0 or self.owedCounted(conn) > 0;
+            if (!owed_here) {
+                if (scans < PEER_CLOSED_SCANS_PER_PASS) {
+                    scans += 1;
+                    self.peer_closed_scans += 1;
+                    if (self.owedListed(conn) == 0) {
+                        conn.drained_close = true;
+                        self.markClosing(ref.fd);
+                        continue;
+                    }
+                } else if (first_unscanned == null) first_unscanned = kept;
+            }
+            self.peer_closed_fds.items[kept] = ref;
+            kept += 1;
+        }
+        self.peer_closed_fds.shrinkRetainingCapacity(kept);
+        if (first_unscanned) |f| std.mem.rotate(ConnRef, self.peer_closed_fds.items, f);
+    }
+
+    /// Answers `conn` is still owed, and whole requests it has not run:
+    /// every table that holds an answer for a client connection.
+    fn owedTo(self: *Shard, conn: *Connection) u64 {
+        return self.owedCounted(conn) + self.owedListed(conn);
+    }
+
+    /// What `conn` is owed by its own counts: no table walked. A
+    /// peer-closed connection never waits and has no requests buffered: it
+    /// reads its end of stream only with no gate on, every request it
+    /// completed already run, and it runs nothing after.
+    fn owedCounted(self: *Shard, conn: *Connection) u64 {
+        _ = self;
+        return @as(u64, conn.forwards_in_flight) + conn.blocking_in_flight + conn.reentries_held + conn.ns_ask_count;
+    }
+
+    /// What `conn` is owed in the shard's tables, found by walking them.
+    fn owedListed(self: *Shard, conn: *Connection) u64 {
+        const me: u16 = @intCast(self.id);
+        const fd = conn.fd;
+        const id = conn.id;
+        var n: u64 = self.waiter_pool.countFor(me, fd, id);
+        n += self.pendingFor(conn);
+        if (self.forward_count > 0) for (self.forwards) |*f| {
+            if (f.active and f.reply_to.isSocket(me, fd, id)) n += 1;
+        };
+        if (self.edge.count > 0) for (&self.edge.waits) |*w| {
+            if (w.active and w.reply_to.isSocket(me, fd, id)) n += 1;
+        };
+        for (self.namespace_handler.waiters.items) |w| if (w.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.stream_handler.groups.pending.items) |p| if (p.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.queue_handler.pending.items) |p| if (p.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.queue_handler.acking.items) |a| if (a.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.actions_handler.pending.items) |p| if (p.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.actions_handler.reruns.items) |r| if (r.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// An answer found no connection: if it was one closed as owing
+    /// nothing, the drained check missed what this answered.
+    fn noteGoneAnswer(self: *Shard, fd: i32, conn_id: u32) void {
+        for (self.drained_closed) |ref| if (ref.fd == fd and ref.conn_id == conn_id) {
+            self.peer_closed_owed += 1;
+            log.err("shard {d}: an answer came for connection {d} after it was closed as owing nothing; it was dropped. This is a bug", .{ self.id, conn_id });
+            return;
+        };
     }
 
     /// Flush pending write data from a connection to the socket.
@@ -9712,8 +10110,8 @@ pub const Shard = struct {
         const fd = to.fd;
         const conn_id = to.conn_id;
         if (owner_shard == my_id) {
-            const conn = self.getConnection(fd) orelse return;
-            if (conn.id != conn_id) return; // fd was reused for a new connection
+            const conn = self.getConnection(fd) orelse return self.noteGoneAnswer(fd, conn_id);
+            if (conn.id != conn_id) return self.noteGoneAnswer(fd, conn_id); // fd was reused for a new connection
             conn.deferred_queued += conn.queueWrite(bytes);
             self.flushToClient(fd);
             return;
@@ -10054,6 +10452,13 @@ fn streamDiskReadDone(ctx: *anyopaque) void {
     mailbox.wake.set(.stream_disk_read);
 }
 
+/// A snapshot write the bulk I/O thread made for this shard is back. It
+/// only wakes the shard, which takes its jobs back each tick.
+fn snapshotJobDone(ctx: *anyopaque) void {
+    const mailbox: *Mailbox = @ptrCast(@alignCast(ctx));
+    mailbox.wake.set(.snapshot_io);
+}
+
 /// A read the bulk I/O thread made for this shard is back.
 fn catchUpReadDone(ctx: *anyopaque) void {
     const mailbox: *Mailbox = @ptrCast(@alignCast(ctx));
@@ -10142,20 +10547,16 @@ pub const PENDING_SLOTS: usize = 2 * raft_node_mod.MAX_OUTSTANDING;
 pub const SnapshotWindow = struct {
     s: u64,
     opened_ms: u64,
-    /// Slices of the state still to queue. The serializer comes with
-    /// snapshots; until then a window queues a stub slice per tick.
+    /// Ticks a test's window still holds for: it has no state to write.
     slices_left: u32,
     /// A window opened by a test fault holds until this monotonic time, so
     /// an e2e test can write through it.
     hold_until_ms: u64 = 0,
+    /// The shard's writer is encoding the state at `s`, and ends the window.
+    writing: bool = false,
 };
 
-/// Whether a bar suspends apply. Not until snapshots are written: bars are
-/// found and reported, but a window with nothing to serialize would only
-/// pause apply. Not a setting; the change that writes snapshots removes it.
-const BARS_OPEN_WINDOWS = false;
-
-/// Stub slices a test bar's window queues before it closes.
+/// Ticks a test bar's window holds before it closes.
 pub const TEST_BAR_SLICES: u32 = 3;
 /// How long a window a test fault opens holds apply.
 pub const TEST_FAULT_WINDOW_MS: u64 = 2_000;
@@ -10228,6 +10629,28 @@ const FORWARD_WRITE_RESERVE: usize = 256;
 /// How long a write waits for a leader to be known, and how long an
 /// answer is held for this node to catch up to it.
 pub const FORWARD_TIMEOUT_MS: u64 = 5000;
+
+/// How long a connection whose client closed its side is kept for what it
+/// is still owed: long enough for a request on another shard or a leader to
+/// time out and its refusal to be written. A client that shuts its write
+/// side and then waits longer than this for a blocking read or long poll is
+/// not supported: it is closed here, like one that left.
+pub const PEER_CLOSED_LINGER_MS: u64 = FORWARD_TIMEOUT_MS + 3_000;
+
+/// Peer-closed connections whose tables `settlePeerClosed` walks a pass.
+pub const PEER_CLOSED_SCANS_PER_PASS: usize = 16;
+
+/// One connection, not just its fd: the fd may be reused by the next.
+const ConnRef = struct { fd: i32, conn_id: u32 };
+
+/// The read buffer starts with a whole request.
+fn holdsWholeRequest(conn: *Connection) bool {
+    const header_size = @sizeOf(proto.RequestHeader);
+    var head: [header_size]u8 = undefined;
+    if (conn.read_buf.copyOut(&head) < header_size) return false;
+    const h = std.mem.bytesToValue(proto.RequestHeader, &head);
+    return @as(u64, header_size) + h.payload_length <= conn.read_buf.readable();
+}
 /// A write sent to a leader that stays linked and in office but never
 /// answers is answered after this, past any time it may block there: the
 /// last guard, for a leader that is wedged. Everything else that ends a
@@ -18393,7 +18816,7 @@ test "Shard: a request waits while its target holds its share of ask slots or ha
     _ = a.drainInbox();
 }
 
-test "Shard: waiting connections go in the order they began waiting, no more than there is room for; the rest keep their place and their clock, and a client gone meanwhile is not run" {
+test "Shard: waiting connections go in the order they began waiting, no more than there is room for; the rest keep their place and their clock, and a client that closed meanwhile is still answered" {
     var two: TwoShards = undefined;
     try two.init();
     defer two.deinit();
@@ -18444,9 +18867,11 @@ test "Shard: waiting connections go in the order they began waiting, no more tha
     try std.testing.expectEqual(since, clients[1].conn.head_since_ms.?);
     try std.testing.expectEqual(@as(u64, 3), pausedFor(&sm, .reply_capacity));
 
-    // One slot back, and the third's client gone meanwhile: the line goes
+    // One slot back, and the third's client closed meanwhile: the line goes
     // round a request at a time, so the second, ahead of the first's second
-    // request, takes it; the third is closed without running.
+    // request, takes it. The third, past its wait, is refused like anyone
+    // else's: a close is end of stream, and it may be waiting for the
+    // answer. It is closed once it has it.
     _ = std.c.close(clients[2].pair[1]);
     clients[2].conn.head_since_ms = 0;
     // The second has waited 2.5 s: a second is left it once sent.
@@ -18458,7 +18883,7 @@ test "Shard: waiting connections go in the order they began waiting, no more tha
     const fd2 = clients[2].conn.fd;
     a.settleConnections();
     try std.testing.expectEqual(dispatched + 1, a.requests_dispatched);
-    try std.testing.expectEqual(refused_before, a.forwards_refused);
+    try std.testing.expectEqual(refused_before + 1, a.forwards_refused);
     try std.testing.expectEqual(@as(u16, 1), clients[1].conn.forwards_in_flight);
     try std.testing.expect(clients[1].conn.waiting == null);
     // Its deadline counts from when it first waited, with a second at least
@@ -18476,7 +18901,7 @@ test "Shard: waiting connections go in the order they began waiting, no more tha
     clients[0].conn.head_since_ms = 0;
     a.settleConnections();
     try std.testing.expect(clients[0].conn.waiting == null);
-    try std.testing.expectEqual(refused_before + 1, a.forwards_refused);
+    try std.testing.expectEqual(refused_before + 2, a.forwards_refused);
     try std.testing.expectEqual(@as(u64, 0), pausedFor(&sm, .reply_capacity));
     var out: [512]u8 = undefined;
     var answers: [2]proto.Response = undefined;
@@ -21209,6 +21634,8 @@ test "Shard: a create not on disk by its deadline is answered unavailable, once"
     shard.runRequest(conn, try ParkTest.request(.namespace_create, 50, "", "late", "", ""), .admin);
     const nh = shard.namespace_handler;
     try std.testing.expectEqual(@as(usize, 1), nh.waiters.items.len);
+    // Its client closing its side doesn't drop the answer it waits for.
+    try PeerClosedTest.expectKeptFor(&shard, conn);
     nh.settle(&shard);
     try std.testing.expectEqual(@as(usize, 1), nh.waiters.items.len);
     nh.waiters.items[0].deadline_ms = 0;
@@ -24170,6 +24597,435 @@ test "Shard: what a client sent while its reads were paused is read when they re
     try std.testing.expectEqual(@as(usize, 1), try t.answers(1));
 }
 
+/// What a client whose connection the shard may close reads: the answers
+/// that came before its end of stream, end-of-tick passes until the
+/// connection is gone and its socket drained.
+const PeerClosedTest = struct {
+    fn sendWire(t: *ReadTest, req: proto.Request, cut: ?usize) !void {
+        const wire = try Shard.serializeRequest(std.testing.allocator, req);
+        defer std.testing.allocator.free(wire);
+        const bytes = wire[0 .. cut orelse wire.len];
+        try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(t.pair[1], bytes.ptr, bytes.len));
+    }
+
+    fn shutWrite(t: *ReadTest) !void {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(t.pair[1], std.c.SHUT.WR));
+    }
+
+    /// Answers read until the shard closed `fd` and the socket said so.
+    fn answersThenEnd(t: *ReadTest, fd: i32) !usize {
+        var buf: [4096]u8 = undefined;
+        var total: usize = 0;
+        var ended = false;
+        for (0..64) |_| {
+            if (t.shard.getConnection(fd) != null) t.shard.flushToClient(fd);
+            t.shard.settleConnections();
+            while (true) {
+                const n = std.c.recv(t.pair[1], buf[total..].ptr, buf.len - total, std.c.MSG.DONTWAIT);
+                if (n == 0) ended = true;
+                if (n <= 0) break;
+                total += @intCast(n);
+            }
+            if (ended) break;
+        }
+        try std.testing.expect(ended);
+        try std.testing.expect(t.shard.getConnection(fd) == null);
+        var off: usize = 0;
+        var got: usize = 0;
+        while (proto.Response.parse(buf[off..total])) |r| : (got += 1) {
+            off += @sizeOf(proto.ResponseHeader) + r.data.len;
+        } else |_| {}
+        try std.testing.expectEqual(total, off);
+        return got;
+    }
+
+    fn get(id: u64) !proto.Request {
+        return ParkTest.request(.kv_get, id, "", "some-key-for-the-test", "", "");
+    }
+
+    /// `conn`'s client closes its side now, with an answer still held for
+    /// it in some handler: the connection is kept for it.
+    fn expectKeptFor(shard: *Shard, conn: *Connection) !void {
+        shard.notePeerClosed(conn.fd, conn);
+        try std.testing.expect(shard.owedTo(conn) > 0);
+        shard.settlePeerClosed(Shard.nowMs());
+        try std.testing.expect(!conn.closing);
+        try std.testing.expectEqual(@as(usize, 1), shard.peer_closed_fds.items.len);
+    }
+};
+
+test "Shard: a client that sends part of a request and closes in the same report is closed" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(1), 10);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.peer_closed);
+    try std.testing.expectEqual(@as(usize, 0), t.conn.read_buf.readable());
+    try std.testing.expectEqual(@as(usize, 0), try PeerClosedTest.answersThenEnd(&t, fd));
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_owed);
+}
+
+test "Shard: a client that sends a whole request and closes its side is answered, then closed" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try t.sendGet(1);
+    try t.sendGet(2);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expectEqual(@as(usize, 2), try PeerClosedTest.answersThenEnd(&t, fd));
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_owed);
+}
+
+test "Shard: a half-closed client's write waiting for commit is answered before the connection closes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    const fd = s.conn.fd;
+    const wire = try Shard.serializeRequest(std.testing.allocator, try ParkTest.request(.kv_put, 1, "", "a-key-written-half-closed", "v", ""));
+    defer std.testing.allocator.free(wire);
+    try std.testing.expectEqual(@as(isize, @intCast(wire.len)), std.c.write(s.pair[1], wire.ptr, wire.len));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(s.pair[1], std.c.SHUT.WR));
+    s.shard.readFromClient(fd);
+    try std.testing.expect(s.conn.peer_closed);
+    // Owed its answer until the write commits: kept.
+    try std.testing.expect(s.shard.owedTo(s.conn) > 0);
+    s.shard.settleConnections();
+    try std.testing.expect(s.shard.getConnection(fd) != null);
+    _ = s.shard.applyCommitted();
+    var buf: [512]u8 = undefined;
+    var total: usize = 0;
+    var ended = false;
+    for (0..64) |_| {
+        if (s.shard.getConnection(fd) != null) s.shard.flushToClient(fd);
+        s.shard.settleConnections();
+        while (true) {
+            const n = std.c.recv(s.pair[1], buf[total..].ptr, buf.len - total, std.c.MSG.DONTWAIT);
+            if (n == 0) ended = true;
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        if (ended) break;
+    }
+    try std.testing.expect(ended);
+    try std.testing.expect(s.shard.getConnection(fd) == null);
+    const r = try proto.Response.parse(buf[0..total]);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), r.header.status);
+    try std.testing.expectEqual(@as(u64, 0), s.shard.peer_closed_owed);
+}
+
+test "Shard: a whole request and the client's close read a little per event are answered, then closed" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    t.shard.reads_per_event = 1;
+    t.conn.read_buf.deinit();
+    t.conn.read_buf = try RingBuffer.initWithCapacity(std.testing.allocator, 16);
+    try t.sendGet(1);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.resume_queued);
+    try std.testing.expect(!t.conn.peer_closed);
+    try std.testing.expectEqual(@as(usize, 1), try PeerClosedTest.answersThenEnd(&t, fd));
+}
+
+test "Shard: a short read counts toward the read cap" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.shard.reads_per_event = 1;
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(1), 10);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expect(t.conn.resume_queued);
+}
+
+test "Shard: a client that closes while its reads are paused is answered and closed when they resume" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    t.shard.pauseReads(fd, t.conn);
+    try t.sendGet(1);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(!t.conn.peer_closed);
+    t.shard.resumeReads(fd, t.conn);
+    try std.testing.expectEqual(@as(usize, 1), try PeerClosedTest.answersThenEnd(&t, fd));
+}
+
+test "Shard: a half-closed client still owed an answer is closed at the linger, and is never read again" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try t.shard.reactor.addSource(.{ .fd = fd, .tag = .client_read, .interests = .{ .readable = true } });
+    // Something still out for it, so it isn't drained.
+    t.conn.forwards_in_flight = 1;
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.peer_closed);
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) != null);
+    // A lifted hold or pause leaves it unread.
+    t.conn.reads_held = true;
+    t.shard.processRequests(fd, t.conn);
+    try std.testing.expect(!t.conn.reads_held);
+    try std.testing.expect(!t.shard.reactor.sourceOf(fd).?.interests.readable);
+    t.conn.reads_paused = true;
+    t.shard.paused_count += 1;
+    t.shard.resumeReads(fd, t.conn);
+    try std.testing.expect(!t.shard.reactor.sourceOf(fd).?.interests.readable);
+    const since = t.conn.peer_closed_at_ms;
+    t.shard.settleConnections();
+    try std.testing.expectEqual(since, t.conn.peer_closed_at_ms);
+    try std.testing.expect(t.shard.getConnection(fd) != null);
+    // At the linger it goes, owed or not.
+    t.shard.settlePeerClosed(Shard.nowMs() + PEER_CLOSED_LINGER_MS);
+    try std.testing.expect(t.conn.closing);
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+}
+
+test "Shard: a half-closed connection's entry is not taken for the next connection on its fd" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    t.conn.forwards_in_flight = 1;
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 1), t.shard.peer_closed_fds.items.len);
+    // Closed another way; its fd's number goes to a new connection.
+    t.shard.closeConnection(fd);
+    var again: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &again));
+    defer _ = std.c.close(again[1]);
+    const next = try t.shard.addConnection(again[0]);
+    t.shard.settlePeerClosed(Shard.nowMs() + PEER_CLOSED_LINGER_MS);
+    try std.testing.expect(!next.closing);
+    try std.testing.expectEqual(@as(usize, 0), t.shard.peer_closed_fds.items.len);
+}
+
+test "Shard: an answer that comes for a connection closed as owing nothing is counted" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    const to = t.conn.replyTo();
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_owed);
+    t.shard.deliverDeferred(to, &.{});
+    try std.testing.expectEqual(@as(u64, 1), t.shard.peer_closed_owed);
+}
+
+/// `n` connections on fd numbers no process can have open, each owed a
+/// parked read when `parked`, whose clients have closed their side.
+fn halfClosedParked(t: *ReadTest, n: usize, parked: bool) !void {
+    for (0..n) |i| {
+        const fd: i32 = @intCast(1_000_000 + i);
+        const conn = try t.shard.addConnection(fd);
+        if (parked) try std.testing.expect(t.shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = i + 1, .key = "parked", .timeout_ms = 30_000 }));
+        t.shard.notePeerClosed(fd, conn);
+    }
+}
+
+test "Shard: many half-closed connections owed a parked read cost a settle pass a bounded table walk, and all close at the linger" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const n = 1000;
+    try halfClosedParked(&t, n, true);
+    const now = Shard.nowMs();
+    for (0..2 * n / PEER_CLOSED_SCANS_PER_PASS) |_| {
+        const before = t.shard.peer_closed_scans;
+        t.shard.settlePeerClosed(now);
+        try std.testing.expectEqual(@as(u64, PEER_CLOSED_SCANS_PER_PASS), t.shard.peer_closed_scans - before);
+        try std.testing.expectEqual(@as(usize, n), t.shard.peer_closed_fds.items.len);
+    }
+    // At the linger every one goes, without a walk.
+    const before = t.shard.peer_closed_scans;
+    t.shard.settlePeerClosed(now + PEER_CLOSED_LINGER_MS);
+    try std.testing.expectEqual(before, t.shard.peer_closed_scans);
+    try std.testing.expectEqual(@as(usize, 0), t.shard.peer_closed_fds.items.len);
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(u32, 1), t.shard.connections.count());
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_owed);
+}
+
+test "Shard: a half-closed connection owed nothing behind many still owed is closed within a round of passes" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const n = 3 * PEER_CLOSED_SCANS_PER_PASS;
+    try halfClosedParked(&t, n, true);
+    // Last in the list, and owed nothing.
+    const fd: i32 = @intCast(1_000_000 + n);
+    const last = try t.shard.addConnection(fd);
+    t.shard.notePeerClosed(fd, last);
+    const now = Shard.nowMs();
+    for (0..(n + 1 + PEER_CLOSED_SCANS_PER_PASS - 1) / PEER_CLOSED_SCANS_PER_PASS) |_| t.shard.settlePeerClosed(now);
+    try std.testing.expect(last.closing);
+    try std.testing.expect(last.drained_close);
+    try std.testing.expectEqual(@as(usize, n), t.shard.peer_closed_fds.items.len);
+}
+
+test "Shard: a whole request found unrun at a client's close is counted" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const wire = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(1));
+    defer std.testing.allocator.free(wire);
+    try std.testing.expectEqual(wire.len - 1, t.conn.read_buf.write(wire[0 .. wire.len - 1]));
+    t.shard.notePeerClosed(t.conn.fd, t.conn);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_dropped);
+
+    var again: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &again));
+    defer _ = std.c.close(again[1]);
+    const whole = try t.shard.addConnection(again[0]);
+    try std.testing.expectEqual(wire.len, whole.read_buf.write(wire));
+    t.shard.notePeerClosed(again[0], whole);
+    try std.testing.expectEqual(@as(u64, 1), t.shard.peer_closed_dropped);
+    try std.testing.expectEqual(@as(usize, 0), whole.read_buf.readable());
+}
+
+test "Shard: a half-closed client is kept while a consumer-group read, an action's await or rerun, or a queue ack holds its answer" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const to = t.conn.replyTo();
+    const fd = t.conn.fd;
+
+    // Each holds the answer alone: kept while it does, closed once it goes.
+    const groups = &sh.stream_handler.groups;
+    try groups.pending.append(groups.allocator, .{ .index = 1, .term = 1, .reply_to = to, .request_id = 1, .group = @splat(0), .claims = 0 });
+    sh.notePeerClosed(fd, t.conn);
+    try std.testing.expect(!t.conn.closing);
+    const actions = sh.actions_handler;
+    try actions.pending.append(actions.allocator, .{ .index = 1, .term = 1, .reply_to = to, .request_id = 2 });
+    _ = groups.pending.pop();
+    sh.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(!t.conn.closing);
+    try actions.reruns.append(actions.allocator, .{ .reply_to = to, .request_id = 3, .bytes = &.{} });
+    _ = actions.pending.pop();
+    sh.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(!t.conn.closing);
+    const queues = sh.queue_handler;
+    try queues.acking.append(queues.allocator, .{ .index = 1, .term = 1, .reply_to = to, .request_id = 4, .answer = &.{}, .leased = &.{} });
+    _ = actions.reruns.pop();
+    sh.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(!t.conn.closing);
+    _ = queues.acking.pop();
+
+    sh.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(t.conn.closing);
+    try std.testing.expect(t.conn.drained_close);
+    sh.settleConnections();
+    try std.testing.expect(sh.getConnection(fd) == null);
+    try std.testing.expectEqual(@as(u64, 0), sh.peer_closed_owed);
+}
+
+test "Shard: a thousand clients that close once answered are all closed in the pass they close in, each walked once" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const n = 1000;
+    try halfClosedParked(&t, n, false);
+    try std.testing.expectEqual(@as(u64, n), t.shard.peer_closed_first_walks);
+    try std.testing.expectEqual(@as(usize, 0), t.shard.peer_closed_fds.items.len);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_scans);
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(u32, 1), t.shard.connections.count());
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_owed);
+}
+
+test "Shard: a client waiting for room that closes its side still has every request it sent run and answered, then is closed" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    var key_buf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &key_buf);
+
+    var tickets: std.ArrayListUnmanaged(ReplyPool.Ticket) = .empty;
+    defer tickets.deinit(std.testing.allocator);
+    while (a.reply_pool.take(.ordinary, 1, -1, 0, 0, false, Shard.nowMs(), Shard.nowMs(), 3000, 0)) |tk| try tickets.append(std.testing.allocator, tk) else |_| {}
+
+    const cl = try TestClient.open(a);
+    defer _ = std.c.close(cl.pair[1]);
+    const fd = cl.conn.fd;
+    var reqs: [3][]u8 = undefined;
+    for (&reqs, 0..) |*r, i| r.* = try testRequest(.kv_get, 700 + i, key, "");
+    defer for (reqs) |r| std.testing.allocator.free(r);
+    const all = try std.mem.concat(std.testing.allocator, u8, &reqs);
+    defer std.testing.allocator.free(all);
+    try std.testing.expectEqual(all.len, feedClient(cl.pair[1], a, fd, all));
+    try std.testing.expect(cl.conn.waiting != null);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(cl.pair[1], std.c.SHUT.WR));
+
+    // Room comes back: what it sent runs, its close notwithstanding.
+    while (tickets.pop()) |tk| _ = a.reply_pool.release(tk, 1);
+    var out: [2048]u8 = undefined;
+    var total: usize = 0;
+    var ended = false;
+    for (0..200) |_| {
+        a.settleConnections();
+        while (b.drainInbox() > 0) {}
+        _ = a.drainInbox();
+        if (a.getConnection(fd) != null) a.flushToClient(fd);
+        while (true) {
+            const n = std.c.recv(cl.pair[1], out[total..].ptr, out.len - total, std.c.MSG.DONTWAIT);
+            if (n == 0) ended = true;
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        if (ended) break;
+    }
+    try std.testing.expect(ended);
+    try std.testing.expect(a.getConnection(fd) == null);
+    var off: usize = 0;
+    var ids: [3]u64 = undefined;
+    var got: usize = 0;
+    while (off < total) : (got += 1) {
+        const r = try proto.Response.parse(out[off..total]);
+        ids[got] = r.header.request_id;
+        off += @sizeOf(proto.ResponseHeader) + r.data.len;
+    }
+    try std.testing.expectEqual(@as(usize, 3), got);
+    try std.testing.expectEqualSlices(u64, &.{ 700, 701, 702 }, &ids);
+    try std.testing.expectEqual(@as(u64, 0), a.peer_closed_owed);
+}
+
+test "Shard: part of a request, then the rest, is answered and the connection stays open" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    const wire = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(1));
+    defer std.testing.allocator.free(wire);
+    _ = std.c.write(t.pair[1], wire.ptr, 10);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(!t.conn.peer_closed);
+    _ = std.c.write(t.pair[1], wire[10..].ptr, wire.len - 10);
+    t.shard.readFromClient(fd);
+    try std.testing.expectEqual(@as(usize, 1), try t.answers(1));
+    try std.testing.expect(t.shard.getConnection(fd) != null);
+    try std.testing.expect(!t.conn.peer_closed);
+}
+
 /// A lone node with sync durability, its data dir under `tmp`, answering a
 /// client over a socket pair.
 const SyncAlone = struct {
@@ -25778,9 +26634,14 @@ test "queues: a dequeue with ack whose complete can't be confirmed before a step
     _ = try t.send(.queue_dequeue, try QueuesTest.Dequeue.request.encodeInto(&b, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = 0, .ack = true }));
     const qh = t.a.shard.queue_handler;
     try std.testing.expectEqual(@as(usize, 1), qh.pending.items.len);
+    // Its client closing its side doesn't drop the answer it waits for.
+    try std.testing.expectEqual(@as(u64, 0), t.a.shard.pendingFor(t.a.c.conn));
+    try PeerClosedTest.expectKeptFor(&t.a.shard, t.a.c.conn);
     // Its deliver applies, and its complete is proposed, not applied.
     try ParkTest.ack(&t.a.shard);
     try std.testing.expectEqual(@as(usize, 1), qh.acking.items.len);
+    t.a.shard.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(!t.a.c.conn.closing);
     qh.stoppedLeading(&t.a.shard);
     const resp = try nextAnswer(t.a.c, &t.a.shard, &t.a.out);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), resp.header.status);
@@ -38640,4 +39501,522 @@ test "Shard: every op a handler is registered for has a class" {
     }
     try std.testing.expectEqual(d.handler_count, served);
     try std.testing.expect(served > 100);
+}
+
+/// A lone shard on a data directory, its bars a few hundred bytes apart,
+/// for the tests of snapshots written at them.
+const SnapTest = struct {
+    tmp: std.testing.TmpDir,
+    data_dir: []const u8,
+    pipe_fds: [2]i32,
+    keys: u32 = 0,
+
+    fn init(self: *SnapTest) !void {
+        Partition.test_bar_min_bytes = 500;
+        self.tmp = std.testing.tmpDir(.{});
+        self.data_dir = try testDataDir(&self.tmp);
+        self.pipe_fds = try @import("stdx").io.pipe();
+        self.keys = 0;
+    }
+
+    fn deinit(self: *SnapTest) void {
+        Partition.test_bar_min_bytes = null;
+        _ = std.c.close(self.pipe_fds[0]);
+        _ = std.c.close(self.pipe_fds[1]);
+        std.testing.allocator.free(self.data_dir);
+        self.tmp.cleanup();
+    }
+
+    fn open(self: *SnapTest, durability: Durability, snapshots: bool) !Shard {
+        var shard = try Shard.init(std.testing.allocator, 0, 1, self.pipe_fds[0], self.data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, durability, 1, .single, .{}, .{ .snapshots = snapshots });
+        shard.wireHandlerShardPtrs();
+        return shard;
+    }
+
+    /// Writes until a window is open (its bar) or `most` writes are in
+    /// (null): KV puts, which move the state, between stream appends,
+    /// which bring the bars.
+    fn writeToBar(self: *SnapTest, sh: *Shard, most: u32) !?u64 {
+        const payload = @as([200]u8, @splat('s'));
+        var n: u32 = 0;
+        while (n < most) : (n += 1) {
+            var kbuf: [16]u8 = undefined;
+            _ = try @import("../kv/handler.zig").KVHandler.testProposePut(sh, try std.fmt.bufPrint(&kbuf, "k{d}", .{self.keys}), "v");
+            self.keys += 1;
+            _ = try sh.stream_handler.appendPayloadToStream("s", "default", &payload);
+            _ = sh.applyCommitted();
+            if (sh.snapshot_window) |w| return w.s;
+        }
+        return null;
+    }
+
+    /// Steps the open window shut, and the ticks after it that take the
+    /// writer's jobs back.
+    fn finish(sh: *Shard) !void {
+        var steps: u32 = 0;
+        while (sh.snapshot_window != null) : (steps += 1) {
+            try std.testing.expect(steps < 1000);
+            sh.stepSnapshotWindow();
+        }
+        while (sh.snapshot_writer.?.busy()) sh.stepSnapshotWindow();
+        sh.stepSnapshotWindow();
+        while (sh.snapshot_writer.?.busy()) sh.stepSnapshotWindow();
+    }
+
+    fn path(self: *SnapTest, buf: *[std.fs.max_path_bytes:0]u8, comptime fmt: []const u8, args: anytype) ![:0]const u8 {
+        return std.fmt.bufPrintSentinel(buf, "{s}/00000/snapshots" ++ fmt, .{self.data_dir} ++ args, 0);
+    }
+
+    fn exists(self: *SnapTest, comptime fmt: []const u8, args: anytype) !bool {
+        var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        return (try @import("stdx").fs.lstatMeta(try self.path(&buf, fmt, args))) != null;
+    }
+
+    /// Every family's sum, as a snapshot would record it.
+    fn sums(sh: *Shard) [contract_store.MAX_FAMILIES]u64 {
+        var out: [contract_store.MAX_FAMILIES]u64 = undefined;
+        for (&out, 0..) |*sum, fam| sum.* = contract_store.checksum(&sh.defaultPartition().store, @intCast(fam));
+        return out;
+    }
+};
+
+test "Shard: with snapshots off a bar holds nothing and writes nothing; with them on it holds apply while the state is written, and a root for the bar is on disk" {
+    const snapshot = @import("../storage/snapshot.zig");
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    {
+        var off = try t.open(.sync, false);
+        defer off.deinit();
+        try std.testing.expectEqual(@as(?u64, null), try t.writeToBar(&off, 20));
+        try std.testing.expect(off.defaultPartition().last_bar > 0);
+        try std.testing.expect(!try t.exists("", .{}));
+    }
+    var sh = try t.open(.sync, true);
+    defer sh.deinit();
+    const s = (try t.writeToBar(&sh, 20)).?;
+    const part = sh.defaultPartition();
+    try std.testing.expectEqual(part.last_bar, s);
+    try std.testing.expectEqual(s, sh.raft_node.last_applied);
+    try std.testing.expect(sh.applyHeld() and sh.snapshot_window.?.writing);
+    const at_bar = SnapTest.sums(&sh);
+    var at_counts: [contract_store.MAX_FAMILIES]u64 = undefined;
+    for (&at_counts, 0..) |*count, fam| count.* = part.store.family(@intCast(fam)).count;
+    const entry = sh.raft_node.log.getEntry(s).?;
+    const term = entry.header.term;
+    const crc = entry.header.crc32c;
+    const stamp = entry.header.timestamp_ns;
+
+    // A write while it is open commits and waits; the state doesn't move.
+    _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "late", "v");
+    _ = sh.applyCommitted();
+    try std.testing.expectEqual(s, sh.raft_node.last_applied);
+    try SnapTest.finish(&sh);
+    try std.testing.expect(sh.raft_node.last_applied > s);
+    try std.testing.expectEqual(s, sh.snapshot_writer.?.last_root);
+    try std.testing.expectEqual(@as(u64, 1), sh.snapshot_writer.?.stats.written);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const bytes = try @import("stdx").fs.readFileAlloc(arena.allocator(), try t.path(&buf, "/{d:0>20}/root", .{s}), 1 << 20);
+    const root = try snapshot.decodeRoot(arena.allocator(), bytes);
+    try std.testing.expectEqual(data_format.CURRENT, root.format);
+    try std.testing.expectEqual(@as(u16, 0), root.shard_id);
+    try std.testing.expectEqual(@as(u32, 1), root.node_id);
+    try std.testing.expectEqual(s, root.s);
+    try std.testing.expectEqual(term, root.term);
+    try std.testing.expectEqual(crc, root.entry_crc);
+    try std.testing.expectEqual(stamp, root.applied_stamp);
+    try std.testing.expectEqual(s, root.last_bar);
+    try std.testing.expectEqual(@as(u64, 0), root.bar_bytes);
+    try std.testing.expectEqual(s, root.bar_counted_through);
+    // The log's terms through the bar: the root's last run holds it.
+    try std.testing.expect(root.term_runs.len > 0);
+    try std.testing.expectEqual(term, root.term_runs[root.term_runs.len - 1].term);
+    try std.testing.expect(root.term_runs[root.term_runs.len - 1].first_index <= s);
+    try std.testing.expect(root.log_total > 0);
+    // The state at the bar, not the state after the write that waited.
+    var named: usize = 0;
+    for (at_bar, at_counts, 0..) |sum, count, fam| {
+        if (count == 0) continue;
+        const f = root.families[named];
+        named += 1;
+        try std.testing.expectEqual(@as(u16, @intCast(fam)), f.id);
+        try std.testing.expectEqual(count, f.count);
+        try std.testing.expectEqual(sum, f.sum);
+    }
+    try std.testing.expectEqual(root.families.len, named);
+    try std.testing.expect(named > 0);
+    const now = SnapTest.sums(&sh);
+    try std.testing.expect(!std.mem.eql(u64, &at_bar, &now));
+}
+
+test "Shard: under async flush a snapshot's root waits for the log, and the shard flushes for it once its pieces are down" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.async_flush, true);
+    defer sh.deinit();
+    const s = (try t.writeToBar(&sh, 20)).?;
+    try std.testing.expect(sh.flushed_index < s);
+    const flushes = sh.snapshot_flushes;
+    try SnapTest.finish(&sh);
+    try std.testing.expect(sh.flushed_index >= s);
+    try std.testing.expectEqual(flushes + 1, sh.snapshot_flushes);
+    try std.testing.expectEqual(s, sh.snapshot_writer.?.last_root);
+    try std.testing.expect(try t.exists("/{d:0>20}/root", .{s}));
+}
+
+test "Shard: a boot never reads a snapshot: with a root of an older state, a corrupt root, or a snapshots directory it cannot open, it replays to the state the log holds" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var live: [contract_store.MAX_FAMILIES]u64 = undefined;
+    var s: u64 = 0;
+    {
+        var sh = try t.open(.sync, true);
+        defer sh.deinit();
+        s = (try t.writeToBar(&sh, 20)).?;
+        try SnapTest.finish(&sh);
+        try std.testing.expect(try t.exists("/{d:0>20}/root", .{s}));
+        // Past the root: the state the log holds is not the root's.
+        var n: u32 = 0;
+        while (n < 3) : (n += 1) {
+            var kbuf: [16]u8 = undefined;
+            _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, try std.fmt.bufPrint(&kbuf, "after{d}", .{n}), "v");
+            _ = sh.applyCommitted();
+        }
+        if (sh.snapshot_window != null) try SnapTest.finish(&sh);
+        try sh.flushSegmentToDisk();
+        live = SnapTest.sums(&sh);
+    }
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const Reopen = struct {
+        fn same(st: *SnapTest, want: *const [contract_store.MAX_FAMILIES]u64) !void {
+            var sh = try st.open(.sync, false);
+            defer sh.deinit();
+            sh.applyDeferredTail();
+            const got = SnapTest.sums(&sh);
+            try std.testing.expectEqualSlices(u64, want, &got);
+        }
+    };
+    // A valid root of an older state.
+    try Reopen.same(&t, &live);
+    // The root's bytes bent.
+    {
+        const root = try t.path(&buf, "/{d:0>20}/root", .{s});
+        const f = try @import("stdx").fs.openFile(root, .{ .mode = .read_write });
+        defer @import("stdx").fs.closeFile(f);
+        try @import("stdx").fs.writeAt(f, "not a root", 4);
+    }
+    try Reopen.same(&t, &live);
+    // The directory closed to its owner.
+    const dir = try t.path(&buf, "", .{});
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(dir, 0o000));
+    defer _ = std.c.chmod(dir, 0o700);
+    try Reopen.same(&t, &live);
+}
+
+test "Shard: a window whose shard halts takes its snapshot's files with it, and a cut below a written root deletes it at the next apply" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.sync, true);
+    defer sh.deinit();
+    const r = sh.raft_node;
+
+    const first = (try t.writeToBar(&sh, 20)).?;
+    try std.testing.expect(try t.exists("/{d:0>20}", .{first}));
+    sh.halted = .{ .index = r.last_applied + 1, .term = r.current_term, .crc = 0 };
+    sh.stepSnapshotWindow();
+    try std.testing.expect(sh.snapshot_window == null);
+    sh.halted = null;
+    sh.stepSnapshotWindow();
+    try std.testing.expect(!try t.exists("/{d:0>20}", .{first}));
+    try std.testing.expectEqual(@as(u64, 1), sh.snapshot_writer.?.stats.dropped);
+
+    const second = (try t.writeToBar(&sh, 40)).?;
+    try SnapTest.finish(&sh);
+    try std.testing.expect(try t.exists("/{d:0>20}/root", .{second}));
+    // Applied falls below the root's bar, as a cut of the log leaves it.
+    const applied = r.last_applied;
+    r.last_applied = second - 1;
+    r.commit_index = second - 1;
+    _ = sh.applyCommitted();
+    sh.stepSnapshotWindow();
+    try std.testing.expect(!try t.exists("/{d:0>20}", .{second}));
+    try std.testing.expectEqual(@as(u64, 0), sh.snapshot_writer.?.last_root);
+    r.last_applied = applied;
+    r.commit_index = applied;
+}
+
+test "Shard: a snapshot records the newest membership at or below its bar, never one past it" {
+    const snapshot = @import("../storage/snapshot.zig");
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.sync, true);
+    defer sh.deinit();
+    const r = sh.raft_node;
+    const at = r.log.lastIndex();
+    // Three in the log: two the bar will be past, one appended after it
+    // (as one committed while the window is open would be).
+    var cfg = r.committed_config;
+    r.config_record_count = 0;
+    r.recordConfig(1, 1, &cfg);
+    r.recordConfig(at, r.current_term, &cfg);
+    r.recordConfig(at + 1000, r.current_term + 1, &cfg);
+
+    const s = (try t.writeToBar(&sh, 20)).?;
+    try std.testing.expect(s > at and s < at + 1000);
+    try SnapTest.finish(&sh);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const root = try snapshot.decodeRoot(arena.allocator(), try @import("stdx").fs.readFileAlloc(arena.allocator(), try t.path(&buf, "/{d:0>20}/root", .{s}), 1 << 20));
+    try std.testing.expectEqual(at, root.config_index);
+    try std.testing.expectEqual(r.current_term, root.config_term);
+    var want: [membership.MAX_SIZE]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, membership.encode(&cfg, &want), root.config);
+}
+
+test "Shard: replicas that applied the same log write snapshots with one digest, whatever their node, piece size or directory; one whose state differs by a value does not" {
+    const snapshot = @import("../storage/snapshot.zig");
+    Partition.test_bar_min_bytes = 600;
+    defer Partition.test_bar_min_bytes = null;
+    const allocator = std.testing.allocator;
+    const n = 120;
+    var digests: [4]u64 = undefined;
+    var bars: [4]u64 = undefined;
+    var pieces: [4]usize = undefined;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try testDataDir(&tmp);
+    defer allocator.free(base);
+    for (0..4) |replica| {
+        var part = try Partition.init(allocator, 0, 8192, 0);
+        defer part.deinit();
+        part.wireProjections();
+        var bufs: [n][400]u8 = undefined;
+        for (0..n) |i| {
+            const index = i + 1;
+            var e: entry_mod.Entry = undefined;
+            if (i % 4 == 1) {
+                var key = TEST_KV_K.* ++ [_]u8{'0' + @as(u8, @intCast(i % 9))};
+                var value: [40]u8 = @splat('v');
+                // The fourth replica holds one value the others don't, of
+                // the same length: the same bars, another state.
+                if (replica == 3 and i == 5) value[7] = 'x';
+                e = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 1, index, index, try kv_entries.Put.encodeInto(&bufs[i], .{ .key = &key, .value = &value, .ttl_ms = null, .condition = .always, .cas_version = null }));
+            } else {
+                @memset(bufs[i][0..400], 's');
+                e = entry_mod.buildEntry(.stream_append, entry_mod.Flags.NONE, 1, index, index, bufs[i][0..400]);
+            }
+            var out: persistence_mod.Result = .{};
+            out.reset(&e);
+            try std.testing.expect(applyEntryCore(&part, null, &e, &out) == .applied);
+        }
+        const s = part.last_bar;
+        try std.testing.expect(s > 0);
+        bars[replica] = s;
+
+        const dir = try std.fmt.allocPrint(allocator, "{s}/r{d}", .{ base, replica });
+        defer allocator.free(dir);
+        try @import("stdx").fs.makePath(dir);
+        var w = try snapshot_writer.Writer.init(allocator, @intCast(replica), @intCast(100 + replica), data_format.CURRENT, dir);
+        defer w.deinit();
+        w.piece_bytes = @as(usize, 512) << @intCast(replica);
+        const now: u64 = 1000 * (replica + 1);
+        try std.testing.expectEqual(@as(?snapshot_writer.Skip, null), w.begin(now, &part.store, .{
+            .s = s,
+            .term = 1,
+            .entry_crc = 77,
+            .applied_stamp = s,
+            .last_bar = s,
+            .bar_bytes = part.bar_bytes,
+            .bar_counted_through = part.bar_counted_through,
+            .term_runs = &.{.{ .first_index = 1, .term = 1 }},
+            .log_bytes = &part.log_bytes,
+            .flushes = null,
+        }, .{ .memory = 64 << 30, .stores = 0 }));
+        while (w.step(now) != .closed) w.reap(now);
+        w.reap(now);
+        _ = w.advance(now, .{ .index = s, .flushes = null });
+        w.reap(now);
+        try std.testing.expectEqual(s, w.last_root);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const path = try std.fmt.allocPrint(arena.allocator(), "{s}/snapshots/{d:0>20}/root", .{ dir, s });
+        const root = try snapshot.decodeRoot(arena.allocator(), try @import("stdx").fs.readFileAlloc(arena.allocator(), path, 1 << 20));
+        digests[replica] = root.digest();
+        pieces[replica] = root.pieces.len;
+    }
+    try std.testing.expectEqual(bars[0], bars[3]);
+    try std.testing.expectEqual(digests[0], digests[1]);
+    try std.testing.expectEqual(digests[0], digests[2]);
+    try std.testing.expect(digests[0] != digests[3]);
+    // Cut differently, so the digest isn't the pieces'.
+    try std.testing.expect(pieces[0] > pieces[2]);
+}
+
+test "Shard: a snapshot window whose writes are stuck doesn't keep the loop awake, holds apply to its deadline and no longer, and the writes that waited apply" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.sync, true);
+    defer sh.deinit();
+    // A bulk thread that never starts: no write comes back. No room in
+    // flight, so nothing is encoded either.
+    var bulk = try BulkTasks.init();
+    defer bulk.deinit();
+    sh.attachBulkTasks(&bulk);
+    sh.snapshot_writer.?.max_in_flight = 0;
+
+    const s = (try t.writeToBar(&sh, 20)).?;
+    _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "waits", "v");
+    _ = sh.applyCommitted();
+    // The quota walk passes the namespace table once, a stretch a tick,
+    // window or no window; after it nothing keeps the loop awake.
+    var ticks: usize = 0;
+    while (sh.quotaWalkDue()) : (ticks += 1) {
+        try std.testing.expect(ticks < ns_table.CAPACITY / Shard.QUOTA_SCAN_PER_TICK + 2);
+        _ = try sh.tick(0);
+    }
+    for (0..5) |_| {
+        _ = try sh.tick(0);
+        try std.testing.expect(sh.snapshot_window != null);
+        try std.testing.expect(!sh.snapshotSlicing());
+        try std.testing.expect(sh.loopTimeoutMs(sh.snapshotSlicing()) > 0);
+    }
+    try std.testing.expectEqual(s, sh.raft_node.last_applied);
+    const w = &sh.snapshot_writer.?;
+    try std.testing.expectEqual(sh.snapshot_window.?.opened_ms + snapshot_writer.LONE_NODE_WINDOW_MS, w.deadlineMs().?);
+
+    // The deadline comes with the writes still stuck.
+    w.cur.?.deadline_ms = Shard.nowMs();
+    sh.stepSnapshotWindow();
+    try std.testing.expect(sh.snapshot_window == null);
+    try std.testing.expectEqual(@as(u64, 1), w.stats.abandoned);
+    try std.testing.expectEqual(sh.raft_node.commit_index, sh.raft_node.last_applied);
+    try std.testing.expect(sh.raft_node.last_applied > s);
+    try std.testing.expect(w.deadlineMs() == null);
+    // Its begin and its delete are still queued behind the stuck thread;
+    // nothing waited for them.
+    try std.testing.expect(w.busy());
+}
+
+test "Shard: a snapshot whose pieces are down and whose root waits for the log gets no root once the log is cut below its bar, though the shard has stopped applying and a flush lands" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.async_flush, true);
+    defer sh.deinit();
+    const r = sh.raft_node;
+    // No flush of the shard's own for the root: it waits for the next.
+    const s = (try t.writeToBar(&sh, 20)).?;
+    const w = &sh.snapshot_writer.?;
+    var steps: u32 = 0;
+    while (sh.snapshot_window != null) : (steps += 1) {
+        try std.testing.expect(steps < 1000);
+        if (w.busy()) w.reap(Shard.nowMs());
+        if (w.step(Shard.nowMs()) == .closed) sh.snapshot_window = null;
+    }
+    while (w.busy()) w.reap(Shard.nowMs());
+    try std.testing.expect(w.cur != null);
+    try std.testing.expect(!w.cur.?.root_queued);
+    try std.testing.expect(try t.exists("/{d:0>20}", .{s}));
+
+    // The log is cut below the bar and the member is found diverged: apply
+    // returns before it looks at anything.
+    const applied = r.last_applied;
+    r.last_applied = s - 1;
+    sh.replica.diverged = true;
+    _ = sh.applyCommitted();
+    try std.testing.expect(w.cur != null);
+    // The log grows past the bar again and a flush lands: the root's hour.
+    try sh.flushSegmentToDisk();
+    sh.stepSnapshotWindow();
+    while (w.busy()) sh.stepSnapshotWindow();
+    try std.testing.expect(w.cur == null);
+    try std.testing.expectEqual(@as(u64, 0), w.last_root);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.written);
+    try std.testing.expect(!try t.exists("/{d:0>20}", .{s}));
+    sh.replica.diverged = false;
+    r.last_applied = applied;
+}
+
+test "Shard: while a snapshot being written holds apply, the reap and step duties propose once and wait, tick after tick, and a client's write is still taken" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.sync, true);
+    defer sh.deinit();
+    const r = sh.raft_node;
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    const conn = try sh.addConnection(pair[0]);
+    // Writes that never come back: the window holds to its deadline.
+    var bulk = try BulkTasks.init();
+    defer bulk.deinit();
+    sh.attachBulkTasks(&bulk);
+    sh.snapshot_writer.?.max_in_flight = 0;
+
+    // Work for both duties, applied before the bar: keys that expire at
+    // once, and a run that hasn't taken its first step.
+    for (0..3) |i| {
+        var key = TEST_KV_K.* ++ [_]u8{ 't', '0' + @as(u8, @intCast(i)) };
+        var pb: [128]u8 = undefined;
+        _ = try r.propose(.kv_put, entry_mod.Flags.NONE, try kv_entries.Put.encodeInto(&pb, .{ .key = &key, .value = "gone", .ttl_ms = 1, .condition = .always, .cas_version = null }));
+    }
+    _ = sh.applyCommitted();
+    var buf: [2048]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    const def =
+        \\{"kind":"Workflow","name":"flow","version":"1.0.0",
+        \\"start":{"wait_for_signal":{"type":"go"},"transitions":{"success":"flo.Completed"}}}
+    ;
+    try ParkTest.send(&sh, conn, .workflow_create, 1, "flow", def);
+    try ParkTest.responses(&sh, conn, pair[1], &buf, &one);
+    try ParkTest.send(&sh, conn, .workflow_start, 2, "flow", "");
+    try ParkTest.responses(&sh, conn, pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    try std.testing.expectEqual(@as(u32, 1), sh.workflow_handler.to_step.count());
+    @import("stdx").time.sleep(3 * std.time.ns_per_ms);
+
+    const s = (try t.writeToBar(&sh, 40)).?;
+    try std.testing.expect(sh.applyHeld() and sh.snapshot_window.?.writing);
+    const from = r.log.lastIndex() + 1;
+    var reaps: usize = 0;
+    var steps: usize = 0;
+    for (0..300) |i| {
+        _ = Shard.kvReapTask(&sh);
+        _ = try sh.tick(0);
+        try std.testing.expect(sh.applyHeld());
+        try std.testing.expectEqual(s, r.last_applied);
+        if (i == 20) {
+            reaps = entriesOf(&sh, .kv_reap, from);
+            steps = entriesOf(&sh, .workflow_step, from);
+        }
+    }
+    // One pass of each, proposed in the first ticks and never again.
+    try std.testing.expect(reaps >= 1 and reaps <= Shard.KV_REAP_BATCHES);
+    try std.testing.expectEqual(reaps, entriesOf(&sh, .kv_reap, from));
+    try std.testing.expectEqual(@as(usize, 1), steps);
+    try std.testing.expectEqual(@as(usize, 1), entriesOf(&sh, .workflow_step, from));
+    // The binds the tick itself drives: one of each in flight at most.
+    for ([_]entry_mod.EntryType{ .settings_quota_bind, .settings_budget_bind, .settings_budget_clean }) |bind| try std.testing.expect(entriesOf(&sh, bind, from) <= 1);
+    // What 300 ticks of duties left outstanding is nowhere near the cap.
+    try std.testing.expect(r.log.lastIndex() - r.last_applied < 32);
+    _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "client", "v");
+
+    // The window ends; all of it applies.
+    sh.snapshot_writer.?.cur.?.deadline_ms = Shard.nowMs();
+    _ = try sh.tick(0);
+    try std.testing.expect(!sh.applyHeld());
+    _ = sh.applyCommitted();
+    try std.testing.expectEqual(r.commit_index, r.last_applied);
+    try std.testing.expect(r.last_applied > s);
 }

@@ -28,6 +28,19 @@ pub const Durability = enum(u8) {
     }
 };
 
+/// Whether a shard writes a snapshot of its state at each bar.
+pub const Snapshots = enum(u8) {
+    off = 0,
+    /// Written, and not yet read: a restart still replays the whole log.
+    write = 1,
+
+    pub fn parse(s: []const u8) error{InvalidSnapshots}!Snapshots {
+        if (std.mem.eql(u8, s, "off")) return .off;
+        if (std.mem.eql(u8, s, "write")) return .write;
+        return error.InvalidSnapshots;
+    }
+};
+
 const metrics_config = @import("metrics.zig");
 pub const MetricsConfig = metrics_config.MetricsConfig;
 
@@ -138,6 +151,7 @@ pub const ServerConfig = struct {
     // [storage] section — unified tier configuration
     // NOTE: memtable_size_mb removed - no SpilloverEngine in "Log is Data" architecture
     durability: Durability = .async_flush, // sync or async_flush
+    snapshots: Snapshots = .off,
 
     // Tier settings (parsed from [storage] section)
     tiered_log: TieredLogConfig = .{},
@@ -221,6 +235,7 @@ pub const ServerConfig = struct {
             .listen_port = self.port,
             .listen_addr = self.bind,
             .durability = self.durability,
+            .snapshots = self.snapshots,
             .tiered_log = self.tiered_log,
             .metrics_enabled = self.metrics.enabled,
             .metrics_port = self.metrics.port,
@@ -289,6 +304,7 @@ const sections = [_]Section{
     },
     .{ .name = "storage", .keys = &.{
         .{ .name = "durability", .kind = .string },
+        .{ .name = "snapshots", .kind = .string },
         .{ .name = "hot_buffer_capacity", .kind = .integer, .min = tiered_log_config.MIN_HOT_BUFFER },
         .{ .name = "max_hot_entries", .kind = .integer },
         .{ .name = "hot_flush_seconds", .kind = .integer },
@@ -544,6 +560,12 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
                 return error.InvalidSetting;
             };
         }
+        if (storage.getString("snapshots")) |v| {
+            config.snapshots = Snapshots.parse(v) catch {
+                log.err("[storage] snapshots = \"{s}\": use off or write", .{v});
+                return error.InvalidSetting;
+            };
+        }
         // Tier settings (all under [storage])
         if (storage.getInt("hot_buffer_capacity")) |b| {
             config.tiered_log.hot_buffer_capacity = @intCast(b);
@@ -778,6 +800,15 @@ pub fn generateDefaultConfig() []const u8 {
     \\# async_flush: Background flush about once a second (highest throughput, default)
     \\durability = "async_flush"
     \\
+    \\# --- Snapshots ---
+    \\# write: at each 64 MiB or more of log, write the shard's state under
+    \\#   <data dir>/<shard>/snapshots/. Writes wait while it is written, at
+    \\#   most 2.5 s; a state too large for that is passed over. A restart
+    \\#   still replays the whole log: nothing reads a snapshot yet.
+    \\#   For a server that runs alone; a cluster member refuses it.
+    \\# off: none (default)
+    \\# snapshots = "off"
+    \\
     \\# --- Hot Tier (RAM Ring Buffer) ---
     \\# Per-partition mmap'd ring buffer capacity in bytes (default: 64MB)
     \\hot_buffer_capacity = 67108864
@@ -949,6 +980,25 @@ test "loadWithOverrides applies durability flag" {
     try std.testing.expectEqual(Durability.sync, config.durability);
 }
 
+test "[storage] snapshots is off unless the file says write, and the runtime is given what the file says" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+    for ([_][]const u8{ "", "[storage]\nsnapshots = \"off\"\n", "[storage]\nsnapshots = \"write\"\n" }, [_]Snapshots{ .off, .off, .write }) |body, want| {
+        const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+        try @import("stdx").fs.writeAll(f, body);
+        @import("stdx").fs.closeFile(f);
+        var config = try load(allocator, path);
+        defer config.deinit();
+        try std.testing.expectEqual(want, config.snapshots);
+        try std.testing.expectEqual(want, config.toRuntimeConfig().snapshots);
+    }
+}
+
 test "toRuntimeConfig conversion" {
     const allocator = std.testing.allocator;
     var config = ServerConfig.init(allocator);
@@ -1050,6 +1100,9 @@ test "config: what flo.toml can't hold is refused, not ignored" {
         // Smaller than the largest entry: every such write would be refused.
         .{ .body = "[storage]\nhot_buffer_capacity = 1048576\n", .err = error.InvalidSetting },
         .{ .body = "[storage]\ndurability = \"fast\"\n", .err = error.InvalidSetting },
+        // Written, never yet read at boot: there is no "on".
+        .{ .body = "[storage]\nsnapshots = \"on\"\n", .err = error.InvalidSetting },
+        .{ .body = "[storage]\nsnapshots = true\n", .err = error.InvalidSetting },
         .{ .body = "[logging]\nlevel = \"loud\"\n", .err = error.InvalidSetting },
         .{ .body = "[logging]\nformat = \"xml\"\n", .err = error.InvalidSetting },
         .{ .body = "[dashboard]\nenabled = \"yes\"\n", .err = error.InvalidSetting },

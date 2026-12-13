@@ -566,8 +566,14 @@ pub const Reactor = struct {
             const udata = if (source) |s| s.user_data else 0;
 
             if (source) |s| s.events +%= 1;
-            const is_err = (kev.flags & posix.system.EV.ERROR) != 0;
+            // EOF on the read filter with no error is the client closing its
+            // side: reported readable, as Linux does, so what came with it
+            // is read and answered and the read of 0 says it closed. With
+            // an error (a reset) it is an error. The write filter's EOF is
+            // left to the failed write.
             const is_eof = (kev.flags & posix.system.EV.EOF) != 0;
+            const is_err = (kev.flags & posix.system.EV.ERROR) != 0 or
+                (is_eof and kev.filter == posix.system.EVFILT.READ and kev.fflags != 0);
 
             self.result_cache[count] = .{
                 .fd = fd,
@@ -576,7 +582,7 @@ pub const Reactor = struct {
                 .readable = kev.filter == posix.system.EVFILT.READ,
                 .writable = kev.filter == posix.system.EVFILT.WRITE,
                 .err = is_err,
-                .hangup = is_eof and kev.filter == posix.system.EVFILT.READ,
+                .hangup = false,
             };
             count += 1;
         }
@@ -1016,6 +1022,32 @@ test "Reactor: each event reported for a source is counted on it, and a source n
     try std.testing.expectEqual(@as(u32, 1), reactor.sourceOf(pipe[0]).?.events);
     try std.testing.expectEqual(@as(u32, 0), reactor.sourceOf(quiet[0]).?.events);
     try std.testing.expect(reactor.sourceOf(-1) == null);
+}
+
+test "Reactor: a client that writes and closes its side is reported readable, not as an error or hangup" {
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer {
+        _ = std.c.close(pair[0]);
+        _ = std.c.close(pair[1]);
+    }
+    var reactor = try Reactor.init(std.testing.allocator);
+    defer reactor.deinit();
+    try reactor.addSource(.{ .fd = pair[0], .tag = .client_read, .interests = .{ .readable = true } });
+    _ = std.c.write(pair[1], "X", 1);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(pair[1], std.c.SHUT.WR));
+    var seen = false;
+    for (0..10) |_| {
+        for (try reactor.poll(100)) |ev| {
+            if (ev.fd != pair[0]) continue;
+            seen = true;
+            try std.testing.expect(ev.readable);
+            try std.testing.expect(!ev.err);
+            try std.testing.expect(!ev.hangup);
+        }
+        if (seen) break;
+    }
+    try std.testing.expect(seen);
 }
 
 test "Reactor: create and destroy" {

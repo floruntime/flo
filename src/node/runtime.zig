@@ -48,6 +48,7 @@ const DashboardContext = @import("dashboard/api.zig").DashboardContext;
 const MetricsRegistry = @import("../metrics/registry.zig").MetricsRegistry;
 const HttpMetricsServer = @import("../metrics/http_server.zig").HttpMetricsServer;
 const BulkIo = @import("../storage/bulk_io.zig").BulkIo;
+const BulkTasks = @import("../storage/bulk_io.zig").BulkTasks;
 const NodeHealth = @import("health.zig").NodeHealth;
 
 /// Runtime configuration produced by ServerConfig.toRuntimeConfig()
@@ -79,6 +80,8 @@ pub const RuntimeConfig = struct {
     listen_addr: []const u8 = "0.0.0.0",
 
     durability: Durability = .async_flush,
+    /// Whether each shard writes a snapshot at its bars: a lone server only.
+    snapshots: server_config.Snapshots = .off,
     tiered_log: TieredLogConfig = .{},
 
     metrics_enabled: bool = true,
@@ -399,6 +402,8 @@ pub const Runtime = struct {
     /// Reads of sealed segments off the shard threads, for a leader's peers:
     /// only when there can be peers.
     bulk_io: ?*BulkIo = null,
+    /// The thread snapshots are written on; none when no shard writes them.
+    bulk_tasks: ?*BulkTasks = null,
     /// Frames from peers to shard 0; owned here, outlives both ends.
     raft_queue: ?*RaftQueue,
 
@@ -500,6 +505,22 @@ pub const Runtime = struct {
         };
     }
 
+    /// Only a server that runs alone writes snapshots. A member's would
+    /// have to agree with its group's, and be installed on a member that
+    /// fell behind it: neither is built.
+    fn snapshotsFit(role: shard_mod.ClusterRole, snapshots: server_config.Snapshots) error{SnapshotsNeedLoneNode}!void {
+        if (role != .single and snapshots != .off) return error.SnapshotsNeedLoneNode;
+    }
+
+    /// Stops the snapshot thread, as the bulk thread is stopped: before the
+    /// shards whose jobs it holds are freed.
+    fn freeBulkTasks(self: *Runtime) void {
+        const tasks = self.bulk_tasks orelse return;
+        tasks.deinit();
+        self.allocator.destroy(tasks);
+        self.bulk_tasks = null;
+    }
+
     pub fn deinit(self: *Runtime) void {
         if (self.started) {
             self.stop();
@@ -571,6 +592,7 @@ pub const Runtime = struct {
             self.allocator.destroy(bulk);
             self.bulk_io = null;
         }
+        self.freeBulkTasks();
 
         // Clean up shards
         if (self.shards) |shards| {
@@ -786,6 +808,10 @@ pub const Runtime = struct {
             log.err("cluster: a cluster replicates one shard for now; leave shards (or --shards) at its default or set 1 (this node has {d})", .{self.shard_count});
             return error.ClusterNeedsOneShard;
         }
+        snapshotsFit(shard0_role, self.config.snapshots) catch |err| {
+            log.err("cluster: [storage] snapshots = \"{s}\" is for a server that runs alone; a cluster member doesn't write snapshots yet. Remove the line, or set it to \"off\"", .{@tagName(self.config.snapshots)});
+            return err;
+        };
         var raft_config = RaftNodeConfig.fromFailover(self.config.cluster_failover_timeout_ms);
         raft_config.durable_commits = self.config.durability == .sync;
         raft_config.self_counts_when_durable = self.config.durability == .sync;
@@ -931,6 +957,7 @@ pub const Runtime = struct {
                 self.allocator.destroy(bulk);
                 self.bulk_io = null;
             }
+            self.freeBulkTasks();
         }
 
         // 3.5. Start the peer-facing Raft listener only when this node can
@@ -1032,6 +1059,17 @@ pub const Runtime = struct {
             try bulk.start();
             self.bulk_io = bulk;
             for (shards) |*shard| shard.attachBulkIo(bulk);
+        }
+        // Snapshot writes on a thread of their own: a write and its fsync
+        // never stand before a read someone waits on.
+        if (self.config.snapshots != .off) {
+            const tasks = try self.allocator.create(BulkTasks);
+            errdefer self.allocator.destroy(tasks);
+            tasks.* = try BulkTasks.init();
+            errdefer tasks.deinit();
+            try tasks.start();
+            self.bulk_tasks = tasks;
+            for (shards) |*shard| shard.attachBulkTasks(tasks);
         }
 
         // 3.7. Spawn shard threads
@@ -1334,6 +1372,7 @@ pub const Runtime = struct {
         // 5. Then the bulk thread: no shard asks it for anything now, and it
         //    stops before the shards' buffers it writes into are freed.
         if (self.bulk_io) |bulk| bulk.stop();
+        if (self.bulk_tasks) |tasks| tasks.stop();
 
         self.started = false;
         log.debug("Runtime.stop: shutdown complete", .{});
@@ -1408,6 +1447,7 @@ const ShardBoot = struct {
                     .namespaces = self.namespaces,
                     .async_flush_bound_ms = @as(u64, rt.config.async_flush_bound_seconds) * 1000,
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
+                    .snapshots = rt.config.snapshots == .write,
                 },
             )) |shard| {
                 self.shards[i] = shard;
@@ -1994,4 +2034,11 @@ test "Runtime: a cluster member's shutdown writes nothing to its metrics after f
     a_up = false;
     try std.testing.expectEqual(@as(usize, 2), poison.kept_n);
     try std.testing.expect(poison.untouched());
+}
+
+test "Runtime: a cluster member, first or joining, is refused snapshots; a server alone takes them, and any role takes off" {
+    try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.bootstrap, .write));
+    try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.join, .write));
+    try Runtime.snapshotsFit(.single, .write);
+    for ([_]shard_mod.ClusterRole{ .single, .bootstrap, .join }) |role| try Runtime.snapshotsFit(role, .off);
 }

@@ -491,21 +491,42 @@ pub const Range = struct {
 /// key order as `[key len u32][key][value len u32][value]`, little-endian.
 /// The one walk both `encode` and `checksum` take, so the two can't differ.
 fn walk(store: *Store, fam: u16, sink: anytype) !void {
+    try walkHead(fam, store.families[fam].count, sink);
+    var it = store.range(fam, "");
+    while (it.next()) |rec| try walkRecord(rec.key(), rec.value, sink);
+}
+
+/// The head of a family's canonical bytes. With `walkRecord`, what a
+/// snapshot feeds as it writes and reads a family's records a piece at a
+/// time, so its sum is `checksum`'s.
+pub fn walkHead(fam: u16, count: u64, sink: anytype) !void {
     var head: [10]u8 = undefined;
     std.mem.writeInt(u16, head[0..2], fam, .little);
-    std.mem.writeInt(u64, head[2..10], store.families[fam].count, .little);
+    std.mem.writeInt(u64, head[2..10], count, .little);
     try sink.update(&head);
-    var it = store.range(fam, "");
-    while (it.next()) |rec| {
-        var len: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len, @intCast(rec.key().len), .little);
-        try sink.update(&len);
-        try sink.update(rec.key());
-        std.mem.writeInt(u32, &len, @intCast(rec.value.len), .little);
-        try sink.update(&len);
-        try sink.update(rec.value);
-    }
 }
+
+/// One record of a family's canonical bytes.
+pub fn walkRecord(key: []const u8, value: []const u8, sink: anytype) !void {
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(key.len), .little);
+    try sink.update(&len);
+    try sink.update(key);
+    std.mem.writeInt(u32, &len, @intCast(value.len), .little);
+    try sink.update(&len);
+    try sink.update(value);
+}
+
+/// The seed of a family's `checksum`.
+pub const CHECKSUM_SEED: u64 = 0x666c_6f2d_6661_6d73; // "flo-fams"
+
+/// A sink that hashes what a walk feeds it, as `checksum` does.
+pub const HashSink = struct {
+    h: *std.hash.Wyhash,
+    pub fn update(self: HashSink, bytes: []const u8) error{}!void {
+        self.h.update(bytes);
+    }
+};
 
 /// Write family `fam` canonically to `w`.
 pub fn encode(store: *Store, fam: u16, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -521,14 +542,8 @@ pub fn encode(store: *Store, fam: u16, w: *std.Io.Writer) std.Io.Writer.Error!vo
 /// A hash of family `fam`'s canonical bytes: equal on two replicas exactly
 /// when `encode` would write the same bytes.
 pub fn checksum(store: *Store, fam: u16) u64 {
-    const Sink = struct {
-        h: *std.hash.Wyhash,
-        fn update(self: @This(), bytes: []const u8) error{}!void {
-            self.h.update(bytes);
-        }
-    };
-    var h = std.hash.Wyhash.init(0x666c_6f2d_6661_6d73); // "flo-fams"
-    walk(store, fam, Sink{ .h = &h }) catch |err| switch (err) {};
+    var h = std.hash.Wyhash.init(CHECKSUM_SEED);
+    walk(store, fam, HashSink{ .h = &h }) catch |err| switch (err) {};
     return h.final();
 }
 
