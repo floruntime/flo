@@ -555,10 +555,9 @@ pub const Shard = struct {
     /// signal: how long the current run has lasted.
     persist_failures: u64,
 
-    /// An fd's poll could not be armed — a writable arm to flush, or a
-    /// readable/writable interest change — even after the reactor's retries, so
-    /// its connection was closed rather than left hung (`noteArmFailure`). The
-    /// reactor counts dropped multishot re-arms in `rearm_failures`.
+    /// An fd's interest change could not be recorded, so its connection was
+    /// closed rather than left hung (`noteArmFailure`). Arms the reactor's ring
+    /// refused are counted in its `rearm_failures`.
     arm_failures: u64 = 0,
     arm_failure_log_ms: u64 = 0,
 
@@ -6243,9 +6242,11 @@ pub const Shard = struct {
             sm.setVouch(self.replica.strangers_dropped, self.replica.vouch_asks, self.replica.vouches_taken, self.replica.vouchedIndex());
             sm.setReadBlocked(self.read_blocked);
             sm.persist_failures.store(self.persist_failures, .monotonic);
-            // Writable/interest arm drops this shard closed plus the reactor's
-            // dropped multishot re-arms, as one back-pressure signal.
+            // Arms this shard closed a connection over plus those the reactor's
+            // ring refused, as one back-pressure signal.
             sm.arm_failures.store(self.arm_failures + self.reactor.rearm_failures, .monotonic);
+            sm.reactor_poll_changes_pending.store(self.reactor.dirty_after_flush, .monotonic);
+            sm.reactor_orphans_pending.store(self.reactor.orphans_after_flush, .monotonic);
             sm.stale_events_dropped.store(self.reactor.stale_events_dropped, .monotonic);
             sm.reactor_internal_op_failures.store(self.reactor.internal_op_failures, .monotonic);
             sm.snapshot_skipped_leader_not_ready.store(self.snapshot_skips_leader_not_ready, .monotonic);
@@ -12191,26 +12192,19 @@ test "Shard: a poll arm that keeps failing closes the connection instead of leav
         const conn = try shard.addConnection(pair[0]);
         try shard.reactor.addSource(.{ .fd = conn.fd, .tag = .client_read, .interests = .{ .readable = true } });
 
-        // Pausing reads arms a reactor interest change. With the arm forced to
-        // fail the way a wedged ring would, the shard closes the connection
-        // rather than swallow the error and leave the fd un-armed, so the client
+        _ = try shard.reactor.poll(0);
+
+        // Pausing reads changes the connection's interests, applied at the
+        // reactor's next poll. With that arm forced to fail the way a wedged
+        // ring would, the poll reports the connection in error and the shard
+        // closes it, rather than leave the fd un-polled, so the client
         // reconnects instead of hanging.
         shard.reactor.test_arm_error = error.SubmissionQueueFull;
-        shard.pauseReads(conn.fd, conn);
-        try std.testing.expect(conn.closing);
-        try std.testing.expectEqual(@as(u64, 1), shard.arm_failures);
-
-        // Resuming reads arms the same interest change and must close the same
-        // way if it fails. The failed pause left the interest unchanged, so move
-        // it to the paused state (no injected failure) first, giving resumeReads
-        // a real change to make; then fail that arm and clear the earlier mark so
-        // the close is attributable here.
-        conn.closing = false;
-        try shard.reactor.modifyInterests(conn.fd, .{ .readable = false, .writable = true });
-        shard.reactor.test_arm_error = error.SubmissionQueueFull;
-        shard.resumeReads(conn.fd, conn);
-        try std.testing.expect(conn.closing);
-        try std.testing.expectEqual(@as(u64, 2), shard.arm_failures);
+        const fd = conn.fd;
+        shard.pauseReads(fd, conn);
+        for (try shard.reactor.poll(0)) |ev| shard.processEvent(ev);
+        try std.testing.expect(shard.connections.get(fd) == null);
+        try std.testing.expectEqual(@as(u64, 1), shard.reactor.rearm_failures);
     } else return error.SkipZigTest;
 }
 
