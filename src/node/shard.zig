@@ -24641,6 +24641,41 @@ test "Shard: a whole request found unrun at a client's close is counted" {
     try std.testing.expectEqual(@as(usize, 0), whole.read_buf.readable());
 }
 
+test "Shard: a half-closed client is kept while a consumer-group read or an action's await or rerun holds its answer" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const to = t.conn.replyTo();
+    const fd = t.conn.fd;
+    sh.notePeerClosed(fd, t.conn);
+
+    // Each holds the answer alone: kept while it does, closed once it goes.
+    const groups = &sh.stream_handler.groups;
+    try groups.pending.append(groups.allocator, .{ .index = 1, .term = 1, .reply_to = to, .request_id = 1, .group = @splat(0), .claims = 0 });
+    sh.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(!t.conn.closing);
+    _ = groups.pending.pop();
+
+    const actions = sh.actions_handler;
+    try actions.pending.append(actions.allocator, .{ .index = 1, .term = 1, .reply_to = to, .request_id = 2 });
+    sh.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(!t.conn.closing);
+    _ = actions.pending.pop();
+
+    try actions.reruns.append(actions.allocator, .{ .reply_to = to, .request_id = 3, .bytes = &.{} });
+    sh.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(!t.conn.closing);
+    _ = actions.reruns.pop();
+
+    sh.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(t.conn.closing);
+    try std.testing.expect(t.conn.drained_close);
+    sh.settleConnections();
+    try std.testing.expect(sh.getConnection(fd) == null);
+    try std.testing.expectEqual(@as(u64, 0), sh.peer_closed_owed);
+}
+
 test "Shard: part of a request, then the rest, is answered and the connection stays open" {
     var t: ReadTest = undefined;
     try t.init();
