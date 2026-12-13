@@ -3561,6 +3561,7 @@ pub const Shard = struct {
             return self.markClosing(fd);
         };
         conn.reads_held = true;
+        noteFrameClock(conn, nowMs());
     }
 
     /// `e` is no longer held: its counts come back, and its bytes are the
@@ -9533,19 +9534,26 @@ pub const Shard = struct {
     /// settle's close loop.
     fn checkDeadlines(self: *Shard, now: u64) void {
         if (now < self.deadline_check_ms) return;
+        // A pass a second or more past due: the shard itself was late, and
+        // what its clients sent meanwhile may not have been read. It closes
+        // nothing; the next pass comes after every connection was read.
+        const late = self.deadline_check_ms != 0 and now - self.deadline_check_ms >= DEADLINE_CHECK_MS;
         self.deadline_check_ms = now + DEADLINE_CHECK_MS;
         var it = self.connections.iterator();
         while (it.next()) |entry| {
             const fd = entry.key_ptr.*;
             const conn = entry.value_ptr.*;
-            if (conn.closing or conn.peer_closed) continue;
+            // One queued to read again (stopped at the read cap, or just
+            // resumed) may have more in its socket than its buffer shows:
+            // it is read at this settle, and walked next pass.
+            if (conn.closing or conn.peer_closed or conn.resume_queued) continue;
             // From the buffer, not the stamp alone: a stamp left by a path
             // that emptied the buffer some other way is never trusted.
             if (conn.write_buf.readable() == 0) {
                 conn.write_progress_ms = 0;
             } else if (conn.write_progress_ms == 0) {
                 conn.write_progress_ms = now;
-            } else if (now -| conn.write_progress_ms >= WRITE_STALL_MS) {
+            } else if (!late and now -| conn.write_progress_ms >= WRITE_STALL_MS) {
                 self.write_stalls += 1;
                 log.info("shard {d}: closing connection {d}: its answers went untaken for {d} s", .{ self.id, conn.id, WRITE_STALL_MS / 1000 });
                 self.markClosing(fd);
@@ -9553,7 +9561,7 @@ pub const Shard = struct {
             }
             noteFrameClock(conn, now);
             const since = conn.frame_since_ms orelse continue;
-            if (conn.frame_spent_ms +| (now -| since) < self.request_receive_timeout_ms) continue;
+            if (late or conn.frame_spent_ms +| (now -| since) < self.request_receive_timeout_ms) continue;
             self.refuseUnfinished(fd, conn);
         }
     }
@@ -10715,7 +10723,9 @@ pub const DEFAULT_REQUEST_RECEIVE_TIMEOUT_MS: u64 = 15_000;
 
 /// How long a connection may hold answers its client takes none of before
 /// it is closed. A client that reads at all, however slowly, resets it;
-/// one parked on a long poll has nothing unsent.
+/// one parked on a long poll has nothing unsent. One that also has a
+/// request half sent meets the receive deadline first: its pause lifts
+/// after `STALL_MS`, and that request's clock runs from then.
 pub const WRITE_STALL_MS: u64 = 30_000;
 
 /// How often `checkDeadlines` walks the connections: the resolution of
@@ -25141,6 +25151,69 @@ test "Shard: a request begun and not sent in full in time is refused with its id
     try std.testing.expect(t.shard.getConnection(fd) == null);
 }
 
+test "Shard: a request at its deadline whose rest is already in the socket is read and answered, not refused" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    const wire = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(78));
+    defer std.testing.allocator.free(wire);
+    _ = std.c.write(t.pair[1], wire.ptr, 10);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.frame_since_ms != null);
+    // Its time is up as the tick settles, with the rest unread behind a
+    // read cap: queued to read again.
+    t.conn.frame_spent_ms = DeadlineTest.timeout(&t);
+    _ = std.c.write(t.pair[1], wire[10..].ptr, wire.len - 10);
+    t.shard.queueResume(fd, t.conn);
+
+    // The walk leaves a connection still queued to read.
+    DeadlineTest.walkAt(&t, 0);
+    try std.testing.expect(!t.conn.closing);
+
+    // Settling reads it: answered, not refused.
+    t.shard.deadline_check_ms = 0;
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(u64, 0), t.shard.receive_timeouts);
+    try std.testing.expect(t.shard.getConnection(fd) != null and !t.conn.closing);
+    var buf: [512]u8 = undefined;
+    const r = try DeadlineTest.refusal(&t, &buf);
+    try std.testing.expectEqual(@as(u64, 78), r.header.request_id);
+    try std.testing.expect(r.header.status != @backingInt(proto.StatusCode.bad_request));
+}
+
+test "Shard: a request begun before its reads are held for a held request of its isn't charged while held" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(80), @sizeOf(proto.RequestHeader) + 3);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expect(t.conn.frame_since_ms != null);
+    t.shard.holdReads(t.conn.fd, t.conn);
+    try std.testing.expect(t.conn.frame_since_ms == null);
+    DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t));
+    try std.testing.expect(!t.conn.closing);
+}
+
+test "Shard: a deadline pass that comes late closes nothing; the next one, on time, does" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(79), @sizeOf(proto.RequestHeader) + 3);
+    t.shard.readFromClient(t.conn.fd);
+    _ = t.conn.queueWrite("answers nobody reads");
+    const now = Shard.nowMs();
+    t.conn.frame_spent_ms = DeadlineTest.timeout(&t);
+    t.conn.write_progress_ms = now -| WRITE_STALL_MS;
+    // Due two seconds ago: the shard was late.
+    t.shard.deadline_check_ms = now -| 2 * DEADLINE_CHECK_MS;
+    t.shard.checkDeadlines(now);
+    try std.testing.expect(!t.conn.closing);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.receive_timeouts + t.shard.write_stalls);
+    t.shard.checkDeadlines(now + DEADLINE_CHECK_MS);
+    try std.testing.expect(t.conn.closing);
+}
+
 test "Shard: a request begun with less than its header is refused with no id when its time runs out" {
     var t: ReadTest = undefined;
     try t.init();
@@ -25205,6 +25278,8 @@ test "Shard: a request begun before its reads were paused isn't charged for the 
     try std.testing.expect(!t.conn.closing);
     t.shard.resumeReads(fd, t.conn);
     try std.testing.expect(t.conn.frame_since_ms != null);
+    // Resumed, it is read again before the walk counts it.
+    t.shard.settleConnections();
     DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t));
     try std.testing.expect(t.conn.closing);
 }
@@ -25273,6 +25348,7 @@ test "Shard: a stalled writer whose pause was lifted still counts toward the sta
     t.shard.pauseReads(fd, t.conn);
     t.conn.pacing_off = true;
     t.shard.resumeReads(fd, t.conn);
+    t.shard.settleConnections();
     DeadlineTest.walkAt(&t, WRITE_STALL_MS);
     try std.testing.expect(t.conn.closing);
 }
