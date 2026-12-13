@@ -245,6 +245,18 @@ test "e2e/admin_socket_cli: a command naming no node is refused for FLO_PORT or 
             try testing.expectEqualStrings(refused, r.stderr);
         }
     }
+    // Set and empty: still refused, saying so.
+    for ([_][2][]const u8{ .{ "FLO_PORT", "" }, .{ "FLO_ENDPOINT", "" } }) |kv| {
+        var env = try envFor(allocator, home, &.{kv});
+        defer env.deinit();
+        var r = try cli.runRawIn(&.{ "cluster", "remove", "7", "--yes" }, &env, home);
+        defer r.deinit();
+        try testing.expect(r.exit_code != 0);
+        const by = try std.fmt.allocPrint(allocator, "named by {s} (set and empty), is a server's client port; nothing was sent", .{kv[0]});
+        defer allocator.free(by);
+        try testing.expect(r.stderrContains(by));
+        try testing.expect(!r.stderrContains("and , named"));
+    }
     {
         var env = try envFor(allocator, home, &.{});
         defer env.deinit();

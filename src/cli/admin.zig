@@ -67,8 +67,8 @@ pub fn target(ctx: *commander.Context, buf: []u8) commander.Error!Target {
 fn endpointNamer(ctx: *commander.Context) ?[]const u8 {
     if (ctx.flagChanged("endpoint") or ctx.flagChanged("port")) return "--endpoint/--port";
     if (ctx.flagChanged("config") or ctx.flagChanged("data-dir")) return null;
-    if (stdx.io.getenv("FLO_ENDPOINT") != null) return "FLO_ENDPOINT";
-    if (stdx.io.getenv("FLO_PORT") != null) return "FLO_PORT";
+    if (stdx.io.getenv("FLO_ENDPOINT")) |v| return if (v.len == 0) "FLO_ENDPOINT (set and empty)" else "FLO_ENDPOINT";
+    if (stdx.io.getenv("FLO_PORT")) |v| return if (v.len == 0) "FLO_PORT (set and empty)" else "FLO_PORT";
     return null;
 }
 
@@ -78,7 +78,8 @@ fn endpointNamer(ctx: *commander.Context) ?[]const u8 {
 /// the environment names must never fall through to this user's own node.
 fn refuseNamedEndpoint(ctx: *commander.Context) commander.Error!void {
     const by = endpointNamer(ctx) orelse return;
-    return outcome.localRefusal(ctx, "only a node's admin socket serves this command, and {s}, named by {s}, is a server's client port; nothing was sent. " ++ RUN_ON_NODE, .{ cli_config.getEndpoint(ctx), by });
+    const endpoint = cli_config.getEndpoint(ctx);
+    return outcome.localRefusal(ctx, "only a node's admin socket serves this command, and {s}, named by {s}, is a server's client port; nothing was sent. " ++ RUN_ON_NODE, .{ if (endpoint.len == 0) "an empty endpoint" else endpoint, by });
 }
 
 const RUN_ON_NODE = "Run it on the node's host, as the user its server runs as, with --data-dir <its data dir> or --config <its flo.toml>.";
@@ -100,7 +101,9 @@ pub fn open(ctx: *commander.Context, buf: []u8) commander.Error!Client {
     return openTarget(ctx, try target(ctx, buf));
 }
 
-/// A client connected to `to`, which the caller deinits.
+/// A client connected to `to`, which the caller deinits. `to` comes only
+/// from `target`, which has refused a client endpoint named for these
+/// commands; never build one elsewhere.
 pub fn openTarget(ctx: *commander.Context, to: Target) commander.Error!Client {
     var client = Client.init(ctx.allocator, to.address());
     errdefer client.deinit();
@@ -125,7 +128,8 @@ fn usable(ctx: *commander.Context, path: []const u8) commander.Error![]const u8 
 }
 
 /// Connect `client` to the node's admin socket at `path`, saying why not
-/// when it can't.
+/// when it can't. `path` comes only from `target` or `socketPath`, which
+/// have refused a client endpoint named for these commands.
 pub fn connectSocket(ctx: *commander.Context, client: *Client, path: []const u8) commander.Error!void {
     client.connectUnix(path) catch |err| return switch (err) {
         error.ConnectionRefused => outcome.localRefusal(ctx, "no server listens on the admin socket {s}: is a node running on this data directory? One that started without its socket logged why", .{path}),
