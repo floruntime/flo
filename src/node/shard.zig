@@ -768,6 +768,11 @@ pub const Shard = struct {
     /// answers left untaken for `WRITE_STALL_MS`.
     receive_timeouts: u64 = 0,
     write_stalls: u64 = 0,
+    /// When `logDeadlineCloses` last logged, and the counts it logged then:
+    /// one line a minute at most, however many connections are closed.
+    deadline_logged_ms: u64 = 0,
+    receive_timeouts_logged: u64 = 0,
+    write_stalls_logged: u64 = 0,
 
     /// Where the Raft node persists its term and vote (null if ephemeral).
     hard_state_store: ?*HardStateStore,
@@ -9650,7 +9655,7 @@ pub const Shard = struct {
                 conn.write_progress_ms = now;
             } else if (!late and now -| conn.write_progress_ms >= WRITE_STALL_MS) {
                 self.write_stalls += 1;
-                log.info("shard {d}: closing connection {d}: its answers went untaken for {d} s", .{ self.id, conn.id, WRITE_STALL_MS / 1000 });
+                if (self.metrics_registry) |m| m.server.recordWriteStall();
                 self.markClosing(fd);
                 continue;
             }
@@ -9659,6 +9664,7 @@ pub const Shard = struct {
             if (late or conn.frame_spent_ms +| (now -| since) < self.request_receive_timeout_ms) continue;
             self.refuseUnfinished(fd, conn);
         }
+        self.logDeadlineCloses(now);
     }
 
     /// Whether the client took bytes the kernel held for it since the last
@@ -9689,6 +9695,18 @@ pub const Shard = struct {
         return if (n < 0) null else @intCast(n);
     }
 
+    /// Logs the deadline closes since the last line, at most once a minute.
+    fn logDeadlineCloses(self: *Shard, now: u64) void {
+        if (now -| self.deadline_logged_ms < DEADLINE_LOG_MS and self.deadline_logged_ms != 0) return;
+        const timeouts = self.receive_timeouts - self.receive_timeouts_logged;
+        const stalls = self.write_stalls - self.write_stalls_logged;
+        if (timeouts == 0 and stalls == 0) return;
+        log.info("shard {d}: closed {d} connections whose request wasn't sent in full in {d} ms and {d} whose answers went untaken for {d} s, since the last such line", .{ self.id, timeouts, self.request_receive_timeout_ms, stalls, WRITE_STALL_MS / 1000 });
+        self.deadline_logged_ms = now;
+        self.receive_timeouts_logged = self.receive_timeouts;
+        self.write_stalls_logged = self.write_stalls;
+    }
+
     /// Tests only: the kernel's send queue, as a test sets it.
     pub var test_send_queued: ?*const fn (i32) ?u32 = null;
 
@@ -9696,6 +9714,7 @@ pub const Shard = struct {
     /// request id), then close.
     fn refuseUnfinished(self: *Shard, fd: i32, conn: *Connection) void {
         self.receive_timeouts += 1;
+        if (self.metrics_registry) |m| m.server.recordReceiveTimeout();
         const header_size = @sizeOf(proto.RequestHeader);
         var head: [header_size]u8 = undefined;
         var request_id: u64 = 0;
@@ -10857,6 +10876,10 @@ pub const WRITE_STALL_MS: u64 = 30_000;
 /// How often `checkDeadlines` walks the connections: the resolution of
 /// both deadlines.
 const DEADLINE_CHECK_MS: u64 = 1_000;
+
+/// The least time between two lines logging deadline closes: a client
+/// closed by the thousand writes one line a minute, not a line each.
+const DEADLINE_LOG_MS: u64 = 60_000;
 
 /// Peer-closed connections whose tables `settlePeerClosed` walks a pass.
 pub const PEER_CLOSED_SCANS_PER_PASS: usize = 16;
@@ -25632,6 +25655,26 @@ test "Shard: a client that takes bytes the kernel holds is not stalled however s
     DeadlineTest.walkAt(&t, at + WRITE_STALL_MS);
     try std.testing.expect(t.conn.closing);
     try std.testing.expectEqual(@as(u64, 1), t.shard.write_stalls);
+}
+
+test "Shard: deadline closes are logged at most once a minute, with the counts since the last line" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.shard.write_stalls = 200;
+    t.shard.logDeadlineCloses(1_000);
+    try std.testing.expectEqual(@as(u64, 1_000), t.shard.deadline_logged_ms);
+    try std.testing.expectEqual(@as(u64, 200), t.shard.write_stalls_logged);
+    t.shard.write_stalls = 400;
+    t.shard.receive_timeouts = 3;
+    t.shard.logDeadlineCloses(1_000 + DEADLINE_LOG_MS - 1);
+    try std.testing.expectEqual(@as(u64, 200), t.shard.write_stalls_logged);
+    t.shard.logDeadlineCloses(1_000 + DEADLINE_LOG_MS);
+    try std.testing.expectEqual(@as(u64, 400), t.shard.write_stalls_logged);
+    try std.testing.expectEqual(@as(u64, 3), t.shard.receive_timeouts_logged);
+    // Nothing new: no line, and the minute isn't restarted.
+    t.shard.logDeadlineCloses(1_000 + 3 * DEADLINE_LOG_MS);
+    try std.testing.expectEqual(@as(u64, 1_000 + DEADLINE_LOG_MS), t.shard.deadline_logged_ms);
 }
 
 test "Shard: a connection whose kernel queue can't be read is never closed for a stall" {

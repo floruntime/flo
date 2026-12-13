@@ -367,6 +367,10 @@ test "e2e/connections: on several shards, a half-closed client's parked reads ar
 
 /// The server's `flo_connections_current`.
 fn connectionsNow(port: u16) !u64 {
+    return metricNow(port, "flo_connections_current");
+}
+
+fn metricNow(port: u16, metric: []const u8) !u64 {
     const fd = try connectKept(port);
     defer _ = c.close(fd);
     const req = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -382,7 +386,8 @@ fn connectionsNow(port: u16) !u64 {
         }
         total += @intCast(r);
     }
-    const name = "\nflo_connections_current ";
+    var name_buf: [96]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "\n{s} ", .{metric});
     const at = std.mem.indexOf(u8, body[0..total], name) orelse return error.NoMetric;
     const rest = body[at + name.len .. total];
     const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
@@ -420,7 +425,7 @@ test "e2e/connections: clients that are answered and close free their connection
 
 test "e2e/connections: a request not sent in full in time is refused and closed; a silent connection is kept" {
     const allocator = testing.allocator;
-    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .extra_config = "[server]\nrequest_receive_timeout_ms = 1000\n" });
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .metrics_enabled = true, .extra_config = "[server]\nrequest_receive_timeout_ms = 1000\n" });
     defer server.deinit();
     try server.start();
     const port = server.getPort();
@@ -455,6 +460,7 @@ test "e2e/connections: a request not sent in full in time is refused and closed;
     try testing.expectEqual(request.header.request_id, resp.header.request_id);
     try testing.expectEqual(@backingInt(proto.StatusCode.bad_request), resp.header.status);
     try testing.expectEqualStrings("bad request: request not received in full in time", (try resp.refused()).message);
+    try testing.expectEqual(@as(u64, 1), try metricNow(server.getMetricsPort(), "flo_receive_timeouts_total"));
 
     // Nothing sent: no deadline. Nor between requests: one answered, then
     // quiet for several times the limit, is kept and serves again.
@@ -543,7 +549,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
 
 test "e2e/connections: a client reading its answers at 1 KiB/s is kept past the stall, and gets every byte" {
     const allocator = testing.allocator;
-    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1 });
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .metrics_enabled = true });
     defer server.deinit();
     try server.start();
     const reader = try askForBigAnswers(allocator, server.getPort());
@@ -568,33 +574,28 @@ test "e2e/connections: a client reading its answers at 1 KiB/s is kept past the 
         if (n > 0) total += @intCast(n) else stdx.time.sleep(std.time.ns_per_ms);
     }
     try testing.expect(total >= want);
+    try testing.expectEqual(@as(u64, 0), try metricNow(server.getMetricsPort(), "flo_write_stalls_total"));
 }
 
 test "e2e/connections: a client that reads none of its answers is closed after the 30 s stall" {
     const allocator = testing.allocator;
-    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1 });
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .metrics_enabled = true });
     defer server.deinit();
     try server.start();
     const reader = try askForBigAnswers(allocator, server.getPort());
     defer _ = c.close(reader);
     const asked = stdx.time.monotonicMs();
-    // Shrink nothing: peek, never read.
+    // Read nothing. The close sits behind the unread answers, out of the
+    // client's sight: the server's count shows it.
     var closed_at: ?u64 = null;
-    var byte: [1]u8 = undefined;
     while (stdx.time.monotonicMs() - asked < 40_000) {
-        stdx.time.sleep(100 * std.time.ns_per_ms);
-        var err: c_int = 0;
-        var len: posix.socklen_t = @sizeOf(c_int);
-        _ = c.getsockopt(reader, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&err), &len);
-        // The server's close shows as a reset or an end behind the unread
-        // answers: a peek past them can't see it, a pending error can.
-        if (err != 0) {
+        stdx.time.sleep(250 * std.time.ns_per_ms);
+        if (try metricNow(server.getMetricsPort(), "flo_write_stalls_total") == 1) {
             closed_at = stdx.time.monotonicMs();
             break;
         }
-        _ = c.recv(reader, &byte, 1, c.MSG.PEEK);
     }
-    try expectKvServes(allocator, server);
     const at = closed_at orelse return error.NotClosed;
     try testing.expect(at - asked >= 29_000 and at - asked <= 33_000);
+    try expectKvServes(allocator, server);
 }

@@ -586,6 +586,12 @@ pub const ServerMetrics = struct {
     /// raise the open-file limit or `max_connections`, or look at which clients
     /// have connections open.
     connections_rejected_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Connections closed because a request they began wasn't sent in full
+    /// within `request_receive_timeout_ms`.
+    receive_timeouts_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Connections closed because their client took none of its answers for
+    /// 30 s.
+    write_stalls_total: Atomic(u64) = Atomic(u64).init(0),
     /// Enqueues this node applied under caps other than its own `[queues]`
     /// settings: the leader that proposed them has different ones, and
     /// governs. Nonzero means the nodes' settings differ.
@@ -633,6 +639,14 @@ pub const ServerMetrics = struct {
         _ = self.client_version_refused.fetchAdd(1, .monotonic);
     }
 
+    pub fn recordReceiveTimeout(self: *ServerMetrics) void {
+        _ = self.receive_timeouts_total.fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordWriteStall(self: *ServerMetrics) void {
+        _ = self.write_stalls_total.fetchAdd(1, .monotonic);
+    }
+
     pub fn recordConnectionRejected(self: *ServerMetrics) void {
         _ = self.connections_rejected_total.fetchAdd(1, .monotonic);
     }
@@ -662,6 +676,8 @@ pub const ServerMetrics = struct {
         bytes_sent: u64,
         client_version_refused: u64,
         connections_rejected_total: u64,
+        receive_timeouts_total: u64,
+        write_stalls_total: u64,
         queue_cap_mismatch_total: u64,
         namespace_ids_unknown: u64,
         data_dir_tightened: u64,
@@ -678,6 +694,8 @@ pub const ServerMetrics = struct {
             .bytes_sent = self.bytes_sent.load(.monotonic),
             .client_version_refused = self.client_version_refused.load(.monotonic),
             .connections_rejected_total = self.connections_rejected_total.load(.monotonic),
+            .receive_timeouts_total = self.receive_timeouts_total.load(.monotonic),
+            .write_stalls_total = self.write_stalls_total.load(.monotonic),
             .queue_cap_mismatch_total = self.queue_cap_mismatch_total.load(.monotonic),
             .namespace_ids_unknown = self.namespace_ids_unknown.load(.monotonic),
             .data_dir_tightened = self.data_dir_tightened.load(.monotonic),
@@ -1937,6 +1955,14 @@ fn writeServerMetrics(writer: anytype, snapshot: ServerMetrics.Snapshot) !void {
     try writer.print("# HELP flo_connections_rejected_total Connections accepted and closed at once because the node was at its connection cap\n", .{});
     try writer.print("# TYPE flo_connections_rejected_total counter\n", .{});
     try writer.print("flo_connections_rejected_total {d}\n", .{snapshot.connections_rejected_total});
+
+    try writer.print("# HELP flo_receive_timeouts_total Connections closed because a request they began was not sent in full in time\n", .{});
+    try writer.print("# TYPE flo_receive_timeouts_total counter\n", .{});
+    try writer.print("flo_receive_timeouts_total {d}\n", .{snapshot.receive_timeouts_total});
+
+    try writer.print("# HELP flo_write_stalls_total Connections closed because their client took none of its answers for 30 s\n", .{});
+    try writer.print("# TYPE flo_write_stalls_total counter\n", .{});
+    try writer.print("flo_write_stalls_total {d}\n", .{snapshot.write_stalls_total});
 
     try writer.print("# HELP flo_queue_cap_mismatch_total Enqueues applied under a leader's queue caps that differ from this node's own\n", .{});
     try writer.print("# TYPE flo_queue_cap_mismatch_total counter\n", .{});
