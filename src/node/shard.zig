@@ -9645,6 +9645,9 @@ pub const Shard = struct {
                 conn.write_progress_ms = 0;
             } else if (conn.write_progress_ms == 0) {
                 conn.write_progress_ms = now;
+                conn.kernel_queued = sendQueued(fd) orelse 0;
+            } else if (self.clientTook(fd, conn)) {
+                conn.write_progress_ms = now;
             } else if (!late and now -| conn.write_progress_ms >= WRITE_STALL_MS) {
                 self.write_stalls += 1;
                 log.info("shard {d}: closing connection {d}: its answers went untaken for {d} s", .{ self.id, conn.id, WRITE_STALL_MS / 1000 });
@@ -9657,6 +9660,37 @@ pub const Shard = struct {
             self.refuseUnfinished(fd, conn);
         }
     }
+
+    /// Whether the client took bytes the kernel held for it since the last
+    /// walk. The server writes more only once a good part of the kernel's
+    /// buffer drains, so a client reading slowly takes bytes for a long time
+    /// before the server's own write shows it. Unknown counts as taken: the
+    /// stall never closes a connection it can't see.
+    fn clientTook(self: *Shard, fd: i32, conn: *Connection) bool {
+        _ = self;
+        const queued = sendQueued(fd) orelse return true;
+        defer conn.kernel_queued = queued;
+        return queued < conn.kernel_queued;
+    }
+
+    /// The kernel's unsent and unacknowledged bytes for `fd`, or null if
+    /// this platform can't say.
+    fn sendQueued(fd: i32) ?u32 {
+        if (test_send_queued) |f| return f(fd);
+        var n: c_int = 0;
+        switch (@import("builtin").target.os.tag) {
+            .linux => if (std.c.ioctl(fd, @as(c_int, @intCast(std.os.linux.SIOCOUTQ)), &n) != 0) return null,
+            .macos => {
+                var len: std.posix.socklen_t = @sizeOf(c_int);
+                if (std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.c.SO.NWRITE, @ptrCast(&n), &len) != 0) return null;
+            },
+            else => return null,
+        }
+        return if (n < 0) null else @intCast(n);
+    }
+
+    /// Tests only: the kernel's send queue, as a test sets it.
+    pub var test_send_queued: ?*const fn (i32) ?u32 = null;
 
     /// A request not sent in full in time: say so if the header came (its
     /// request id), then close.
@@ -25566,6 +25600,51 @@ test "Shard: answers a client takes none of for 30 s close its connection; one t
     try std.testing.expectEqual(@as(u64, 1), t.shard.write_stalls);
     t.shard.settleConnections();
     try std.testing.expect(t.shard.getConnection(fd) == null);
+}
+
+const FakeSendQueue = struct {
+    var bytes: ?u32 = null;
+    fn get(_: i32) ?u32 {
+        return bytes;
+    }
+};
+
+test "Shard: a client that takes bytes the kernel holds is not stalled however slowly; the stall runs from the last it took" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    Shard.test_send_queued = FakeSendQueue.get;
+    defer Shard.test_send_queued = null;
+    FakeSendQueue.bytes = 1000;
+    _ = t.conn.queueWrite("answers the kernel can't take yet");
+    DeadlineTest.walkAt(&t, 0);
+    // A byte taken every 10 s, past two stall windows: kept.
+    var at: u64 = 0;
+    while (at < 2 * WRITE_STALL_MS + 10_000) {
+        at += 10_000;
+        FakeSendQueue.bytes.? -= 1;
+        DeadlineTest.walkAt(&t, at);
+        try std.testing.expect(!t.conn.closing);
+    }
+    // Then nothing: closed a stall's length after the last byte taken.
+    DeadlineTest.walkAt(&t, at + WRITE_STALL_MS - 1_000);
+    try std.testing.expect(!t.conn.closing);
+    DeadlineTest.walkAt(&t, at + WRITE_STALL_MS);
+    try std.testing.expect(t.conn.closing);
+    try std.testing.expectEqual(@as(u64, 1), t.shard.write_stalls);
+}
+
+test "Shard: a connection whose kernel queue can't be read is never closed for a stall" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    Shard.test_send_queued = FakeSendQueue.get;
+    defer Shard.test_send_queued = null;
+    FakeSendQueue.bytes = null;
+    _ = t.conn.queueWrite("answers nobody reads");
+    DeadlineTest.walkAt(&t, 0);
+    DeadlineTest.walkAt(&t, 10 * WRITE_STALL_MS);
+    try std.testing.expect(!t.conn.closing);
 }
 
 test "Shard: a stalled writer whose pause was lifted still counts toward the stall" {

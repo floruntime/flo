@@ -335,6 +335,9 @@ pub const Connection = struct {
     /// When the client last took some of its unsent answers, or when the
     /// first of them was queued; 0 with nothing unsent.
     write_progress_ms: u64 = 0,
+    /// The kernel's unsent and unacknowledged bytes for this socket at the
+    /// last deadline walk: a smaller count since means the client took some.
+    kernel_queued: u32 = 0,
 
     /// Requests this client sent that went to another shard and are not yet
     /// answered, and how many of those are reads that may block.
