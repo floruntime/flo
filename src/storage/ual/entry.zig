@@ -198,6 +198,16 @@ pub const EntryType = enum(u8) {
     /// from what shard 0 published.
     settings_quota_bind = 0x95,
 
+    // ── Access (principals, keys and grants, on shard 0) ──
+    access_principal_create = 0xB0,
+    access_key_create = 0xB1,
+    access_key_revoke = 0xB2,
+    access_key_delete = 0xB3,
+    access_grant = 0xB4,
+    access_ungrant = 0xB5,
+    access_principal_enable = 0xB6,
+    access_principal_delete = 0xB7,
+
     // ── Channels (messages between groups) ──
     channel_inbound = 0xA0,
     channel_trim = 0xA1,
@@ -210,6 +220,7 @@ pub const EntryType = enum(u8) {
         return switch (self) {
             .kv_put, .kv_delete, .kv_batch, .kv_incr, .kv_expire, .kv_json_patch, .kv_reap => false,
             .namespace_create, .namespace_alter => false,
+            .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete => false,
             .action_register, .action_delete, .action_invoke, .action_deliver, .action_settle, .action_release, .action_extend, .action_expire, .action_run_delete, .action_runs_delete => false,
             .step_call_retry, .step_call_clear, .call_reply, .call_done, .action_abandon_send, .action_abandon => false,
             .child_start, .child_refuse, .workflow_runs_delete => false,

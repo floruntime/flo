@@ -42,7 +42,10 @@ pub const MAX_LIVE: u32 = ns_table.MAX_LIVE;
 /// `[a-z0-9_-]`, starting with a letter or digit and not ending in `-`; a
 /// leading `_` is the system's. Lowercase only, so no two names differ by
 /// case alone. The applier checks it too, so it is part of the replicated
-/// state: loosening it later is safe, tightening it is not.
+/// state: any change to it, looser or tighter, applies an old entry
+/// otherwise on replay than it applied live, and is a format change. The
+/// access machine's grant patterns are checked with it too, so it is a
+/// format rule for both families.
 pub fn nameRefusal(name: []const u8) ?[]const u8 {
     if (name.len == 0) return "namespace name is required";
     if (name.len > MAX_NAME_LEN) return std.fmt.comptimePrint("namespace name too long (at most {d} bytes)", .{MAX_NAME_LEN});

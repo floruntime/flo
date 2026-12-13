@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 88;
+pub const CURRENT: u32 = 89;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -345,13 +345,16 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // apply, where it admitted everything before: a log from before could
     // apply differently.
     .{ .format = 87, .segment_version = 49, .entries = 0x1268e70788883c86 },
+    // The access family: principals, keys and grants on shard 0 (entries
+    // 0xB0-0xB7; families `access.*`).
+    .{ .format = 88, .segment_version = 50, .entries = 0x1a42ada48d4b74a4 },
     // What each namespace's runs hold is charged per shard in a new family
     // (`runs.held`): a reserve at a start or invoke, trued down at the end.
     // Both run records keep the reserve; an ended action run keeps 128 bytes
     // of its holder and a longer one's hash. A start or invoke past the
     // namespace's limit or the shard's run budget is refused: a log from
     // before charges none, and applies differently.
-    .{ .format = 88, .segment_version = 49, .entries = 0x1268e70788883c86 },
+    .{ .format = 89, .segment_version = 50, .entries = 0x1a42ada48d4b74a4 },
 };
 
 comptime {
