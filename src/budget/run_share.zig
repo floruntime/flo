@@ -606,22 +606,40 @@ test "run share fills: every namespace the shard may hold at what it may always 
     try std.testing.expect(f.total() <= 2 * l.budget);
 }
 
-test "run share: the room for reserves one after another is what the rule admits in turn" {
-    const l: Limits = .{ .budget = 10_000, .limit = 4_000, .always = 300 };
-    for ([_][3]u64{ .{ 0, 0, 100 }, .{ 250, 9_000, 100 }, .{ 3_950, 5_000, 100 }, .{ 0, 9_990, 7 }, .{ 0, 0, 5_000 } }) |c| {
-        const own0 = c[0];
-        const total0 = c[1];
-        const r = c[2];
-        const always = (l.always -| own0) / r;
-        const shared = @min((l.budget -| total0) / r, (l.limit -| own0) / r);
-        const room = @max(always, shared);
-        var own = own0;
-        var total = total0;
-        var n: u64 = 0;
-        while (judgeFigures(l, own, total, r) == null) : (n += 1) {
-            own += r;
-            total += r;
-        }
-        try std.testing.expectEqual(room, n);
+test "run share: roomFor is how many starts the rule admits in turn, in each lane and across both" {
+    // Each case: the namespace's own bytes, other namespaces' bytes, and the
+    // reserve. A namespace inside what it may always hold, one past it with
+    // the budget's room, one whose limit binds before the budget, one the
+    // budget binds, a reserve no lane fits, and the budget full.
+    var f = try Fill.init(64 << 20);
+    defer f.deinit();
+    f.each = false;
+    const l = f.limitsOf();
+    const cases = [_][3]u64{
+        .{ 0, 0, l.always / 3 },
+        .{ l.always / 2, l.budget - l.limit, l.always / 3 },
+        .{ l.limit - 5 * 1000, 0, 1000 },
+        .{ l.always * 2, l.budget - 7 * 1000 - l.always * 2, 1000 },
+        .{ 0, l.budget, l.always * 2 },
+        // The budget full: only what it may always hold is left.
+        .{ 0, l.budget, l.always / 3 },
+    };
+    for (cases, 0..) |c, k| {
+        const ns: u32 = @intCast(200 + k);
+        const other: u32 = @intCast(300 + k);
+        // Each case on its own: the earlier ones' bytes taken off.
+        var it = (ReadView{ .store = &f.store }).range(RunsFam, "");
+        var held: std.ArrayList(struct { ns: u32, bytes: u64 }) = .empty;
+        defer held.deinit(std.testing.allocator);
+        while (try it.next()) |row| try held.append(std.testing.allocator, .{ .ns = std.mem.readInt(u32, row.key[0..4], .big), .bytes = row.value.v.bytes });
+        for (held.items) |h| try moveForTest(&f.store, .of(h.ns), 0, h.bytes);
+        if (c[0] > 0) try moveForTest(&f.store, .of(ns), c[0], 0);
+        if (c[1] > 0) try moveForTest(&f.store, .of(other), c[1], 0);
+        const room = roomFor(.{ .store = &f.store }, .of(ns), c[2]).?;
+        const n = try f.fill(ns, c[2], 1 << 20);
+        std.testing.expectEqual(@as(usize, @intCast(room)), n) catch |err| {
+            std.debug.print("case {d}: roomFor {d}, admitted {d}\n", .{ k, room, n });
+            return err;
+        };
     }
 }

@@ -38240,6 +38240,28 @@ test "Shard: a trigger whose starts its shard's memory share refuses at random, 
     }
 }
 
+test "Shard: a trigger with room in its namespace's runs for three starts reads three events of many, and none of its starts is refused" {
+    const settings = @import("../settings/machine.zig");
+    const run_share = @import("../budget/run_share.zig");
+    var t: TriggerPair = .{};
+    try t.init();
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const store = &a.defaultPartition().store;
+    try settings.bindForTest(store, 64 << 20);
+    const read: @import("../contract/view.zig").ReadView = .{ .store = store };
+    // The namespace's runs held to its limit less three and a half starts.
+    const r = WorkflowHandler.sourceReserve(.default, t.wf);
+    const l = run_share.limits(read).?;
+    try run_share.setForTest(store, .default, l.limit - 3 * r - r / 2);
+    try std.testing.expectEqual(@as(?u64, 3), run_share.roomFor(read, .default, r));
+    const refused = store.share_refusals_own + store.share_refusals_full;
+    try t.append(10);
+    t.round();
+    try std.testing.expectEqual(@as(usize, 3), t.runs());
+    try std.testing.expectEqual(refused, store.share_refusals_own + store.share_refusals_full);
+}
+
 test "Shard: a halted leader holds no trigger at its memory share: the halt holds it" {
     const settings = @import("../settings/machine.zig");
     var t: TriggerPair = .{};

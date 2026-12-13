@@ -5976,8 +5976,9 @@ pub const WorkflowHandler = struct {
 
     /// A schedule's or trigger's start's reserve, before its run id and
     /// idempotency key are made: at the longest of either it makes, so the
-    /// check before proposing errs to holding.
-    fn sourceReserve(ns: NamespaceId, workflow: []const u8) u64 {
+    /// check before proposing errs to holding. A source may so hold with
+    /// room left for one more real run; the next delete wakes it.
+    pub fn sourceReserve(ns: NamespaceId, workflow: []const u8) u64 {
         const most: [96]u8 = @splat(0);
         return runs_machine.startReserve(ns, most[0..64], workflow, "", &most);
     }
