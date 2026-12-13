@@ -902,6 +902,17 @@ pub const Shard = struct {
     /// tick. Room for one entry per connection is reserved as each is
     /// added, so marking never fails.
     closing_fds: std.ArrayListUnmanaged(i32) = .empty,
+    /// Connections whose client closed its side (`notePeerClosed`), closed
+    /// once nothing of theirs is owed or at `PEER_CLOSED_LINGER_MS`. An entry
+    /// names the connection too: one closed another way leaves its entry,
+    /// and its fd may be reused. Reserved like `closing_fds`.
+    peer_closed_fds: std.ArrayListUnmanaged(ConnRef) = .empty,
+    /// Connections lately closed as owing nothing, and how many answers were
+    /// found owed to one anyway: at its close or arriving after. Nonzero is a
+    /// bug: an answer the drained check didn't count was dropped.
+    drained_closed: [16]ConnRef = @splat(.{ .fd = -1, .conn_id = 0 }),
+    drained_closed_next: u8 = 0,
+    peer_closed_owed: u64 = 0,
     /// Paused or waiting connections to read again (`flushToClient`, the
     /// stall check, `resumeWaiting`);
     /// their buffered requests run at the end of the tick. The end of the
@@ -2223,6 +2234,7 @@ pub const Shard = struct {
         self.handbacks.deinit(self.allocator);
         self.skips.deinit(self.allocator);
         self.closing_fds.deinit(self.allocator);
+        self.peer_closed_fds.deinit(self.allocator);
         self.resume_fds.deinit(self.allocator);
         self.waiting_fds.deinit(self.allocator);
         self.pending_cancels.deinit(self.allocator);
@@ -2366,6 +2378,7 @@ pub const Shard = struct {
         // Stale entries for closed fds stay until the tick ends, so reserve
         // past them.
         try self.closing_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.closing_fds.items.len);
+        try self.peer_closed_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.peer_closed_fds.items.len);
         const resume_room = self.connections.count() + 1 + self.resume_fds.items.len;
         try self.resume_fds.ensureTotalCapacity(self.allocator, resume_room);
         try self.resume_running.ensureTotalCapacity(self.allocator, resume_room);
@@ -2400,6 +2413,17 @@ pub const Shard = struct {
         // reused it. A stale or duplicate close is then a no-op.
         if (self.connections.get(fd) == null) return;
         log.debug("Shard {d} closing connection: fd={d}", .{ self.id, fd });
+        if (self.connections.get(fd)) |conn| if (conn.drained_close) {
+            // Closed as owing nothing: what the drops below would find, and
+            // any answer that comes for it later, was missed.
+            const owed = self.owedTo(conn);
+            if (owed > 0) {
+                self.peer_closed_owed += owed;
+                log.err("shard {d}: connection {d} was closed as owing nothing with {d} still owed. This is a bug", .{ self.id, conn.id, owed });
+            }
+            self.drained_closed[self.drained_closed_next] = .{ .fd = fd, .conn_id = conn.id };
+            self.drained_closed_next = @intCast((@as(usize, self.drained_closed_next) + 1) % self.drained_closed.len);
+        };
         if (self.connections.get(fd)) |conn| self.waiter_pool.removeByConnection(@intCast(self.id), fd, conn.id, null, @ptrCast(self));
         if (self.forward_count > 0) {
             if (self.connections.get(fd)) |conn| self.dropForwardsFor(fd, conn.id);
@@ -3897,8 +3921,13 @@ pub const Shard = struct {
     /// The client a gather answers, if still connected.
     fn gatherClient(self: *Shard, e: *const Gathers.Entry) ?*Connection {
         if (e.reply_to != null) return null;
-        const conn = self.getConnection(e.fd) orelse return null;
-        return if (conn.id == e.conn_id) conn else null;
+        const conn = self.getConnection(e.fd) orelse {
+            self.noteGoneAnswer(e.fd, e.conn_id);
+            return null;
+        };
+        if (conn.id == e.conn_id) return conn;
+        self.noteGoneAnswer(e.fd, e.conn_id);
+        return null;
     }
 
     /// The gather is done: its client has one fewer request in flight, and
@@ -4338,8 +4367,14 @@ pub const Shard = struct {
     /// its deadline: the client, if still connected, has one fewer request
     /// in flight.
     fn forwardAnswered(self: *Shard, slot: ReplyPool.Slot) ?*Connection {
-        const conn = self.getConnection(slot.fd) orelse return null; // connection gone
-        if (conn.id != slot.conn_id) return null; // fd reused for a new connection
+        const conn = self.getConnection(slot.fd) orelse {
+            self.noteGoneAnswer(slot.fd, slot.conn_id);
+            return null; // connection gone
+        };
+        if (conn.id != slot.conn_id) {
+            self.noteGoneAnswer(slot.fd, slot.conn_id);
+            return null; // fd reused for a new connection
+        }
         conn.forwards_in_flight -|= 1;
         if (slot.class == .blocking) {
             const held = conn.blocking_slots[0..conn.blocking_in_flight];
@@ -5119,8 +5154,8 @@ pub const Shard = struct {
             .socket => |sock| sock,
             .remote => return,
         };
-        const conn = self.getConnection(s.fd) orelse return;
-        if (conn.id != s.conn_id) return;
+        const conn = self.getConnection(s.fd) orelse return self.noteGoneAnswer(s.fd, s.conn_id);
+        if (conn.id != s.conn_id) return self.noteGoneAnswer(s.fd, s.conn_id);
         const req = proto.Request.parse(bytes) catch unreachable; // serialized here
         const prev = self.reentry;
         self.reentry = Reentry.of(conn, req.header.request_id, since, origin, .rerun);
@@ -8684,16 +8719,20 @@ pub const Shard = struct {
     /// Read data from a client socket, parse request(s), and dispatch.
     fn readFromClient(self: *Shard, fd: i32) void {
         const conn = self.getConnection(fd) orelse return;
-        // A readable event comes when data arrives, not while it waits
-        // (io_uring polls are multishot). A read that filled the room it
-        // had may have left the rest of a request in the socket with
-        // nothing to announce it, so read again until a read comes back short.
+        // A readable event comes when the socket changes, not while it holds
+        // something (io_uring polls are multishot), and one report can cover
+        // data and the client's close together. So the socket is left unread
+        // only at EAGAIN, at a read of 0 (`notePeerClosed`), at a gate
+        // (paused, waiting, holding reentries, peer-closed or closing; each
+        // lift queues a resume that reads again), or at the read cap with a
+        // resume queued. A short read is not one of them: the close may be
+        // queued behind it, and nothing would announce it again.
         var reads: u32 = 0;
         while (true) {
             // A readable event can still arrive after a pause (same poll batch,
             // or an interest change not yet submitted); what it would read
             // could not drain, and would look like one oversized request.
-            if (conn.reads_paused or conn.closing or conn.waiting != null or conn.reentries_held > 0) return;
+            if (conn.reads_paused or conn.closing or conn.peer_closed or conn.waiting != null or conn.reentries_held > 0) return;
 
             // Read no more than the read buffer has room for: bytes read and
             // not kept would be requests silently lost.
@@ -8726,11 +8765,7 @@ pub const Shard = struct {
                 },
             };
             const n: usize = @intCast(rc);
-            if (n == 0) {
-                // EOF — peer closed
-                self.closeConnection(fd);
-                return;
-            }
+            if (n == 0) return self.notePeerClosed(fd, conn);
 
             if (self.metrics_registry) |m| m.server.recordBytesReceived(@intCast(n));
             if (self.shard_metrics) |sm| sm.recordBytesReceived(@intCast(n));
@@ -8746,7 +8781,8 @@ pub const Shard = struct {
             self.processRequests(fd, conn);
             // Closing is deferred, so the connection is still ours here.
             conn.shrinkReadBuffer();
-            if (n < room) return;
+            // Every read that returned data counts, short or full: a client
+            // whose bytes come a few at a time still gives way at the cap.
             reads += 1;
             if (reads == self.reads_per_event) {
                 // More may wait. It is read at the end of the tick, so one
@@ -8770,6 +8806,11 @@ pub const Shard = struct {
         self.runRequests(fd, conn);
         // Read again once the request it waited on has gone or been refused.
         if (conn.reads_held and conn.waiting == null and conn.reentries_held == 0 and !conn.reads_paused and !conn.closing) {
+            // Its client sent its last byte already: nothing is left to read.
+            if (conn.peer_closed) {
+                conn.reads_held = false;
+                return;
+            }
             self.reactor.modifyInterests(fd, .{ .readable = true, .writable = conn.hasPendingWrites() }) catch |err| {
                 log.err("shard {d}: could not read connection fd={d} again: {s}; closing it", .{ self.id, fd, @errorName(err) });
                 return self.markClosing(fd);
@@ -8906,7 +8947,8 @@ pub const Shard = struct {
         const held = conn.reentries_held > 0;
         conn.reads_held = held;
         self.paused_count -= 1;
-        self.reactor.modifyInterests(fd, .{ .readable = !held, .writable = conn.hasPendingWrites() }) catch self.noteArmFailure("interest", fd);
+        // A client that closed its side is never read again.
+        self.reactor.modifyInterests(fd, .{ .readable = !held and !conn.peer_closed, .writable = conn.hasPendingWrites() }) catch self.noteArmFailure("interest", fd);
         // What it had already sent runs at the end of the tick, not inside
         // whoever resumed it; its socket may hold more that announces
         // nothing, so it is queued even with nothing buffered.
@@ -9205,12 +9247,104 @@ pub const Shard = struct {
         // What they proposed goes out at the next tick's pump; that tick
         // must not sleep first.
         if (ran and self.raft_node.role == .leader) self.more_work = true;
+        // Before the close loop, so a connection it marks closes this tick.
+        if (self.peer_closed_fds.items.len > 0) self.settlePeerClosed(nowMs());
         for (self.closing_fds.items) |fd| {
             const conn = self.getConnection(fd) orelse continue;
             if (conn.closing) self.closeConnection(fd);
         }
         self.closing_fds.clearRetainingCapacity();
         self.countPaused();
+    }
+
+    /// The client closed its side (a read of 0). It is still answered:
+    /// what it sent whole has run, and what is out for it comes back. Then
+    /// `settlePeerClosed` closes it. A trailing partial request can never
+    /// be finished, so it goes. Nothing is read from it again. With nothing
+    /// to write it has no poll, so a reset from the client is seen only by
+    /// the next write or at `PEER_CLOSED_LINGER_MS`.
+    fn notePeerClosed(self: *Shard, fd: i32, conn: *Connection) void {
+        std.debug.assert(!conn.peer_closed);
+        conn.peer_closed = true;
+        conn.peer_closed_at_ms = nowMs();
+        conn.read_buf.consume(conn.read_buf.readable());
+        conn.shrinkReadBuffer();
+        self.peer_closed_fds.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id });
+        self.reactor.modifyInterests(fd, .{ .readable = false, .writable = conn.hasPendingWrites() }) catch |err| {
+            log.err("shard {d}: could not stop reading connection fd={d}: {s}; closing it", .{ self.id, fd, @errorName(err) });
+            return self.markClosing(fd);
+        };
+    }
+
+    /// Close each peer-closed connection that is owed nothing and has
+    /// nothing left to send, or that has lingered its time. Marked, never
+    /// closed here: whoever flushed it last may still hold it.
+    fn settlePeerClosed(self: *Shard, now: u64) void {
+        var kept: usize = 0;
+        for (self.peer_closed_fds.items) |ref| {
+            const conn = self.getConnection(ref.fd) orelse continue;
+            if (conn.id != ref.conn_id or !conn.peer_closed or conn.closing) continue;
+            if (conn.write_buf.readable() == 0 and self.owedTo(conn) == 0) {
+                conn.drained_close = true;
+                self.markClosing(ref.fd);
+                continue;
+            }
+            if (now -| conn.peer_closed_at_ms >= PEER_CLOSED_LINGER_MS) {
+                self.markClosing(ref.fd);
+                continue;
+            }
+            self.peer_closed_fds.items[kept] = ref;
+            kept += 1;
+        }
+        self.peer_closed_fds.shrinkRetainingCapacity(kept);
+    }
+
+    /// Answers `conn` is still owed, and whole requests it has not run:
+    /// every table that holds an answer for a client connection.
+    fn owedTo(self: *Shard, conn: *Connection) u64 {
+        const me: u16 = @intCast(self.id);
+        const fd = conn.fd;
+        const id = conn.id;
+        var n: u64 = @as(u64, conn.forwards_in_flight) + conn.blocking_in_flight + conn.reentries_held + conn.ns_ask_count;
+        if (conn.waiting != null) n += 1;
+        if (conn.read_buf.readable() > 0) n += 1;
+        n += self.waiter_pool.countFor(me, fd, id);
+        n += self.pendingFor(conn);
+        if (self.forward_count > 0) for (self.forwards) |*f| {
+            if (f.active and f.reply_to.isSocket(me, fd, id)) n += 1;
+        };
+        if (self.edge.count > 0) for (&self.edge.waits) |*w| {
+            if (w.active and w.reply_to.isSocket(me, fd, id)) n += 1;
+        };
+        for (self.namespace_handler.waiters.items) |w| if (w.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.stream_handler.groups.pending.items) |p| if (p.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.queue_handler.pending.items) |p| if (p.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.queue_handler.acking.items) |a| if (a.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.actions_handler.pending.items) |p| if (p.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        for (self.actions_handler.reruns.items) |r| if (r.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// An answer found no connection: if it was one closed as owing
+    /// nothing, the drained check missed what this answered.
+    fn noteGoneAnswer(self: *Shard, fd: i32, conn_id: u32) void {
+        for (self.drained_closed) |ref| if (ref.fd == fd and ref.conn_id == conn_id) {
+            self.peer_closed_owed += 1;
+            log.err("shard {d}: an answer came for connection {d} after it was closed as owing nothing; it was dropped. This is a bug", .{ self.id, conn_id });
+            return;
+        };
     }
 
     /// Flush pending write data from a connection to the socket.
@@ -9684,8 +9818,8 @@ pub const Shard = struct {
         const fd = to.fd;
         const conn_id = to.conn_id;
         if (owner_shard == my_id) {
-            const conn = self.getConnection(fd) orelse return;
-            if (conn.id != conn_id) return; // fd was reused for a new connection
+            const conn = self.getConnection(fd) orelse return self.noteGoneAnswer(fd, conn_id);
+            if (conn.id != conn_id) return self.noteGoneAnswer(fd, conn_id); // fd was reused for a new connection
             conn.deferred_queued += conn.queueWrite(bytes);
             self.flushToClient(fd);
             return;
@@ -10200,6 +10334,16 @@ const FORWARD_WRITE_RESERVE: usize = 256;
 /// How long a write waits for a leader to be known, and how long an
 /// answer is held for this node to catch up to it.
 pub const FORWARD_TIMEOUT_MS: u64 = 5000;
+
+/// How long a connection whose client closed its side is kept for what it
+/// is still owed: long enough for a request on another shard or a leader to
+/// time out and its refusal to be written. A client that shuts its write
+/// side and then waits longer than this for a blocking read or long poll is
+/// not supported: it is closed here, like one that left.
+pub const PEER_CLOSED_LINGER_MS: u64 = FORWARD_TIMEOUT_MS + 3_000;
+
+/// One connection, not just its fd: the fd may be reused by the next.
+const ConnRef = struct { fd: i32, conn_id: u32 };
 /// A write sent to a leader that stays linked and in office but never
 /// answers is answered after this, past any time it may block there: the
 /// last guard, for a leader that is wedged. Everything else that ends a
@@ -24140,6 +24284,245 @@ test "Shard: what a client sent while its reads were paused is read when they re
     try std.testing.expectEqual(@as(usize, 0), t.conn.read_buf.readable());
     t.shard.resumeReads(t.conn.fd, t.conn);
     try std.testing.expectEqual(@as(usize, 1), try t.answers(1));
+}
+
+/// What a client whose connection the shard may close reads: the answers
+/// that came before its end of stream, end-of-tick passes until the
+/// connection is gone and its socket drained.
+const PeerClosedTest = struct {
+    fn sendWire(t: *ReadTest, req: proto.Request, cut: ?usize) !void {
+        const wire = try Shard.serializeRequest(std.testing.allocator, req);
+        defer std.testing.allocator.free(wire);
+        const bytes = wire[0 .. cut orelse wire.len];
+        try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(t.pair[1], bytes.ptr, bytes.len));
+    }
+
+    fn shutWrite(t: *ReadTest) !void {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(t.pair[1], std.c.SHUT.WR));
+    }
+
+    /// Answers read until the shard closed `fd` and the socket said so.
+    fn answersThenEnd(t: *ReadTest, fd: i32) !usize {
+        var buf: [4096]u8 = undefined;
+        var total: usize = 0;
+        var ended = false;
+        for (0..64) |_| {
+            if (t.shard.getConnection(fd) != null) t.shard.flushToClient(fd);
+            t.shard.settleConnections();
+            while (true) {
+                const n = std.c.recv(t.pair[1], buf[total..].ptr, buf.len - total, std.c.MSG.DONTWAIT);
+                if (n == 0) ended = true;
+                if (n <= 0) break;
+                total += @intCast(n);
+            }
+            if (ended) break;
+        }
+        try std.testing.expect(ended);
+        try std.testing.expect(t.shard.getConnection(fd) == null);
+        var off: usize = 0;
+        var got: usize = 0;
+        while (proto.Response.parse(buf[off..total])) |r| : (got += 1) {
+            off += @sizeOf(proto.ResponseHeader) + r.data.len;
+        } else |_| {}
+        try std.testing.expectEqual(total, off);
+        return got;
+    }
+
+    fn get(id: u64) !proto.Request {
+        return ParkTest.request(.kv_get, id, "", "some-key-for-the-test", "", "");
+    }
+};
+
+test "Shard: a client that sends part of a request and closes in the same report is closed" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(1), 10);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.peer_closed);
+    try std.testing.expectEqual(@as(usize, 0), t.conn.read_buf.readable());
+    try std.testing.expectEqual(@as(usize, 0), try PeerClosedTest.answersThenEnd(&t, fd));
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_owed);
+}
+
+test "Shard: a client that sends a whole request and closes its side is answered, then closed" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try t.sendGet(1);
+    try t.sendGet(2);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expectEqual(@as(usize, 2), try PeerClosedTest.answersThenEnd(&t, fd));
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_owed);
+}
+
+test "Shard: a half-closed client's write waiting for commit is answered before the connection closes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    const fd = s.conn.fd;
+    const wire = try Shard.serializeRequest(std.testing.allocator, try ParkTest.request(.kv_put, 1, "", "a-key-written-half-closed", "v", ""));
+    defer std.testing.allocator.free(wire);
+    try std.testing.expectEqual(@as(isize, @intCast(wire.len)), std.c.write(s.pair[1], wire.ptr, wire.len));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(s.pair[1], std.c.SHUT.WR));
+    s.shard.readFromClient(fd);
+    try std.testing.expect(s.conn.peer_closed);
+    // Owed its answer until the write commits: kept.
+    try std.testing.expect(s.shard.owedTo(s.conn) > 0);
+    s.shard.settleConnections();
+    try std.testing.expect(s.shard.getConnection(fd) != null);
+    _ = s.shard.applyCommitted();
+    var buf: [512]u8 = undefined;
+    var total: usize = 0;
+    var ended = false;
+    for (0..64) |_| {
+        if (s.shard.getConnection(fd) != null) s.shard.flushToClient(fd);
+        s.shard.settleConnections();
+        while (true) {
+            const n = std.c.recv(s.pair[1], buf[total..].ptr, buf.len - total, std.c.MSG.DONTWAIT);
+            if (n == 0) ended = true;
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        if (ended) break;
+    }
+    try std.testing.expect(ended);
+    try std.testing.expect(s.shard.getConnection(fd) == null);
+    const r = try proto.Response.parse(buf[0..total]);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), r.header.status);
+    try std.testing.expectEqual(@as(u64, 0), s.shard.peer_closed_owed);
+}
+
+test "Shard: a whole request and the client's close read a little per event are answered, then closed" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    t.shard.reads_per_event = 1;
+    t.conn.read_buf.deinit();
+    t.conn.read_buf = try RingBuffer.initWithCapacity(std.testing.allocator, 16);
+    try t.sendGet(1);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.resume_queued);
+    try std.testing.expect(!t.conn.peer_closed);
+    try std.testing.expectEqual(@as(usize, 1), try PeerClosedTest.answersThenEnd(&t, fd));
+}
+
+test "Shard: a short read counts toward the read cap" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.shard.reads_per_event = 1;
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(1), 10);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expect(t.conn.resume_queued);
+}
+
+test "Shard: a client that closes while its reads are paused is answered and closed when they resume" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    t.shard.pauseReads(fd, t.conn);
+    try t.sendGet(1);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(!t.conn.peer_closed);
+    t.shard.resumeReads(fd, t.conn);
+    try std.testing.expectEqual(@as(usize, 1), try PeerClosedTest.answersThenEnd(&t, fd));
+}
+
+test "Shard: a half-closed client still owed an answer is closed at the linger, and is never read again" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try t.shard.reactor.addSource(.{ .fd = fd, .tag = .client_read, .interests = .{ .readable = true } });
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.peer_closed);
+    // Something still out for it, so it isn't drained.
+    t.conn.forwards_in_flight = 1;
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) != null);
+    // A lifted hold or pause leaves it unread.
+    t.conn.reads_held = true;
+    t.shard.processRequests(fd, t.conn);
+    try std.testing.expect(!t.conn.reads_held);
+    try std.testing.expect(!t.shard.reactor.sourceOf(fd).?.interests.readable);
+    t.conn.reads_paused = true;
+    t.shard.paused_count += 1;
+    t.shard.resumeReads(fd, t.conn);
+    try std.testing.expect(!t.shard.reactor.sourceOf(fd).?.interests.readable);
+    const since = t.conn.peer_closed_at_ms;
+    t.shard.settleConnections();
+    try std.testing.expectEqual(since, t.conn.peer_closed_at_ms);
+    try std.testing.expect(t.shard.getConnection(fd) != null);
+    // At the linger it goes, owed or not.
+    t.shard.settlePeerClosed(Shard.nowMs() + PEER_CLOSED_LINGER_MS);
+    try std.testing.expect(t.conn.closing);
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+}
+
+test "Shard: a half-closed connection's entry is not taken for the next connection on its fd" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    t.conn.forwards_in_flight = 1;
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 1), t.shard.peer_closed_fds.items.len);
+    // Closed another way; its fd's number goes to a new connection.
+    t.shard.closeConnection(fd);
+    var again: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &again));
+    defer _ = std.c.close(again[1]);
+    const next = try t.shard.addConnection(again[0]);
+    t.shard.settlePeerClosed(Shard.nowMs() + PEER_CLOSED_LINGER_MS);
+    try std.testing.expect(!next.closing);
+    try std.testing.expectEqual(@as(usize, 0), t.shard.peer_closed_fds.items.len);
+}
+
+test "Shard: an answer that comes for a connection closed as owing nothing is counted" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    const to = t.conn.replyTo();
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_owed);
+    t.shard.deliverDeferred(to, &.{});
+    try std.testing.expectEqual(@as(u64, 1), t.shard.peer_closed_owed);
+}
+
+test "Shard: part of a request, then the rest, is answered and the connection stays open" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    const wire = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(1));
+    defer std.testing.allocator.free(wire);
+    _ = std.c.write(t.pair[1], wire.ptr, 10);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(!t.conn.peer_closed);
+    _ = std.c.write(t.pair[1], wire[10..].ptr, wire.len - 10);
+    t.shard.readFromClient(fd);
+    try std.testing.expectEqual(@as(usize, 1), try t.answers(1));
+    try std.testing.expect(t.shard.getConnection(fd) != null);
+    try std.testing.expect(!t.conn.peer_closed);
 }
 
 /// A lone node with sync durability, its data dir under `tmp`, answering a
