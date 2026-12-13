@@ -13,6 +13,7 @@ pub const json = @import("../../../util/json.zig");
 pub const MetricsRegistry = @import("../../../metrics/registry.zig").MetricsRegistry;
 pub const HostStats = @import("../host_stats.zig");
 pub const NodeHealth = @import("../../health.zig").NodeHealth;
+pub const NamespaceNames = @import("../../../namespace/table.zig").Names;
 
 // =============================================================================
 // Dashboard Context — Central context for all dashboard API handlers
@@ -38,6 +39,11 @@ pub const DashboardContext = struct {
     host: HostStats.Sampler = .{},
     /// Each shard's published state, for /ready.
     health: ?*const NodeHealth = null,
+    /// The node's namespace names, read in process: the console may not
+    /// ask the client port for the catalog. Set with `shards_ready`, and
+    /// read only after it: the table is made afresh on each start, after
+    /// the dashboard.
+    namespaces: ?NamespaceNames = null,
     /// The shards are built and serving. The dashboard starts before they
     /// replay, and a data API before this would ask shards still being built.
     shards_ready: std.atomic.Value(bool) = .init(false),
@@ -52,8 +58,16 @@ pub const DashboardContext = struct {
     }
 
     /// Open the data APIs, once the shards are built and wired.
-    pub fn markShardsReady(self: *DashboardContext) void {
+    pub fn markShardsReady(self: *DashboardContext, names: NamespaceNames) void {
+        self.namespaces = names;
         self.shards_ready.store(true, .release);
+    }
+
+    /// Close the data APIs again, once the dashboard's server has stopped:
+    /// the namespace table they read is made afresh on the next start.
+    pub fn markShardsGone(self: *DashboardContext) void {
+        self.shards_ready.store(false, .release);
+        self.namespaces = null;
     }
 
     /// `host:port` of this node's client listener, for the dashboard's own writes.

@@ -902,7 +902,7 @@ pub const Runtime = struct {
         // wired: replay applied its entries without the live refresh path.
         for (shards) |*shard| shard.refreshBudgetOnBoot();
         for (shards) |*shard| shard.publishHealth();
-        if (self.dashboard_ctx) |ctx| ctx.markShardsReady();
+        if (self.dashboard_ctx) |ctx| ctx.markShardsReady(.of(self.namespaces.?));
 
         log.debug("Runtime.start: {d} shards initialized", .{shards_created});
 
@@ -1209,6 +1209,7 @@ pub const Runtime = struct {
 
     fn stopHttp(self: *Runtime) void {
         if (self.dashboard_server) |server| server.stop();
+        if (self.dashboard_ctx) |ctx| ctx.markShardsGone();
         if (self.metrics_server) |ms| ms.stop();
     }
 

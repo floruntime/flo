@@ -31,6 +31,13 @@ test "e2e/exit: ok is 0, a missing key is 1, a bad flag is 2, a refusal is 3" {
     try expectExit(ctx, 2, &.{ "kv", "get", "a", "b", "c" });
     // The key exists, so a set-if-absent is refused.
     try expectExit(ctx, 3, &.{ "kv", "set", "present", "w", "--condition", "if_absent" });
+    // A command only a node's admin socket serves, given a client endpoint:
+    // refused here, whether or not anything listens there.
+    {
+        var r = try ctx.cli.runRaw(&.{ "cluster", "status", "--endpoint", "127.0.0.1:1" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 3), r.exit_code);
+    }
     // A file the command was told to read is the command's input.
     try expectExit(ctx, 2, &.{ "workflow", "create", "-f", "/tmp/flo-exit-code-test-no-such-file.yaml" });
 }
@@ -41,7 +48,6 @@ test "e2e/exit: an endpoint nothing listens on is 5" {
 
     inline for (.{
         &[_][]const u8{ "kv", "get", "k", "--endpoint", "127.0.0.1:1" },
-        &[_][]const u8{ "cluster", "status", "--endpoint", "127.0.0.1:1" },
         &[_][]const u8{ "queue", "watch", "q", "--endpoint", "127.0.0.1:1" },
         &[_][]const u8{ "stream", "read", "s", "--follow", "--endpoint", "127.0.0.1:1" },
     }) |args| {

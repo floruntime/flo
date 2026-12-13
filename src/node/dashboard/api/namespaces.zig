@@ -14,24 +14,18 @@ const h = @import("helpers.zig");
 const loopback = @import("loopback.zig");
 const json = h.json;
 const DashboardContext = h.DashboardContext;
-const namespace_ops = @import("../../../protocol/namespace_ops.zig");
-const ns_keys = @import("../../../namespace/handler.zig");
 const kv_ops = @import("../../../protocol/kv_ops.zig");
 const schema = @import("../../../protocol/schema.zig");
 
 /// Key names a namespace's detail shows; the KV view pages through the rest.
 const KV_KEYS_SHOWN: u32 = 100;
-const client_mod = @import("../../../cli/client/mod.zig");
 
 /// GET /namespaces - List all namespaces with resource counts. The
-/// registry's names come from `namespace.list`. The counts of definitions,
+/// registry's names are the node's own, read in process. The counts of definitions,
 /// jobs and actions are null: counting them would walk three lists for
 /// every namespace (up to 4096) on the dashboard's one thread, so they
 /// wait until the namespace list carries them.
 pub fn getNamespaces(allocator: Allocator, ctx: *DashboardContext) ![]const u8 {
-    var reader = loopback.Reader.open(allocator, ctx) catch |err| return try loopback.readFailed(allocator, "namespace list", err);
-    defer reader.deinit();
-
     // Every name is copied: the answers and the metrics registry free theirs.
     var names_arena = std.heap.ArenaAllocator.init(allocator);
     defer names_arena.deinit();
@@ -39,7 +33,7 @@ pub fn getNamespaces(allocator: Allocator, ctx: *DashboardContext) ![]const u8 {
     // In the arena too, which frees it.
     var ns_set: std.StringArrayHashMapUnmanaged(void) = .empty;
 
-    readNamespaceNames(&reader, names, &ns_set) catch |err| return try loopback.readFailed(allocator, "namespace list", err);
+    putNamespaceNames(ctx, names, &ns_set) catch |err| return try loopback.readFailed(allocator, "namespace list", err);
 
     // Implicit namespaces, from data writes the metrics registry saw.
     {
@@ -94,68 +88,12 @@ fn putName(set: *std.StringArrayHashMapUnmanaged(void), names: Allocator, name: 
     try set.put(names, try names.dupe(u8, name), {});
 }
 
-/// Every name in the namespace registry, a page at a time to the last.
-pub fn readNamespaceNames(reader: *loopback.Reader, names: Allocator, set: *std.StringArrayHashMapUnmanaged(void)) !void {
-    const list_op = namespace_ops.op("namespace.list");
-    var cursor: []const u8 = "";
-    while (true) {
-        var got = try reader.call(list_op, "", "", .{ .limit = namespace_ops.MAX_LIST, .cursor = cursor });
-        defer got.deinit();
-        if (got.isError()) return error.Refused;
-        var diag: schema.Diagnostic = .{};
-        const page = try list_op.response.decodeAll(got.data, &diag);
-        var it = page.names.iterator();
-        while (try it.next()) |name| try putName(set, names, name);
-        const next = page.cursor orelse return;
-        if (std.mem.eql(u8, next, cursor)) return error.CursorRepeats;
-        cursor = try names.dupe(u8, next);
-    }
-}
-
-/// POST /namespaces — Create a new namespace. Proposed over the node's own
-/// protocol port like any client's create: the registry belongs to its
-/// shard's thread, and a create must be logged.
-pub fn createNamespace(allocator: Allocator, body: []const u8, ctx: *DashboardContext) ![]const u8 {
-    // Parse the name from JSON body: {"name": "..."}
-    const name = extractName(body) orelse {
-        return h.jsonError(allocator, "missing or invalid \"name\" field");
-    };
-    if (ns_keys.nameRefusal(name)) |why| return h.jsonError(allocator, why);
-
-    var client = loopback.connect(allocator, ctx) catch
-        return try h.jsonError(allocator, "Loopback connect failed");
-    defer client.deinit();
-    var resp = client_mod.namespace.create(&client, name) catch
-        return try h.jsonError(allocator, "namespace create failed");
-    defer resp.deinit();
-    if (resp.isError()) return try h.jsonError(allocator, resp.errorMessage());
-
-    // Return success
-    var json_aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer json_aw.deinit();
-    const writer = &json_aw.writer;
-    var obj = json.ObjectBuilder(@TypeOf(writer)).init(writer);
-    try obj.begin();
-    try obj.stringField("name", name);
-    try obj.boolField("ok", true);
-    try obj.end();
-    return try json_aw.toOwnedSlice();
-}
-
-fn extractName(body: []const u8) ?[]const u8 {
-    // Simple JSON extraction: find "name":"..." or "name": "..."
-    const needle = "\"name\"";
-    const idx = std.mem.indexOf(u8, body, needle) orelse return null;
-    const after = body[idx + needle.len ..];
-    // Skip whitespace and colon
-    var i: usize = 0;
-    while (i < after.len and (after[i] == ' ' or after[i] == ':' or after[i] == '\t')) : (i += 1) {}
-    if (i >= after.len or after[i] != '"') return null;
-    i += 1; // skip opening quote
-    const start = i;
-    while (i < after.len and after[i] != '"') : (i += 1) {}
-    if (i >= after.len) return null;
-    return after[start..i];
+/// Every name in the node's namespace table. Names only: the console
+/// learns which namespaces exist, never their quotas or usage.
+pub fn putNamespaceNames(ctx: *DashboardContext, names: Allocator, set: *std.StringArrayHashMapUnmanaged(void)) !void {
+    const table = ctx.namespaces orelse return error.NotReady;
+    var it = table.iterator();
+    while (it.next()) |name| try putName(set, names, name);
 }
 
 /// GET /namespaces/:name - Namespace detail with resource arrays
@@ -454,4 +392,66 @@ test "getNamespaceDetail returns detail object with arrays" {
     try std.testing.expect(std.mem.indexOf(u8, result, "\"streams\":[]") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"queues\":[]") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"kv_keys\":[]") != null);
+}
+
+/// Whether `at` is inside a top-level test block: one opened by `test "`
+/// at the start of a line and not yet closed by `}` at the start of one.
+fn inTest(source: []const u8, at: usize) bool {
+    const open = std.mem.lastIndexOf(u8, source[0..at], "\ntest \"") orelse return false;
+    return std.mem.indexOf(u8, source[open..at], "\n}\n") == null;
+}
+
+test "dashboard: the console reads namespace names only, never a quota, usage, the catalog ops or the cluster ops" {
+    // It authenticates no one, so it may learn which namespaces exist and
+    // nothing else of the catalog: not through the table behind the names
+    // view, and not by asking the client port.
+    const stdx = @import("stdx");
+    const a = std.testing.allocator;
+    const forbidden = [_][]const u8{
+        "published_table",  "quotaOf",          "quotaEpoch",       "publishQuota",
+        "ns_table.Table",   "table.Table",      "namespace.info",   "namespace_info",
+        "namespace.list",   "namespace_list",   "namespace.create", "namespace_create",
+        "namespace.alter",  "namespace_alter",  "history.usage",    "history_quota",
+        "namespace.delete", "namespace_delete", "cluster.status",   "cluster_status",
+        "cluster.members",  "cluster_members",  "cluster.promote",  "cluster_promote",
+        "cluster.remove",   "cluster_remove",   "repair_skip",      "cluster.repair",
+    };
+    var stack: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (stack.items) |p| a.free(p);
+        stack.deinit(a);
+    }
+    try stack.append(a, try a.dupe(u8, "src/node/dashboard"));
+    var files: usize = 0;
+    var found: usize = 0;
+    var i: usize = 0;
+    while (i < stack.items.len) : (i += 1) {
+        var dir = try stdx.fs.openDir(stack.items[i], .{ .iterate = true });
+        defer stdx.fs.closeDir(dir);
+        var it = dir.iterate();
+        while (try it.next(stdx.io.instance())) |entry| {
+            const path = try std.fs.path.join(a, &.{ stack.items[i], entry.name });
+            if (entry.kind == .directory) {
+                try stack.append(a, path);
+                continue;
+            }
+            defer a.free(path);
+            if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+            const source = try stdx.fs.readFileAlloc(a, path, 4 << 20);
+            defer a.free(source);
+            files += 1;
+            // The console's own code, not its tests: a test may build the
+            // table it hands the names view.
+            for (forbidden) |word| {
+                var from: usize = 0;
+                while (std.mem.indexOfPos(u8, source, from, word)) |at| : (from = at + word.len) {
+                    if (inTest(source, at)) continue;
+                    std.debug.print("{s}: offset {d} names {s}; the console reads namespace names only\n", .{ path, at, word });
+                    found += 1;
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), found);
+    try std.testing.expect(files > 10);
 }

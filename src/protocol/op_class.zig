@@ -13,10 +13,27 @@ pub const Class = ops.Class;
 pub const Scope = ops.Scope;
 pub const Origin = ops.Origin;
 
+/// Who may run a server-scoped op. A tenant's op (one naming a namespace)
+/// has none: authorization of those comes with client identity.
+pub const Capability = enum {
+    /// Anyone: says only that the node is up.
+    open,
+    /// Another shard or node, never a client: the client port answers it
+    /// as an unknown op.
+    internal,
+    /// The namespace catalog: what namespaces exist and their settings.
+    operator,
+    /// The node and its group: membership, repair, their state.
+    node_admin,
+};
+
 pub const Info = struct {
     class: Class,
     scope: Scope = .namespace,
     origin: Origin = .client,
+    /// Server-side only: no schema or entry carries it, so it is no part
+    /// of the table's hash.
+    capability: ?Capability = null,
 };
 
 /// The class of op `code`, or null for a code no op has.
@@ -103,6 +120,23 @@ const hand = [_]struct { proto.OpCode, Info }{
     .{ .processing_list, .{ .class = .read } },
 };
 
+/// Every server-scoped op's capability, table and hand-coded ops alike.
+const capabilities = [_]struct { proto.OpCode, Capability }{
+    .{ .ping, .open },
+    .{ .namespace_ensure, .internal },
+    .{ .namespace_published, .internal },
+    .{ .namespace_create, .operator },
+    .{ .namespace_delete, .operator },
+    .{ .namespace_list, .operator },
+    .{ .namespace_info, .operator },
+    .{ .namespace_alter, .operator },
+    .{ .cluster_status, .node_admin },
+    .{ .cluster_members, .node_admin },
+    .{ .cluster_promote, .node_admin },
+    .{ .cluster_remove, .node_admin },
+    .{ .cluster_repair_skip, .node_admin },
+};
+
 const infos = blk: {
     @setEvalBranchQuota(200_000);
     var out: [proto.MAX_OPCODES]?Info = @splat(null);
@@ -118,8 +152,53 @@ const infos = blk: {
         if (code >= proto.MAX_OPCODES) @compileError("op " ++ name ++ " is past MAX_OPCODES");
         if (out[code] == null) @compileError("op " ++ name ++ " has no class: put it on the op table, or give it one in op_class.hand");
     }
+    for (capabilities, 0..) |c, i| {
+        for (capabilities[0..i]) |other| if (other[0] == c[0]) @compileError("op " ++ @tagName(c[0]) ++ " has two capabilities");
+        const info = &out[@backingInt(c[0])].?;
+        info.capability = c[1];
+        if ((c[1] == .internal) != (info.origin == .internal)) @compileError("op " ++ @tagName(c[0]) ++ ": an internal capability is for, and only for, an internal-origin op");
+    }
+    // A missing capability on a server op would leave it open to every
+    // client, so it must not compile; one that guards the node must not
+    // be on an op a namespace's tenant reaches. This keys on scope alone:
+    // an operator's op declared namespace-scoped would compile open, so
+    // the tenant ops are also listed by name in a test below.
+    for (out, 0..) |maybe, code| {
+        const info = maybe orelse continue;
+        if (info.scope == .server and info.capability == null) @compileError(std.fmt.comptimePrint("server-scoped op 0x{x} has no capability: give it one in op_class.capabilities", .{code}));
+        if (info.scope != .server and info.capability != null) @compileError(std.fmt.comptimePrint("op 0x{x} names a namespace but has a capability: only server-scoped ops take one", .{code}));
+    }
     break :blk out;
 };
+
+test "op class: the capabilities are exactly these, and every other op is a tenant's" {
+    const expect = [_]struct { proto.OpCode, ?Capability }{
+        .{ .ping, .open },
+        .{ .namespace_ensure, .internal },
+        .{ .namespace_published, .internal },
+        .{ .namespace_create, .operator },
+        .{ .namespace_delete, .operator },
+        .{ .namespace_list, .operator },
+        .{ .namespace_info, .operator },
+        .{ .namespace_alter, .operator },
+        .{ .cluster_status, .node_admin },
+        .{ .cluster_members, .node_admin },
+        .{ .cluster_promote, .node_admin },
+        .{ .cluster_remove, .node_admin },
+        .{ .cluster_repair_skip, .node_admin },
+        .{ .kv_get, null },
+        .{ .workflow_start, null },
+        .{ .stream_append, null },
+    };
+    for (expect) |e| try std.testing.expectEqual(e[1], of(@backingInt(e[0])).?.capability);
+    var with: usize = 0;
+    for (0..proto.MAX_OPCODES) |c| {
+        if (of(@intCast(c))) |info| if (info.capability != null) {
+            with += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 13), with);
+}
 
 test "op class: every named op code has a class, and no unnamed code has one" {
     var named: usize = 0;
@@ -177,4 +256,121 @@ test "op class: the hand-coded ops' node, server and origin sets are exactly the
         // when its code is past the node's own families.
         try std.testing.expectEqual(@backingInt(op) <= ops.Family.range(.cluster).hi, info.scope == .server);
     }
+}
+
+test "op class: the ops with no capability, open to a namespace's tenant, are exactly these" {
+    const expect = [_][]const u8{
+        "system_walk_page",
+        "system_holds_run",
+        "system_runs_page",
+        "system_history_quota",
+        "kv_put",
+        "kv_get",
+        "kv_mget",
+        "kv_delete",
+        "kv_scan",
+        "kv_history",
+        "kv_incr",
+        "kv_json_get",
+        "kv_json_set",
+        "kv_json_del",
+        "kv_begin_txn",
+        "kv_commit_txn",
+        "kv_rollback_txn",
+        "kv_expire",
+        "kv_exists",
+        "stream_append",
+        "stream_read",
+        "stream_trim",
+        "stream_info",
+        "stream_list",
+        "stream_create",
+        "stream_alter",
+        "stream_delete",
+        "stream_group_create",
+        "stream_group_join",
+        "stream_group_leave",
+        "stream_group_read",
+        "stream_group_ack",
+        "stream_group_claim",
+        "stream_group_pending",
+        "stream_group_configure_sweeper",
+        "stream_group_nack",
+        "stream_group_touch",
+        "stream_group_info",
+        "stream_group_delete",
+        "stream_group_list",
+        "stream_group_members",
+        "stream_group_steal",
+        "stream_group_dlq_list",
+        "stream_group_dlq_requeue",
+        "stream_group_dlq_delete",
+        "queue_enqueue",
+        "queue_stats",
+        "queue_purge",
+        "queue_peek",
+        "queue_dequeue",
+        "queue_complete",
+        "queue_fail",
+        "queue_touch",
+        "queue_dlq_list",
+        "queue_dlq_requeue",
+        "queue_dlq_delete",
+        "queue_list",
+        "ts_write",
+        "ts_read",
+        "ts_query",
+        "ts_floql",
+        "ts_list",
+        "ts_delete",
+        "ts_retention",
+        "ts_info",
+        "action_register",
+        "action_invoke",
+        "action_status",
+        "action_list",
+        "action_list_runs",
+        "action_delete",
+        "action_await",
+        "action_complete",
+        "action_fail",
+        "action_touch",
+        "action_deliver",
+        "action_info",
+        "action_history",
+        "action_run_delete",
+        "action_runs_delete",
+        "worker_register",
+        "worker_heartbeat",
+        "worker_deregister",
+        "worker_list",
+        "worker_info",
+        "worker_drain",
+        "workflow_create",
+        "workflow_start",
+        "workflow_signal",
+        "workflow_cancel",
+        "workflow_status",
+        "workflow_history",
+        "workflow_list_runs",
+        "workflow_get_definition",
+        "workflow_disable",
+        "workflow_enable",
+        "workflow_list_definitions",
+        "workflow_run_delete",
+        "workflow_runs_delete",
+        "processing_submit",
+        "processing_stop",
+        "processing_cancel",
+        "processing_status",
+        "processing_list",
+        "processing_remove",
+    };
+    var got: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer got.deinit(std.testing.allocator);
+    inline for (@typeInfo(proto.OpCode).@"enum".field_names) |name| {
+        if (of(@backingInt(@field(proto.OpCode, name))).?.capability == null) try got.append(std.testing.allocator, name);
+    }
+    try std.testing.expectEqual(expect.len, got.items.len);
+    for (expect, got.items) |e, g| try std.testing.expectEqualStrings(e, g);
 }

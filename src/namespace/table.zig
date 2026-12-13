@@ -60,6 +60,46 @@ pub const CAPACITY: u32 = FIRST_ALLOCATED.int() + MAX_LIVE;
 /// Open-addressed name → id slots, at most half full.
 const INDEX_SLOTS: u32 = 2 * std.math.ceilPowerOfTwoAssert(u32, CAPACITY);
 
+/// The table's names and nothing else of it, for a reader that may learn
+/// which namespaces exist and no more: no quota, no usage. The console
+/// reads it in process, since it authenticates no one and so may not ask
+/// the client port for the catalog; once the console signs its users in,
+/// it asks over `authorize` like any operator and this goes.
+pub const Names = struct {
+    published_table: *const Table,
+
+    pub fn of(t: *const Table) Names {
+        return .{ .published_table = t };
+    }
+
+    /// The name published as `id`, or null: never the system namespace's.
+    pub fn nameOf(self: Names, id: Id) ?[]const u8 {
+        if (id == SYSTEM) return null;
+        return self.published_table.nameOf(id);
+    }
+
+    /// Every published name a client may use, by id: not the system
+    /// namespace's, which no client may name.
+    pub fn iterator(self: Names) Iterator {
+        return .{ .names = self };
+    }
+
+    pub const Iterator = struct {
+        names: Names,
+        next_id: u32 = 0,
+
+        pub fn next(it: *Iterator) ?[]const u8 {
+            while (it.next_id < CAPACITY) {
+                const id = Id.of(it.next_id);
+                it.next_id += 1;
+                if (id == SYSTEM) continue;
+                if (it.names.nameOf(id)) |n| return n;
+            }
+            return null;
+        }
+    };
+};
+
 pub const Table = struct {
     allocator: Allocator,
     /// Each id's name, owned. Written once, before its length.
@@ -279,5 +319,31 @@ test "namespace table: readers racing the publisher see whole names, and everyth
         for (readers) |r| r.join();
         try testing.expectEqual(@as(u32, 0), shared.bad.load(.monotonic));
         try testing.expect(shared.checks.load(.monotonic) > 0);
+    }
+}
+
+test "namespace table: the names view lists every published name but the system's, and offers nothing but names" {
+    const t = try Table.create(std.testing.allocator);
+    defer t.destroy();
+    try t.publish(FIRST_ALLOCATED, "orders", 1);
+    try t.publish(Id.of(FIRST_ALLOCATED.int() + 1), "billing", 2);
+    var got: [3][]const u8 = undefined;
+    var n: usize = 0;
+    var it = Names.of(t).iterator();
+    while (it.next()) |name| : (n += 1) got[n] = name;
+    try std.testing.expectEqual(@as(usize, 3), n);
+    for ([_][]const u8{ "default", "orders", "billing" }) |want| {
+        var seen = false;
+        for (got[0..n]) |g| seen = seen or std.mem.eql(u8, g, want);
+        try std.testing.expect(seen);
+    }
+    // Asked for the system namespace's name outright: none.
+    try std.testing.expect(t.nameOf(SYSTEM) != null);
+    try std.testing.expect(Names.of(t).nameOf(SYSTEM) == null);
+    // A reader holding the view reaches the table only through names:
+    // none of the table's other calls is on it.
+    inline for (.{ "quotaOf", "quotaEpoch", "publishQuota", "lookup", "publish", "notePublished", "publishedIndex", "destroy" }) |other| {
+        comptime std.debug.assert(@hasDecl(Table, other));
+        try std.testing.expect(!@hasDecl(Names, other));
     }
 }

@@ -741,10 +741,26 @@ test "dashboard: until the shards are wired the data APIs answer replaying, whil
     const replaying = try answerFor(&srv, "GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, replaying, "HTTP/1.1 503") and std.mem.endsWith(u8, replaying, "\r\n\r\nreplaying\n"));
 
-    ctx.markShardsReady();
+    // The namespace list reads the node's table, which isn't there yet.
+    const early = try answerFor(&srv, "GET /api/v1/namespaces HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, early, "HTTP/1.1 503") and std.mem.endsWith(u8, early, "{\"error\":\"replaying\"}"));
+
+    const table = @import("../../namespace/table.zig");
+    const names = try table.Table.create(std.testing.allocator);
+    defer names.destroy();
+    try names.publish(table.FIRST_ALLOCATED, "orders", 1);
+    ctx.markShardsReady(.of(names));
     health.shards[0].set(.ok);
     health.accepting.store(true, .release);
     try std.testing.expect(std.mem.startsWith(u8, try answerFor(&srv, "GET /api/v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf), "HTTP/1.1 200"));
+    const names_list = try answerFor(&srv, "GET /api/v1/namespaces HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, names_list, "HTTP/1.1 200") and std.mem.indexOf(u8, names_list, "\"name\":\"orders\"") != null);
     const ready = try answerFor(&srv, "GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, ready, "HTTP/1.1 200") and std.mem.endsWith(u8, ready, "\r\n\r\nready\n"));
+
+    // Stopped, it holds no table a later start would replace.
+    ctx.markShardsGone();
+    try std.testing.expectEqual(@as(?@import("api/helpers.zig").NamespaceNames, null), ctx.namespaces);
+    const gone = try answerFor(&srv, "GET /api/v1/namespaces HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, gone, "HTTP/1.1 503"));
 }
