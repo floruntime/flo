@@ -57,6 +57,9 @@ pub const Partition = struct {
     last_bar: u64 = 0,
     /// The highest index counted toward a bar.
     bar_counted_through: u64 = 0,
+    /// The state's size when the last bar fell, before that entry applied;
+    /// 0 before the first.
+    bar_state_bytes: u64 = 0,
     /// Each namespace's log bytes taken here, counted with the bar's bytes
     /// (each index once), by `log_ns_of`'s namespace for an entry. Unset,
     /// nothing is counted.
@@ -269,10 +272,13 @@ pub const Partition = struct {
     pub const BAR_MIN_BYTES: u64 = 64 * 1024 * 1024;
 
     /// The bytes since the last bar after which the next one falls: at least
-    /// `BAR_MIN_BYTES`, and at least the state a snapshot would encode, so a
-    /// snapshot costs no more than the log written since the last.
+    /// `BAR_MIN_BYTES`, and at least the state's size at the last bar. Not
+    /// its size now: a state that only grows keeps pace with its log, and
+    /// would never reach a second bar. Against the last bar's size, what a
+    /// restart replays past that bar's snapshot is less than the state was
+    /// there (or the minimum).
     pub fn barThreshold(self: *const Partition) u64 {
-        return @max(barMinBytes(), self.store.encodedBytes());
+        return @max(barMinBytes(), self.bar_state_bytes);
     }
 
     /// Tests only: a smaller minimum, so a bar comes within a few entries.
@@ -293,8 +299,8 @@ pub const Partition = struct {
     /// index skips the ring that refuses a second take, so one applied and then halted
     /// on is taken again when a repair passes over it, where a replay that
     /// knows of the repair takes it only once.
-    /// The threshold reads the state before the entry applies: the shard
-    /// runs the entry's machine after the take.
+    /// The size kept for the next bar is the state's before this entry
+    /// applies: the shard runs the entry's machine after the take.
     fn countForBar(self: *Partition, e: *const Entry) void {
         if (e.header.index <= self.bar_counted_through) return;
         self.bar_counted_through = e.header.index;
@@ -303,6 +309,7 @@ pub const Partition = struct {
         if (self.bar_bytes < self.barThreshold()) return;
         self.last_bar = e.header.index;
         self.bar_bytes = 0;
+        self.bar_state_bytes = self.store.encodedBytes();
     }
 
     fn lowerIndexFirst(_: void, a: u64, b: u64) std.math.Order {
@@ -720,18 +727,23 @@ test "partition: two replicas applying the same log find the same bars, every in
     try testing.expectEqualSlices(u64, states[0][0..found[0].len], states[1][0..found[1].len]);
 
     // The count is the entries' headers and payloads: a bar is the first
-    // index at which it reaches the larger of 600 and the state before it.
+    // index at which it reaches the larger of 600 and the state's size at
+    // the bar before.
     var part = try Partition.init(allocator, 0, 8192, 0);
     defer part.deinit();
     part.wireProjections();
     var since: u64 = 0;
     var next_bar: usize = 0;
+    var state_at_last: u64 = 0;
     for (&entries) |*e| {
-        const threshold = @max(600, part.store.encodedBytes());
+        const threshold = @max(600, state_at_last);
+        const before = part.store.encodedBytes();
         _ = try part.apply(e);
         since += entry_mod.HEADER_SIZE + e.payload.len;
         if (next_bar < found[0].len and found[0][next_bar] == e.header.index) {
             try testing.expect(since >= threshold);
+            state_at_last = before;
+            try testing.expectEqual(before, part.bar_state_bytes);
             since = 0;
             next_bar += 1;
         } else try testing.expect(since < threshold);
@@ -747,33 +759,88 @@ test "partition: two replicas applying the same log find the same bars, every in
     try testing.expectEqual(after_one, again.bar_bytes);
 }
 
-test "partition: a bar falls no sooner than the state a snapshot would encode" {
+test "partition: a bar falls once the log since the last reaches the state's size at that bar, so a state that grows as fast as its log keeps getting bars" {
     const allocator = testing.allocator;
     Partition.test_bar_min_bytes = 100;
     defer Partition.test_bar_min_bytes = null;
     var part = try Partition.init(allocator, 0, 8192, 0);
     defer part.deinit();
     part.wireProjections();
-    // State bigger than the minimum: the threshold is the state's size.
+    try testing.expectEqual(@as(u64, 100), part.barThreshold());
+
+    const payload = @as([80]u8, @splat('x'));
+    const taken = entry_mod.HEADER_SIZE + payload.len;
+    const value = @as([200]u8, @splat('v'));
+    var bars: u32 = 0;
+    var since: u64 = 0;
+    var i: u64 = 1;
+    while (i <= 400 and bars < 5) : (i += 1) {
+        const before = part.store.encodedBytes();
+        const threshold = part.barThreshold();
+        const last = part.last_bar;
+        var e = makeEntry(.stream_append, i, 1, &payload);
+        e.header.crc32c = e.computeCrc();
+        _ = try part.apply(&e);
+        since += taken;
+        // The entry's machine runs after the take: every entry adds more
+        // state than it adds log, so the state's size now is never reached.
+        var kb: [16]u8 = undefined;
+        const rec = try part.store.allocRecord(try std.fmt.bufPrint(&kb, "key-{d}", .{i}));
+        part.store.link(1, rec, try allocator.dupe(u8, &value));
+        try testing.expect(part.store.encodedBytes() - before > taken);
+
+        if (part.last_bar == last) {
+            try testing.expect(since < threshold);
+            continue;
+        }
+        bars += 1;
+        try testing.expectEqual(i, part.last_bar);
+        // No sooner than the threshold, and at the first entry to reach it.
+        try testing.expect(since >= threshold and since - taken < threshold);
+        // What the next is measured against: the state before this entry's
+        // own writes, or the minimum.
+        try testing.expectEqual(before, part.bar_state_bytes);
+        try testing.expectEqual(@max(@as(u64, 100), before), part.barThreshold());
+        try testing.expectEqual(@as(u64, 0), part.bar_bytes);
+        since = 0;
+    }
+    try testing.expectEqual(@as(u32, 5), bars);
+}
+
+test "partition: a state that stops growing gets a bar each time its log reaches its size" {
+    const allocator = testing.allocator;
+    Partition.test_bar_min_bytes = 100;
+    defer Partition.test_bar_min_bytes = null;
+    var part = try Partition.init(allocator, 0, 8192, 0);
+    defer part.deinit();
+    part.wireProjections();
     const rec = try part.store.allocRecord("key");
     const big = @as([400]u8, @splat('v'));
     part.store.link(1, rec, try allocator.dupe(u8, &big));
-    try testing.expect(part.store.encodedBytes() > 400);
-    try testing.expectEqual(part.store.encodedBytes(), part.barThreshold());
+    const state = part.store.encodedBytes();
+    try testing.expect(state > 400);
+
     const payload = @as([80]u8, @splat('x'));
-    var e = makeEntry(.stream_append, 1, 1, &payload);
-    e.header.crc32c = e.computeCrc();
-    _ = try part.apply(&e);
-    // 120 bytes taken: past the minimum, short of the state.
-    try testing.expectEqual(@as(u64, 0), part.last_bar);
-    // Enough more to reach the state's size makes a bar.
-    var i: u64 = 2;
-    while (part.last_bar == 0) : (i += 1) {
-        var more = makeEntry(.stream_append, i, 1, &payload);
-        more.header.crc32c = more.computeCrc();
-        _ = try part.apply(&more);
+    const taken = entry_mod.HEADER_SIZE + payload.len;
+    var out: [3]u64 = undefined;
+    var n: usize = 0;
+    var i: u64 = 1;
+    while (n < 3) : (i += 1) {
+        const last = part.last_bar;
+        var e = makeEntry(.stream_append, i, 1, &payload);
+        e.header.crc32c = e.computeCrc();
+        _ = try part.apply(&e);
+        if (part.last_bar != last) {
+            out[n] = i;
+            n += 1;
+        }
     }
-    try testing.expect((i - 1) * 120 >= part.store.encodedBytes());
+    // The first at the minimum: nothing was known of the state before it.
+    try testing.expectEqual(@as(u64, (100 + taken - 1) / taken), out[0]);
+    // From then on, a state's size of log apart.
+    const apart = (state + taken - 1) / taken;
+    try testing.expectEqual(apart, out[1] - out[0]);
+    try testing.expectEqual(apart, out[2] - out[1]);
 }
 
 test "partition: an entry a repair skips, passed over, counts toward the bar as an applied one does" {

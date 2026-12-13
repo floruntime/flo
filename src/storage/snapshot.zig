@@ -28,7 +28,7 @@ const PIECE_MAGIC = "FLOSNAPP";
 
 /// The layout of a root and a piece. A store record's own layout is the
 /// data directory format's to pin (`Root.format`).
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// A committed membership is at most this long (`raft/membership.zig`
 /// asserts it fits).
@@ -64,6 +64,10 @@ pub const Root = struct {
     last_bar: u64,
     bar_bytes: u64,
     bar_counted_through: u64,
+    /// The state's size when `last_bar` fell: what the next bar is measured
+    /// against. Not the size of this root's store, which holds the bar's
+    /// own entry too.
+    bar_state_bytes: u64,
     /// The newest membership at or below `s`, as its entry held it.
     config_index: u64,
     config_term: u64,
@@ -82,7 +86,7 @@ pub const Root = struct {
     pub fn digest(r: *const Root) u64 {
         var h = std.hash.Wyhash.init(0x666c_6f2d_726f_6f74); // "flo-root"
         var b: [8]u8 = undefined;
-        const ints = [_]u64{ r.s, r.term, r.entry_crc, r.applied_stamp, r.last_bar, r.bar_bytes, r.bar_counted_through, r.config_index, r.config_term, r.config.len };
+        const ints = [_]u64{ r.s, r.term, r.entry_crc, r.applied_stamp, r.last_bar, r.bar_bytes, r.bar_counted_through, r.bar_state_bytes, r.config_index, r.config_term, r.config.len };
         for (ints) |v| hashInt(&h, &b, v);
         h.update(r.config);
         hashInt(&h, &b, r.term_runs.len);
@@ -134,6 +138,7 @@ pub fn encodeRoot(a: Allocator, r: *const Root) Allocator.Error![]u8 {
     try put(&out, a, u64, r.last_bar);
     try put(&out, a, u64, r.bar_bytes);
     try put(&out, a, u64, r.bar_counted_through);
+    try put(&out, a, u64, r.bar_state_bytes);
     try put(&out, a, u64, r.config_index);
     try put(&out, a, u64, r.config_term);
     try put(&out, a, u32, @intCast(r.config.len));
@@ -211,6 +216,7 @@ pub fn decodeRoot(arena: Allocator, bytes: []const u8) Error!Root {
     r.last_bar = try rd.int(u64);
     r.bar_bytes = try rd.int(u64);
     r.bar_counted_through = try rd.int(u64);
+    r.bar_state_bytes = try rd.int(u64);
     r.config_index = try rd.int(u64);
     r.config_term = try rd.int(u64);
     const config_len = try rd.int(u32);
@@ -526,6 +532,7 @@ fn testCut(store: *Store, budget: usize) !Cut {
         .last_bar = 900,
         .bar_bytes = 0,
         .bar_counted_through = 900,
+        .bar_state_bytes = 70 << 20,
         .config_index = 12,
         .config_term = 1,
         .config = "a membership",
@@ -614,7 +621,7 @@ test "snapshot: the digest is the state's alone: equal across write order, piece
 
     // Each logged field moves it.
     const base = ca.root.digest();
-    inline for (.{ "s", "term", "entry_crc", "applied_stamp", "last_bar", "bar_bytes", "bar_counted_through", "config_index", "config_term", "log_total" }) |field| {
+    inline for (.{ "s", "term", "entry_crc", "applied_stamp", "last_bar", "bar_bytes", "bar_counted_through", "bar_state_bytes", "config_index", "config_term", "log_total" }) |field| {
         var r = ca.root;
         @field(r, field) += 1;
         try testing.expect(r.digest() != base);
@@ -647,6 +654,7 @@ test "snapshot: a root reads back as written; any flipped byte or a short file i
     try testing.expectEqual(cut.root.shard_id, back.shard_id);
     try testing.expectEqual(cut.root.node_id, back.node_id);
     try testing.expectEqual(cut.root.s, back.s);
+    try testing.expectEqual(cut.root.bar_state_bytes, back.bar_state_bytes);
     try testing.expectEqualStrings(cut.root.config, back.config);
     try testing.expectEqualSlices(TermRun, cut.root.term_runs, back.term_runs);
     try testing.expectEqualSlices(NsBytes, cut.root.log_bytes, back.log_bytes);
@@ -662,6 +670,11 @@ test "snapshot: a root reads back as written; any flipped byte or a short file i
     }
     var n: usize = 0;
     while (n < bytes.len) : (n += 1) try testing.expectError(error.Corrupt, decodeRoot(arena.allocator(), bytes[0..n]));
+
+    // A root of an older layout is refused, its checksum holding or not.
+    std.mem.writeInt(u16, copy[ROOT_MAGIC.len..][0..2], VERSION - 1, .little);
+    std.mem.writeInt(u32, copy[copy.len - 4 ..][0..4], checksum_mod.checksum(copy[0 .. copy.len - 4]), .little);
+    try testing.expectError(error.Corrupt, decodeRoot(arena.allocator(), copy));
 }
 
 test "snapshot: a root whose checksum holds but whose lists aren't canonical is corrupt" {

@@ -91,6 +91,7 @@ pub const Capture = struct {
     last_bar: u64,
     bar_bytes: u64,
     bar_counted_through: u64,
+    bar_state_bytes: u64,
     config_index: u64 = 0,
     config_term: u64 = 0,
     config: []const u8 = "",
@@ -207,6 +208,7 @@ const Snap = struct {
     last_bar: u64,
     bar_bytes: u64,
     bar_counted_through: u64,
+    bar_state_bytes: u64,
     config_index: u64,
     config_term: u64,
     config: []u8,
@@ -400,6 +402,7 @@ pub const Writer = struct {
             .last_bar = cap.last_bar,
             .bar_bytes = cap.bar_bytes,
             .bar_counted_through = cap.bar_counted_through,
+            .bar_state_bytes = cap.bar_state_bytes,
             .config_index = cap.config_index,
             .config_term = cap.config_term,
             .config = config,
@@ -724,6 +727,7 @@ pub const Writer = struct {
             .last_bar = snap.last_bar,
             .bar_bytes = snap.bar_bytes,
             .bar_counted_through = snap.bar_counted_through,
+            .bar_state_bytes = snap.bar_state_bytes,
             .config_index = snap.config_index,
             .config_term = snap.config_term,
             .config = snap.config,
@@ -858,7 +862,7 @@ const T = struct {
     }
 
     fn cap(t: *T, s: u64, flushes: ?u64) Capture {
-        return .{ .s = s, .term = 3, .entry_crc = 0xfeed, .applied_stamp = 555, .last_bar = s, .bar_bytes = 0, .bar_counted_through = s, .config_index = 2, .config_term = 1, .config = "members", .term_runs = &RUNS, .log_bytes = &t.log_bytes, .flushes = flushes };
+        return .{ .s = s, .term = 3, .entry_crc = 0xfeed, .applied_stamp = 555, .last_bar = s, .bar_bytes = 0, .bar_counted_through = s, .bar_state_bytes = 4096, .config_index = 2, .config_term = 1, .config = "members", .term_runs = &RUNS, .log_bytes = &t.log_bytes, .flushes = flushes };
     }
 
     const ROOMY: Limits = .{ .memory = 64 << 30, .stores = 0 };
@@ -914,6 +918,7 @@ test "snapshot writer: a bar's snapshot ends as a root naming the store's famili
     try testing.expectEqual(@as(u64, 555), r.applied_stamp);
     try testing.expectEqual(@as(u64, 40), r.last_bar);
     try testing.expectEqual(@as(u64, 40), r.bar_counted_through);
+    try testing.expectEqual(@as(u64, 4096), r.bar_state_bytes);
     try testing.expectEqual(@as(u64, 2), r.config_index);
     try testing.expectEqualStrings("members", r.config);
     try testing.expectEqualSlices(snapshot.TermRun, &T.RUNS, r.term_runs);
