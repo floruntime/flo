@@ -1,0 +1,595 @@
+//! How access copies reach a node's shards, and the fence that makes a
+//! removal hold everywhere the moment it applies.
+//!
+//! - `Hub`, one per node: a slot per shard holding the newest copy that
+//!   shard hasn't taken, each shard's installed build, and the removal
+//!   fence. Shard 0 builds; every shard takes its own slot at the top of
+//!   its loop, between requests.
+//! - `Local`, one per shard: the copy it authorizes against and the
+//!   borrows of it in flight, which must be none when a copy is replaced.
+//! - `Builder`, shard 0's: when to build, and what is waiting for a flush.
+//!
+//! One copy per build is shared by every shard. Its holders, each one
+//! reference, released exactly once:
+//! - a slot's offered pointer: set by the builder (shard 0); a take moves
+//!   it to the taking shard without counting; a newer offer over one never
+//!   taken releases it (shard 0's thread).
+//! - a shard's installed copy: released by that shard when it installs the
+//!   next, or in its deinit (that shard's thread).
+//! - the builder's previous copy is shard 0's installed copy: no
+//!   reference of its own.
+//! The count is set before the copy is published and only falls, so no
+//! holder ever takes a new reference to a published copy. Whichever
+//! thread releases the last frees it, with the allocator inbox payloads
+//! use (built on one shard, freed on another).
+//!
+//! A slot holds at most one copy, so nothing queues behind requests the
+//! way an inbox message would, and with one builder each copy is newer
+//! than the last.
+
+const std = @import("std");
+pub const table = @import("table.zig");
+const entry_mod = @import("../storage/ual/entry.zig");
+const view_mod = @import("../contract/view.zig");
+const machine = @import("machine.zig");
+
+const Atomic = std.atomic.Value;
+const Allocator = std.mem.Allocator;
+pub const Copy = table.Copy;
+
+pub const Hub = struct {
+    gpa: Allocator,
+    slots: []Atomic(?*Copy),
+    installed_seq: []Atomic(u64),
+    /// The highest index of an applied removal. A shard whose copy was
+    /// built before it answers `fenced` until it installs a newer one.
+    removed_through: Atomic(u64) = .init(0),
+    /// Admin answers waiting for every shard to install a build: while
+    /// any wait, a shard that installs wakes shard 0.
+    install_waiters: Atomic(u32) = .init(0),
+    /// Copies built and not yet freed: none once every holder has let go.
+    live_copies: Atomic(i64) = .init(0),
+    /// Offers that released a copy never taken: tests read it.
+    replaced: Atomic(u64) = .init(0),
+
+    pub fn create(gpa: Allocator, shards: usize) error{OutOfMemory}!*Hub {
+        const h = try gpa.create(Hub);
+        errdefer gpa.destroy(h);
+        const slots = try gpa.alloc(Atomic(?*Copy), shards);
+        errdefer gpa.free(slots);
+        const seqs = try gpa.alloc(Atomic(u64), shards);
+        for (slots) |*s| s.* = .init(null);
+        for (seqs) |*s| s.* = .init(0);
+        h.* = .{ .gpa = gpa, .slots = slots, .installed_seq = seqs };
+        return h;
+    }
+
+    /// After every shard has stopped.
+    pub fn destroy(h: *Hub) void {
+        std.debug.assert(h.install_waiters.load(.monotonic) == 0);
+        for (h.slots) |*s| if (s.swap(null, .acquire)) |c| h.release(c);
+        // Every shard released its own before this (`Local.deinit`).
+        std.debug.assert(h.live_copies.load(.acquire) == 0);
+        h.gpa.free(h.slots);
+        h.gpa.free(h.installed_seq);
+        h.gpa.destroy(h);
+    }
+
+    /// The builder hands shard `i` copy `c`; one it never took is freed.
+    pub fn offer(h: *Hub, i: usize, c: *Copy) void {
+        if (h.slots[i].swap(c, .acq_rel)) |old| {
+            _ = h.replaced.fetchAdd(1, .monotonic);
+            h.release(old);
+        }
+    }
+
+    /// Lets go of one reference to `c`; the last frees it.
+    pub fn release(h: *Hub, c: *Copy) void {
+        if (c.refs.fetchSub(1, .acq_rel) != 1) return;
+        c.destroy(h.gpa);
+        _ = h.live_copies.fetchSub(1, .release);
+    }
+
+    /// Shard `i`'s newest copy, if one came since it last looked.
+    pub fn take(h: *Hub, i: usize) ?*Copy {
+        return h.slots[i].swap(null, .acquire);
+    }
+
+    pub fn fence(h: *const Hub) u64 {
+        return h.removed_through.load(.acquire);
+    }
+
+    /// Whether every shard has installed build `seq` or a later one.
+    pub fn allInstalled(h: *const Hub, seq: u64) bool {
+        for (h.installed_seq) |*s| if (s.load(.acquire) < seq) return false;
+        return true;
+    }
+
+    /// The first shard that hasn't installed build `seq`, for an answer
+    /// that names it.
+    pub fn lagging(h: *const Hub, seq: u64) ?usize {
+        for (h.installed_seq, 0..) |*s, i| if (s.load(.acquire) < seq) return i;
+        return null;
+    }
+};
+
+pub const Verdict = enum {
+    ok,
+    /// No copy yet: the node is still starting. Retryable.
+    not_ready,
+    /// A removal applied that this shard's copy doesn't show yet.
+    /// Retryable; the admin socket is exempt.
+    fenced,
+    /// A key id at or past the copy's horizon. Retryable.
+    not_visible,
+    unknown_key,
+    revoked,
+    disabled,
+    /// No grant covers the namespace.
+    no_namespace,
+    /// A grant covers it, at too low a role.
+    forbidden,
+};
+
+pub const Local = struct {
+    copy: ?*Copy = null,
+    borrows: u32 = 0,
+
+    /// Replaces this shard's copy with `c` and frees the old one. Between
+    /// requests only: no borrow may be in flight.
+    pub fn install(l: *Local, hub: *Hub, shard_id: usize, c: *Copy) void {
+        std.debug.assert(l.borrows == 0);
+        if (l.copy) |old| hub.release(old);
+        l.copy = c;
+        hub.installed_seq[shard_id].store(c.stamp.build_seq, .release);
+    }
+
+    pub fn deinit(l: *Local, hub: *Hub) void {
+        std.debug.assert(l.borrows == 0);
+        if (l.copy) |c| hub.release(c);
+        l.copy = null;
+    }
+
+    /// Whether the key `key_id` with secret hash `sha256` may act on
+    /// namespace `ns` with role `need`, judged against this shard's copy.
+    /// `admin_origin` (the admin socket) is exempt from the fence.
+    pub fn check(l: *Local, hub: *const Hub, admin_origin: bool, key_id: u64, sha256: *const [32]u8, ns: []const u8, need: table.Role) Verdict {
+        l.borrows += 1;
+        defer l.borrows -= 1;
+        const c: *const Copy = l.copy orelse return .not_ready;
+        if (!admin_origin and c.stamp.removed_through < hub.fence()) return .fenced;
+        const who = switch (c.authenticate(key_id, sha256)) {
+            .ok => |p| p,
+            .not_visible => return .not_visible,
+            .unknown_key => return .unknown_key,
+            .revoked => return .revoked,
+            .disabled => return .disabled,
+        };
+        const role = c.roleOn(who, ns) orelse return .no_namespace;
+        return if (role.level() >= need.level()) .ok else .forbidden;
+    }
+};
+
+/// Builds wait this long after the last build when only additions are
+/// pending, so a scripted run of creates costs a build per 50 ms, not one
+/// each. A removal builds at once.
+pub const ADDITION_BUILD_MS: i64 = 50;
+/// How long after a build that failed for memory the next is tried.
+pub const RETRY_MS: i64 = 100;
+
+pub const Builder = struct {
+    dirty: bool = false,
+    seq: u64 = 0,
+    /// The fence the last build was stamped with.
+    built_removed_through: u64 = 0,
+    /// The lowest index of a field held back for its flush, or 0: each
+    /// build recomputes it, and an apply lowers it.
+    oldest_unflushed: u64 = 0,
+    last_build_ms: i64 = std.math.minInt(i64) / 2,
+    retry_at_ms: i64 = 0,
+
+    pub fn removalPending(b: *const Builder, hub: *const Hub) bool {
+        return hub.fence() > b.built_removed_through;
+    }
+
+    /// After an access entry applied on shard 0, on every replica. A
+    /// refused entry wrote nothing and changes nothing here. One that
+    /// lowers access against the last copy moves the fence and builds;
+    /// anything else waits for its flush.
+    pub fn applied(b: *Builder, hub: *Hub, prev: ?*const Copy, e: *const entry_mod.Entry, refused: bool) void {
+        if (refused or !isAccess(e)) return;
+        if (table.lowers(prev, e)) {
+            markRemoval(b, hub, e.header.index);
+            return;
+        }
+        if (b.oldest_unflushed == 0 or e.header.index < b.oldest_unflushed) b.oldest_unflushed = e.header.index;
+    }
+
+    /// The flush reached `watermark`: what waited on it can build.
+    pub fn flushed(b: *Builder, on_disk: u64) void {
+        if (b.oldest_unflushed != 0 and on_disk >= b.oldest_unflushed) b.dirty = true;
+    }
+
+    pub fn shouldBuild(b: *const Builder, hub: *const Hub, now_ms: i64) bool {
+        if (!b.dirty or now_ms < b.retry_at_ms) return false;
+        return b.removalPending(hub) or now_ms - b.last_build_ms >= ADDITION_BUILD_MS;
+    }
+
+    /// How long shard 0 may sleep with the builder as it is: 0 only for a
+    /// removal not yet built and not backing off.
+    pub fn timeoutMs(b: *const Builder, hub: *const Hub, now_ms: i64) ?u32 {
+        if (!b.dirty) return null;
+        if (now_ms < b.retry_at_ms) return @intCast(b.retry_at_ms - now_ms);
+        if (b.removalPending(hub)) return 0;
+        const at = b.last_build_ms + ADDITION_BUILD_MS;
+        return if (at <= now_ms) 0 else @intCast(at - now_ms);
+    }
+
+    /// Builds one copy from `read` and publishes it to every shard, or on
+    /// failure publishes nothing and stays dirty: built and filled whole,
+    /// then counted, then offered. Shard 0's reference is installed in
+    /// `local0` directly; the rest go to their slots.
+    pub fn buildAll(b: *Builder, hub: *Hub, local0: *Local, read: view_mod.ReadView, on_disk: u64, now_ms: i64) table.BuildError!void {
+        const n = hub.slots.len;
+        const stamp: table.Stamp = .{ .build_seq = b.seq + 1, .removed_through = hub.fence(), .watermark = on_disk };
+        const c = table.build(hub.gpa, read, local0.copy, stamp) catch |err| {
+            b.retry_at_ms = now_ms + RETRY_MS;
+            return err;
+        };
+        _ = hub.live_copies.fetchAdd(1, .monotonic);
+        c.refs.store(@intCast(n), .monotonic);
+        b.seq = stamp.build_seq;
+        b.built_removed_through = stamp.removed_through;
+        b.oldest_unflushed = c.oldest_unflushed;
+        b.dirty = false;
+        b.last_build_ms = now_ms;
+        b.retry_at_ms = 0;
+        // Each offer's swap publishes the count and contents (release).
+        for (1..n) |i| hub.offer(i, c);
+        local0.install(hub, 0, c);
+    }
+};
+
+/// What a build may hold: whatever is on disk. A store restored from a
+/// snapshot holds rows up to the snapshot's last index with no log behind
+/// them, and those are on disk too, so the restore base counts as
+/// flushed.
+pub fn watermark(flushed_index: u64, restore_base_index: u64) u64 {
+    return @max(flushed_index, restore_base_index);
+}
+
+/// The one place the fence moves and the builder is told: a removal
+/// applied at `index`.
+pub fn markRemoval(b: *Builder, hub: *Hub, index: u64) void {
+    if (index > hub.removed_through.load(.monotonic)) hub.removed_through.store(index, .release);
+    b.dirty = true;
+}
+
+pub fn isAccess(e: *const entry_mod.Entry) bool {
+    const t: entry_mod.EntryType = @fromBackingInt(@intCast(e.header.entry_type));
+    return switch (t) {
+        .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete => true,
+        else => false,
+    };
+}
+
+// ─── Tests ───────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+const Fixture = machine.Fixture;
+const Role = table.Role;
+const ae = @import("../protocol/access_entries.zig");
+const H: [32]u8 = @splat(0xab);
+
+fn entryOf(comptime P: type, t: entry_mod.EntryType, index: u64, v: P.Value, buf: []u8) !entry_mod.Entry {
+    return entry_mod.buildEntry(t, 0, 1, index, index, try P.encodeInto(buf, v));
+}
+
+test "access hub: a copy offered over one never taken frees it; a shard installs what it takes and reports the build" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const hub = try Hub.create(testing.allocator, 2);
+    defer hub.destroy();
+    var l0: Local = .{};
+    defer l0.deinit(hub);
+    var l1: Local = .{};
+    defer l1.deinit(hub);
+    var b: Builder = .{ .dirty = true };
+    try b.buildAll(hub, &l0, f.read(), 0, 0);
+    b.dirty = true;
+    try b.buildAll(hub, &l0, f.read(), 0, 100);
+    // Shard 1 never took build 1: the slot holds build 2 alone.
+    const got = hub.take(1).?;
+    try testing.expectEqual(@as(u64, 2), got.stamp.build_seq);
+    try testing.expect(hub.take(1) == null);
+    try testing.expectEqual(@as(u64, 1), hub.replaced.load(.monotonic));
+    l1.install(hub, 1, got);
+    try testing.expect(hub.allInstalled(2));
+    try testing.expect(!hub.allInstalled(3));
+}
+
+test "access hub: a failed build publishes nothing, stays dirty and backs off, even with a removal pending" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    _ = try f.principalCreate(1, 1, "ci", &.{.{ .role = .reader, .pattern = "*" }});
+    _ = try f.keyCreate(2, 10, 1);
+    // Each allocation the build makes, failed once, until one builds.
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        var failing: table.OneShotFailing = .{ .inner = testing.allocator, .fail_at = fail_at };
+        const hub = try Hub.create(testing.allocator, 3);
+        defer hub.destroy();
+        hub.gpa = failing.allocator();
+        var l0: Local = .{};
+        var b: Builder = .{ .dirty = true };
+        markRemoval(&b, hub, 2);
+        b.buildAll(hub, &l0, f.read(), 2, 10) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(failing.failed);
+        };
+        if (!failing.failed) {
+            defer l0.deinit(hub);
+            try testing.expect(fail_at >= 2);
+            try testing.expect(!b.dirty and b.seq == 1);
+            break;
+        }
+        try testing.expect(b.dirty);
+        try testing.expectEqual(@as(u64, 0), b.seq);
+        try testing.expect(l0.copy == null);
+        try testing.expect(hub.take(1) == null and hub.take(2) == null);
+        // A removal is pending, yet shard 0 sleeps out the back-off
+        // rather than spinning on a build that just failed.
+        try testing.expect(b.removalPending(hub));
+        try testing.expectEqual(@as(?u32, RETRY_MS - 5), b.timeoutMs(hub, 15));
+        try testing.expect(!b.shouldBuild(hub, 15));
+        try testing.expectEqual(@as(?u32, 0), b.timeoutMs(hub, 10 + RETRY_MS));
+        hub.gpa = testing.allocator;
+    }
+}
+
+test "access hub: a revoke moves the fence and builds; a no-op revoke moves nothing; a fenced shard answers fenced, the admin socket doesn't" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    _ = try f.principalCreate(1, 1, "ci", &.{.{ .role = .writer, .pattern = "orders" }});
+    _ = try f.keyCreate(2, 10, 1);
+    const hub = try Hub.create(testing.allocator, 2);
+    defer hub.destroy();
+    var l0: Local = .{};
+    defer l0.deinit(hub);
+    var l1: Local = .{};
+    defer l1.deinit(hub);
+    var b: Builder = .{ .dirty = true };
+    try b.buildAll(hub, &l0, f.read(), 2, 0);
+    l1.install(hub, 1, hub.take(1).?);
+    try testing.expectEqual(Verdict.ok, l1.check(hub, false, 10, &H, "orders", .writer));
+    try testing.expectEqual(Verdict.forbidden, l1.check(hub, false, 10, &H, "orders", .admin));
+    try testing.expectEqual(Verdict.no_namespace, l1.check(hub, false, 10, &H, "ledger", .reader));
+    var buf: [64]u8 = undefined;
+    // A revoke of a key no copy has: refused at apply, nothing moves.
+    const noop = try entryOf(ae.KeyRevoke, .access_key_revoke, 3, .{ .key_id = 99, .principal_id = 1 }, &buf);
+    b.applied(hub, l0.copy, &noop, true);
+    try testing.expectEqual(@as(u64, 0), hub.fence());
+    try testing.expect(!b.dirty);
+    // A real revoke: the fence moves at apply; shard 1 is fenced until it
+    // installs the build that has it; the admin socket isn't.
+    _ = try f.run(ae.KeyRevoke, .access_key_revoke, 4, .{ .key_id = 10, .principal_id = 1 });
+    const rv = try entryOf(ae.KeyRevoke, .access_key_revoke, 4, .{ .key_id = 10, .principal_id = 1 }, &buf);
+    b.applied(hub, l0.copy, &rv, false);
+    try testing.expectEqual(@as(u64, 4), hub.fence());
+    try testing.expect(b.removalPending(hub));
+    try testing.expectEqual(@as(?u32, 0), b.timeoutMs(hub, 1));
+    try testing.expectEqual(Verdict.fenced, l1.check(hub, false, 10, &H, "orders", .writer));
+    try testing.expectEqual(Verdict.ok, l1.check(hub, true, 10, &H, "orders", .writer));
+    try testing.expect(b.shouldBuild(hub, 1));
+    try b.buildAll(hub, &l0, f.read(), 2, 1);
+    try testing.expect(!b.removalPending(hub));
+    l1.install(hub, 1, hub.take(1).?);
+    try testing.expectEqual(Verdict.revoked, l1.check(hub, false, 10, &H, "orders", .writer));
+}
+
+test "access hub: a store restored above its log tip counts as flushed through the restore base" {
+    try testing.expectEqual(@as(u64, 7), watermark(7, 0));
+    try testing.expectEqual(@as(u64, 50), watermark(7, 50));
+    try testing.expectEqual(@as(u64, 60), watermark(60, 50));
+}
+
+test "access hub: an addition waits for its flush, then builds no sooner than 50 ms after the last build" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const hub = try Hub.create(testing.allocator, 1);
+    defer hub.destroy();
+    var l0: Local = .{};
+    defer l0.deinit(hub);
+    var b: Builder = .{ .dirty = true };
+    try b.buildAll(hub, &l0, f.read(), 0, 1000);
+    _ = try f.principalCreate(5, 1, "ci", &.{});
+    var buf: [256]u8 = undefined;
+    const pc = try entryOf(ae.PrincipalCreate, .access_principal_create, 5, .{ .principal_id = 1, .name = "ci", .grants = .{ .bytes = "", .count = 0 } }, &buf);
+    b.applied(hub, l0.copy, &pc, false);
+    try testing.expectEqual(@as(u64, 5), b.oldest_unflushed);
+    try testing.expect(!b.dirty);
+    try testing.expectEqual(@as(?u32, null), b.timeoutMs(hub, 1001));
+    b.flushed(4);
+    try testing.expect(!b.dirty);
+    b.flushed(5);
+    try testing.expect(b.dirty);
+    try testing.expect(!b.shouldBuild(hub, 1020));
+    try testing.expectEqual(@as(?u32, 30), b.timeoutMs(hub, 1020));
+    try testing.expect(b.shouldBuild(hub, 1050));
+    try b.buildAll(hub, &l0, f.read(), 5, 1050);
+    try testing.expect(l0.copy.?.principal(1) != null);
+    try testing.expectEqual(@as(u64, 0), b.oldest_unflushed);
+}
+
+test "access hub: threaded stress, copies hand off and free under load, and no shard allows a key once its revoke applied" {
+    const KEYS = 24;
+    const READERS = 3;
+    var gpa_state: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+    defer std.debug.assert(gpa_state.deinit() == .ok);
+    const gpa = gpa_state.allocator();
+
+    var f = Fixture.init(0);
+    defer f.deinit();
+    _ = try f.principalCreate(1, 1, "ci", &.{.{ .role = .writer, .pattern = "*" }});
+    for (0..KEYS) |i| _ = try f.keyCreate(2 + i, 100 + i, 1);
+    const flushed: u64 = 1 + KEYS;
+
+    // One shard more than readers, never taking: every build replaces its
+    // slot's copy while the readers race, and the stop finds it untaken.
+    const IDLE = READERS + 1;
+    const hub = try Hub.create(gpa, IDLE + 1);
+    var locals: [IDLE + 1]Local = @splat(.{});
+    var b: Builder = .{ .dirty = true };
+    try b.buildAll(hub, &locals[0], f.read(), flushed, 0);
+    for (1..READERS + 1) |i| locals[i].install(hub, i, hub.take(i).?);
+
+    // Per key: whether its revoke has applied (set after the fence moved,
+    // as `afterApply` runs after the rows are written).
+    var revoked: [KEYS]Atomic(bool) = @splat(.init(false));
+    var stop: Atomic(bool) = .init(false);
+    var violations: Atomic(u32) = .init(0);
+
+    const Reader = struct {
+        fn run(h: *Hub, l: *Local, id: usize, rv: *[KEYS]Atomic(bool), st: *Atomic(bool), bad: *Atomic(u32)) void {
+            var n: usize = 0;
+            var last_seq: u64 = 0;
+            while (!st.load(.acquire)) : (n += 1) {
+                if (h.take(id)) |c| l.install(h, id, c);
+                // A copy this shard holds is live, and never older than
+                // the one before it: a freed one read here would fail one.
+                const held = l.copy.?;
+                if (held.refs.load(.acquire) < 1 or held.stamp.build_seq < last_seq) _ = bad.fetchAdd(1, .monotonic);
+                last_seq = held.stamp.build_seq;
+                const k = n % KEYS;
+                const was_revoked = rv[k].load(.acquire);
+                const v = l.check(h, false, 100 + k, &H, "orders", .writer);
+                if (was_revoked and v == .ok) _ = bad.fetchAdd(1, .monotonic);
+            }
+            if (h.take(id)) |c| l.install(h, id, c);
+        }
+    };
+    var threads: [READERS]std.Thread = undefined;
+    for (&threads, 1..) |*t, i| t.* = try std.Thread.spawn(.{}, Reader.run, .{ hub, &locals[i], i, &revoked, &stop, &violations });
+
+    // The builder: revoke each key in turn, as shard 0 does: rows, then
+    // the fence, then a build; between revokes, extra builds churn copies.
+    var index: u64 = flushed + 1;
+    for (0..KEYS) |k| {
+        var buf: [64]u8 = undefined;
+        _ = try f.run(ae.KeyRevoke, .access_key_revoke, index, .{ .key_id = 100 + k, .principal_id = 1 });
+        const e = try entryOf(ae.KeyRevoke, .access_key_revoke, index, .{ .key_id = 100 + k, .principal_id = 1 }, &buf);
+        b.applied(hub, locals[0].copy, &e, false);
+        revoked[k].store(true, .release);
+        try b.buildAll(hub, &locals[0], f.read(), index, @intCast(index * 100));
+        // Mixed: a grant lowered (a removal) and raised back (an addition,
+        // flushed at once), each built.
+        index += 1;
+        const role: Role = if (k % 2 == 0) .reader else .writer;
+        _ = try f.run(ae.GrantSet, .access_grant, index, .{ .principal_id = 1, .role = role, .pattern = "*" });
+        const g = try entryOf(ae.GrantSet, .access_grant, index, .{ .principal_id = 1, .role = role, .pattern = "*" }, &buf);
+        b.applied(hub, locals[0].copy, &g, false);
+        b.dirty = true;
+        try b.buildAll(hub, &locals[0], f.read(), index, @intCast(index * 100 + 10));
+        for (0..4) |_| {
+            b.dirty = true;
+            try b.buildAll(hub, &locals[0], f.read(), index, @intCast(index * 100 + 60));
+        }
+        index += 1;
+    }
+    stop.store(true, .release);
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), violations.load(.monotonic));
+    for (1..READERS + 1) |i| try testing.expectEqual(b.seq, locals[i].copy.?.stamp.build_seq);
+    try testing.expect(locals[IDLE].copy == null);
+    try testing.expect(hub.replaced.load(.monotonic) >= b.seq - 1);
+    for (&locals) |*l| l.deinit(hub);
+    // Only the idle shard's slot still holds a reference.
+    try testing.expectEqual(@as(i64, 1), hub.live_copies.load(.acquire));
+    hub.destroy();
+}
+
+test "access hub: an unflushed upgrade, then a downgrade back to what the copy holds, moves no fence, and the copy keeps the lower role" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const hub = try Hub.create(testing.allocator, 1);
+    defer hub.destroy();
+    var l0: Local = .{};
+    defer l0.deinit(hub);
+    _ = try f.principalCreate(1, 1, "ci", &.{.{ .role = .reader, .pattern = "*" }});
+    var b: Builder = .{ .dirty = true };
+    try b.buildAll(hub, &l0, f.read(), 1, 0);
+    var buf: [128]u8 = undefined;
+    const up: ae.GrantSet.Value = .{ .principal_id = 1, .role = .writer, .pattern = "*" };
+    _ = try f.run(ae.GrantSet, .access_grant, 10, up);
+    b.applied(hub, l0.copy, &(try entryOf(ae.GrantSet, .access_grant, 10, up, &buf)), false);
+    const back: ae.GrantSet.Value = .{ .principal_id = 1, .role = .reader, .pattern = "*" };
+    _ = try f.run(ae.GrantSet, .access_grant, 11, back);
+    b.applied(hub, l0.copy, &(try entryOf(ae.GrantSet, .access_grant, 11, back, &buf)), false);
+    try testing.expectEqual(@as(u64, 0), hub.fence());
+    try testing.expectEqual(@as(u64, 10), b.oldest_unflushed);
+    b.dirty = true;
+    try b.buildAll(hub, &l0, f.read(), 9, 100);
+    try testing.expectEqual(Role.reader, l0.copy.?.roleOn(1, "orders").?);
+}
+
+test "access hub: at boot the copy is built before the deferred tail applies; a removal in the tail moves the fence against it, and the first tick builds" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const hub = try Hub.create(testing.allocator, 2);
+    defer hub.destroy();
+    var l0: Local = .{};
+    defer l0.deinit(hub);
+    var l1: Local = .{};
+    defer l1.deinit(hub);
+    // What replayed before the copy: a principal and its key.
+    _ = try f.principalCreate(1, 1, "ci", &.{});
+    _ = try f.keyCreate(2, 10, 1);
+    // The boot build (`installAccessAtBoot`), every shard installing it.
+    var b: Builder = .{ .dirty = true };
+    try b.buildAll(hub, &l0, f.read(), 2, 0);
+    l1.install(hub, 1, hub.take(1).?);
+    try testing.expect(l1.copy.?.key(10) != null);
+    // The deferred tail: a revoke, compared against the boot copy.
+    var buf: [64]u8 = undefined;
+    const rv: ae.KeyRevoke.Value = .{ .key_id = 10, .principal_id = 1 };
+    _ = try f.run(ae.KeyRevoke, .access_key_revoke, 3, rv);
+    b.applied(hub, l0.copy, &(try entryOf(ae.KeyRevoke, .access_key_revoke, 3, rv, &buf)), false);
+    try testing.expect(b.dirty);
+    try testing.expectEqual(@as(u64, 3), hub.fence());
+    try testing.expectEqual(Verdict.fenced, l1.check(hub, false, 10, &H, "orders", .reader));
+    try testing.expectEqual(@as(?u32, 0), b.timeoutMs(hub, 1));
+    // The first tick builds it.
+    try testing.expect(b.shouldBuild(hub, 1));
+    try b.buildAll(hub, &l0, f.read(), 3, 1);
+    l1.install(hub, 1, hub.take(1).?);
+    try testing.expectEqual(Verdict.revoked, l1.check(hub, false, 10, &H, "orders", .reader));
+}
+
+test "access hub: a removal built inside the 50 ms window carries an addition already flushed" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const hub = try Hub.create(testing.allocator, 1);
+    defer hub.destroy();
+    var l0: Local = .{};
+    defer l0.deinit(hub);
+    _ = try f.principalCreate(1, 1, "ci", &.{});
+    _ = try f.keyCreate(2, 10, 1);
+    var b: Builder = .{ .dirty = true };
+    try b.buildAll(hub, &l0, f.read(), 2, 1000);
+    var buf: [256]u8 = undefined;
+    // An addition, flushed but held back by the window.
+    _ = try f.principalCreate(5, 2, "ops", &.{});
+    const pc = try entryOf(ae.PrincipalCreate, .access_principal_create, 5, .{ .principal_id = 2, .name = "ops", .grants = .{ .bytes = "", .count = 0 } }, &buf);
+    b.applied(hub, l0.copy, &pc, false);
+    b.flushed(5);
+    try testing.expect(!b.shouldBuild(hub, 1010));
+    // A removal 10 ms into the window builds at once, and carries it.
+    const rv: ae.KeyRevoke.Value = .{ .key_id = 10, .principal_id = 1 };
+    _ = try f.run(ae.KeyRevoke, .access_key_revoke, 6, rv);
+    b.applied(hub, l0.copy, &(try entryOf(ae.KeyRevoke, .access_key_revoke, 6, rv, &buf)), false);
+    try testing.expect(b.shouldBuild(hub, 1010));
+    try b.buildAll(hub, &l0, f.read(), 5, 1010);
+    try testing.expect(l0.copy.?.principal(2) != null);
+    try testing.expect(l0.copy.?.authenticate(10, &H) == .revoked);
+    try testing.expect(!b.removalPending(hub));
+}
