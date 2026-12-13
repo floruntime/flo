@@ -962,7 +962,7 @@ pub const NamespaceHandler = struct {
         return .{
             .shard = shard.id,
             .bound = bound != null,
-            .part_bytes = if (bound) |b| (if (b.part_bytes == settings_machine.NO_QUOTA) null else b.part_bytes) else null,
+            .part_bytes = settings_machine.heldPart(rv, ns),
             .usage_bytes = u.bytes,
             .orphans = u.orphans,
             .orphan_bytes = u.orphan_bytes,

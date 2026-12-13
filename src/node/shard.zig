@@ -26809,6 +26809,7 @@ test "actions: the store is read again a chunk a tick, waking for times that pas
     try t.init();
     defer t.deinit();
     const actions = t.shard.actions_handler;
+    try @import("../budget/history_quota.zig").setForTest(&t.shard.defaultPartition().store, .default, settings_machine.NO_QUOTA, 0);
     _ = actions.expireDue(&t.shard);
     _ = try applyActionEntry(&t.shard, .action_register, testRegister("act"), 1, 1);
     // Ready runs due a second apart, in key order: three chunks.
@@ -26852,6 +26853,7 @@ test "actions: a dropped time that comes due wakes on its own tick, not when a r
     try t.init();
     defer t.deinit();
     const actions = t.shard.actions_handler;
+    try @import("../budget/history_quota.zig").setForTest(&t.shard.defaultPartition().store, .default, settings_machine.NO_QUOTA, 0);
     _ = actions.expireDue(&t.shard);
     _ = try applyActionEntry(&t.shard, .action_register, testRegister("act"), 1, 1);
     _ = try applyActionEntry(&t.shard, .action_register, testRegister("zzz"), 2, 1);
@@ -33828,6 +33830,7 @@ test "Shard: a stream trigger whose shard is capped while apply is suspended kee
     try t.init();
     defer t.deinit();
     const sh = &t.shard;
+    try @import("../budget/history_quota.zig").setForTest(&sh.defaultPartition().store, .default, settings_machine.NO_QUOTA, 0);
     const r = sh.raft_node;
     var buf: [2048]u8 = undefined;
     var one: [1]proto.Response = undefined;

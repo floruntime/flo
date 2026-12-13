@@ -3321,6 +3321,32 @@ test "workflow runs machine: at its namespace's quota a start is refused history
     try testing.expectEqual(@as(u64, 0), f.store.quota_reserve_drift);
 }
 
+test "workflow runs machine: with no part bound, a default burst of starts at the longest names is admitted; starts are refused at the unbound part, and a bound quota of none admits" {
+    const settings = @import("../settings/machine.zig");
+    const start_rate = @import("start_rate.zig");
+    var f = Fixture.init();
+    defer f.deinit();
+    const wf: [@import("../protocol/history_entries.zig").MAX_OWNER]u8 = @splat('w');
+    var id: [MAX_RUN_ID]u8 = @splat('r');
+    const each = reserveOf(&wf, &id);
+    var admitted: u64 = 0;
+    var refused: ?Result = null;
+    // Bounded: with nothing ever refused, it stops and fails below.
+    while (refused == null and admitted < 4096) : (admitted += 1) {
+        _ = std.fmt.bufPrint(&id, "{d:0>8}", .{admitted}) catch unreachable;
+        const r = try f.start(&id, &wf, "workflow_started", "", admitted + 1);
+        if (r.refused() != null) refused = r;
+    }
+    try testing.expect(refused != null);
+    admitted -= 1;
+    try testing.expect(admitted >= start_rate.DEFAULT_BURST);
+    try testing.expectEqual(settings.UNBOUND_PART / each, admitted);
+    try testing.expectEqual(proto.Reason.history_quota, refused.?.refused().?.refusal.reason);
+    try hq.setForTest(&f.store, .default, settings.NO_QUOTA, 0);
+    _ = std.fmt.bufPrint(&id, "{d:0>8}", .{admitted + 1}) catch unreachable;
+    try testing.expect((try f.start(&id, &wf, "workflow_started", "", admitted + 2)).refused() == null);
+}
+
 test "workflow runs machine: at its namespace's quota a signal is refused unless it wakes its run, which a held run needs to end" {
     var f = Fixture.init();
     defer f.deinit();
