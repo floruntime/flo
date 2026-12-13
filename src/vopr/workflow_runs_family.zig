@@ -791,8 +791,11 @@ pub const WorkflowRuns = struct {
                         }
                         // Its namespace's completed runs at their share,
                         // judged after the quota: the same, answered
-                        // over_quota too.
-                        if (@import("../budget/run_share.zig").verdict(.{ .store = store }, NS) != null) {
+                        // over_quota too. From the figures, not the
+                        // verdict, so a verdict that admits past them is
+                        // caught.
+                        const done = @import("../budget/run_share.zig").figures(.{ .store = store }, NS);
+                        if (if (done) |d| d.own > 0 and d.own >= d.share else false) {
                             if (ev != CHILD) return refuse(.start, "its namespace's completed runs at their share");
                             const f = l.parents[r].?;
                             want.sends[0] = .{ .entry_type = .call_reply, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .answer = .over_quota };
