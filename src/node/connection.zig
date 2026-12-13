@@ -318,6 +318,14 @@ pub const Connection = struct {
     pacing_off: bool = false,
     /// Queued on the shard's resume list; keeps it to one entry.
     resume_queued: bool = false,
+    /// The client closed its side: it is answered what it is owed, never
+    /// read again, and closed (`Shard.notePeerClosed`). `peer_closed_at_ms`
+    /// is when, on the monotonic clock, written once.
+    peer_closed: bool = false,
+    peer_closed_at_ms: u64 = 0,
+    /// Closed because nothing was owed to it; anything found owed after is
+    /// a bug the shard counts.
+    drained_close: bool = false,
 
     /// Requests this client sent that went to another shard and are not yet
     /// answered, and how many of those are reads that may block.
