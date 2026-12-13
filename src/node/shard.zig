@@ -9418,8 +9418,12 @@ pub const Shard = struct {
         self.waiting_fds.shrinkRetainingCapacity(kept);
     }
 
-    /// Whether the connection was reset or failed. End of stream is not:
-    /// a client that closed its side still waits for its answers.
+    /// Whether the socket reports a reset or failure with nothing queued
+    /// ahead of it. End of stream is not one: a client that closed its side
+    /// still waits for its answers. Nor is a reset that came after the
+    /// client's FIN, or behind bytes still unread: the peek returns the 0
+    /// or the bytes first. Such a client is found gone by its first failed
+    /// write, or at its linger.
     fn peerReset(fd: i32) bool {
         var byte: [1]u8 = undefined;
         const n = std.c.recv(fd, &byte, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
@@ -9594,11 +9598,14 @@ pub const Shard = struct {
         conn.shrinkReadBuffer();
         // Most clients that close have been answered: walked once here,
         // outside the per-pass budget, such a connection closes this tick.
-        // Only one still owed something waits in the list.
-        self.peer_closed_first_walks += 1;
-        if (conn.write_buf.readable() == 0 and self.owedTo(conn) == 0) {
-            conn.drained_close = true;
-            return self.markClosing(fd);
+        // Only one still owed something waits in the list; one its own
+        // counts show owed isn't walked at all.
+        if (conn.write_buf.readable() == 0 and self.owedCounted(conn) == 0) {
+            self.peer_closed_first_walks += 1;
+            if (self.owedListed(conn) == 0) {
+                conn.drained_close = true;
+                return self.markClosing(fd);
+            }
         }
         self.peer_closed_fds.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id });
         self.reactor.modifyInterests(fd, .{ .readable = false, .writable = conn.hasPendingWrites() }) catch |err| {
@@ -24849,6 +24856,8 @@ test "Shard: a half-closed client still owed an answer is closed at the linger, 
     try PeerClosedTest.shutWrite(&t);
     t.shard.readFromClient(fd);
     try std.testing.expect(t.conn.peer_closed);
+    // Its own count shows it owed: no table walked at its close.
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_first_walks);
     t.shard.settleConnections();
     try std.testing.expect(t.shard.getConnection(fd) != null);
     // A lifted hold or pause leaves it unread.
@@ -25272,9 +25281,10 @@ test "Shard: a half-closed client with answers unsent is left to its linger, not
     var t: ReadTest = undefined;
     try t.init();
     defer t.deinit();
+    _ = t.conn.queueWrite("answers nobody reads");
     try PeerClosedTest.shutWrite(&t);
     t.shard.readFromClient(t.conn.fd);
-    _ = t.conn.queueWrite("answers nobody reads");
+    try std.testing.expect(t.conn.peer_closed);
     DeadlineTest.walkAt(&t, WRITE_STALL_MS);
     try std.testing.expectEqual(@as(u64, 0), t.shard.write_stalls);
     try std.testing.expect(!t.conn.closing);
