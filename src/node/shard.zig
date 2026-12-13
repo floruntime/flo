@@ -25374,6 +25374,82 @@ const DeadlineTest = struct {
     }
 };
 
+test "Shard: an idle connection and one between requests run no clock, however many walks pass" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    // Between requests: one taken and answered, nothing after it.
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(90), null);
+    t.shard.readFromClient(t.conn.fd);
+    var buf: [512]u8 = undefined;
+    _ = try DeadlineTest.refusal(&t, &buf);
+    try std.testing.expectEqual(@as(usize, 0), t.conn.read_buf.readable());
+    const limit = DeadlineTest.timeout(&t);
+    var i: u64 = 0;
+    while (i <= 100) : (i += 1) {
+        DeadlineTest.walkAt(&t, i * limit / 10);
+        try std.testing.expect(t.conn.frame_since_ms == null);
+        try std.testing.expect(!t.conn.closing);
+    }
+    try std.testing.expectEqual(@as(u64, 0), t.shard.receive_timeouts);
+}
+
+test "Shard: an answer the client takes part of restarts the stall from then" {
+    if (Shard.nowMs() < WRITE_STALL_MS) return error.SkipZigTest;
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    Shard.test_send_queued = FakeSendQueue.get;
+    defer Shard.test_send_queued = null;
+    FakeSendQueue.bytes = 1000;
+    _ = t.conn.queueWrite("answers, part taken");
+    DeadlineTest.walkAt(&t, 0);
+    // Queued 25 s ago; the client took some just now.
+    t.conn.write_progress_ms = Shard.nowMs() - (WRITE_STALL_MS - 5_000);
+    t.conn.consumeWritten(1);
+    DeadlineTest.walkAt(&t, 10_000);
+    try std.testing.expect(!t.conn.closing);
+    DeadlineTest.walkAt(&t, WRITE_STALL_MS);
+    try std.testing.expect(t.conn.closing);
+}
+
+test "Shard: a key length that overshoots its own request never reads the next request's bytes" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    // A: key length 40 with 3 bytes of key in its payload.
+    const payload = [_]u8{ 0x00, 0x00, 40, 0x00, 'k', 'e', 'y' };
+    var h = proto.RequestHeader.init(.kv_get, 84);
+    h.payload_length = payload.len;
+    h.crc32 = h.computeCRC32(&payload);
+    _ = std.c.write(t.pair[1], std.mem.asBytes(&h), @sizeOf(proto.RequestHeader));
+    _ = std.c.write(t.pair[1], &payload, payload.len);
+    // B, whole, in the same read: a set whose key and value must not leak into A.
+    var body: [64]u8 = undefined;
+    try PeerClosedTest.sendWire(&t, .{
+        .header = proto.RequestHeader.init(.kv_put, 85),
+        .namespace = "default",
+        .key = "SECRET-KEY-OF-B",
+        .value = try kv_ops.plainSetBody(&body, "SECRET-VALUE-OF-B"),
+    }, null);
+    const dispatched = t.shard.requests_dispatched;
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.closing);
+    try std.testing.expectEqual(dispatched, t.shard.requests_dispatched);
+    var buf: [512]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = std.c.recv(t.pair[1], buf[total..].ptr, buf.len - total, std.c.MSG.DONTWAIT);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    const r = try proto.Response.parse(buf[0..total]);
+    try std.testing.expectEqual(@as(u64, 84), r.header.request_id);
+    try std.testing.expectEqual(proto.Reason.malformed, (try r.refused()).reason);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..total], "SECRET") == null);
+}
+
 test "Shard: a request begun and not sent in full in time is refused with its id, and its connection closed" {
     var t: ReadTest = undefined;
     try t.init();

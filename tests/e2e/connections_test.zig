@@ -504,6 +504,7 @@ fn readAnswers(fd: c_int, want: usize, timeout_ms: u64) !usize {
     return got;
 }
 
+const WRITE_STALL_MS = @import("src").node.shard.WRITE_STALL_MS;
 const BIG_VALUE = 250_000;
 const BIG_ANSWERS = 12;
 
@@ -526,7 +527,7 @@ fn askForBigAnswers(allocator: std.mem.Allocator, port: u16) !c_int {
         try writeAll(writer, try req.serialize(frame));
         try testing.expect(try readAnswers(writer, 1, 10_000) == 1);
     }
-    const reader = try connectKept(port);
+    const reader = try connectSegmented(port);
     errdefer _ = c.close(reader);
     var get_body: [64]u8 = undefined;
     var get_frame: [256]u8 = undefined;
@@ -535,6 +536,24 @@ fn askForBigAnswers(allocator: std.mem.Allocator, port: u16) !c_int {
         try writeAll(reader, try req.serialize(&get_frame));
     }
     return reader;
+}
+
+/// A connection whose segments are an Ethernet path's 1,460 bytes, not
+/// loopback's 64 KiB. A client's kernel reopens a closed window only once a
+/// segment's worth is free, so on loopback a reader slower than ~2 KiB/s
+/// shows the server nothing for 30 s; over a network it shows it every
+/// second or so. This measures the network's case where the platform lets
+/// a client set its segment size (Linux; macOS refuses it).
+fn connectSegmented(port: u16) !c_int {
+    const addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.Socket;
+    errdefer _ = c.close(fd);
+    const mss: c_int = 1460;
+    if (@import("builtin").os.tag == .linux and c.setsockopt(fd, c.IPPROTO.TCP, c.TCP.MAXSEG, std.mem.asBytes(&mss), @sizeOf(c_int)) != 0) return error.SetMss;
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return error.Connect;
+    stdx.net.sysFcntlSetNonblocking(fd) catch {};
+    return fd;
 }
 
 fn writeAll(fd: c_int, bytes: []const u8) !void {
@@ -548,6 +567,8 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
 }
 
 test "e2e/connections: a client reading its answers at 1 KiB/s is kept past the stall, and gets every byte" {
+    // Needs a network-sized segment; see `connectSegmented`.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
     const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .metrics_enabled = true });
     defer server.deinit();
@@ -596,6 +617,9 @@ test "e2e/connections: a client that reads none of its answers is closed after t
         }
     }
     const at = closed_at orelse return error.NotClosed;
-    try testing.expect(at - asked >= 29_000 and at - asked <= 33_000);
+    std.debug.print("never-reader closed {d} ms after asking\n", .{at - asked});
+    // The stall runs from the last byte the client's kernel took, a few
+    // seconds in while its receive buffer fills.
+    try testing.expect(at - asked >= WRITE_STALL_MS and at - asked <= WRITE_STALL_MS + 8_000);
     try expectKvServes(allocator, server);
 }

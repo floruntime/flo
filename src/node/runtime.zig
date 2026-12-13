@@ -1647,6 +1647,7 @@ test "Runtime: boot 2 shards and shutdown" {
         .num_shards = 2,
         .listen_port = 0, // ephemeral port
         .data_dir = data_dir,
+        .request_receive_timeout_ms = 2_500,
     });
     defer runtime.deinit();
 
@@ -1654,6 +1655,8 @@ test "Runtime: boot 2 shards and shutdown" {
     try std.testing.expect(runtime.started);
     try std.testing.expect(runtime.shards != null);
     try std.testing.expectEqual(@as(usize, 2), runtime.shards.?.len);
+    // Each shard runs the configured receive deadline, not its default.
+    for (runtime.shards.?) |shard| try std.testing.expectEqual(@as(u64, 2_500), shard.request_receive_timeout_ms);
 
     // Let it run briefly
     stdx.time.sleep(10_000_000); // 10ms
