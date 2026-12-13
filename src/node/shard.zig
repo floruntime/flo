@@ -9174,7 +9174,13 @@ pub const Shard = struct {
             const req = proto.Request.parse(parse_buf[0..copied]) catch |err| {
                 switch (err) {
                     // Not enough data yet — wait for more
-                    error.IncompleteRequest, error.IncompletePayload => break,
+                    error.IncompleteRequest => break,
+                    error.TruncatedField => {
+                        self.sendRefusal(conn, promised.request_id, .bad_request, .{ .reason = .malformed, .ran = .no, .message = "bad request: a field runs past the request's end" });
+                        self.flushToClient(fd);
+                        self.markClosing(fd);
+                        return;
+                    },
                     error.UnknownFlag => {
                         var msg_buf: [96]u8 = undefined;
                         const msg = std.fmt.bufPrint(&msg_buf, "bad request: header flags 0x{x:0>2} are set; no flag is defined", .{promised.flags}) catch unreachable;
@@ -10830,7 +10836,7 @@ fn holdsWholeRequest(conn: *Connection) bool {
     var head: [header_size]u8 = undefined;
     if (conn.read_buf.copyOut(&head) < header_size) return false;
     const h = std.mem.bytesToValue(proto.RequestHeader, &head);
-    return @as(u64, header_size) + h.payload_length <= conn.read_buf.readable();
+    return h.frameSize() <= conn.read_buf.readable();
 }
 /// A write sent to a leader that stays linked and in office but never
 /// answers is answered after this, past any time it may block there: the
@@ -25408,6 +25414,33 @@ test "Shard: a deadline pass that comes late closes nothing; the next one, on ti
     try std.testing.expectEqual(@as(u64, 0), t.shard.receive_timeouts + t.shard.write_stalls);
     t.shard.checkDeadlines(now + DEADLINE_CHECK_MS);
     try std.testing.expect(t.conn.closing);
+}
+
+test "Shard: a request whole by its length with a field cut short is refused with its id and closed at once, and what follows it never runs" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    // Namespace length 5, with 2 bytes of it.
+    const payload = [_]u8{ 0x05, 0x00, 'a', 'b' };
+    var h = proto.RequestHeader.init(.kv_get, 82);
+    h.payload_length = payload.len;
+    h.crc32 = h.computeCRC32(&payload);
+    _ = std.c.write(t.pair[1], std.mem.asBytes(&h), @sizeOf(proto.RequestHeader));
+    _ = std.c.write(t.pair[1], &payload, payload.len);
+    // A whole request behind it.
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(83), null);
+    const dispatched = t.shard.requests_dispatched;
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.closing);
+    try std.testing.expectEqual(dispatched, t.shard.requests_dispatched);
+    var buf: [512]u8 = undefined;
+    const r = try DeadlineTest.refusal(&t, &buf);
+    try std.testing.expectEqual(@as(u64, 82), r.header.request_id);
+    try std.testing.expectEqual(proto.Reason.malformed, (try r.refused()).reason);
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_dropped);
 }
 
 test "Shard: a request begun with less than its header is refused with no id when its time runs out" {

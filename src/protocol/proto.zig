@@ -589,6 +589,13 @@ pub const RequestHeader = extern struct {
         return self.version != VERSION or self.table_hash != TABLE_HASH;
     }
 
+    /// The bytes the whole request takes: its header and the payload its
+    /// header promises. A request is whole once this many have arrived;
+    /// `Request.parse` waits for no more than that.
+    pub fn frameSize(self: RequestHeader) u64 {
+        return @as(u64, @sizeOf(RequestHeader)) + self.payload_length;
+    }
+
     pub fn validate(self: RequestHeader) !void {
         if (self.magic != MAGIC) {
             return error.InvalidMagic;
@@ -724,7 +731,7 @@ pub const Request = struct {
         try header.validate();
 
         // Verify total size
-        const expected_size = header_size + header.payload_length;
+        const expected_size = header.frameSize();
         if (data.len < expected_size) {
             return error.IncompleteRequest;
         }
@@ -749,24 +756,26 @@ pub const Request = struct {
             };
         }
 
+        // The payload is all here: a field that runs past its end is the
+        // request's fault, never more bytes to wait for.
         // Parse payload: namespace_len(u16) + namespace + key_len(u16) + key + value_len(u32) + value + options_len(u16) + options
         var offset: usize = 0;
 
         // Namespace
-        if (payload.len < offset + 2) return error.IncompletePayload;
+        if (payload.len < offset + 2) return error.TruncatedField;
         const namespace_len = std.mem.readInt(u16, payload[offset..][0..2], .little);
         offset += 2;
 
-        if (payload.len < offset + namespace_len) return error.IncompletePayload;
+        if (payload.len < offset + namespace_len) return error.TruncatedField;
         const namespace = if (namespace_len == 0) DEFAULT_NAMESPACE else payload[offset..][0..namespace_len];
         offset += namespace_len;
 
         // Key
-        if (payload.len < offset + 2) return error.IncompletePayload;
+        if (payload.len < offset + 2) return error.TruncatedField;
         const key_len = std.mem.readInt(u16, payload[offset..][0..2], .little);
         offset += 2;
 
-        if (payload.len < offset + key_len) return error.IncompletePayload;
+        if (payload.len < offset + key_len) return error.TruncatedField;
         const key = payload[offset..][0..key_len];
         offset += key_len;
 
@@ -778,11 +787,11 @@ pub const Request = struct {
         };
 
         // Value
-        if (payload.len < offset + 4) return error.IncompletePayload;
+        if (payload.len < offset + 4) return error.TruncatedField;
         const value_len = std.mem.readInt(u32, payload[offset..][0..4], .little);
         offset += 4;
 
-        if (payload.len < offset + value_len) return error.IncompletePayload;
+        if (payload.len < offset + value_len) return error.TruncatedField;
         const value = payload[offset..][0..value_len];
         offset += value_len;
 
@@ -1329,5 +1338,32 @@ test "ranOf: only a status that can follow a write in the log is unknown" {
         const status: StatusCode = @fromBackingInt(@intCast(value));
         const want: Ran = if (status == .unavailable or status == .internal_error or status == .outcome_pending) .unknown else .no;
         try std.testing.expectEqual(want, ranOf(status));
+    }
+}
+
+test "Request.parse: a request with every byte its header promises is parsed or refused, never waited on" {
+    // Payloads cut inside each field, and garbage, for every op: whole by
+    // length, so the caller must never wait for more (it would wait for good).
+    var payloads: [8][]const u8 = undefined;
+    payloads[0] = &.{0x05};
+    payloads[1] = &.{ 0x05, 0x00, 'a', 'b' };
+    payloads[2] = &.{ 0x01, 0x00, 'n', 0x09, 0x00, 'k', 'e', 'y' };
+    payloads[3] = &.{ 0x00, 0x00, 0x00 };
+    payloads[4] = &.{ 0x00, 0x00, 0x01, 0x00, 'k', 0xff, 0xff, 0xff };
+    payloads[5] = &.{ 0x00, 0x00, 0x01, 0x00, 'k', 0x10, 0x00, 0x00, 0x00, 'v' };
+    payloads[6] = &(@as([64]u8, @splat(0xff)));
+    payloads[7] = "";
+    var buf: [128]u8 = undefined;
+    inline for (@typeInfo(OpCode).@"enum".field_names) |name| {
+        for (payloads) |payload| {
+            var h = RequestHeader.init(@field(OpCode, name), 7);
+            h.payload_length = @intCast(payload.len);
+            h.crc32 = h.computeCRC32(payload);
+            const frame = buf[0 .. @sizeOf(RequestHeader) + payload.len];
+            @memcpy(frame[0..@sizeOf(RequestHeader)], std.mem.asBytes(&h));
+            @memcpy(frame[@sizeOf(RequestHeader)..], payload);
+            try std.testing.expectEqual(@as(u64, frame.len), h.frameSize());
+            if (Request.parse(frame)) |_| {} else |err| try std.testing.expect(err != error.IncompleteRequest);
+        }
     }
 }
