@@ -972,6 +972,7 @@ pub const NamespaceHandler = struct {
             // Leader memory: only the shard's leader knows it.
             .held_runs = if (shard.raft_node.role == .leader) @intCast(shard.workflow_handler.holdCount(.{ .ns = ns, .kind = .quota })) else null,
             .log_bytes = shard.defaultPartition().log_bytes.of(ns),
+            .runs_bytes = @import("../budget/run_share.zig").heldBy(rv, ns),
         };
     }
 

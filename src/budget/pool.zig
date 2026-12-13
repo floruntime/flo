@@ -101,8 +101,10 @@ pub const CHARGED = [_]u16{
     80,
     // workflow.start_rate: a namespace's start bucket here, one small row
     83,
-    // history.completed: a namespace's completed runs' bytes here, and the total
+    // runs.held: what a namespace's runs hold here, one small row each
     89,
+    // runs.total: their sum, one row
+    90,
 };
 
 /// The families the pool is not charged for: the node's own state, and a

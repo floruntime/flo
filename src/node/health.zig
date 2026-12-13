@@ -408,12 +408,12 @@ pub const NodeHealth = struct {
                 }
                 if (any) try w.writeByte('}');
             }
-            // Shown once a share is bound: the shard's completed runs against
-            // their budget, and the starts and invokes refused at a
-            // namespace's share of it.
+            // Shown once a share is bound: what the shard's runs hold
+            // against their budget, a namespace's limit, and the starts and
+            // invokes refused at each.
             if (sm) |m| {
-                const budget = m.completed_budget_bytes.load(.monotonic);
-                if (budget > 0) try w.print(",\"completed_runs\":{{\"bytes\":{d},\"budget\":{d},\"namespaces\":{d},\"refusals\":{d}}}", .{ m.completed_bytes.load(.monotonic), budget, m.completed_namespaces.load(.monotonic), m.share_refusals.load(.monotonic) });
+                const budget = m.run_budget_bytes.load(.monotonic);
+                if (budget > 0) try w.print(",\"runs_memory\":{{\"bytes\":{d},\"budget\":{d},\"limit\":{d},\"namespaces\":{d},\"refused_at_limit\":{d},\"refused_full\":{d}}}", .{ m.run_bytes.load(.monotonic), budget, m.run_limit_bytes.load(.monotonic), m.run_namespaces.load(.monotonic), m.share_refusals_own.load(.monotonic), m.share_refusals_full.load(.monotonic) });
             }
             // Shown while any channel message waits here for a full target.
             if (sm) |m| {

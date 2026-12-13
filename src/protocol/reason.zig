@@ -116,11 +116,12 @@ pub const Reason = enum(u16) {
     /// start again. The message names the namespace's id, the shard and the
     /// rate.
     start_rate = 41,
-    /// The namespace's completed runs on this shard hold its share of the
-    /// shard's memory for them: delete runs to start more. Only what makes
-    /// a run is refused: a start or an action's invoke; its data writes,
-    /// signals and deletes aren't. The message names the namespace's id,
-    /// the shard, what its completed runs hold and its share.
+    /// The namespace's runs on this shard, live and completed, are at its
+    /// limit here, or the shard's memory for runs is full: delete runs to
+    /// start more, or retry later. Only what makes a run is refused: a
+    /// start or an action's invoke; its data writes, signals and deletes
+    /// aren't. At its limit the message names the namespace's id and what
+    /// its runs hold; when the shard is full, the shard alone.
     memory_share = 42,
 };
 

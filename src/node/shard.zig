@@ -6241,12 +6241,14 @@ pub const Shard = struct {
             sm.history_usage_drift.store(self.defaultPartition().store.history_usage_drift, .monotonic);
             sm.quota_reserve_drift.store(self.defaultPartition().store.quota_reserve_drift, .monotonic);
             sm.quota_refusals.store(self.defaultPartition().store.quota_refusals, .monotonic);
-            sm.share_refusals.store(self.defaultPartition().store.share_refusals, .monotonic);
+            sm.share_refusals_own.store(self.defaultPartition().store.share_refusals_own, .monotonic);
+            sm.share_refusals_full.store(self.defaultPartition().store.share_refusals_full, .monotonic);
             sm.share_drift.store(self.defaultPartition().store.share_drift, .monotonic);
-            const done = @import("../budget/run_share.zig").shardFigures(.{ .store = &self.defaultPartition().store });
-            sm.completed_budget_bytes.store(if (done) |d| d.budget else 0, .monotonic);
-            sm.completed_bytes.store(if (done) |d| d.total else 0, .monotonic);
-            sm.completed_namespaces.store(if (done) |d| d.namespaces else 0, .monotonic);
+            const runs = @import("../budget/run_share.zig").shardFigures(.{ .store = &self.defaultPartition().store });
+            sm.run_budget_bytes.store(if (runs) |d| d.budget else 0, .monotonic);
+            sm.run_limit_bytes.store(if (runs) |d| d.limit else 0, .monotonic);
+            sm.run_bytes.store(if (runs) |d| d.total else 0, .monotonic);
+            sm.run_namespaces.store(if (runs) |d| d.namespaces else 0, .monotonic);
             sm.quota_held_runs.store(if (self.raft_node.role == .leader) self.workflow_handler.quota_held_runs else 0, .monotonic);
             sm.runs_unlisted[0].store(self.workflow_handler.missing_runs, .monotonic);
             sm.runs_unlisted[1].store(self.actions_handler.unlisted_runs, .monotonic);
@@ -6940,7 +6942,7 @@ pub const Shard = struct {
         // and a replay at boot, keep none (`WorkflowHandler.leadCaches`).
         if (self.raft_node.role == .leader) self.workflow_handler.entryApplied(entry, result, .{ .term = self.raft_node.current_term, .last_index = self.raft_node.log.lastIndex() });
         // What the entry eased goes to the leader's holds, each to its own:
-        // the quota's to the runs held at it, the completed-run share's to
+        // the quota's to the runs held at it, the run limit's to
         // the schedules and triggers held at it. Every replica clears both,
         // so nothing outlives the apply. A call held at either is on its
         // caller's shard, which may be another, and asks again on its
@@ -37308,6 +37310,10 @@ test "Shard: a trigger whose starts its shard's memory share refuses at random, 
     try t.init();
     defer t.deinit();
     const store = &t.two.shards[0].defaultPartition().store;
+    // Data fills most of the share, so the runs' budget, a third of it,
+    // has room for every start: memory is what refuses them.
+    const filler: [1 << 20]u8 = @splat('d');
+    store.link(@import("../kv/machine.zig").Values.ID, try store.allocRecord("\x00\x00\x00\x01filler"), try store.allocator.dupe(u8, &filler));
     for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 }) |seed| {
         errdefer std.debug.print("trigger refusal test failed at seed {d}\n", .{seed});
         var prng = std.Random.DefaultPrng.init(seed);

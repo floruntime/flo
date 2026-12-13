@@ -492,7 +492,7 @@ fn createWaitingWorkflow(ctx: *stdx.testing.TestContext, ns: []const u8, wf: []c
     try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", ns });
 }
 
-test "e2e/memory_budget: a namespace whose completed runs hold their share is refused memory_share on a start; its data writes and another namespace's starts are taken, and deletes let it start again" {
+test "e2e/memory_budget: a namespace at its run limit is refused memory_share on a start, and another at the full run budget too, each told which; data writes are taken; the refusals survive a restart, and deletes let both start again" {
     const env: []const [2][]const u8 = &.{.{ src.node.test_faults.SHARE_ENV, "262144" }};
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
         .server = .{ .dashboard_enabled = true, .metrics_enabled = true, .faults = true },
@@ -519,47 +519,62 @@ test "e2e/memory_budget: a namespace whose completed runs hold their share is re
     }
     var refused: ?stdx.testing.CommandResult = null;
     defer if (refused) |*r| r.deinit();
-    // A third of the share is the shard's completed-run budget, and the one
-    // namespace holding runs may hold all of it: tens of runs.
+    // A third of the share is the shard's run budget; a share this small
+    // is one namespace's whole limit: tens of runs.
     while (ids.items.len < 400) if (!try endOneRun(ctx, "heavy", "hw", &refused, &ids)) break;
     const r = refused orelse return error.NeverRefused;
     try testing.expectEqual(@as(u8, 3), r.exit_code);
     try testing.expect(r.stderrContains("[limit/memory_share]"));
     try testing.expect(r.stderrContains("delete runs to start more"));
     try testing.expect(ids.items.len > 10);
-    // Its data writes are the gate's, not the share's.
-    try ctx.exec(&.{ "kv", "set", "k", "v", "-n", "heavy" });
-    var got = try ctx.execResult(&.{ "kv", "get", "k", "-n", "heavy" });
-    defer got.deinit();
-    try testing.expect(std.mem.indexOf(u8, got.stdout, "v") != null);
-    // Another namespace starts, and ends, a run.
-    var light_ids: std.ArrayList([]u8) = .empty;
-    defer {
-        for (light_ids.items) |id| testing.allocator.free(id);
-        light_ids.deinit(testing.allocator);
+    // Another namespace, the budget full, is told so, with no figure.
+    var light = try ctx.execResult(&.{ "workflow", "start", "lw", "{}", "-n", "light" });
+    defer light.deinit();
+    try testing.expectEqual(@as(u8, 3), light.exit_code);
+    try testing.expect(light.stderrContains("[limit/memory_share]"));
+    try testing.expect(light.stderrContains("memory for runs is full: delete runs or retry later"));
+    try testing.expect(!light.stderrContains("bytes"));
+    // Data writes are the gate's, not the runs': both namespaces' land.
+    for ([_][]const u8{ "heavy", "light" }) |ns| {
+        try ctx.exec(&.{ "kv", "set", "k", "v", "-n", ns });
+        var got = try ctx.execResult(&.{ "kv", "get", "k", "-n", ns });
+        defer got.deinit();
+        try testing.expect(std.mem.indexOf(u8, got.stdout, "v") != null);
     }
-    var light_refused: ?stdx.testing.CommandResult = null;
-    defer if (light_refused) |*lr| lr.deinit();
-    try testing.expect(try endOneRun(ctx, "light", "lw", &light_refused, &light_ids));
-    // The operator sees the shard's figures.
-    var metrics = try ctx.createMetricsHttp();
-    defer metrics.deinit();
-    // Refreshed on the shard's tick: asked until it shows.
-    for (0..100) |i| {
-        var resp = try metrics.get("/status");
-        defer resp.deinit();
-        if (std.mem.indexOf(u8, resp.body, "\"namespaces\":2,\"refusals\":1}") != null) break;
-        if (i == 99) {
-            std.debug.print("status: {s}\n", .{resp.body});
-            return error.CompletedRunsNeverShown;
+    // The operator sees the shard's figures, the two refusals apart, and
+    // the namespace's own on the admin socket.
+    {
+        var metrics = try ctx.createMetricsHttp();
+        defer metrics.deinit();
+        // Refreshed on the shard's tick: asked until it shows.
+        for (0..100) |i| {
+            var resp = try metrics.get("/status");
+            defer resp.deinit();
+            if (std.mem.indexOf(u8, resp.body, "\"namespaces\":1,\"refused_at_limit\":1,\"refused_full\":1}") != null) break;
+            if (i == 99) {
+                std.debug.print("status: {s}\n", .{resp.body});
+                return error.RunsMemoryNeverShown;
+            }
+            stdx.time.sleep(50 * std.time.ns_per_ms);
         }
-        stdx.time.sleep(50 * std.time.ns_per_ms);
+        var info = try ctx.execResult(&.{ "namespace", "info", "heavy", "-o", "json", "--config", ctx.server.config_file });
+        defer info.deinit();
+        try testing.expect(std.mem.indexOf(u8, info.stdout, "\"runs_bytes\":0") == null);
+        try testing.expect(std.mem.indexOf(u8, info.stdout, "\"runs_bytes\":") != null);
     }
-    // Deletes bring it under: it starts again.
-    for (ids.items[0..4]) |id| try ctx.exec(&.{ "workflow", "run-delete", id, "-n", "heavy" });
+    // Restarted, the runs' charge is rebuilt from the log: still refused.
+    try ctx.restartServer();
+    var after = try ctx.execResult(&.{ "workflow", "start", "hw", "{}", "-n", "heavy" });
+    defer after.deinit();
+    try testing.expect(after.stderrContains("[limit/memory_share]"));
+    // Deletes bring it under: it starts again, and so does the other.
+    for (ids.items[0..8]) |id| try ctx.exec(&.{ "workflow", "run-delete", id, "-n", "heavy" });
     var again = try ctx.execResult(&.{ "workflow", "start", "hw", "{}", "-n", "heavy" });
     defer again.deinit();
     try testing.expectEqual(@as(u8, 0), again.exit_code);
+    var light_again = try ctx.execResult(&.{ "workflow", "start", "lw", "{}", "-n", "light" });
+    defer light_again.deinit();
+    try testing.expectEqual(@as(u8, 0), light_again.exit_code);
 }
 
 /// The shard `name` routes to among `shards`, in the first namespace made.
@@ -649,9 +664,9 @@ fn callRetries(ctx: *stdx.testing.TestContext) !u64 {
 }
 
 /// A workflow's call to an action and a parent's child, each answered
-/// over_quota while its target's shard holds its namespace's completed-run
-/// share, wait, said once, and go on after runs are deleted, asked again a
-/// bounded number of times; a schedule held at the share fires after.
+/// over_quota while its target's shard holds its namespace at its run
+/// limit, wait, said once, and go on after runs are deleted, asked again a
+/// bounded number of times; a schedule held at the limit fires after.
 fn waitsAtShare(shards: u16) !void {
     const env: []const [2][]const u8 = &.{.{ src.node.test_faults.SHARE_ENV, "262144" }};
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
@@ -698,7 +713,7 @@ fn waitsAtShare(shards: u16) !void {
     try ctx.exec(&.{ "workflow", "start", caller, "{}", "--run-id", "sw-call-1", "-n", ns });
     try ctx.exec(&.{ "workflow", "start", parent, "{}", "--run-id", "sw-par-1", "-n", ns });
 
-    // Each target's shard filled with completed runs to its share.
+    // Each target's shard filled with runs to the namespace's limit.
     var ids: std.ArrayList([]u8) = .empty;
     defer {
         for (ids.items) |id| testing.allocator.free(id);
@@ -724,7 +739,7 @@ fn waitsAtShare(shards: u16) !void {
         var h = try ctx.execResult(&.{ "workflow", "history", run, "-n", ns });
         defer h.deinit();
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.stdout, "call_held_over_quota"));
-        try testing.expect(std.mem.indexOf(u8, h.stdout, "completed runs") != null);
+        try testing.expect(std.mem.indexOf(u8, h.stdout, "bytes of runs, its limit here") != null);
         var st = try ctx.execResult(&.{ "workflow", "status", run, "-n", ns });
         defer st.deinit();
         try testing.expect(std.mem.indexOf(u8, st.stdout, "failed") == null);
@@ -789,10 +804,10 @@ fn waitsAtShare(shards: u16) !void {
     try testing.expect(retries >= 4 and retries <= 6);
 }
 
-test "e2e/memory_budget: a call and a child held at their namespace's completed-run share wait over_quota, said once, and go on after runs are deleted; a held schedule fires" {
+test "e2e/memory_budget: a call and a child held at their namespace's run limit wait over_quota, said once, and go on after runs are deleted; a held schedule fires" {
     try waitsAtShare(1);
 }
 
-test "e2e/memory_budget: on 12 shards, a call and a child whose targets' shards hold the namespace's completed-run share wait over_quota and go on after runs are deleted; a held schedule fires" {
+test "e2e/memory_budget: on 12 shards, a call and a child whose targets' shards hold the namespace at its run limit wait over_quota and go on after runs are deleted; a held schedule fires" {
     try waitsAtShare(12);
 }

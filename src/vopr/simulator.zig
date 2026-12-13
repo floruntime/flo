@@ -3178,13 +3178,19 @@ pub const Simulator = struct {
         }
     }
 
-    /// Why `store`'s completed-run rows aren't what its ended runs hold, of
-    /// either machine, or their total; null if neither.
+    /// Why `store`'s runs-held rows aren't what its runs hold, of either
+    /// machine, with what lost folds and drops left; their total; or the
+    /// bound; null if none.
     pub fn shareBroke(store: *store_mod.Store, a: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
-        var sums: @import("../budget/run_share.zig").Sums = .empty;
-        if (try @import("../workflow/runs_machine.zig").completedSums(store, a, &sums)) |why| return why;
-        if (try @import("../actions/machine.zig").completedSums(store, a, &sums)) |why| return why;
-        return @import("../budget/run_share.zig").rowsRule(store, &sums);
+        const run_share = @import("../budget/run_share.zig");
+        var sums: run_share.Sums = .empty;
+        var left: run_share.Sums = .empty;
+        if (try @import("../workflow/runs_machine.zig").heldSums(store, a, &sums)) |why| return why;
+        if (try @import("../actions/machine.zig").heldSums(store, a, &sums)) |why| return why;
+        try @import("../stream/history_machine.zig").leftSums(store, a, &left);
+        var it = left.iterator();
+        while (it.next()) |e| try run_share.addTo(&sums, a, e.key_ptr.*, e.value_ptr.*);
+        return run_share.rowsRule(store, &sums, &left);
     }
 
     /// Why `store`'s run-history usage isn't its rows' sum, or a subtract
