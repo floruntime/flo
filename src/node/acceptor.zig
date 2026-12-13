@@ -76,31 +76,21 @@ pub const Handoff = extern struct {
 /// close). Guarded by a mutex: both sides run once per connection, not per
 /// request. An address with no connections has no entry, so the table holds
 /// at most one entry per live connection; `reserve` sizes it for the node's
-/// cap up front, so taking a slot never allocates.
+/// cap up front, so it doesn't grow while the node holds no more than that.
 pub const PerAddress = struct {
     mutex: @import("stdx").Mutex = .{},
-    counts: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+    counts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     gpa: std.mem.Allocator,
     /// Connections one address may hold; 0 = no cap (nothing is counted).
     cap: u32,
-
-    const Entry = struct {
-        held: u32,
-        /// Refused since this address was last reported, and when (monotonic
-        /// ms; 0 = never).
-        refused: u32 = 0,
-        reported_ms: u64 = 0,
-    };
-
-    pub const REPORT_EVERY_MS: u64 = 60_000;
-
-    pub const Take = union(enum) {
-        taken,
-        refused,
-        /// Refused, and this address is due a log line: `count` refusals
-        /// since its last one, this included.
-        refused_report: u32,
-    };
+    /// Entries removed since the table was last rehashed. A removal leaves a
+    /// tombstone that lookups probe past, and the map never clears them by
+    /// itself; with many addresses coming and going, probes grow until a
+    /// take costs microseconds under the lock. Rehashing in place once half
+    /// the capacity is tombstones keeps a probe short, at a cost (one pass
+    /// over the table) spread over those removals.
+    removed: u32 = 0,
+    rehashes: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator, cap: u32) PerAddress {
         return .{ .gpa = gpa, .cap = cap };
@@ -116,24 +106,17 @@ pub const PerAddress = struct {
         try self.counts.ensureTotalCapacity(self.gpa, connections);
     }
 
-    /// Take a slot for `peer`, refused when it already holds `cap`, or the
+    /// Take a slot for `peer`: false when it already holds `cap`, or the
     /// table can't grow (refused rather than held uncounted).
-    pub fn take(self: *PerAddress, peer: u32, now_ms: u64) Take {
+    pub fn take(self: *PerAddress, peer: u32) bool {
         std.debug.assert(self.cap > 0 and peer != 0);
         self.mutex.lock();
         defer self.mutex.unlock();
-        const slot = self.counts.getOrPut(self.gpa, peer) catch return .refused;
-        if (!slot.found_existing) slot.value_ptr.* = .{ .held = 0 };
-        const e = slot.value_ptr;
-        if (e.held < self.cap) {
-            e.held += 1;
-            return .taken;
-        }
-        e.refused +|= 1;
-        if (e.reported_ms != 0 and now_ms -| e.reported_ms < REPORT_EVERY_MS) return .refused;
-        defer e.refused = 0;
-        e.reported_ms = @max(now_ms, 1);
-        return .{ .refused_report = e.refused };
+        const slot = self.counts.getOrPut(self.gpa, peer) catch return false;
+        if (!slot.found_existing) slot.value_ptr.* = 0;
+        if (slot.value_ptr.* >= self.cap) return false;
+        slot.value_ptr.* += 1;
+        return true;
     }
 
     /// Give back the slot a connection from `peer` took.
@@ -141,15 +124,22 @@ pub const PerAddress = struct {
         if (peer == 0) return;
         self.mutex.lock();
         defer self.mutex.unlock();
-        const e = self.counts.getPtr(peer) orelse unreachable; // released more than taken
-        e.held -= 1;
-        if (e.held == 0) _ = self.counts.remove(peer);
+        const held_now = self.counts.getPtr(peer) orelse unreachable; // released more than taken
+        held_now.* -= 1;
+        if (held_now.* > 0) return;
+        _ = self.counts.remove(peer);
+        self.removed += 1;
+        if (self.removed >= @max(self.counts.capacity() / 2, 1)) {
+            self.counts.rehash(std.hash_map.AutoContext(u32){});
+            self.removed = 0;
+            self.rehashes += 1;
+        }
     }
 
     pub fn held(self: *PerAddress, peer: u32) u32 {
         self.mutex.lock();
         defer self.mutex.unlock();
-        return if (self.counts.get(peer)) |e| e.held else 0;
+        return self.counts.get(peer) orelse 0;
     }
 
     pub fn addresses(self: *PerAddress) u32 {
@@ -159,18 +149,41 @@ pub const PerAddress = struct {
     }
 };
 
+/// Refusals for an address at its cap, reported at most once a minute for
+/// the whole node however many addresses are refused, each line counting
+/// those since the last. A per-address stamp would go with the address's
+/// entry when its last connection closes, so an address that fills, is
+/// refused and empties again would be reported every cycle.
+pub const RefusalReport = struct {
+    since: u64 = 0,
+    /// When the last line was written (monotonic ms); null = never.
+    last_ms: ?u64 = null,
+
+    pub const EVERY_MS: u64 = 60_000;
+
+    /// Count a refusal at `now_ms`: the number to report, this one
+    /// included, when a line is due.
+    pub fn note(self: *RefusalReport, now_ms: u64) ?u64 {
+        self.since += 1;
+        if (self.last_ms) |last| if (now_ms -| last < EVERY_MS) return null;
+        defer self.since = 0;
+        self.last_ms = now_ms;
+        return self.since;
+    }
+};
+
 test "acceptor: an address holds at most its cap, and an address that closes everything leaves no entry" {
     var pa = PerAddress.init(std.testing.allocator, 2);
     defer pa.deinit();
     const a: u32 = 0x0100007f;
     const b: u32 = 0x0200007f;
-    try std.testing.expectEqual(PerAddress.Take.taken, pa.take(a, 1));
-    try std.testing.expectEqual(PerAddress.Take.taken, pa.take(a, 1));
-    try std.testing.expect(pa.take(a, 1) != .taken); // at its cap
-    try std.testing.expectEqual(PerAddress.Take.taken, pa.take(b, 1)); // another address isn't
+    try std.testing.expect(pa.take(a));
+    try std.testing.expect(pa.take(a));
+    try std.testing.expect(!pa.take(a)); // at its cap
+    try std.testing.expect(pa.take(b)); // another address isn't
     try std.testing.expectEqual(@as(u32, 2), pa.held(a));
     pa.release(a);
-    try std.testing.expectEqual(PerAddress.Take.taken, pa.take(a, 1)); // a closed one frees its slot
+    try std.testing.expect(pa.take(a)); // a closed one frees its slot
     pa.release(a);
     pa.release(a);
     pa.release(b);
@@ -178,21 +191,42 @@ test "acceptor: an address holds at most its cap, and an address that closes eve
     pa.release(0); // an uncounted connection gives nothing back
 }
 
-test "acceptor: an address refused at its cap is reported once a minute, with how many were refused since" {
-    var pa = PerAddress.init(std.testing.allocator, 1);
+test "acceptor: refusals are reported once a minute for the node, counting those since, however addresses come and go" {
+    var r: RefusalReport = .{};
+    try std.testing.expectEqual(@as(?u64, 1), r.note(0)); // the first is reported at once
+    try std.testing.expectEqual(@as(?u64, null), r.note(1_000));
+    try std.testing.expectEqual(@as(?u64, null), r.note(59_999));
+    try std.testing.expectEqual(@as(?u64, 3), r.note(60_000));
+    // Twenty fill/refuse/empty cycles within a minute: one line, not twenty.
+    var lines: usize = 0;
+    for (0..20) |i| {
+        if (r.note(60_001 + i * 400) != null) lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), lines);
+    try std.testing.expectEqual(@as(?u64, 21), r.note(120_000));
+}
+
+test "acceptor: many addresses coming and going keep the table rehashed, so a probe stays short" {
+    var pa = PerAddress.init(std.testing.allocator, 4);
     defer pa.deinit();
-    const a: u32 = 0x0100007f;
-    try std.testing.expectEqual(PerAddress.Take.taken, pa.take(a, 1000));
-    try std.testing.expectEqual(PerAddress.Take{ .refused_report = 1 }, pa.take(a, 1000));
-    try std.testing.expectEqual(PerAddress.Take.refused, pa.take(a, 2000));
-    try std.testing.expectEqual(PerAddress.Take.refused, pa.take(a, 60_999));
-    try std.testing.expectEqual(PerAddress.Take{ .refused_report = 3 }, pa.take(a, 61_000));
-    // Another address at its cap is reported on its own.
-    const b: u32 = 0x0200007f;
-    try std.testing.expectEqual(PerAddress.Take.taken, pa.take(b, 61_000));
-    try std.testing.expectEqual(PerAddress.Take{ .refused_report = 1 }, pa.take(b, 61_000));
-    pa.release(a);
-    pa.release(b);
+    try pa.reserve(1024);
+    const capacity = pa.counts.capacity();
+    // One address stays, so the table never empties on its own.
+    try std.testing.expect(pa.take(1));
+    var addr: u32 = 2;
+    for (0..200_000) |_| {
+        try std.testing.expect(pa.take(addr));
+        pa.release(addr);
+        addr +%= 1;
+        if (addr < 2) addr = 2;
+    }
+    // Never more than half the table is tombstones, it never grew, and it
+    // was rehashed about once per half-capacity of removals.
+    try std.testing.expect(pa.removed < capacity / 2);
+    try std.testing.expectEqual(capacity, pa.counts.capacity());
+    try std.testing.expect(pa.rehashes >= 200_000 / capacity);
+    try std.testing.expectEqual(@as(u32, 1), pa.addresses());
+    pa.release(1);
 }
 
 /// The reserve to leave below the open-file limit, given the shard count.
@@ -292,6 +326,7 @@ pub const Acceptor = struct {
     /// Connections per peer address, when that cap is on. Null in unit tests
     /// that don't exercise it.
     per_address: ?*PerAddress = null,
+    refusals: RefusalReport = .{},
 
     pub fn init(
         shard_pipes: []i32,
@@ -391,17 +426,16 @@ pub const Acceptor = struct {
         // address is the peer's IPv4; a proxied client counts as its proxy.
         var peer: u32 = 0;
         if (self.per_address) |pa| if (pa.cap > 0 and peer_len >= @sizeOf(std.posix.sockaddr.in) and peer_addr.family == std.posix.AF.INET and peer_addr.addr != 0) {
-            const took = pa.take(peer_addr.addr, @import("stdx").time.monotonicMs());
-            if (took != .taken) {
+            if (!pa.take(peer_addr.addr)) {
                 if (self.max_connections > 0) if (self.active_connections) |active| {
                     _ = active.fetchSub(1, .monotonic);
                 };
                 tellRefused(client_fd);
                 _ = std.c.close(client_fd);
                 if (self.server_metrics) |sm| sm.recordConnectionRejectedForAddress();
-                if (took == .refused_report) {
+                if (self.refusals.note(@import("stdx").time.monotonicMs())) |n| {
                     const b: [4]u8 = @bitCast(peer_addr.addr);
-                    log.warn("refused {d} connection(s) from {d}.{d}.{d}.{d} in the last minute: it holds {d}, the most one address may ([server] max_connections_per_address)", .{ took.refused_report, b[0], b[1], b[2], b[3], pa.cap });
+                    log.warn("refused {d} connection(s) since the last report for an address already holding {d}, the most one address may ([server] max_connections_per_address); the latest from {d}.{d}.{d}.{d}", .{ n, pa.cap, b[0], b[1], b[2], b[3] });
                 }
                 return null;
             }
@@ -765,6 +799,45 @@ test "Acceptor: an address at its cap has a new connection accepted and closed, 
     const refusal = try r.refused();
     try std.testing.expectEqual(proto.Reason.connections_per_address, refusal.reason);
     try std.testing.expectEqual(proto.Ran.no, refusal.ran);
+}
+
+test "Acceptor: a hand-off the shard's pipe refuses gives the address's and the node's slots back" {
+    const c = std.c;
+    const listener = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(listener);
+    var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try std.testing.expectEqual(@as(c_int, 0), c.bind(listener, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), c.listen(listener, 4));
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    @import("stdx").net.sysFcntlSetNonblocking(listener) catch {};
+
+    // No descriptor (-1, never reused as a closed one could be): the
+    // hand-off's write fails.
+    var pipes: [1]i32 = .{-1};
+    var acceptor = Acceptor.init(&pipes, @import("layout.zig").Layout.forTest(1).router(0));
+    acceptor.listen_fd = listener;
+    var active = std.atomic.Value(u32).init(0);
+    var pa = PerAddress.init(std.testing.allocator, 4);
+    defer pa.deinit();
+    acceptor.active_connections = &active;
+    acceptor.max_connections = 100;
+    acceptor.per_address = &pa;
+
+    const dialer = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(dialer);
+    try std.testing.expectEqual(@as(c_int, 0), c.connect(dialer, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    var failed = false;
+    for (0..200) |_| {
+        _ = acceptor.acceptOne() catch {
+            failed = true;
+            break;
+        };
+        @import("stdx").time.sleep(1_000_000);
+    }
+    try std.testing.expect(failed);
+    try std.testing.expectEqual(@as(u32, 0), pa.addresses());
+    try std.testing.expectEqual(@as(u32, 0), active.load(.monotonic));
 }
 
 test "Acceptor: with the per-address cap off (0), a connection is handed off uncounted" {

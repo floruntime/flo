@@ -1056,9 +1056,13 @@ pub const Runtime = struct {
         const cap = acceptor_mod.connectionCap(self.config.max_connections, soft_limit, self.shard_count);
         acceptor.active_connections = &self.active_connections;
         acceptor.max_connections = cap.value;
-        // Sized for the node's cap now, so accepting never allocates for it.
+        // Sized for the node's cap now, so the table doesn't grow while the
+        // node holds no more than that.
         if (self.per_address.cap > 0) try self.per_address.reserve(cap.value);
         acceptor.per_address = &self.per_address;
+        if (self.per_address.cap >= cap.value) {
+            log.warn("[server] max_connections_per_address = {d} is at or above the {d} client connections the node holds, so one address can still take them all; set it lower, or 0 to say the cap is off on purpose", .{ self.per_address.cap, cap.value });
+        }
         if (self.metrics_registry) |m| acceptor.server_metrics = &m.server;
         log.info("holding up to {d} client connections at once, {d} from any one address; over that, a connection is accepted and closed", .{ cap.value, self.per_address.cap });
         if (cap.limit_unreadable) {

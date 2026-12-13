@@ -2236,10 +2236,10 @@ pub const Shard = struct {
         var it = self.connections.iterator();
         while (it.next()) |entry| {
             const fd = entry.key_ptr.*;
+            if (self.per_address) |pa| pa.release(entry.value_ptr.*.peer);
             if (!entry.value_ptr.*.admin) if (self.active_connections) |active| {
                 _ = active.fetchSub(1, .monotonic);
             };
-            if (self.per_address) |pa| pa.release(entry.value_ptr.*.peer);
             entry.value_ptr.*.deinit();
             self.allocator.destroy(entry.value_ptr.*);
             _ = std.c.close(fd);
@@ -2390,12 +2390,14 @@ pub const Shard = struct {
         if (self.connections.fetchRemove(fd)) |kv| {
             if (kv.value.reads_paused) self.paused_count -= 1;
             self.endWait(kv.value);
-            // Release the cap slot the acceptor reserved for a client connection
-            // (an admin one was never counted). Read before deinit.
+            // Release the slots the acceptor reserved for a client connection
+            // (an admin one was never counted). Read before deinit. The
+            // address's first: once the node's count drops, the acceptor may
+            // admit another connection, whose take should find this one gone.
+            if (self.per_address) |pa| pa.release(kv.value.peer);
             if (!kv.value.admin) if (self.active_connections) |active| {
                 _ = active.fetchSub(1, .monotonic);
             };
-            if (self.per_address) |pa| pa.release(kv.value.peer);
             kv.value.deinit();
             self.allocator.destroy(kv.value);
             if (self.metrics_registry) |m| m.server.connectionClosed();
@@ -8674,10 +8676,10 @@ pub const Shard = struct {
                 _ = std.c.close(client_fd);
                 // The slots the acceptor reserved for a client are released;
                 // an admin fd was never counted.
+                if (self.per_address) |pa| pa.release(h.peer);
                 if (tagged & acceptor_mod.ADMIN_TAG == 0) if (self.active_connections) |active| {
                     _ = active.fetchSub(1, .monotonic);
                 };
-                if (self.per_address) |pa| pa.release(h.peer);
                 continue;
             };
             conn.admin = tagged & acceptor_mod.ADMIN_TAG != 0;
@@ -12906,7 +12908,7 @@ test "Shard: a connection handed over under an address gives its slot back when 
     var pair: [2]std.posix.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
     try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
-    try std.testing.expectEqual(acceptor_mod.PerAddress.Take.taken, pa.take(peer, 1)); // as the acceptor does before hand-off
+    try std.testing.expect(pa.take(peer)); // as the acceptor does before hand-off
     try handOverFrom(pipe_fds[1], pair[0], peer);
     for (0..20) |_| {
         _ = try shard.tick(0);
@@ -12967,7 +12969,7 @@ test "Shard: a connection reset by its client gives its address's slot back" {
 
     const peer: u32 = std.mem.nativeToBig(u32, 0x0a000002);
     const pair = try tcpPair();
-    try std.testing.expectEqual(acceptor_mod.PerAddress.Take.taken, pa.take(peer, 1));
+    try std.testing.expect(pa.take(peer));
     try handOverFrom(pipe_fds[1], pair[0], peer);
     // Half a request, so the reset lands mid-read rather than on an idle socket.
     const ping = try testRequest(.ping, 9, "", "");
@@ -13005,7 +13007,7 @@ test "Shard: a hand-off the shard can't register gives its address's and the nod
     var pair: [2]std.posix.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
     defer _ = std.c.close(pair[1]);
-    try std.testing.expectEqual(acceptor_mod.PerAddress.Take.taken, pa.take(peer, 1));
+    try std.testing.expect(pa.take(peer));
     try handOverFrom(pipe_fds[1], pair[0], peer);
     // The next allocation fails: the connection's own, in addConnection.
     failing.fail_index = failing.alloc_index;
@@ -13039,7 +13041,7 @@ test "Shard: connections still open when the shard stops give their address's sl
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
             try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
             client.* = pair[1];
-            try std.testing.expectEqual(acceptor_mod.PerAddress.Take.taken, pa.take(peer, 1));
+            try std.testing.expect(pa.take(peer));
             try handOverFrom(pipe_fds[1], pair[0], peer);
         }
         for (0..20) |_| {
