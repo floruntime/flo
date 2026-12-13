@@ -108,6 +108,8 @@ pub fn routeTarget(entry_type: EntryType) RouteTarget {
         // workflow/runs_machine.zig).
         .workflow_create, .workflow_start, .workflow_complete, .workflow_enabled, .workflow_step, .workflow_signal, .workflow_run_delete, .workflow_runs_delete => .none,
         .namespace_create, .namespace_alter => .none,
+        // Access: its contract machine (access/machine.zig).
+        .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete => .none,
         // Actions: their contract machine (actions/machine.zig).
         .action_register, .action_delete, .action_invoke, .action_deliver, .action_settle, .action_release, .action_extend, .action_expire, .action_run_delete, .action_runs_delete => .none,
         // Calls: the runs machine (workflow/runs_machine.zig).

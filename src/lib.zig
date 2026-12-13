@@ -20,6 +20,7 @@ pub const protocol = struct {
     pub const queue_ops = @import("protocol/queue_ops.zig");
     pub const ops = @import("protocol/ops.zig");
     pub const kv_entries = @import("protocol/kv_entries.zig");
+    pub const access_entries = @import("protocol/access_entries.zig");
     pub const action_entries = @import("protocol/action_entries.zig");
     pub const channel_entries = @import("protocol/channel_entries.zig");
     pub const schema = @import("protocol/schema.zig");
@@ -56,6 +57,12 @@ pub const vopr = @import("vopr/mod.zig");
 // Projection Engines: KV, Queue, Stream, TimeSeries (NEW)
 // =============================================================================
 pub const projection = @import("projection/mod.zig");
+pub const access = struct {
+    pub const machine = @import("access/machine.zig");
+    pub const table = @import("access/table.zig");
+    pub const hub = @import("access/hub.zig");
+};
+
 pub const contract = struct {
     pub const store = @import("contract/store.zig");
     pub const view = @import("contract/view.zig");
