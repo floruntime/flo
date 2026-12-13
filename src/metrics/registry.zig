@@ -927,12 +927,16 @@ pub const ShardMetrics = struct {
     /// nonzero value means fd-reuse races are happening and being caught before
     /// they misroute to the wrong connection.
     stale_events_dropped: Atomic(u64) = Atomic(u64).init(0),
-    /// Reactor internal poll ops (poll_remove/poll_update) rejected for an
-    /// unexpected reason. Their CQEs are otherwise skipped, so this is the only
-    /// sign. The expected ends — -ECANCELED and -ENOENT (removing or updating a
-    /// poll the kernel already ended) — are not counted, so a nonzero value is a
-    /// real reactor-op rejection, e.g. a kernel ABI or SQE encoding mismatch.
+    /// Reactor poll cancels rejected for an unexpected reason. Their CQEs are
+    /// otherwise skipped, so this is the only sign. -ENOENT (a poll the kernel
+    /// already ended) is expected and not counted, so a nonzero value is a real
+    /// rejection, e.g. a kernel ABI or SQE encoding mismatch.
     reactor_internal_op_failures: Atomic(u64) = Atomic(u64).init(0),
+    /// After the reactor's last flush: fds whose poll arm the ring refused,
+    /// waiting for the next poll, and removed fds whose poll cancel could not
+    /// be submitted. Both 0 in a healthy run.
+    reactor_poll_changes_pending: Atomic(u64) = Atomic(u64).init(0),
+    reactor_orphans_pending: Atomic(u64) = Atomic(u64).init(0),
     /// Snapshot bars passed without a snapshot by a leader still applying
     /// earlier terms (cumulative).
     snapshot_skipped_leader_not_ready: Atomic(u64) = Atomic(u64).init(0),
@@ -1228,6 +1232,8 @@ pub const ShardMetrics = struct {
         arm_failures: u64,
         stale_events_dropped: u64,
         reactor_internal_op_failures: u64,
+        reactor_poll_changes_pending: u64,
+        reactor_orphans_pending: u64,
         flushes_failing_for_ms: u64,
         snapshot_skipped_leader_not_ready: u64,
         ts_points: u64,
@@ -1313,6 +1319,8 @@ pub const ShardMetrics = struct {
             .arm_failures = self.arm_failures.load(.monotonic),
             .stale_events_dropped = self.stale_events_dropped.load(.monotonic),
             .reactor_internal_op_failures = self.reactor_internal_op_failures.load(.monotonic),
+            .reactor_poll_changes_pending = self.reactor_poll_changes_pending.load(.monotonic),
+            .reactor_orphans_pending = self.reactor_orphans_pending.load(.monotonic),
             .flushes_failing_for_ms = self.flushes_failing_for_ms.load(.monotonic),
             .snapshot_skipped_leader_not_ready = self.snapshot_skipped_leader_not_ready.load(.monotonic),
             .ts_points = self.ts_points.load(.monotonic),
@@ -2288,6 +2296,8 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_arm_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.arm_failures });
     try writer.print("flo_shard_stale_events_dropped_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.stale_events_dropped });
     try writer.print("flo_shard_reactor_internal_op_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.reactor_internal_op_failures });
+    try writer.print("flo_shard_reactor_poll_changes_pending{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.reactor_poll_changes_pending });
+    try writer.print("flo_shard_reactor_orphans_pending{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.reactor_orphans_pending });
     try writer.print("flo_shard_flushes_failing_for_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ snap.shard_id, snap.flushes_failing_for_ms / 1000, snap.flushes_failing_for_ms % 1000 });
     try writer.print("flo_shard_snapshot_skipped_total{{shard_id=\"{d}\",reason=\"leader_not_ready\"}} {d}\n", .{ snap.shard_id, snap.snapshot_skipped_leader_not_ready });
     try writer.print("flo_shard_ts_points{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.ts_points });
