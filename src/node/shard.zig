@@ -21325,6 +21325,8 @@ test "Shard: a create not on disk by its deadline is answered unavailable, once"
     shard.runRequest(conn, try ParkTest.request(.namespace_create, 50, "", "late", "", ""), .admin);
     const nh = shard.namespace_handler;
     try std.testing.expectEqual(@as(usize, 1), nh.waiters.items.len);
+    // Its client closing its side doesn't drop the answer it waits for.
+    try PeerClosedTest.expectKeptFor(&shard, conn);
     nh.settle(&shard);
     try std.testing.expectEqual(@as(usize, 1), nh.waiters.items.len);
     nh.waiters.items[0].deadline_ms = 0;
@@ -24331,6 +24333,16 @@ const PeerClosedTest = struct {
     fn get(id: u64) !proto.Request {
         return ParkTest.request(.kv_get, id, "", "some-key-for-the-test", "", "");
     }
+
+    /// `conn`'s client closes its side now, with an answer still held for
+    /// it in some handler: the connection is kept for it.
+    fn expectKeptFor(shard: *Shard, conn: *Connection) !void {
+        shard.notePeerClosed(conn.fd, conn);
+        try std.testing.expect(shard.owedTo(conn) > 0);
+        shard.settlePeerClosed(Shard.nowMs());
+        try std.testing.expect(!conn.closing);
+        try std.testing.expectEqual(@as(usize, 1), shard.peer_closed_fds.items.len);
+    }
 };
 
 test "Shard: a client that sends part of a request and closes in the same report is closed" {
@@ -26133,9 +26145,14 @@ test "queues: a dequeue with ack whose complete can't be confirmed before a step
     _ = try t.send(.queue_dequeue, try QueuesTest.Dequeue.request.encodeInto(&b, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = 0, .ack = true }));
     const qh = t.a.shard.queue_handler;
     try std.testing.expectEqual(@as(usize, 1), qh.pending.items.len);
+    // Its client closing its side doesn't drop the answer it waits for.
+    try std.testing.expectEqual(@as(u64, 0), t.a.shard.pendingFor(t.a.c.conn));
+    try PeerClosedTest.expectKeptFor(&t.a.shard, t.a.c.conn);
     // Its deliver applies, and its complete is proposed, not applied.
     try ParkTest.ack(&t.a.shard);
     try std.testing.expectEqual(@as(usize, 1), qh.acking.items.len);
+    t.a.shard.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(!t.a.c.conn.closing);
     qh.stoppedLeading(&t.a.shard);
     const resp = try nextAnswer(t.a.c, &t.a.shard, &t.a.out);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), resp.header.status);
