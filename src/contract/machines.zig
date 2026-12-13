@@ -91,6 +91,7 @@ const clock_allowed = [_]struct { []const u8, []const u8 }{
     .{ "src/raft/network.zig", "peer link timeouts" },
     .{ "src/storage/durable_log.zig", "fsync timing and pacing: nothing stored depends on it" },
     .{ "src/node/shard.zig", "the event loop's ticks, timeouts and pacing; apply's one read (nowMs in applyOne) only rate-limits the loss log and stores nothing" },
+    .{ "src/node/snapshot_writer.zig", "how long a tick encodes for: the bytes of a snapshot come from the store alone" },
     .{ "src/node/run_id.zig", "a run id is minted by the leader at propose and travels in the entry" },
     .{ "src/node/offline.zig", "offline repair stamps the entry it writes, as a leader does" },
     .{ "src/node/manifest.zig", "the data directory's creation time, written at init" },
