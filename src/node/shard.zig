@@ -6938,20 +6938,20 @@ pub const Shard = struct {
         // The leader's workflow caches follow what applied; a follower,
         // and a replay at boot, keep none (`WorkflowHandler.leadCaches`).
         if (self.raft_node.role == .leader) self.workflow_handler.entryApplied(entry, result, .{ .term = self.raft_node.current_term, .last_index = self.raft_node.log.lastIndex() });
-        // What the entry eased goes to the leader's quota holds; every
-        // replica clears it, so nothing outlives the apply. A call answered
-        // over_quota waits on either the quota or the completed-run share,
-        // so both wake it; the share's also wakes the duties it holds.
+        // What the entry eased goes to the leader's holds, each to its own:
+        // the quota's to the runs held at it, the completed-run share's to
+        // the schedules and triggers held at it. Every replica clears both,
+        // so nothing outlives the apply. A call held at either is on its
+        // caller's shard, which may be another, and asks again on its
+        // backoff, whichever eased.
         {
             const st = &self.defaultPartition().store;
-            if (st.quota_eased.any() or st.share_eased.any()) {
-                if (self.raft_node.role == .leader) {
-                    var both = st.quota_eased;
-                    both.merge(st.share_eased);
-                    self.workflow_handler.noteEased(both);
-                    if (st.share_eased.any()) self.workflow_handler.noteShareEased(st.share_eased);
-                }
+            if (st.quota_eased.any()) {
+                if (self.raft_node.role == .leader) self.workflow_handler.noteEased(st.quota_eased);
                 st.quota_eased = .{};
+            }
+            if (st.share_eased.any()) {
+                if (self.raft_node.role == .leader) self.workflow_handler.noteShareEased(st.share_eased);
                 st.share_eased = .{};
             }
         }

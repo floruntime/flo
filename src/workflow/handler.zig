@@ -297,6 +297,13 @@ pub const WorkflowHandler = struct {
     memory_held: u64 = 0,
     /// The same for the namespace's run-history quota.
     quota_held: u64 = 0,
+    /// The same for the namespace's completed-run share.
+    share_held: u64 = 0,
+    /// Namespaces whose completed runs applied entries lowered since the
+    /// schedule pass, and the trigger pass, last looked: each pass lets its
+    /// share-held sources in them ask at once, then clears its own.
+    share_eased_schedules: @import("../contract/store.zig").Eased = .{},
+    share_eased_triggers: @import("../contract/store.zig").Eased = .{},
     /// Holds said in the log, one per episode.
     holds_said: u64 = 0,
     /// The schedules, triggers and namespaces' children the start rate
@@ -4800,6 +4807,8 @@ pub const WorkflowHandler = struct {
         const term = shard.raft_node.current_term;
         defer self.countDutiesHeld(shard);
         const at_share = gate.atShare(&shard.defaultPartition().store);
+        const eased_share = self.share_eased_schedules;
+        self.share_eased_schedules = .{};
 
         var it = self.schedules.iterator();
         var rot: Rotation = .begin(self.schedule_cursor, self.schedules.capacity());
@@ -4846,7 +4855,10 @@ pub const WorkflowHandler = struct {
             }
             schedule.quota_hold.clear();
             // Held at its namespace's completed-run share: the same, until
-            // runs are deleted.
+            // its runs are deleted here. Only its own deletes cut its wait
+            // short; another namespace's, or a share bound larger, leaves it
+            // to its backoff.
+            if (eased_share.has(schedule.ns.int())) schedule.share_hold.until_ms = std.math.minInt(i64);
             if (schedule.share_hold.waiting(term, now_ms)) continue;
             if (run_share.verdict(self.defsRead(), schedule.ns)) |o| {
                 if (schedule.share_hold.held(o.share, now_ms)) self.noteStartsHeld("schedule", .share, schedule.ns, schedule.workflow_name_owned, shard.id, o.share);
@@ -4932,6 +4944,8 @@ pub const WorkflowHandler = struct {
             t.quota_hold.reset(0);
             t.share_hold.reset(0);
         }
+        self.share_eased_schedules = .{};
+        self.share_eased_triggers = .{};
         // Not leading, nothing waits on a bucket: a new term begins them
         // again.
         sit = self.schedules.valueIterator();
@@ -4956,15 +4970,18 @@ pub const WorkflowHandler = struct {
     fn countDutiesHeld(self: *WorkflowHandler, shard: *Shard) void {
         var n: u64 = 0;
         var q: u64 = 0;
+        var c: u64 = 0;
         var sit = self.schedules.valueIterator();
         while (sit.next()) |s| {
             n += @intFromBool(s.hold.share != null);
             q += @intFromBool(s.quota_hold.share != null);
+            c += @intFromBool(s.share_hold.share != null);
         }
         var tit = self.stream_triggers.valueIterator();
         while (tit.next()) |t| {
             n += @intFromBool(t.hold.share != null);
             q += @intFromBool(t.quota_hold.share != null);
+            c += @intFromBool(t.share_hold.share != null);
         }
         // Held means a wait still ahead: a trigger read again at once
         // (`rate_until_ms` now) isn't.
@@ -4988,11 +5005,13 @@ pub const WorkflowHandler = struct {
         }
         defer self.memory_held = n;
         defer self.quota_held = q;
+        defer self.share_held = c;
         defer self.rate_held = r;
         const m = shard.metrics_registry orelse return;
         if (r > self.rate_held) _ = m.workflow.starts_rate_held.fetchAdd(r - self.rate_held, .monotonic) else _ = m.workflow.starts_rate_held.fetchSub(self.rate_held - r, .monotonic);
         if (n > self.memory_held) _ = m.workflow.duties_memory_held.fetchAdd(n - self.memory_held, .monotonic) else _ = m.workflow.duties_memory_held.fetchSub(self.memory_held - n, .monotonic);
         if (q > self.quota_held) _ = m.workflow.duties_quota_held.fetchAdd(q - self.quota_held, .monotonic) else _ = m.workflow.duties_quota_held.fetchSub(self.quota_held - q, .monotonic);
+        if (c > self.share_held) _ = m.workflow.duties_share_held.fetchAdd(c - self.share_held, .monotonic) else _ = m.workflow.duties_share_held.fetchSub(self.share_held - c, .monotonic);
     }
 
     /// Start a workflow run for a schedule's slot. Its idempotency key
@@ -5034,6 +5053,8 @@ pub const WorkflowHandler = struct {
         const forced = self.triggers_dirty;
         self.triggers_dirty = false;
         const at_share = gate.atShare(&shard.defaultPartition().store);
+        const eased_share = self.share_eased_triggers;
+        self.share_eased_triggers = .{};
         // Each source the rate still holds says when again, below.
         if (self.rate_wake_ms) |w| if (now_ms >= w) {
             self.rate_wake_ms = null;
@@ -5088,6 +5109,9 @@ pub const WorkflowHandler = struct {
                 continue;
             }
             trigger.quota_hold.clear();
+            // As a schedule's: only its own namespace's deletes cut its wait
+            // short.
+            if (eased_share.has(trigger.ns.int())) trigger.share_hold.until_ms = std.math.minInt(i64);
             if (trigger.share_hold.waiting(shard.raft_node.current_term, wall_ms)) continue;
             if (run_share.verdict(self.defsRead(), trigger.ns)) |o| {
                 if (trigger.share_hold.held(o.share, wall_ms)) self.noteStartsHeld("trigger", .share, trigger.ns, trigger.workflow_name_owned, shard.id, o.share);
@@ -5929,15 +5953,11 @@ pub const WorkflowHandler = struct {
     /// The namespaces whose completed runs the entry just applied lowered:
     /// their share-held schedules and triggers go again on the next tick,
     /// rather than at the end of their wait.
+    /// Kept for the next passes, not walked here: an apply of a bulk
+    /// delete pays no walk of the shard's sources per entry.
     pub fn noteShareEased(self: *WorkflowHandler, eased: @import("../contract/store.zig").Eased) void {
-        var sit = self.schedules.valueIterator();
-        while (sit.next()) |s| if (eased.has(s.ns.int())) {
-            s.share_hold.until_ms = std.math.minInt(i64);
-        };
-        var tit = self.stream_triggers.valueIterator();
-        while (tit.next()) |t| if (eased.has(t.ns.int())) {
-            t.share_hold.until_ms = std.math.minInt(i64);
-        };
+        self.share_eased_schedules.merge(eased);
+        self.share_eased_triggers.merge(eased);
     }
 
     /// The part namespace `ns` is held to on this shard, the unbound part

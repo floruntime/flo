@@ -207,6 +207,8 @@ pub const WorkflowMetrics = struct {
     /// Schedules and triggers holding their starts at their namespace's
     /// run-history quota, or waiting after a start refused there.
     duties_quota_held: Atomic(u64) = Atomic(u64).init(0),
+    /// The same at their namespace's completed-run share.
+    duties_share_held: Atomic(u64) = Atomic(u64).init(0),
     /// Schedules, triggers, and namespaces' child starts, the start rate
     /// holds until their buckets refill. As of the leader's last pass.
     starts_rate_held: Atomic(u64) = Atomic(u64).init(0),
@@ -290,6 +292,7 @@ pub const WorkflowMetrics = struct {
         action_expires_held: u64,
         duties_memory_held: u64,
         duties_quota_held: u64,
+        duties_share_held: u64,
         starts_rate_held: u64,
     };
 
@@ -311,6 +314,7 @@ pub const WorkflowMetrics = struct {
             .action_expires_held = self.action_expires_held.load(.monotonic),
             .duties_memory_held = self.duties_memory_held.load(.monotonic),
             .duties_quota_held = self.duties_quota_held.load(.monotonic),
+            .duties_share_held = self.duties_share_held.load(.monotonic),
             .starts_rate_held = self.starts_rate_held.load(.monotonic),
         };
     }
@@ -1775,6 +1779,8 @@ pub const MetricsRegistry = struct {
                 \\# HELP flo_shard_reclaim_pass_age_seconds Seconds since the last reclaim pass finished
                 \\# HELP flo_shard_reclaim_scan_skipped_total Skips over every reclaim pass: a stream key or first record a pass couldn't read, counted once per pass that met it, not distinct records
                 \\# HELP flo_shard_reclaim_full_pass_age_seconds Seconds since a reclaim pass last went over every stream; one abandoned short of the end doesn't count
+                \\# HELP flo_shard_quota_refusals_total Starts, invokes and signals refused at a namespace's run-history quota; a child start the leader answered for the completed-run share counts here too, as its answer is the quota's
+                \\# HELP flo_shard_share_refusals_total Starts and invokes refused at a namespace's completed-run share, and calls answered for it; a client's start the leader refused before proposing counts on the leader only, and a child start the leader answered for it counts under the quota's
                 \\# HELP flo_shard_bulk_orphan_note_failures_total Orphans a bulk delete sent for drop but couldn't note as sent (out of memory): each may be sent again once, which takes nothing more
                 \\# TYPE flo_shard_reclaim_through gauge
                 \\# TYPE flo_shard_reclaim_binding gauge
@@ -2105,6 +2111,9 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_duties_quota_held Schedules and triggers holding their starts at their last attempt: their namespace at its run-history quota on the shard, or waiting after a start refused there\n", .{});
     try writer.print("# TYPE flo_workflow_duties_quota_held gauge\n", .{});
     try writer.print("flo_workflow_duties_quota_held {d}\n", .{snapshot.duties_quota_held});
+    try writer.print("# HELP flo_workflow_duties_share_held Schedules and triggers holding their starts at their last attempt: their namespace's completed runs at their share of the shard's memory, or waiting after a start refused there\n", .{});
+    try writer.print("# TYPE flo_workflow_duties_share_held gauge\n", .{});
+    try writer.print("flo_workflow_duties_share_held {d}\n", .{snapshot.duties_share_held});
     try writer.print("# HELP flo_workflow_starts_rate_held Schedules, triggers, and namespaces' child starts the start rate holds until their buckets refill\n", .{});
     try writer.print("# TYPE flo_workflow_starts_rate_held gauge\n", .{});
     try writer.print("flo_workflow_starts_rate_held {d}\n", .{snapshot.starts_rate_held});
