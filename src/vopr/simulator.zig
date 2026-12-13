@@ -3178,6 +3178,15 @@ pub const Simulator = struct {
         }
     }
 
+    /// Why `store`'s completed-run rows aren't what its ended runs hold, of
+    /// either machine, or their total; null if neither.
+    pub fn shareBroke(store: *store_mod.Store, a: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+        var sums: @import("../budget/run_share.zig").Sums = .empty;
+        if (try @import("../workflow/runs_machine.zig").completedSums(store, a, &sums)) |why| return why;
+        if (try @import("../actions/machine.zig").completedSums(store, a, &sums)) |why| return why;
+        return @import("../budget/run_share.zig").rowsRule(store, &sums);
+    }
+
     /// Why `store`'s run-history usage isn't its rows' sum, or a subtract
     /// went past zero; null if neither.
     pub fn usageBroke(store: *store_mod.Store) ?[]const u8 {
@@ -3188,6 +3197,7 @@ pub const Simulator = struct {
         if (@import("../contract/channels.zig").historyTakenRule(.{ .store = store }, arena.allocator()) catch return "the history lane could not be read") |why| return why;
         // Each store holds one machine's runs: the other's rule finds none.
         if (@import("../workflow/runs_machine.zig").reserveRule(store, arena.allocator()) catch return "the runs could not be read") |why| return why;
+        if (shareBroke(store, arena.allocator()) catch return "the runs could not be read") |why| return why;
         return @import("../actions/machine.zig").reserveRule(store, arena.allocator()) catch "the runs could not be read";
     }
 

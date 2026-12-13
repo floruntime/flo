@@ -6240,6 +6240,12 @@ pub const Shard = struct {
             sm.history_usage_drift.store(self.defaultPartition().store.history_usage_drift, .monotonic);
             sm.quota_reserve_drift.store(self.defaultPartition().store.quota_reserve_drift, .monotonic);
             sm.quota_refusals.store(self.defaultPartition().store.quota_refusals, .monotonic);
+            sm.share_refusals.store(self.defaultPartition().store.share_refusals, .monotonic);
+            sm.share_drift.store(self.defaultPartition().store.share_drift, .monotonic);
+            const done = @import("../budget/run_share.zig").shardFigures(.{ .store = &self.defaultPartition().store });
+            sm.completed_budget_bytes.store(if (done) |d| d.budget else 0, .monotonic);
+            sm.completed_bytes.store(if (done) |d| d.total else 0, .monotonic);
+            sm.completed_namespaces.store(if (done) |d| d.namespaces else 0, .monotonic);
             sm.quota_held_runs.store(if (self.raft_node.role == .leader) self.workflow_handler.quota_held_runs else 0, .monotonic);
             sm.runs_unlisted[0].store(self.workflow_handler.missing_runs, .monotonic);
             sm.runs_unlisted[1].store(self.actions_handler.unlisted_runs, .monotonic);
@@ -6933,12 +6939,20 @@ pub const Shard = struct {
         // and a replay at boot, keep none (`WorkflowHandler.leadCaches`).
         if (self.raft_node.role == .leader) self.workflow_handler.entryApplied(entry, result, .{ .term = self.raft_node.current_term, .last_index = self.raft_node.log.lastIndex() });
         // What the entry eased goes to the leader's quota holds; every
-        // replica clears it, so nothing outlives the apply.
+        // replica clears it, so nothing outlives the apply. A call answered
+        // over_quota waits on either the quota or the completed-run share,
+        // so both wake it; the share's also wakes the duties it holds.
         {
             const st = &self.defaultPartition().store;
-            if (st.quota_eased.any()) {
-                if (self.raft_node.role == .leader) self.workflow_handler.noteEased(st.quota_eased);
+            if (st.quota_eased.any() or st.share_eased.any()) {
+                if (self.raft_node.role == .leader) {
+                    var both = st.quota_eased;
+                    both.merge(st.share_eased);
+                    self.workflow_handler.noteEased(both);
+                    if (st.share_eased.any()) self.workflow_handler.noteShareEased(st.share_eased);
+                }
                 st.quota_eased = .{};
+                st.share_eased = .{};
             }
         }
         self.wakeApplied(entry);

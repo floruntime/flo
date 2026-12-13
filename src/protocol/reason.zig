@@ -116,6 +116,12 @@ pub const Reason = enum(u16) {
     /// start again. The message names the namespace's id, the shard and the
     /// rate.
     start_rate = 41,
+    /// The namespace's completed runs on this shard hold its share of the
+    /// shard's memory for them: delete runs to start more. Only what makes
+    /// a run is refused: a start or an action's invoke; its data writes,
+    /// signals and deletes aren't. The message names the namespace's id,
+    /// the shard, what its completed runs hold and its share.
+    memory_share = 42,
 };
 
 /// Whether a refused request took effect.

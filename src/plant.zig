@@ -161,6 +161,12 @@ pub const Plant = enum {
     history_drop_unread,
     /// A workflow run's end keeps its run-history reserve.
     quota_end_keeps_reserve,
+    /// A start or invoke is admitted past its namespace's completed-run share.
+    share_admits_over,
+    /// A run's end counts nothing to its namespace's completed runs.
+    share_end_uncounted,
+    /// A completed run's delete takes nothing off its namespace's count.
+    share_delete_keeps,
     /// An action run's end keeps its run-history reserve.
     quota_action_end_keeps_reserve,
     /// A workflow start is admitted past its namespace's quota.

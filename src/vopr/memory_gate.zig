@@ -22,6 +22,7 @@ const machine_mod = @import("../contract/machine.zig");
 const gate = @import("../budget/gate.zig");
 const start_verdict = @import("../budget/start_verdict.zig");
 const pool = @import("../budget/pool.zig");
+const run_share = @import("../budget/run_share.zig");
 const settings = @import("../settings/machine.zig");
 const group_machine = @import("../stream/group_machine.zig");
 
@@ -82,6 +83,20 @@ fn watch(m: *const machine_mod.Machine, store: *Store, e: *const Entry, out: *co
     const memory = if (out.refused()) |r| r.refusal.reason == .memory_budget else false;
     if (memory) refused += 1;
     if (refusable) judged += 1;
+    // A completed-run share refusal: only of a start or an invoke, and only
+    // with its namespace holding its share, as committed (a refusal writes
+    // nothing). A signal never is.
+    if (out.refused()) |r| if (r.refusal.reason == .memory_share) {
+        if (t != .workflow_start and t != .action_invoke) return fail(e, "an entry the completed-run share never judges was refused for it");
+        const ns: @import("../namespace/table.zig").Id = if (t == .workflow_start) (entry_mod.CommandPayload.deserialize(e.payload) orelse return fail(e, "a start refused for its share has no command")).namespace_id else blk: {
+            var diag: @import("../protocol/schema.zig").Diagnostic = .{};
+            const p = @import("../protocol/action_entries.zig").Invoke.decodeAll(e.payload, &diag) catch return fail(e, "an invoke refused for its share doesn't decode");
+            break :blk .of(p.ns);
+        };
+        const f = run_share.figures(.{ .store = store }, ns) orelse return fail(e, "refused for a completed-run share with no share bound");
+        if (f.own == 0 or f.own < f.share) return fail(e, "refused for its namespace's completed-run share under it");
+        return;
+    };
     if (t == .group_deliver) return judgeDeliver(store, e, memory, before, share);
     if (t == .workflow_start) return judgeStart(m, store, e, out, memory, before, share);
     if (t == .workflow_signal) return judgeSignal(m, store, e, out, memory, before, share);

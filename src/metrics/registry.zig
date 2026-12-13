@@ -950,6 +950,16 @@ pub const ShardMetrics = struct {
     /// Starts, invokes and signals refused here at a namespace's run-history
     /// quota, since start.
     quota_refusals: Atomic(u64) = Atomic(u64).init(0),
+    /// Starts and invokes refused here at a namespace's share of the shard's
+    /// memory for completed runs, and share moves past zero (a Flo bug),
+    /// since start.
+    share_refusals: Atomic(u64) = Atomic(u64).init(0),
+    share_drift: Atomic(u64) = Atomic(u64).init(0),
+    /// The shard's completed-run budget (0 while no share is bound), the
+    /// bytes its namespaces' completed runs hold, and how many hold any.
+    completed_budget_bytes: Atomic(u64) = Atomic(u64).init(0),
+    completed_bytes: Atomic(u64) = Atomic(u64).init(0),
+    completed_namespaces: Atomic(u64) = Atomic(u64).init(0),
     /// Workflow runs whose steps this shard's leader holds at their
     /// namespace's run-history quota, as of its last pass; 0 off a leader.
     quota_held_runs: Atomic(u64) = Atomic(u64).init(0),
@@ -1224,6 +1234,11 @@ pub const ShardMetrics = struct {
         history_usage_drift: u64,
         quota_reserve_drift: u64,
         quota_refusals: u64,
+        share_refusals: u64,
+        share_drift: u64,
+        completed_budget_bytes: u64,
+        completed_bytes: u64,
+        completed_namespaces: u64,
         quota_held_runs: u64,
         runs_unlisted: [2]u64,
         ts_late: [TS_LATE_EDGES.len]u64,
@@ -1304,6 +1319,11 @@ pub const ShardMetrics = struct {
             .history_usage_drift = self.history_usage_drift.load(.monotonic),
             .quota_reserve_drift = self.quota_reserve_drift.load(.monotonic),
             .quota_refusals = self.quota_refusals.load(.monotonic),
+            .share_refusals = self.share_refusals.load(.monotonic),
+            .share_drift = self.share_drift.load(.monotonic),
+            .completed_budget_bytes = self.completed_budget_bytes.load(.monotonic),
+            .completed_bytes = self.completed_bytes.load(.monotonic),
+            .completed_namespaces = self.completed_namespaces.load(.monotonic),
             .quota_held_runs = self.quota_held_runs.load(.monotonic),
             .runs_unlisted = .{ self.runs_unlisted[0].load(.monotonic), self.runs_unlisted[1].load(.monotonic) },
             .ts_late = blk: {
@@ -2270,6 +2290,12 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_history_usage_drift_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.history_usage_drift });
     try writer.print("flo_shard_quota_reserve_drift_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.quota_reserve_drift });
     try writer.print("flo_shard_quota_refusals_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.quota_refusals });
+    try writer.print("flo_shard_share_refusals_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.share_refusals });
+    try writer.print("flo_shard_share_drift_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.share_drift });
+    try writer.print("flo_shard_completed_run_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.completed_bytes });
+    try writer.print("flo_shard_completed_run_namespaces{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.completed_namespaces });
+    // No line while unbound, as the share's own.
+    if (snap.completed_budget_bytes > 0) try writer.print("flo_shard_completed_run_budget_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.completed_budget_bytes });
     try writer.print("flo_shard_workflow_quota_held_runs{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.quota_held_runs });
     for ([_][]const u8{ "workflow", "action" }, snap.runs_unlisted) |family, n| try writer.print("flo_shard_runs_unlisted_total{{shard_id=\"{d}\",family=\"{s}\"}} {d}\n", .{ snap.shard_id, family, n });
     for (TS_LATE_EDGES, snap.ts_late) |edge, n| try writer.print("flo_ts_late_points_total{{shard_id=\"{d}\",behind=\"{s}\"}} {d}\n", .{ snap.shard_id, edge, n });

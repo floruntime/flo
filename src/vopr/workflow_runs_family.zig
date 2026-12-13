@@ -385,8 +385,8 @@ pub const WorkflowRuns = struct {
     pub const RateL = struct { bytes: [rm.MAX_START_RATE]u8, len: u8 };
     pub const GoneL = struct { wf: usize, run: usize, idem: ?usize, created_ns: u64, completed_ms: i64, orphaned: bool };
 
-    pub const FAMILIES = [_]u16{ rm.RunFam.ID, hm.Workflows.ID, rm.OutFam.ID, rm.IdemFam.ID, rm.PerDefFam.ID, rm.Parents.ID, calls_mod.Calls.ID, rm.SigFam.ID, rm.RunAtFam.ID, rm.RunAllFam.ID, hm.UsageFam.ID, @import("../budget/history_quota.zig").WorkflowReserved.ID, rm.EndedAtFam.ID, rm.StartRateFam.ID };
-    pub const FAMILY_NAMES = [_][]const u8{ "workflow.run", "history.wf", "workflow.out", "workflow.idem", "workflow.per_def", "workflow.parents", "step.calls", "workflow.sig", "workflow.run_at", "workflow.run_all", "history.usage", "workflow.reserved", "workflow.ended_at", "workflow.start_rate" };
+    pub const FAMILIES = [_]u16{ rm.RunFam.ID, hm.Workflows.ID, rm.OutFam.ID, rm.IdemFam.ID, rm.PerDefFam.ID, rm.Parents.ID, calls_mod.Calls.ID, rm.SigFam.ID, rm.RunAtFam.ID, rm.RunAllFam.ID, hm.UsageFam.ID, @import("../budget/history_quota.zig").WorkflowReserved.ID, rm.EndedAtFam.ID, rm.StartRateFam.ID, @import("../budget/run_share.zig").CompletedFam.ID };
+    pub const FAMILY_NAMES = [_][]const u8{ "workflow.run", "history.wf", "workflow.out", "workflow.idem", "workflow.per_def", "workflow.parents", "step.calls", "workflow.sig", "workflow.run_at", "workflow.run_all", "history.usage", "workflow.reserved", "workflow.ended_at", "workflow.start_rate", "history.completed" };
 
     pub const Kind = enum { start, step, complete, child_start, child_refuse, reply, done, retry, clear, signal, delete, bulk_delete };
 
@@ -784,6 +784,16 @@ pub const WorkflowRuns = struct {
                         const own = if (s.status.isTerminal()) 0 else rm.reserveOf(s.workflow, RUNS[r]);
                         if (hq.preCheck(.{ .store = store }, NS, own) != null) {
                             if (ev != CHILD) return refuse(.start, "past its namespace's quota");
+                            const f = l.parents[r].?;
+                            want.sends[0] = .{ .entry_type = .call_reply, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .answer = .over_quota };
+                            l.parents[r] = null;
+                            return want;
+                        }
+                        // Its namespace's completed runs at their share,
+                        // judged after the quota: the same, answered
+                        // over_quota too.
+                        if (@import("../budget/run_share.zig").verdict(.{ .store = store }, NS) != null) {
+                            if (ev != CHILD) return refuse(.start, "its namespace's completed runs at their share");
                             const f = l.parents[r].?;
                             want.sends[0] = .{ .entry_type = .call_reply, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .answer = .over_quota };
                             l.parents[r] = null;
@@ -1210,6 +1220,7 @@ pub const WorkflowRuns = struct {
         if (try hm.usageRule(rv, a)) |why| return why;
         if (try @import("../contract/channels.zig").historyTakenRule(rv, a)) |why| return why;
         if (try rm.reserveRule(store, a)) |why| return why;
+        if (try @import("simulator.zig").Simulator.shareBroke(store, a)) |why| return why;
         // On the store alone: counts, idempotency keys naming their run, and
         // a run's wait agreeing with its status.
         var active: [NAMES.len]u32 = @splat(0);

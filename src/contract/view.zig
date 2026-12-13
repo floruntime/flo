@@ -247,7 +247,7 @@ pub const Message = struct {
     slot: u16 = 0,
 };
 
-pub const Mark = struct { ops: usize, sends: usize, late: [8]u64, drift: u64, reserve_drift: u64, ended_drift: u64 = 0, eased: store_mod.Eased };
+pub const Mark = struct { ops: usize, sends: usize, late: [8]u64, drift: u64, reserve_drift: u64, ended_drift: u64 = 0, eased: store_mod.Eased, share_drift: u64 = 0, share_eased: store_mod.Eased = .{} };
 
 pub const View = struct {
     store: *Store,
@@ -278,6 +278,11 @@ pub const View = struct {
     /// The namespaces this entry may have eased the quota of
     /// (`Store.Eased`), merged into the store's at commit.
     quota_eased: store_mod.Eased = .{},
+    /// Completed-run share moves past zero this entry made
+    /// (`Store.share_drift`), and the namespaces whose completed runs it
+    /// lowered (`Store.share_eased`): counted and merged at commit.
+    share_drift: u64 = 0,
+    share_eased: store_mod.Eased = .{},
     /// Where the range deletes are in `ops`, in order: an entry makes few.
     ranges: std.ArrayListUnmanaged(usize) = .empty,
     /// Fail on an undeclared key rather than count it (`Store.strict_keys`).
@@ -328,7 +333,7 @@ pub const View = struct {
 
     /// A point `rollback` returns the staged writes and sends to.
     pub fn mark(self: *const View) Mark {
-        return .{ .ops = self.ops.items.len, .sends = self.sends.items.len, .late = self.ts_late_points, .drift = self.history_usage_drift, .reserve_drift = self.quota_reserve_drift, .ended_drift = self.ended_drift, .eased = self.quota_eased };
+        return .{ .ops = self.ops.items.len, .sends = self.sends.items.len, .late = self.ts_late_points, .drift = self.history_usage_drift, .reserve_drift = self.quota_reserve_drift, .ended_drift = self.ended_drift, .eased = self.quota_eased, .share_drift = self.share_drift, .share_eased = self.share_eased };
     }
 
     /// Drops what was staged after `m`: a refused message inside a batch
@@ -342,6 +347,8 @@ pub const View = struct {
         self.quota_reserve_drift = m.reserve_drift;
         self.ended_drift = m.ended_drift;
         self.quota_eased = m.eased;
+        self.share_drift = m.share_drift;
+        self.share_eased = m.share_eased;
         // A range delete staged after the mark goes with it: left in, it
         // would still hide keys from later reads and unlink them at commit.
         while (self.ranges.items.len > 0 and self.ranges.items[self.ranges.items.len - 1] >= m.ops) _ = self.ranges.pop();
@@ -372,6 +379,14 @@ pub const View = struct {
         const bytes = self.bytesOf(F.ID, k) orelse return null;
         // State that won't decode was written by this build's own encode.
         return F.Value.decode(bytes) catch error.Halt;
+    }
+
+    /// How many bytes `k`'s value in `F` is, as the entry sees it; null if
+    /// absent. What the pool charges for it, with the key.
+    pub fn valueLen(self: *View, comptime F: type, k: []const u8) ApplyError!?usize {
+        self.check(F.ID, k);
+        const bytes = self.bytesOf(F.ID, k) orelse return null;
+        return bytes.len;
     }
 
     pub fn put(self: *View, comptime F: type, k: []const u8, value: F.Value) ApplyError!void {
@@ -578,6 +593,8 @@ pub const View = struct {
         self.store.quota_reserve_drift += self.quota_reserve_drift;
         self.store.ended_drift += self.ended_drift;
         self.store.quota_eased.merge(self.quota_eased);
+        self.store.share_drift += self.share_drift;
+        self.store.share_eased.merge(self.share_eased);
     }
 
     /// At least what committing would add to the families in `fams`, each
@@ -737,7 +754,8 @@ pub fn ViewRange(comptime F: type) type {
         pending: ?*store_mod.Record = null,
         started: bool = false,
 
-        pub const Item = struct { key: []const u8, value: F.Value };
+        /// `len` is the value's encoded bytes, as the pool charges them.
+        pub const Item = struct { key: []const u8, value: F.Value, len: usize = 0 };
 
         pub fn next(self: *@This()) ApplyError!?Item {
             if (!self.started) {
@@ -754,12 +772,12 @@ pub fn ViewRange(comptime F: type) type {
                     self.staged = self.staged[1..];
                     if (committed != null and std.mem.eql(u8, op.key, committed.?.key())) self.pending = self.base.next();
                     const bytes = op.value orelse continue;
-                    return .{ .key = op.key, .value = F.Value.decode(bytes) catch return error.Halt };
+                    return .{ .key = op.key, .value = F.Value.decode(bytes) catch return error.Halt, .len = bytes.len };
                 }
                 const rec = committed.?;
                 self.pending = self.base.next();
                 if (hidden(self.hides, F.ID, rec.key())) continue;
-                return .{ .key = rec.key(), .value = F.Value.decode(rec.value) catch return error.Halt };
+                return .{ .key = rec.key(), .value = F.Value.decode(rec.value) catch return error.Halt, .len = rec.value.len };
             }
         }
     };
