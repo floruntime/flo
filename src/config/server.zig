@@ -136,6 +136,7 @@ pub const ServerConfig = struct {
     trusted_network: bool = false,
     shards: u16 = 0, // 0 = auto-detect CPU count; defines data topology (permanent!)
     max_connections: u32 = 0, // 0 = auto from the open-file limit; client connections held at once
+    max_connections_per_address: u32 = @import("../node/acceptor.zig").DEFAULT_CONNECTIONS_PER_ADDRESS, // 0 = no per-address cap
     // With async_flush, a write is acked before it reaches disk. If the disk
     // stops keeping up, refuse new writes rather than acknowledge more that
     // aren't durable: once flushing has been failing this long, or this many
@@ -229,6 +230,7 @@ pub const ServerConfig = struct {
         return RuntimeConfig{
             .num_shards = self.shards,
             .max_connections = self.max_connections,
+            .max_connections_per_address = self.max_connections_per_address,
             .async_flush_bound_seconds = self.async_flush_bound_seconds,
             .async_flush_bound_mb = self.async_flush_bound_mb,
             .data_dir = self.data_dir,
@@ -298,6 +300,7 @@ const sections = [_]Section{
             // Range-checked by load, which names the automatic value.
             .{ .name = "shards", .kind = .integer, .min = std.math.minInt(i64) },
             .{ .name = "max_connections", .kind = .integer, .min = 0, .max = std.math.maxInt(u32) },
+            .{ .name = "max_connections_per_address", .kind = .integer, .min = 0, .max = std.math.maxInt(u32) },
             .{ .name = "async_flush_bound_seconds", .kind = .integer, .min = 0, .max = ASYNC_FLUSH_BOUND_SECONDS_MAX },
             .{ .name = "async_flush_bound_mb", .kind = .integer, .min = 0, .max = ASYNC_FLUSH_BOUND_MB_MAX },
         },
@@ -534,6 +537,13 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
                 return error.InvalidSetting;
             }
             config.max_connections = @intCast(mc);
+        }
+        if (server.getInt("max_connections_per_address")) |mc| {
+            if (mc < 0 or mc > std.math.maxInt(u32)) {
+                log.err("[server] max_connections_per_address = {d}: must be 0 (no cap) to {d}", .{ mc, std.math.maxInt(u32) });
+                return error.InvalidSetting;
+            }
+            config.max_connections_per_address = @intCast(mc);
         }
         if (server.getInt("async_flush_bound_seconds")) |s| {
             if (s < 0 or s > ASYNC_FLUSH_BOUND_SECONDS_MAX) {
@@ -786,6 +796,12 @@ pub fn generateDefaultConfig() []const u8 {
     \\# Client connections held at once (0 = auto from the open-file limit).
     \\# Over this, a new connection is accepted and closed at once.
     \\# max_connections = 0
+    \\
+    \\# Client connections one IP address may hold at once. Clients behind one
+    \\# NAT or proxy share its address and so share this; raise it for them.
+    \\# Over it, a new connection is told why and closed. 0 turns this
+    \\# protection off: then one source can hold every connection the node has.
+    \\# max_connections_per_address = 256
     \\
     \\# With async_flush, refuse writes once the disk has fallen too far behind,
     \\# rather than acknowledge more that aren't on disk yet. After this long
@@ -1284,6 +1300,32 @@ test "config: [server] max_connections reaches the runtime config, and defaults 
     var defaults = ServerConfig.init(allocator);
     defer defaults.deinit();
     try std.testing.expectEqual(@as(u32, 0), defaults.toRuntimeConfig().max_connections);
+}
+
+test "config: [server] max_connections_per_address reaches the runtime config, defaults to 256, and 0 turns it off" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+
+    for ([_]struct { toml: []const u8, want: u32 }{
+        .{ .toml = "[server]\nmax_connections_per_address = 7\n", .want = 7 },
+        .{ .toml = "[server]\nmax_connections_per_address = 0\n", .want = 0 },
+    }) |c| {
+        const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+        try @import("stdx").fs.writeAll(f, c.toml);
+        @import("stdx").fs.closeFile(f);
+        var set = try load(allocator, path);
+        defer set.deinit();
+        try std.testing.expectEqual(c.want, set.toRuntimeConfig().max_connections_per_address);
+    }
+
+    var defaults = ServerConfig.init(allocator);
+    defer defaults.deinit();
+    try std.testing.expectEqual(@as(u32, 256), defaults.toRuntimeConfig().max_connections_per_address);
 }
 
 test "config: [server] async_flush bound keys reach the runtime config, default to 3 s / 64 MiB, and refuse out-of-range" {
