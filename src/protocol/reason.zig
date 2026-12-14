@@ -120,8 +120,8 @@ pub const Reason = enum(u16) {
     /// limit here, or the shard's memory for runs is full: delete runs to
     /// start more, or retry later. Only what makes a run is refused: a
     /// start or an action's invoke; its data writes, signals and deletes
-    /// aren't. At its limit the message names the namespace's id and what
-    /// its runs hold; when the shard is full, the shard alone.
+    /// aren't. At its limit the message says what the namespace's runs
+    /// hold; when the shard is full, it names the shard.
     memory_share = 42,
 };
 
