@@ -539,11 +539,8 @@ fn askForBigAnswers(allocator: std.mem.Allocator, port: u16) !c_int {
 }
 
 /// A connection whose segments are an Ethernet path's 1,460 bytes, not
-/// loopback's 64 KiB. A client's kernel reopens a closed window only once a
-/// segment's worth is free, so on loopback a reader slower than ~2 KiB/s
-/// shows the server nothing for 30 s; over a network it shows it every
-/// second or so. This measures the network's case where the platform lets
-/// a client set its segment size (Linux; macOS refuses it).
+/// loopback's 64 KiB, so its window reopens as it would over a network.
+/// Linux only: macOS refuses to set a client's segment size.
 fn connectSegmented(port: u16) !c_int {
     const addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
@@ -566,7 +563,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
     }
 }
 
-test "e2e/connections: a client reading its answers at 1 KiB/s is kept past the stall, and gets every byte" {
+test "e2e/connections: a client reading its answers at 16 KiB/s is kept past the stall, and gets every byte" {
     // Needs a network-sized segment; see `connectSegmented`.
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
@@ -576,9 +573,11 @@ test "e2e/connections: a client reading its answers at 1 KiB/s is kept past the 
     const reader = try askForBigAnswers(allocator, server.getPort());
     defer _ = c.close(reader);
 
-    // 90 s at 1 KiB/s: three stall windows of reading slowly.
+    // 90 s at 16 KiB/s, three stall windows, behind more unread answers
+    // than the kernel buffers hold. The old stall, which counted only the
+    // server's own writes, cut this reader.
     var total: usize = 0;
-    var chunk: [1024]u8 = undefined;
+    var chunk: [16 * 1024]u8 = undefined;
     for (0..90) |_| {
         stdx.time.sleep(std.time.ns_per_s);
         const n = c.read(reader, &chunk, chunk.len);

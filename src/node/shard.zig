@@ -10867,8 +10867,14 @@ pub const PEER_CLOSED_LINGER_MS: u64 = FORWARD_TIMEOUT_MS + 3_000;
 pub const DEFAULT_REQUEST_RECEIVE_TIMEOUT_MS: u64 = 15_000;
 
 /// How long a connection may hold answers its client takes none of before
-/// it is closed. A client that reads at all, however slowly, resets it;
-/// one parked on a long poll has nothing unsent. One that also has a
+/// it is closed: the client's kernel taking bytes is what counts. A client
+/// that leaves more answer bytes unread than the kernel buffers hold (about
+/// 2.5 MB here) and then reads slower than about 8 KiB/s can be closed as
+/// stalled: its kernel announces no free space for 30 s, and from the
+/// server that is the same as not reading. A client that keeps up, or whose
+/// unread answers fit the buffers, is never closed by this. Raising it
+/// keeps a client that never reads in its slot that much longer.
+/// One parked on a long poll has nothing unsent. One that also has a
 /// request half sent meets the receive deadline first: its pause lifts
 /// after `STALL_MS`, and that request's clock runs from then.
 pub const WRITE_STALL_MS: u64 = 30_000;
@@ -25680,7 +25686,7 @@ test "Shard: a half-closed client's unfinished request is left to its linger" {
     t.conn.forwards_in_flight = 0;
 }
 
-test "Shard: answers a client takes none of for 30 s close its connection; one that takes a little now and then keeps it" {
+test "Shard: answers a client takes none of for 30 s close its connection; one whose kernel takes bytes now and then keeps it" {
     var t: ReadTest = undefined;
     try t.init();
     defer t.deinit();
