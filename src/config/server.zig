@@ -809,6 +809,11 @@ pub fn generateDefaultConfig() []const u8 {
     \\# (1000 to 600000 ms). A slower one is closed. A 256 KiB request needs
     \\# about 17 KiB/s at the default; raising it lets one connection hold its
     \\# slot longer.
+    \\# Separately, a connection whose client takes none of its answers for
+    \\# 30 s is closed (not configurable). A client that leaves more answer
+    \\# bytes unread than the kernel buffers hold (about 2.5 MB) and then
+    \\# reads slower than about 8 KiB/s can be closed this way: from the
+    \\# server, its kernel looks the same as one not reading.
     \\# request_receive_timeout_ms = 15000
     \\
     \\# With async_flush, refuse writes once the disk has fallen too far behind,
