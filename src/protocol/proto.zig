@@ -95,7 +95,19 @@ pub const OpCode = enum(u16) {
     /// (`cluster_wire.RepairSkip`). Served only on a node's admin socket.
     cluster_repair_skip = 0x034,
 
-    // 0x050–0x0FF: infra reserve (auth, rate-limit, telemetry, audit)
+    // ── Auth: principals, keys, grants (0x050 – 0x06F) ──────────────────────
+    auth_principal_create = 0x050,
+    auth_principal_disable = 0x051,
+    auth_principal_enable = 0x052,
+    auth_principal_delete = 0x053,
+    auth_key_create = 0x054,
+    auth_key_revoke = 0x055,
+    auth_key_delete = 0x056,
+    auth_grant = 0x057,
+    auth_ungrant = 0x058,
+    auth_list = 0x059,
+
+    // 0x070–0x0FF: infra reserve (rate-limit, telemetry, audit)
 
     // =========================================================================
     // DATA — Pages 0x1__ + 0x2__ (512 slots)

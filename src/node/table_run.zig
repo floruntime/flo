@@ -40,6 +40,7 @@ pub const Refused = struct { status: proto.StatusCode, refusal: proto.Refusal };
 
 /// The op in the table named `name`; a name not there fails the build.
 pub fn op(comptime name: []const u8) ops.Op {
+    @setEvalBranchQuota(4000);
     for (table.op_table) |o| if (std.mem.eql(u8, o.name, name)) return o;
     @compileError("no table op named '" ++ name ++ "'");
 }

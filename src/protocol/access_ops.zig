@@ -1,0 +1,201 @@
+//! Principals, keys and grants: who may use the node. Their rows have one
+//! owner, shard 0, so every op routes there. They run only from the node's
+//! admin socket, or as a request a peer forwarded from one: the client port
+//! refuses them whatever key the client presents, since a grant is
+//! authority over namespaces' data and never over who may use the node.
+//!
+//! A key's secret is made by the caller and never sent: `auth.key.create`
+//! carries its SHA-256 alone.
+
+const std = @import("std");
+const ops = @import("ops.zig");
+const schema = @import("schema.zig");
+const access_entries = @import("access_entries.zig");
+
+const Int = schema.Int;
+const Optional = schema.Optional;
+const Record = schema.Record;
+const Defaulted = schema.Defaulted;
+
+pub const Name = access_entries.Name;
+pub const Pattern = access_entries.Pattern;
+pub const Role = access_entries.Role;
+pub const Grant = access_entries.Grant;
+pub const Grants = schema.List(Grant, access_entries.MAX_GRANTS);
+pub const MAX_GRANTS = access_entries.MAX_GRANTS;
+
+/// The most principals or keys one page lists; the byte bounds below end a
+/// page sooner when its rows are long.
+pub const MAX_LIST: u32 = 4096;
+const PRINCIPALS_BYTES: u32 = 160 * 1024;
+const KEYS_BYTES: u32 = 64 * 1024;
+
+pub const PrincipalInfo = Record(&.{
+    .{ .name = "id", .T = Int(u64), .doc = "The principal's id" },
+    .{ .name = "name", .T = Name, .doc = "Its name" },
+    .{ .name = "enabled", .T = schema.Bool, .doc = "Whether its keys authenticate" },
+    .{ .name = "grants", .T = Grants, .doc = "Its roles, each on the namespaces a pattern matches" },
+    .{ .name = "live_keys", .T = Int(u32), .doc = "Its keys not revoked" },
+});
+
+pub const KeyInfo = Record(&.{
+    .{ .name = "id", .T = Int(u64), .doc = "The key's id" },
+    .{ .name = "principal_id", .T = Int(u64), .doc = "The principal it authenticates as" },
+    .{ .name = "revoked", .T = schema.Bool, .doc = "Whether it is revoked" },
+});
+
+const principal_key: ops.KeyArg = .{ .name = "principal", .doc = "The principal's name" };
+
+pub const table = [_]ops.Op{
+    .{
+        .name = "auth.principal.create",
+        .code = 0x050,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{
+            .{ .name = "grants", .T = Grants, .doc = "Its roles from the start: role and pattern each" },
+        }),
+        .response = Record(&.{
+            .{ .name = "id", .T = Int(u64), .doc = "The principal's id" },
+        }),
+        .cli = .{ .expose = .hand, .key = principal_key, .examples = &.{ "flo auth principal create ci", "flo auth principal create ci --grant writer:team-a-*" } },
+        .doc = "Create a principal, with grants and no key; on the admin socket only.",
+    },
+    .{
+        .name = "auth.principal.disable",
+        .code = 0x051,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{}),
+        .response = Record(&.{}),
+        .cli = .{ .key = principal_key, .examples = &.{"flo auth principal disable ci"} },
+        .doc = "Stop every key of a principal authenticating, until it is enabled; on the admin socket only.",
+    },
+    .{
+        .name = "auth.principal.enable",
+        .code = 0x052,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{}),
+        .response = Record(&.{}),
+        .cli = .{ .key = principal_key, .examples = &.{"flo auth principal enable ci"} },
+        .doc = "Let a disabled principal's keys authenticate again; on the admin socket only.",
+    },
+    .{
+        .name = "auth.principal.delete",
+        .code = 0x053,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{}),
+        .response = Record(&.{}),
+        .cli = .{ .key = principal_key, .examples = &.{"flo auth principal delete ci"} },
+        .doc = "Delete a principal with no key not revoked and no grant, freeing its name; its id is never given again. On the admin socket only.",
+    },
+    .{
+        .name = "auth.key.create",
+        .code = 0x054,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{
+            .{ .name = "sha256", .T = access_entries.Sha256, .doc = "The SHA-256 of the key's secret, which the caller made and keeps" },
+        }),
+        .response = Record(&.{
+            .{ .name = "id", .T = Int(u64), .doc = "The key's id: the one already given if this secret's key exists for this principal" },
+        }),
+        // Makes the secret and prints it once, which the generated command can't.
+        .cli = .{ .expose = .hand, .key = principal_key, .examples = &.{"flo auth key create ci"} },
+        .doc = "Give a principal a key, from its secret's SHA-256. Sent again with the same secret, it answers the same key. On the admin socket only.",
+    },
+    .{
+        .name = "auth.key.revoke",
+        .code = 0x055,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{
+            .{ .name = "id", .T = Int(u64), .doc = "The key's id" },
+        }),
+        .response = Record(&.{}),
+        .cli = .{ .key = null, .args = &.{"id"}, .examples = &.{"flo auth key revoke 7"} },
+        .doc = "Revoke a key: it never authenticates again, and its id stays taken. On the admin socket only.",
+    },
+    .{
+        .name = "auth.key.delete",
+        .code = 0x056,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{
+            .{ .name = "id", .T = Int(u64), .doc = "The key's id" },
+        }),
+        .response = Record(&.{}),
+        .cli = .{ .key = null, .args = &.{"id"}, .examples = &.{"flo auth key delete 7"} },
+        .doc = "Delete a revoked key's row, to make room under the cap on keys; its id is never given again. On the admin socket only.",
+    },
+    .{
+        .name = "auth.grant",
+        .code = 0x057,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{
+            .{ .name = "role", .T = schema.Enum(Role), .doc = "reader, writer or admin, each covering the ones before it" },
+            .{ .name = "pattern", .T = Pattern, .doc = "A namespace's name, prefix-* or *" },
+        }),
+        .response = Record(&.{}),
+        .cli = .{ .key = principal_key, .args = &.{ "role", "pattern" }, .examples = &.{"flo auth grant ci writer team-a-*"} },
+        .doc = "Set a principal's role on the namespaces a pattern matches, replacing its role on that pattern. On the admin socket only.",
+    },
+    .{
+        .name = "auth.ungrant",
+        .code = 0x058,
+        .class = .admin,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{
+            .{ .name = "pattern", .T = Pattern, .doc = "The pattern whose grant goes" },
+        }),
+        .response = Record(&.{}),
+        .cli = .{ .key = principal_key, .args = &.{"pattern"}, .examples = &.{"flo auth ungrant ci team-a-*"} },
+        .doc = "Remove a principal's grant on a pattern. On the admin socket only.",
+    },
+    .{
+        .name = "auth.list",
+        .code = 0x059,
+        .class = .read,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{
+            .{ .name = "limit", .T = Defaulted(schema.Range(u32, 1, MAX_LIST), MAX_LIST), .doc = "Most principals, and most keys, on the page" },
+            .{ .name = "principal_cursor", .T = Optional(Int(u64)), .doc = "The last principal id of the page before; omit to start" },
+            .{ .name = "key_cursor", .T = Optional(Int(u64)), .doc = "The last key id of the page before; omit to start" },
+        }),
+        .response = Record(&.{
+            .{ .name = "principals", .T = schema.BoundedList(PrincipalInfo, MAX_LIST, PRINCIPALS_BYTES), .doc = "Principals in id order, with their grants" },
+            .{ .name = "principal_cursor", .T = Optional(Int(u64)), .doc = "Where the next page of principals starts; none on the last" },
+            .{ .name = "keys", .T = schema.BoundedList(KeyInfo, MAX_LIST, KEYS_BYTES), .doc = "Keys in id order" },
+            .{ .name = "key_cursor", .T = Optional(Int(u64)), .doc = "Where the next page of keys starts; none on the last" },
+        }),
+        // It follows both cursors to their last pages, so it stays written by hand.
+        .cli = .{ .expose = .hand, .key = null, .render = .table, .examples = &.{"flo auth list"} },
+        .doc = "List principals, their grants, and keys as shard 0 has applied them, which may be ahead of what clients authenticate against. On the admin socket only.",
+    },
+};
+
+pub fn op(comptime name: []const u8) ops.Op {
+    for (table) |o| if (std.mem.eql(u8, o.name, name)) return o;
+    @compileError("no auth op named '" ++ name ++ "'");
+}
+
+comptime {
+    ops.check(&table);
+}
+
+test "auth.list's largest page fits one response body" {
+    try std.testing.expect(op("auth.list").response.max_size <= ops.MAX_RESPONSE_BODY);
+}

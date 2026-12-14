@@ -428,6 +428,10 @@ fn applyKeyCreate(view: *View, e: *const Entry, c: access_entries.KeyCreate.Valu
     if (c.sha256.len != 32) return out.refuse(.bad_request, .malformed, "a key's hash is 32 bytes");
     const m = try getMeta(view);
     if (reserved(c.key_id)) return out.refuse(.bad_request, .reserved_key, "key id reserved for the node");
+    // The admin socket's and the node's own identities are where a request
+    // came from, never a principal: a key that authenticated as one would
+    // carry that origin's authority onto the client port.
+    if (reserved(c.principal_id)) return out.refuse(.bad_request, .reserved_key, "principal id reserved for the node");
     if (c.key_id >= OFF_SERVER_FIRST) return out.refuse(.bad_request, .reserved_key, "key id in the range kept for keys made off the server");
     if (c.key_id < m.next_key_id) return out.refuse(.conflict, .condition_failed, "key id already given");
     if (m.keys >= MAX_KEYS) return out.refuse(.limit, .out_of_range, "4096 keys exist, revoked ones included; delete a revoked key to make room");
@@ -850,4 +854,15 @@ test "access machine: the name admin is kept for auth_init; a key created takes 
     try testing.expect(keyByHash(f.read(), &h) == null);
     try testing.expectEqual(null, try f.run(access_entries.KeyCreate, .access_key_create, 11, .{ .key_id = 2, .principal_id = 2, .sha256 = &h }));
     try testing.expectEqual(@as(?u64, 2), keyByHash(f.read(), &h));
+}
+
+test "access machine: a key naming the node's own principal ids is refused as reserved, not as unknown" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    for ([_]u64{ LOCAL_ADMIN, SYSTEM }, 1..) |pid, i| {
+        const h = Fixture.hashOf(i);
+        const why = try f.run(access_entries.KeyCreate, .access_key_create, i, .{ .key_id = i, .principal_id = pid, .sha256 = &h });
+        try testing.expectEqual(@as(?@import("../protocol/proto.zig").Reason, .reserved_key), why);
+    }
+    try testing.expectEqual(@as(u32, 0), meta(f.read()).keys);
 }

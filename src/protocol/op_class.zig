@@ -25,6 +25,11 @@ pub const Capability = enum {
     operator,
     /// The node and its group: membership, repair, their state.
     node_admin,
+    /// Who may use the node: principals, keys, grants. Held by where a
+    /// request came from, as `operator` is, and by no grant: a grant is
+    /// authority over namespaces' data, never over who may use the node.
+    /// Apart from `operator` so a narrower operator never mints keys.
+    access,
 };
 
 pub const Info = struct {
@@ -135,6 +140,16 @@ const capabilities = [_]struct { proto.OpCode, Capability }{
     .{ .cluster_promote, .node_admin },
     .{ .cluster_remove, .node_admin },
     .{ .cluster_repair_skip, .node_admin },
+    .{ .auth_principal_create, .access },
+    .{ .auth_principal_disable, .access },
+    .{ .auth_principal_enable, .access },
+    .{ .auth_principal_delete, .access },
+    .{ .auth_key_create, .access },
+    .{ .auth_key_revoke, .access },
+    .{ .auth_key_delete, .access },
+    .{ .auth_grant, .access },
+    .{ .auth_ungrant, .access },
+    .{ .auth_list, .access },
 };
 
 const infos = blk: {
@@ -186,6 +201,16 @@ test "op class: the capabilities are exactly these, and every other op is a tena
         .{ .cluster_promote, .node_admin },
         .{ .cluster_remove, .node_admin },
         .{ .cluster_repair_skip, .node_admin },
+        .{ .auth_principal_create, .access },
+        .{ .auth_principal_disable, .access },
+        .{ .auth_principal_enable, .access },
+        .{ .auth_principal_delete, .access },
+        .{ .auth_key_create, .access },
+        .{ .auth_key_revoke, .access },
+        .{ .auth_key_delete, .access },
+        .{ .auth_grant, .access },
+        .{ .auth_ungrant, .access },
+        .{ .auth_list, .access },
         .{ .kv_get, null },
         .{ .workflow_start, null },
         .{ .stream_append, null },
@@ -197,7 +222,7 @@ test "op class: the capabilities are exactly these, and every other op is a tena
             with += 1;
         };
     }
-    try std.testing.expectEqual(@as(usize, 13), with);
+    try std.testing.expectEqual(@as(usize, 23), with);
 }
 
 test "op class: every named op code has a class, and no unnamed code has one" {

@@ -59,7 +59,7 @@ pub fn authorize(principal: Principal, origin: Origin, req: proto.Request) union
         // An internal op from a client is answered as unknown, by
         // `internalFromClient`, wherever that would be answered.
         .open, .internal => {},
-        .operator, .node_admin => switch (origin) {
+        .operator, .node_admin, .access => switch (origin) {
             .admin => {},
             // Until clients authenticate, a peer's forward or a request
             // held here was authorized at its edge. Once principals are
@@ -260,6 +260,39 @@ test "run: the namespace catalog and the node's state run only from the admin so
     for ([_]proto.OpCode{ .ping, .namespace_ensure, .namespace_published }) |op| {
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "", .value = "" };
         inline for (@typeInfo(Origin).@"enum".field_names) |name| try std.testing.expect(authorize(.anonymous, @field(Origin, name), req) == .ok);
+    }
+}
+
+/// Every principal a request may carry. A new kind of principal (a client
+/// key, once clients authenticate) fails the count until it is listed
+/// here, so the access tests below cover it too.
+const every_principal = blk: {
+    if (@typeInfo(Principal).@"union".field_names.len != 1) @compileError("a new kind of principal: list one of each in run.every_principal");
+    break :blk [_]Principal{.anonymous};
+};
+
+test "run: who may use the node is managed only from the admin socket or as a request already authorized at an edge, whatever the principal" {
+    const access_ops = [_]proto.OpCode{ .auth_principal_create, .auth_principal_disable, .auth_principal_enable, .auth_principal_delete, .auth_key_create, .auth_key_revoke, .auth_key_delete, .auth_grant, .auth_ungrant, .auth_list };
+    var n: usize = 0;
+    for (0..proto.MAX_OPCODES) |c| if (op_class.of(@intCast(c))) |info| if (info.capability == .access) {
+        n += 1;
+    };
+    try std.testing.expectEqual(access_ops.len, n);
+    for (access_ops) |op| {
+        errdefer std.debug.print("op {s}\n", .{@tagName(op)});
+        try std.testing.expectEqual(op_class.Capability.access, op_class.of(@backingInt(op)).?.capability.?);
+        const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "ci", .value = "" };
+        for (every_principal) |p| {
+            inline for (.{ Origin.admin, Origin.peer, Origin.held }) |o| try std.testing.expect(authorize(p, o, req) == .ok);
+            // A grant is authority over namespaces' data: no principal, an
+            // admin of every namespace included, holds this on a client's
+            // socket or by way of another shard.
+            inline for (.{ Origin.client, Origin.shard }) |o| {
+                const r = authorize(p, o, req).refused;
+                try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
+                try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
+            }
+        }
     }
 }
 

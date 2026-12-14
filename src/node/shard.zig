@@ -21689,7 +21689,7 @@ const ParkTest = struct {
         // Named as decoding names it: a parked request is decoded again when answered.
         // The catalog comes from the admin socket, where it is served.
         const from: run_mod.Origin = if (@import("../protocol/op_class.zig").of(@backingInt(op))) |info| (if (info.capability) |cap| switch (cap) {
-            .operator, .node_admin => .admin,
+            .operator, .node_admin, .access => .admin,
             .open, .internal => .client,
         } else .client) else .client;
         sh.runRequest(c, try request(op, id, proto.DEFAULT_NAMESPACE, key, value, ""), from);
