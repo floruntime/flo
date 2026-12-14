@@ -6990,6 +6990,8 @@ fn createTestShard(actions: *ActionsHandler) !Shard {
     shard.hold_sync_flush = false;
     shard.test_bar = 0;
     shard.snapshot_skips_leader_not_ready = 0;
+    shard.snapshot_backlog_through = 0;
+    shard.snapshot_cooling_until_ms = 0;
     shard.replica.diverged = false;
     shard.losses = .{};
     const raft_node = try std.testing.allocator.create(RaftNode);

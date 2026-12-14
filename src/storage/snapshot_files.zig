@@ -27,6 +27,8 @@ pub const Error = error{
     /// Something under `snapshots/` isn't what this module makes: a link,
     /// a file where a directory goes, a directory inside a snapshot.
     NotOurs,
+    /// A snapshot with a root is already at this index.
+    AlreadyRooted,
     Corrupt,
     OutOfMemory,
     Unexpected,
@@ -36,7 +38,11 @@ const DIR_MODE: c.mode_t = 0o700;
 const FILE_MODE: c.mode_t = 0o600;
 
 fn failed() Error {
-    return switch (std.posix.errno(@as(c_int, -1))) {
+    return errorOf(std.posix.errno(@as(c_int, -1)));
+}
+
+fn errorOf(e: std.posix.E) Error {
+    return switch (e) {
         .NOENT => error.NotFound,
         .NOSPC, .DQUOT => error.NoSpaceLeft,
         .ACCES, .PERM, .ROFS => error.AccessDenied,
@@ -215,6 +221,28 @@ fn removeAt(snaps: c.fd_t, name: [*:0]const u8) Error!void {
 /// The snapshots under `snaps`, by index, and whether each has a root.
 const Listed = struct { s: u64, rooted: bool };
 
+/// Tests only: the root's open fails with this.
+pub var test_root_open: ?std.posix.E = null;
+
+/// Whether the snapshot in `dir` has a root. Only a root that isn't there
+/// is none: one that can't be opened for any other reason (no descriptors
+/// left, a failing disk) stops the caller, which would otherwise delete a
+/// whole snapshot as one left without a root.
+fn hasRoot(dir: c.fd_t) Error!bool {
+    var e: std.posix.E = .SUCCESS;
+    if (@import("builtin").is_test and test_root_open != null) {
+        e = test_root_open.?;
+    } else {
+        const root = c.openat(dir, snapshot.ROOT, c.O{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true });
+        if (root >= 0) {
+            _ = c.close(root);
+            return true;
+        }
+        e = std.posix.errno(@as(c_int, -1));
+    }
+    return if (e == .NOENT) false else errorOf(e);
+}
+
 fn list(a: Allocator, snaps: c.fd_t) Error![]Listed {
     var out: std.ArrayListUnmanaged(Listed) = .empty;
     errdefer out.deinit(a);
@@ -228,9 +256,7 @@ fn list(a: Allocator, snaps: c.fd_t) Error![]Listed {
         var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
         const dir = openDirAt(snaps, snapshot.dirName(&nb, s)) catch continue;
         defer _ = c.close(dir);
-        const root = c.openat(dir, snapshot.ROOT, c.O{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true });
-        if (root >= 0) _ = c.close(root);
-        try out.append(a, .{ .s = s, .rooted = root >= 0 });
+        try out.append(a, .{ .s = s, .rooted = try hasRoot(dir) });
     }
     std.mem.sort(Listed, out.items, {}, struct {
         fn lt(_: void, x: Listed, y: Listed) bool {
@@ -257,9 +283,17 @@ pub fn begin(a: Allocator, shard_dir: []const u8, s: u64) Error!void {
     defer o.deinit();
     var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
     const name = snapshot.dirName(&nb, s);
-    try clear(o.snaps, shard_dir, name);
+    // Listed before anything is deleted: a listing that fails deletes
+    // nothing.
     const listed = try list(a, o.snaps);
     defer a.free(listed);
+    // A root already at this index is not this process's: it wrote none
+    // here. Either a replay reached a bar it had a snapshot of, or the log
+    // lost entries and grew back to the same index. It may hold what the
+    // log no longer does, so it is kept and this snapshot is not taken.
+    for (listed) |l| {
+        if (l.s == s and l.rooted) return error.AlreadyRooted;
+    }
     for (listed) |l| {
         if (l.rooted) continue;
         var ob: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
@@ -279,6 +313,9 @@ pub fn writePiece(shard_dir: []const u8, shard_id: u16, s: u64, number: u32, bod
     var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
     const dir = try openDirAt(o.snaps, snapshot.dirName(&nb, s));
     defer _ = c.close(dir);
+    // Its begin refused a directory that has a root: nothing is added to
+    // one, whatever piece numbers it lacks.
+    if (try hasRoot(dir)) return error.AlreadyRooted;
     var pb: [snapshot.PIECE_NAME_LEN + 1]u8 = undefined;
     const header = snapshot.pieceHeader(shard_id, s, number, body);
     try putFile(dir, snapshot.pieceName(&pb, number), &.{ &header, body }, .piece_synced);
@@ -296,6 +333,9 @@ pub const Check = struct {
     verifier: snapshot.Verifier,
     /// The piece `checkPiece` takes next; past the last, every one passed.
     next: u32 = 0,
+    /// Set by `putRoot`: the snapshots with a root above this one's index,
+    /// which it left as they were.
+    above: u32 = 0,
 
     pub fn create(a: Allocator, root_bytes: []const u8) Error!*Check {
         const self = try a.create(Check);
@@ -305,6 +345,7 @@ pub const Check = struct {
         self.root = try snapshot.decodeRoot(self.arena.allocator(), root_bytes);
         self.verifier = .{ .root = &self.root };
         self.next = 0;
+        self.above = 0;
         return self;
     }
 
@@ -344,7 +385,8 @@ pub fn writeRoot(a: Allocator, shard_dir: []const u8, root_bytes: []const u8, st
 }
 
 /// Writes the root whose every piece `check` passed, and deletes older
-/// snapshots, keeping the one before it. Refused when a piece is unchecked.
+/// snapshots, keeping the one before it. One above it is never deleted.
+/// Refused when a piece is unchecked.
 ///
 /// The root goes down under another name and is renamed once it is on
 /// disk, and its directory is synced after: a root that can be read is
@@ -379,11 +421,20 @@ pub fn putRoot(a: Allocator, shard_dir: []const u8, check: *Check, root_bytes: [
     const listed = try list(a, o.snaps);
     defer a.free(listed);
     var kept: u32 = 0;
+    var above: u32 = 0;
     var i = listed.len;
     while (i > 0) {
         i -= 1;
         const l = listed[i];
-        if (l.rooted and l.s <= root.s and kept < 2) {
+        // A root above this one is of a log that reached further than this
+        // one's does now. A root is written only once its log is on disk,
+        // so the log lost entries it had: that root may be the only copy
+        // of what they did. Left for an operator; never one of the two.
+        if (l.rooted and l.s > root.s) {
+            above += 1;
+            continue;
+        }
+        if (l.rooted and kept < 2) {
             kept += 1;
             continue;
         }
@@ -396,10 +447,49 @@ pub fn putRoot(a: Allocator, shard_dir: []const u8, check: *Check, root_bytes: [
         }
     }
     try sync(o.snaps, .snapshots_dir_synced);
+    check.above = above;
+}
+
+/// Deletes every snapshot left without a root: what a crash between a
+/// snapshot's pieces and its root leaves, when no snapshot begins to do
+/// it. No `snapshots/` is nothing to delete. Opens no root to read it.
+pub fn sweep(a: Allocator, shard_dir: []const u8) Error!void {
+    const o = Open.init(shard_dir, false) catch |err| return if (err == error.NotFound) {} else err;
+    defer o.deinit();
+    const listed = try list(a, o.snaps);
+    defer a.free(listed);
+    var any = false;
+    for (listed) |l| {
+        if (l.rooted) continue;
+        var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
+        try clear(o.snaps, shard_dir, snapshot.dirName(&nb, l.s));
+        did(.snapshot_removed);
+        any = true;
+    }
+    if (any) try sync(o.snaps, .snapshots_dir_synced);
 }
 
 /// Deletes every snapshot whose index is in `from..=through`, with or
 /// without a root. No `snapshots/` is nothing to delete.
+/// Deletes the directory at `s` if it has no root: what a snapshot that
+/// got none leaves. One with a root is left, whoever asks. The caller
+/// can't know the root isn't another's: its own begin may never have run,
+/// or its root may be on disk though the call that wrote it failed.
+pub fn dropUnrooted(shard_dir: []const u8, s: u64) Error!void {
+    const o = Open.init(shard_dir, false) catch |err| return if (err == error.NotFound) {} else err;
+    defer o.deinit();
+    var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
+    const name = snapshot.dirName(&nb, s);
+    {
+        const dir = openDirAt(o.snaps, name) catch |err| return if (err == error.NotFound) {} else err;
+        defer _ = c.close(dir);
+        if (try hasRoot(dir)) return;
+    }
+    try removeAt(o.snaps, name);
+    did(.snapshot_removed);
+    try sync(o.snaps, .snapshots_dir_synced);
+}
+
 pub fn drop(a: Allocator, shard_dir: []const u8, from: u64, through: u64) Error!void {
     const o = Open.init(shard_dir, false) catch |err| return if (err == error.NotFound) {} else err;
     defer o.deinit();
@@ -549,6 +639,9 @@ test "snapshot files: the two newest snapshots with a root are kept, and one is 
 
     // A crash at each point of the third's root: both earlier ones intact.
     for ([_]StopAt{ .before_rename, .before_dir_sync, .before_retire }) |stop| {
+        // A root the last round left is not written over: removed first,
+        // as a cut of the log removes one.
+        try drop(a, td.path, 300, 300);
         a.free(try testSnapshot(&td, 300, 3, stop));
         try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 100)}));
         try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 200)}));
@@ -557,10 +650,59 @@ test "snapshot files: the two newest snapshots with a root are kept, and one is 
         try testing.expectEqual(stop == .before_rename, try td.exists("snapshots/{d:0>20}/root.tmp", .{@as(u64, 300)}));
     }
     // Written through: the oldest goes, with its pieces and its directory.
+    try drop(a, td.path, 300, 300);
     a.free(try testSnapshot(&td, 300, 3, .never));
     try testing.expect(!try td.exists("snapshots/{d:0>20}", .{@as(u64, 100)}));
     try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 200)}));
     try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 300)}));
+}
+
+test "snapshot files: a root above the one being written is left as it is, counted, and never one of the two kept" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    const a = testing.allocator;
+    // One from a log that reached further than this one's does now.
+    a.free(try testSnapshot(&td, 500, 5, .never));
+    a.free(try testSnapshot(&td, 100, 1, .never));
+    a.free(try testSnapshot(&td, 200, 2, .never));
+    try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 100)}));
+
+    const bytes = try testSnapshot(&td, 300, 3, .before_rename);
+    defer a.free(bytes);
+    const check = try Check.create(a, bytes);
+    defer check.destroy(a);
+    for (0..check.root.pieces.len) |i| try checkPiece(a, td.path, check, @intCast(i));
+    try putRoot(a, td.path, check, bytes, .never);
+    try testing.expectEqual(@as(u32, 1), check.above);
+    // Kept: this one and the one before it. The one above took neither's
+    // place, and is whole.
+    try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 300)}));
+    try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 200)}));
+    try testing.expect(!try td.exists("snapshots/{d:0>20}", .{@as(u64, 100)}));
+    try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 500)}));
+    try testing.expect(try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 500)}));
+}
+
+test "snapshot files: a root that can't be opened is not a missing root: the next snapshot's begin fails and deletes nothing" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    const a = testing.allocator;
+    a.free(try testSnapshot(&td, 100, 1, .never));
+    a.free(try testSnapshot(&td, 200, 2, .never));
+    defer test_root_open = null;
+    for ([_]std.posix.E{ .MFILE, .NFILE, .IO, .ACCES }) |e| {
+        test_root_open = e;
+        try testing.expectError(errorOf(e), begin(a, td.path, 300));
+        try testing.expectError(errorOf(e), drop(a, td.path, 150, 150));
+        try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 100)}));
+        try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 200)}));
+        try testing.expect(try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 200)}));
+    }
+    // Only one that isn't there is none.
+    test_root_open = .NOENT;
+    try begin(a, td.path, 300);
+    try testing.expect(!try td.exists("snapshots/{d:0>20}", .{@as(u64, 100)}));
+    try testing.expect(!try td.exists("snapshots/{d:0>20}", .{@as(u64, 200)}));
 }
 
 test "snapshot files: a snapshot left without a root is deleted when the next begins; one with a root is not" {
@@ -574,10 +716,11 @@ test "snapshot files: a snapshot left without a root is deleted when the next be
     try testing.expect(!try td.exists("snapshots/{d:0>20}", .{@as(u64, 200)}));
     try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 100)}));
     try testing.expect(try td.exists("snapshots/{d:0>20}", .{@as(u64, 300)}));
-    // Beginning again at an index that has a snapshot starts it empty.
-    try begin(a, td.path, 100);
-    try testing.expect(!try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 100)}));
-    try testing.expect(!try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 100)}));
+    // Beginning again at an index left without a root starts it empty.
+    try writePiece(td.path, 3, 300, 0, "left behind");
+    try begin(a, td.path, 300);
+    try testing.expect(try td.exists("snapshots/{d:0>20}", .{@as(u64, 300)}));
+    try testing.expect(!try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 300)}));
 }
 
 test "snapshot files: drop deletes the snapshots in its range, rooted or not, and nothing else" {
@@ -656,6 +799,8 @@ test "snapshot files: a link planted for the snapshots directory, a snapshot's d
     try testing.expect(!try td.exists("elsewhere/0000000000.piece", .{}));
     try testing.expectError(error.NotOurs, begin(a, td.path, 200));
     try testing.expectEqual(@as(c_int, 0), c.unlink(try td.z(&b2, "snapshots/{d:0>20}", .{@as(u64, 200)})));
+    // That begin deleted 100, left without a root, before it met the link.
+    try begin(a, td.path, 100);
 
     // A piece's name -> a file elsewhere: the piece is refused, the file untouched.
     const target = try td.z(&b1, "elsewhere/target", .{});
@@ -751,4 +896,32 @@ test "snapshot files: a directory without a root that holds something else stops
     try testing.expectError(error.NotOurs, begin(a, td.path, 20));
     try testing.expect(try td.exists("snapshots/00000000000000000010/notes.txt", .{}));
     try testing.expect(!try td.exists("snapshots/00000000000000000020", .{}));
+}
+
+test "snapshot files: begin at an index that already has a root takes nothing and deletes nothing, and one whose listing fails leaves what was at its own index" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    const a = testing.allocator;
+    a.free(try testSnapshot(&td, 100, 1, .never));
+    // Left without a root, as a killed snapshot leaves one.
+    try begin(a, td.path, 150);
+    try writePiece(td.path, 3, 150, 0, "left behind");
+
+    try testing.expectError(error.AlreadyRooted, begin(a, td.path, 100));
+    try testing.expectError(error.AlreadyRooted, writePiece(td.path, 3, 100, 7, "not this one's"));
+    try testing.expect(try td.exists("snapshots/{d:0>20}/root", .{@as(u64, 100)}));
+    try testing.expect(try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 100)}));
+    try testing.expect(!try td.exists("snapshots/{d:0>20}/0000000007.piece", .{@as(u64, 100)}));
+    // Refused before anything was deleted.
+    try testing.expect(try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 150)}));
+
+    // The listing fails: what is at the new snapshot's own index stays.
+    test_root_open = .IO;
+    defer test_root_open = null;
+    try testing.expectError(error.InputOutput, begin(a, td.path, 150));
+    try testing.expect(try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 150)}));
+    test_root_open = null;
+    try begin(a, td.path, 150);
+    try testing.expect(try td.exists("snapshots/{d:0>20}", .{@as(u64, 150)}));
+    try testing.expect(!try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 150)}));
 }

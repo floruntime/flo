@@ -137,6 +137,14 @@ pub const Snapshots = struct {
     skipped_busy: Atomic(u64) = .init(0),
     skipped_too_large: Atomic(u64) = .init(0),
     skipped_memory: Atomic(u64) = .init(0),
+    skipped_backing_off: Atomic(u64) = .init(0),
+    skipped_backlog: Atomic(u64) = .init(0),
+    skipped_cooling: Atomic(u64) = .init(0),
+    /// Snapshots whose index is above the last one written: of a log that
+    /// reached further than it does now. Never deleted here.
+    above_log: Atomic(u64) = .init(0),
+    /// Bars that already had a snapshot when this process reached them.
+    already_written: Atomic(u64) = .init(0),
     /// The last bar passed for the store's size: 0 for none.
     skip_bar: Atomic(u64) = .init(0),
     skip_memory: Atomic(bool) = .init(false),
@@ -146,7 +154,7 @@ pub const Snapshots = struct {
 
     fn write(self: *const Snapshots, w: anytype) !void {
         if (!self.on.load(.monotonic)) return;
-        try w.print(",\"snapshots\":{{\"last_root\":{d},\"root_age_ms\":{d},\"bars_since_root\":{d},\"written\":{d},\"abandoned\":{d},\"failed\":{d},\"dropped\":{d},\"skipped\":{{\"busy\":{d},\"too_large\":{d},\"memory\":{d}}}", .{
+        try w.print(",\"snapshots\":{{\"last_root\":{d},\"root_age_ms\":{d},\"bars_since_root\":{d},\"written\":{d},\"abandoned\":{d},\"failed\":{d},\"dropped\":{d},\"skipped\":{{\"busy\":{d},\"too_large\":{d},\"memory\":{d},\"backing_off\":{d},\"backlog\":{d},\"cooling\":{d}}},\"above_log\":{d},\"already_written\":{d}", .{
             self.last_root.load(.monotonic),
             self.root_age_ms.load(.monotonic),
             self.bars_since_root.load(.monotonic),
@@ -157,6 +165,11 @@ pub const Snapshots = struct {
             self.skipped_busy.load(.monotonic),
             self.skipped_too_large.load(.monotonic),
             self.skipped_memory.load(.monotonic),
+            self.skipped_backing_off.load(.monotonic),
+            self.skipped_backlog.load(.monotonic),
+            self.skipped_cooling.load(.monotonic),
+            self.above_log.load(.monotonic),
+            self.already_written.load(.monotonic),
         });
         const bar = self.skip_bar.load(.monotonic);
         if (bar > 0) try w.print(",\"last_skip\":{{\"bar\":{d},\"reason\":\"{s}\",\"store_bytes\":{d},\"ceiling_bytes\":{d},\"top_log_namespace_id\":{d}}}", .{
