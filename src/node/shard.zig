@@ -1718,9 +1718,11 @@ pub const Shard = struct {
             if (io.shard.halted != null) return false;
             // A trim proposed under a snapshot's hold can't apply until the
             // hold ends, so the driver would take it as lost and propose it
-            // again. Refused, the driver tries again after: the hold's
-            // backlog applies before the next channel tick, so its trim
-            // starts from what is acked.
+            // again. Refused, the driver tries again after. The hold's
+            // backlog may still be applying then, so that trim can be
+            // decided from acks behind the log; applying it is safe all
+            // the same: a trim at or below what is acked is a no-op, and
+            // one that overlaps trims only past it (`applyTrim`).
             if (etype == .channel_trim and io.shard.applyHeld()) return false;
             _ = io.shard.raft_node.propose(etype, entry_mod.Flags.NONE, payload) catch return false;
             return true;
