@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 88;
+pub const CURRENT: u32 = 89;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -348,6 +348,10 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // The access family: principals, keys and grants on shard 0 (entries
     // 0xB0-0xB7; families `access.*`).
     .{ .format = 88, .segment_version = 50, .entries = 0x1a42ada48d4b74a4 },
+    // The first admin (`access.auth_init`, 0xB8) and a key's hash kept
+    // unique across keys (`access.hash`): a key delete names the hash it
+    // frees, and meta records the first admin's key.
+    .{ .format = 89, .segment_version = 51, .entries = 0xa6ce79292319b200 },
 };
 
 comptime {

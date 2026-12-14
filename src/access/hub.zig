@@ -268,7 +268,7 @@ pub fn markRemoval(b: *Builder, hub: *Hub, index: u64) void {
 pub fn isAccess(e: *const entry_mod.Entry) bool {
     const t: entry_mod.EntryType = @fromBackingInt(@intCast(e.header.entry_type));
     return switch (t) {
-        .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete => true,
+        .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete, .access_auth_init => true,
         else => false,
     };
 }
@@ -279,7 +279,6 @@ const testing = std.testing;
 const Fixture = machine.Fixture;
 const Role = table.Role;
 const ae = @import("../protocol/access_entries.zig");
-const H: [32]u8 = @splat(0xab);
 
 fn entryOf(comptime P: type, t: entry_mod.EntryType, index: u64, v: P.Value, buf: []u8) !entry_mod.Entry {
     return entry_mod.buildEntry(t, 0, 1, index, index, try P.encodeInto(buf, v));
@@ -361,9 +360,9 @@ test "access hub: a revoke moves the fence and builds; a no-op revoke moves noth
     var b: Builder = .{ .dirty = true };
     try b.buildAll(hub, &l0, f.read(), 2, 0);
     l1.install(hub, 1, hub.take(1).?);
-    try testing.expectEqual(Verdict.ok, l1.check(hub, false, 10, &H, "orders", .writer));
-    try testing.expectEqual(Verdict.forbidden, l1.check(hub, false, 10, &H, "orders", .admin));
-    try testing.expectEqual(Verdict.no_namespace, l1.check(hub, false, 10, &H, "ledger", .reader));
+    try testing.expectEqual(Verdict.ok, l1.check(hub, false, 10, &Fixture.hashOf(10), "orders", .writer));
+    try testing.expectEqual(Verdict.forbidden, l1.check(hub, false, 10, &Fixture.hashOf(10), "orders", .admin));
+    try testing.expectEqual(Verdict.no_namespace, l1.check(hub, false, 10, &Fixture.hashOf(10), "ledger", .reader));
     var buf: [64]u8 = undefined;
     // A revoke of a key no copy has: refused at apply, nothing moves.
     const noop = try entryOf(ae.KeyRevoke, .access_key_revoke, 3, .{ .key_id = 99, .principal_id = 1 }, &buf);
@@ -378,13 +377,13 @@ test "access hub: a revoke moves the fence and builds; a no-op revoke moves noth
     try testing.expectEqual(@as(u64, 4), hub.fence());
     try testing.expect(b.removalPending(hub));
     try testing.expectEqual(@as(?u32, 0), b.timeoutMs(hub, 1));
-    try testing.expectEqual(Verdict.fenced, l1.check(hub, false, 10, &H, "orders", .writer));
-    try testing.expectEqual(Verdict.ok, l1.check(hub, true, 10, &H, "orders", .writer));
+    try testing.expectEqual(Verdict.fenced, l1.check(hub, false, 10, &Fixture.hashOf(10), "orders", .writer));
+    try testing.expectEqual(Verdict.ok, l1.check(hub, true, 10, &Fixture.hashOf(10), "orders", .writer));
     try testing.expect(b.shouldBuild(hub, 1));
     try b.buildAll(hub, &l0, f.read(), 2, 1);
     try testing.expect(!b.removalPending(hub));
     l1.install(hub, 1, hub.take(1).?);
-    try testing.expectEqual(Verdict.revoked, l1.check(hub, false, 10, &H, "orders", .writer));
+    try testing.expectEqual(Verdict.revoked, l1.check(hub, false, 10, &Fixture.hashOf(10), "orders", .writer));
 }
 
 test "access hub: a store restored above its log tip counts as flushed through the restore base" {
@@ -462,7 +461,7 @@ test "access hub: threaded stress, copies hand off and free under load, and no s
                 last_seq = held.stamp.build_seq;
                 const k = n % KEYS;
                 const was_revoked = rv[k].load(.acquire);
-                const v = l.check(h, false, 100 + k, &H, "orders", .writer);
+                const v = l.check(h, false, 100 + k, &Fixture.hashOf(100 + k), "orders", .writer);
                 if (was_revoked and v == .ok) _ = bad.fetchAdd(1, .monotonic);
             }
             if (h.take(id)) |c| l.install(h, id, c);
@@ -556,13 +555,13 @@ test "access hub: at boot the copy is built before the deferred tail applies; a 
     b.applied(hub, l0.copy, &(try entryOf(ae.KeyRevoke, .access_key_revoke, 3, rv, &buf)), false);
     try testing.expect(b.dirty);
     try testing.expectEqual(@as(u64, 3), hub.fence());
-    try testing.expectEqual(Verdict.fenced, l1.check(hub, false, 10, &H, "orders", .reader));
+    try testing.expectEqual(Verdict.fenced, l1.check(hub, false, 10, &Fixture.hashOf(10), "orders", .reader));
     try testing.expectEqual(@as(?u32, 0), b.timeoutMs(hub, 1));
     // The first tick builds it.
     try testing.expect(b.shouldBuild(hub, 1));
     try b.buildAll(hub, &l0, f.read(), 3, 1);
     l1.install(hub, 1, hub.take(1).?);
-    try testing.expectEqual(Verdict.revoked, l1.check(hub, false, 10, &H, "orders", .reader));
+    try testing.expectEqual(Verdict.revoked, l1.check(hub, false, 10, &Fixture.hashOf(10), "orders", .reader));
 }
 
 test "access hub: a removal built inside the 50 ms window carries an addition already flushed" {
@@ -590,6 +589,6 @@ test "access hub: a removal built inside the 50 ms window carries an addition al
     try testing.expect(b.shouldBuild(hub, 1010));
     try b.buildAll(hub, &l0, f.read(), 5, 1010);
     try testing.expect(l0.copy.?.principal(2) != null);
-    try testing.expect(l0.copy.?.authenticate(10, &H) == .revoked);
+    try testing.expect(l0.copy.?.authenticate(10, &Fixture.hashOf(10)) == .revoked);
     try testing.expect(!b.removalPending(hub));
 }

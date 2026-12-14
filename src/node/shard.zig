@@ -13994,7 +13994,9 @@ test "Shard: an access removal applied on shard 0 moves the fence without buildi
 
     // Nor does one refused against a LIVE key the copy holds (the wrong
     // principal named): only the refusal tells it from a real revoke.
-    _ = try applyAccess(s0, ae.KeyCreate, .access_key_create, .{ .key_id = 2, .principal_id = 1, .sha256 = &sha });
+    // Its own secret: one already a key's is refused.
+    const sha2: [32]u8 = @splat(0xcd);
+    _ = try applyAccess(s0, ae.KeyCreate, .access_key_create, .{ .key_id = 2, .principal_id = 1, .sha256 = &sha2 });
     s0.access_builder.last_build_ms -= 1000;
     _ = try s0.tick(0);
     try std.testing.expect(s0.access_local.copy.?.key(2) != null);

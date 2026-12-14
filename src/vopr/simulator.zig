@@ -2253,7 +2253,11 @@ pub const Simulator = struct {
                 const owner = if (access_machine.key(rd, any_k)) |k| (if (r.uintLessThan(u8, 8) == 0) k.principal_id + 1 else k.principal_id) else any_p;
                 break :blk .{ ae.KeyRevoke.encodeInto(buf, .{ .key_id = any_k, .principal_id = owner }) catch return, .access_key_revoke };
             },
-            8 => .{ ae.KeyId.encodeInto(buf, .{ .key_id = any_k }) catch return, .access_key_delete },
+            8 => blk: {
+                // Mostly its own hash, now and then another key's.
+                const s = A.sha(if (r.uintLessThan(u8, 8) == 0) any_k +% 1 else any_k);
+                break :blk .{ ae.KeyDelete.encodeInto(buf, .{ .key_id = any_k, .sha256 = &s }) catch return, .access_key_delete };
+            },
             9...10 => .{ ae.GrantSet.encodeInto(buf, .{ .principal_id = any_p, .role = @fromBackingInt(@intCast(r.intRangeAtMost(u8, 1, 3))), .pattern = A.PATTERNS[r.uintLessThan(usize, A.PATTERNS.len)] }) catch return, .access_grant },
             11...12 => .{ ae.Ungrant.encodeInto(buf, .{ .principal_id = any_p, .pattern = A.PATTERNS[r.uintLessThan(usize, A.PATTERNS.len)] }) catch return, .access_ungrant },
             13...14 => .{ ae.Enable.encodeInto(buf, .{ .principal_id = any_p, .enabled = r.boolean() }) catch return, .access_principal_enable },

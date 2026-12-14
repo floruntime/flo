@@ -78,7 +78,7 @@ pub fn classOf(t: EntryType) Class {
         .namespace_create, .namespace_alter => .never,
         // Access rows are capped by count (`MAX_KEYS`, 64 grants each), not
         // by the budget: a refused revoke would leave a key working.
-        .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete => .never,
+        .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete, .access_auth_init => .never,
         // Held by the runs machine too: past the share a signal is refused,
         // but one that wakes its run is taken within a slack.
         .workflow_signal => .own,

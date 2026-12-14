@@ -117,13 +117,14 @@ pub const EXEMPT = [_]u16{
     57,
     // history.wf: a workflow run's history rows, bounded on disk instead
     70,
-    // access: principal, name, key, grant, meta; bounded by count
-    // (`MAX_KEYS` keys and principals, 64 grants each)
+    // access: principal, name, key, grant, meta, hash; bounded by count
+    // (`MAX_KEYS` keys and principals, 64 grants each, one hash a key)
     84,
     85,
     86,
     87,
     88,
+    91,
 };
 
 fn listed(comptime set: []const u16, comptime id: u16) bool {

@@ -1639,8 +1639,8 @@ pub const Access = struct {
     scratch: std.heap.ArenaAllocator,
     allocator: Allocator,
 
-    pub const FAMILIES = [_]u16{ access_machine.PrincipalFam.ID, access_machine.NameFam.ID, access_machine.KeyFam.ID, access_machine.GrantFam.ID, access_machine.MetaFam.ID };
-    pub const NAMES = [_][]const u8{ "access.principal", "access.name", "access.key", "access.grant", "access.meta" };
+    pub const FAMILIES = [_]u16{ access_machine.PrincipalFam.ID, access_machine.NameFam.ID, access_machine.KeyFam.ID, access_machine.GrantFam.ID, access_machine.MetaFam.ID, access_machine.HashFam.ID };
+    pub const NAMES = [_][]const u8{ "access.principal", "access.name", "access.key", "access.grant", "access.meta", "access.hash" };
     /// The patterns the workload grants and the namespaces the copy check
     /// asks about: each pattern matches some of them and misses others.
     pub const PATTERNS = [_][]const u8{ "*", "team-a-*", "orders", "team-b-x" };
@@ -1672,7 +1672,7 @@ pub const Access = struct {
     }
 
     pub fn owns(entry_type: u8) bool {
-        return entry_type >= @backingInt(entry_mod.EntryType.access_principal_create) and entry_type <= @backingInt(entry_mod.EntryType.access_principal_delete);
+        return entry_type >= @backingInt(entry_mod.EntryType.access_principal_create) and entry_type <= @backingInt(entry_mod.EntryType.access_auth_init);
     }
 
     pub fn read(self: *const Access) view_mod.ReadView {
@@ -1733,8 +1733,9 @@ pub const Access = struct {
         var kit = rd.range(access_machine.KeyFam, "");
         while (kit.next() catch return "a key row doesn't decode") |rec| {
             const id = std.mem.readInt(u64, rec.key[1..9], .big);
-            if (id < access_machine.FIRST_ID or id >= m.next_key_id) return "a key holds an id it was never given";
+            if (!access_machine.offServer(id) and (id < access_machine.FIRST_ID or id >= m.next_key_id)) return "a key holds an id it was never given";
             const k = rec.value.v;
+            if (access_machine.keyByHash(rd, k.sha256) != id) return "a key's hash doesn't lead back to it";
             if (!k.revoked) {
                 if (access_machine.principal(rd, k.principal_id) == null) return "a live key's principal is gone";
                 const g = live.getOrPut(self.allocator, k.principal_id) catch @panic("sim OOM");
@@ -1743,6 +1744,11 @@ pub const Access = struct {
             keys += 1;
         }
         if (keys != m.keys) return "the key count isn't the keys held";
+        var hashes: u32 = 0;
+        var hit = rd.range(access_machine.HashFam, "");
+        while (hit.next() catch return "a hash row doesn't decode") |_| hashes += 1;
+        if (hashes != keys) return "a hash row is held for no key";
+        if (m.admin_key_id != 0 and !access_machine.offServer(m.admin_key_id)) return "the first admin's key id isn't an off-server id";
         pit = rd.range(access_machine.PrincipalFam, "");
         while (pit.next() catch unreachable) |rec| {
             const id = std.mem.readInt(u64, rec.key[1..9], .big);

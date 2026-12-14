@@ -398,11 +398,11 @@ test "access table: a build holds an addition past the watermark back, and takes
     defer c1.destroy(testing.allocator);
     // The key's create isn't flushed: past the horizon, not unknown.
     try testing.expectEqual(@as(u64, 10), c1.next_key_id);
-    try testing.expectEqual(Authentication.not_visible, c1.authenticate(10, &H));
+    try testing.expectEqual(Authentication.not_visible, c1.authenticate(10, &Fixture.hashOf(10)));
     try testing.expectEqual(@as(u64, 2), c1.oldest_unflushed);
     const c2 = try build(testing.allocator, f.read(), c1, stampAt(2, 2));
     defer c2.destroy(testing.allocator);
-    try testing.expectEqual(Authentication{ .ok = 1 }, c2.authenticate(10, &H));
+    try testing.expectEqual(Authentication{ .ok = 1 }, c2.authenticate(10, &Fixture.hashOf(10)));
     try testing.expectEqual(@as(u64, 0), c2.oldest_unflushed);
     var wrong = H;
     wrong[0] ^= 1;
@@ -423,12 +423,12 @@ test "access table: interleaving A, a removal build between a create's apply and
     _ = try f.run(ae.KeyRevoke, .access_key_revoke, 5, .{ .key_id = 11, .principal_id = 1 });
     const b1 = try build(testing.allocator, f.read(), c0, stampAt(2, 3));
     defer b1.destroy(testing.allocator);
-    try testing.expectEqual(Authentication.revoked, b1.authenticate(11, &H));
-    try testing.expectEqual(Authentication.not_visible, b1.authenticate(12, &H));
+    try testing.expectEqual(Authentication.revoked, b1.authenticate(11, &Fixture.hashOf(11)));
+    try testing.expectEqual(Authentication.not_visible, b1.authenticate(12, &Fixture.hashOf(12)));
     const b2 = try build(testing.allocator, f.read(), b1, stampAt(3, 5));
     defer b2.destroy(testing.allocator);
-    try testing.expectEqual(Authentication{ .ok = 1 }, b2.authenticate(12, &H));
-    try testing.expectEqual(Authentication.revoked, b2.authenticate(11, &H));
+    try testing.expectEqual(Authentication{ .ok = 1 }, b2.authenticate(12, &Fixture.hashOf(12)));
+    try testing.expectEqual(Authentication.revoked, b2.authenticate(11, &Fixture.hashOf(11)));
 }
 
 test "access table: an unflushed downgrade takes effect at once, an unflushed upgrade waits, a chain settles on the weakest" {
@@ -514,7 +514,7 @@ test "access table: lowers names a revoke, an ungrant, a lower role, a disable a
         .{ .t = .access_principal_delete, .bytes = try ae.PrincipalDelete.encodeInto(&b2[1], .{ .principal_id = 7, .name = "never" }), .want = false },
         .{ .t = .access_principal_create, .bytes = try ae.PrincipalCreate.encodeInto(&b2[2], .{ .principal_id = 3, .name = "new", .grants = .{ .bytes = "", .count = 0 } }), .want = false },
         .{ .t = .access_key_create, .bytes = try ae.KeyCreate.encodeInto(&b2[3], .{ .key_id = 12, .principal_id = 1, .sha256 = &(sb ++ @as([27]u8, @splat(0))) }), .want = false },
-        .{ .t = .access_key_delete, .bytes = try ae.KeyId.encodeInto(&b2[4], .{ .key_id = 11 }), .want = false },
+        .{ .t = .access_key_delete, .bytes = try ae.KeyDelete.encodeInto(&b2[4], .{ .key_id = 11, .sha256 = &Fixture.hashOf(11) }), .want = false },
         .{ .t = .access_principal_enable, .bytes = try ae.Enable.encodeInto(&b2[5], .{ .principal_id = 1, .enabled = true }), .want = false },
         .{ .t = .access_key_revoke, .bytes = try ae.KeyRevoke.encodeInto(&b2[6], .{ .key_id = 11, .principal_id = 1 }), .want = false },
         .{ .t = .access_grant, .bytes = try ae.GrantSet.encodeInto(&b2[7], .{ .principal_id = 1, .role = .writer, .pattern = "orders" }), .want = false },

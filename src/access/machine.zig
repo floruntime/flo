@@ -68,6 +68,23 @@ fn reserved(id: u64) bool {
 /// The first id a principal or key is given; 0 is never one.
 pub const FIRST_ID: u64 = 1;
 
+/// Key ids split in two so neither source can take the other's. Below
+/// this, the replicated counter gives them, to keys made through the
+/// admin socket. From it, a key's id is fixed before the server sees it:
+/// the first admin's, and keys made with `flo auth key generate`. A key
+/// made there enters only through `auth_init`, which never moves the
+/// counter, so a counter id is never one a file already holds.
+pub const OFF_SERVER_FIRST: u64 = 1 << 63;
+/// The last off-server id: the two above it are the node's own.
+pub const OFF_SERVER_LAST: u64 = SYSTEM - 1;
+
+pub fn offServer(id: u64) bool {
+    return id >= OFF_SERVER_FIRST and id <= OFF_SERVER_LAST;
+}
+
+/// The first admin's name: kept for `auth_init`, refused to any other.
+pub const ADMIN_NAME = "admin";
+
 pub const PrincipalRow = Record(&.{
     .{ .name = "name", .T = access_entries.Name },
     .{ .name = "enabled", .T = schema.Bool },
@@ -94,11 +111,18 @@ pub const GrantRow = Record(&.{
     .{ .name = "set_index", .T = Int(u64) },
 });
 
+pub const HashRow = Record(&.{
+    .{ .name = "key_id", .T = Int(u64) },
+});
+
 pub const Meta = Record(&.{
     .{ .name = "next_principal_id", .T = Int(u64) },
     .{ .name = "next_key_id", .T = Int(u64) },
     .{ .name = "principals", .T = Int(u32) },
     .{ .name = "keys", .T = Int(u32) },
+    // The first admin's key, set by `auth_init` alone and never cleared,
+    // so keys are initialized once: deleting that key later leaves it set.
+    .{ .name = "admin_key_id", .T = Int(u64) },
 });
 
 pub const PrincipalFam = view_mod.Family(84, "access.principal", .shard, Stored(PrincipalRow));
@@ -106,8 +130,13 @@ pub const NameFam = view_mod.Family(85, "access.name", .shard, Stored(NameRow));
 pub const KeyFam = view_mod.Family(86, "access.key", .shard, Stored(KeyRow));
 pub const GrantFam = view_mod.Family(87, "access.grant", .shard, Stored(GrantRow));
 pub const MetaFam = view_mod.Family(88, "access.meta", .shard, Stored(Meta));
+/// Keyed by a key's SHA-256: its key id. A hash is one key's across every
+/// principal, so a create retried with the same secret finds the key it
+/// made rather than making a second. Only shard 0's rows read it; the copy
+/// shards authorize against doesn't hold it.
+pub const HashFam = view_mod.Family(91, "access.hash", .shard, Stored(HashRow));
 
-pub const INITIAL: Meta.Value = .{ .next_principal_id = FIRST_ID, .next_key_id = FIRST_ID, .principals = 0, .keys = 0 };
+pub const INITIAL: Meta.Value = .{ .next_principal_id = FIRST_ID, .next_key_id = FIRST_ID, .principals = 0, .keys = 0, .admin_key_id = 0 };
 
 const META_KEY = "ids";
 /// An id's key bytes: big-endian, so a family iterates in id order.
@@ -143,6 +172,13 @@ fn nameKey(buf: *[1 + access_entries.Name.bound]u8, name: []const u8) []const u8
 
 fn metaKey(buf: *[1 + META_KEY.len]u8) []const u8 {
     return view_mod.key(buf, "", META_KEY) catch unreachable;
+}
+
+const HASH_KEY_LEN = 1 + 32;
+
+fn hashKey(buf: *[HASH_KEY_LEN]u8, sha256: []const u8) []const u8 {
+    std.debug.assert(sha256.len == 32);
+    return view_mod.key(buf, "", sha256) catch unreachable;
 }
 
 /// Why `p` can't be a grant's pattern, or null: an exact namespace name,
@@ -200,6 +236,14 @@ pub fn key(read: ReadView, id: u64) ?KeyRow.Value {
     return if (got) |s| s.v else null;
 }
 
+/// The key whose secret hashes to `sha256`, or null.
+pub fn keyByHash(read: ReadView, sha256: []const u8) ?u64 {
+    if (sha256.len != 32) return null;
+    var kb: [HASH_KEY_LEN]u8 = undefined;
+    const got = read.get(HashFam, hashKey(&kb, sha256)) catch unreachable;
+    return if (got) |s| s.v.key_id else null;
+}
+
 pub fn grant(read: ReadView, principal_id: u64, pattern: []const u8) ?GrantRow.Value {
     if (pattern.len > access_entries.Pattern.bound) return null;
     var kb: [GRANT_KEY_LEN]u8 = undefined;
@@ -245,6 +289,22 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
             std.mem.writeInt(u64, &idb, c.principal_id, .big);
             try out.add(PrincipalFam.ID, "", &idb);
             try out.add(MetaFam.ID, "", meta_k);
+            if (c.sha256.len == 32) try out.add(HashFam.ID, "", c.sha256);
+        },
+        .access_auth_init => {
+            var d: schema.Diagnostic = .{};
+            const c = access_entries.AuthInit.decodeAll(e.payload, &d) catch return;
+            std.mem.writeInt(u64, &idb, c.principal_id, .big);
+            try out.add(PrincipalFam.ID, "", &idb);
+            var gk: [8 + 1]u8 = undefined;
+            @memcpy(gk[0..8], &idb);
+            gk[8] = '*';
+            try out.add(GrantFam.ID, "", &gk);
+            try out.add(NameFam.ID, "", ADMIN_NAME);
+            std.mem.writeInt(u64, &idb, c.key_id, .big);
+            try out.add(KeyFam.ID, "", &idb);
+            try out.add(MetaFam.ID, "", meta_k);
+            if (c.sha256.len == 32) try out.add(HashFam.ID, "", c.sha256);
         },
         .access_key_revoke => {
             var d: schema.Diagnostic = .{};
@@ -256,10 +316,11 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
         },
         .access_key_delete => {
             var d: schema.Diagnostic = .{};
-            const c = access_entries.KeyId.decodeAll(e.payload, &d) catch return;
+            const c = access_entries.KeyDelete.decodeAll(e.payload, &d) catch return;
             std.mem.writeInt(u64, &idb, c.key_id, .big);
             try out.add(KeyFam.ID, "", &idb);
             try out.add(MetaFam.ID, "", meta_k);
+            if (c.sha256.len == 32) try out.add(HashFam.ID, "", c.sha256);
         },
         .access_principal_delete => {
             var d: schema.Diagnostic = .{};
@@ -306,7 +367,8 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
         .access_principal_create => try applyPrincipalCreate(view, e, try decode(access_entries.PrincipalCreate, e), out),
         .access_key_create => try applyKeyCreate(view, e, try decode(access_entries.KeyCreate, e), out),
         .access_key_revoke => try applyKeyRevoke(view, try decode(access_entries.KeyRevoke, e), out),
-        .access_key_delete => try applyKeyDelete(view, try decode(access_entries.KeyId, e), out),
+        .access_key_delete => try applyKeyDelete(view, try decode(access_entries.KeyDelete, e), out),
+        .access_auth_init => try applyAuthInit(view, e, try decode(access_entries.AuthInit, e), out),
         .access_grant => try applyGrant(view, e, try decode(access_entries.GrantSet, e), out),
         .access_ungrant => try applyUngrant(view, try decode(access_entries.Ungrant, e), out),
         .access_principal_enable => try applyEnable(view, e, try decode(access_entries.Enable, e), out),
@@ -327,6 +389,9 @@ fn putMeta(view: *View, m: Meta.Value) ApplyError!void {
 
 fn applyPrincipalCreate(view: *View, e: *const Entry, c: access_entries.PrincipalCreate.Value, out: *Result) ApplyError!void {
     if (ns_machine.nameRefusal(c.name)) |why| return out.refuse(.bad_request, .malformed, why);
+    // Only `auth_init` makes `admin`, with its grant and key in the same
+    // entry: one made here first would be an admin without them.
+    if (std.mem.eql(u8, c.name, ADMIN_NAME)) return out.refuse(.bad_request, .reserved_key, "the name admin is kept for the first admin");
     const m = try getMeta(view);
     if (reserved(c.principal_id)) return out.refuse(.bad_request, .reserved_key, "principal id reserved for the node");
     if (c.principal_id < m.next_principal_id) return out.refuse(.conflict, .condition_failed, "principal id already given");
@@ -356,15 +421,20 @@ fn applyPrincipalCreate(view: *View, e: *const Entry, c: access_entries.Principa
     var ib: [ID_KEY_LEN]u8 = undefined;
     try view.put(PrincipalFam, idKey(&ib, c.principal_id), .{ .v = .{ .name = c.name, .enabled = true, .enabled_index = e.header.index, .created_index = e.header.index, .grants = distinct, .live_keys = 0 } });
     try view.put(NameFam, nk, .{ .v = .{ .principal_id = c.principal_id } });
-    try putMeta(view, .{ .next_principal_id = c.principal_id + 1, .next_key_id = m.next_key_id, .principals = m.principals + 1, .keys = m.keys });
+    try putMeta(view, .{ .next_principal_id = c.principal_id + 1, .next_key_id = m.next_key_id, .principals = m.principals + 1, .keys = m.keys, .admin_key_id = m.admin_key_id });
 }
 
 fn applyKeyCreate(view: *View, e: *const Entry, c: access_entries.KeyCreate.Value, out: *Result) ApplyError!void {
     if (c.sha256.len != 32) return out.refuse(.bad_request, .malformed, "a key's hash is 32 bytes");
     const m = try getMeta(view);
     if (reserved(c.key_id)) return out.refuse(.bad_request, .reserved_key, "key id reserved for the node");
+    if (c.key_id >= OFF_SERVER_FIRST) return out.refuse(.bad_request, .reserved_key, "key id in the range kept for keys made off the server");
     if (c.key_id < m.next_key_id) return out.refuse(.conflict, .condition_failed, "key id already given");
     if (m.keys >= MAX_KEYS) return out.refuse(.limit, .out_of_range, "4096 keys exist, revoked ones included; delete a revoked key to make room");
+    var hb: [HASH_KEY_LEN]u8 = undefined;
+    const hk = hashKey(&hb, c.sha256);
+    // Names nothing of the key that holds it: it may be another principal's.
+    if (try view.get(HashFam, hk) != null) return out.refuse(.conflict, .condition_failed, "a key with this secret exists");
     var pb: [ID_KEY_LEN]u8 = undefined;
     const pk = idKey(&pb, c.principal_id);
     const p = (try view.get(PrincipalFam, pk)) orelse return out.refuse(.not_found, .not_found, "no such principal");
@@ -373,7 +443,8 @@ fn applyKeyCreate(view: *View, e: *const Entry, c: access_entries.KeyCreate.Valu
     try view.put(PrincipalFam, pk, .{ .v = pv });
     var kb: [ID_KEY_LEN]u8 = undefined;
     try view.put(KeyFam, idKey(&kb, c.key_id), .{ .v = .{ .principal_id = c.principal_id, .sha256 = c.sha256, .revoked = false, .created_index = e.header.index } });
-    try putMeta(view, .{ .next_principal_id = m.next_principal_id, .next_key_id = c.key_id + 1, .principals = m.principals, .keys = m.keys + 1 });
+    try view.put(HashFam, hk, .{ .v = .{ .key_id = c.key_id } });
+    try putMeta(view, .{ .next_principal_id = m.next_principal_id, .next_key_id = c.key_id + 1, .principals = m.principals, .keys = m.keys + 1, .admin_key_id = m.admin_key_id });
 }
 
 fn applyKeyRevoke(view: *View, c: access_entries.KeyRevoke.Value, out: *Result) ApplyError!void {
@@ -410,17 +481,53 @@ fn applyPrincipalDelete(view: *View, c: access_entries.PrincipalDelete.Value, ou
     try view.delete(NameFam, nameKey(&nb, p.v.name));
     try view.delete(PrincipalFam, pk);
     const m = try getMeta(view);
-    try putMeta(view, .{ .next_principal_id = m.next_principal_id, .next_key_id = m.next_key_id, .principals = m.principals - 1, .keys = m.keys });
+    try putMeta(view, .{ .next_principal_id = m.next_principal_id, .next_key_id = m.next_key_id, .principals = m.principals - 1, .keys = m.keys, .admin_key_id = m.admin_key_id });
 }
 
-fn applyKeyDelete(view: *View, c: access_entries.KeyId.Value, out: *Result) ApplyError!void {
+fn applyKeyDelete(view: *View, c: access_entries.KeyDelete.Value, out: *Result) ApplyError!void {
     var kb: [ID_KEY_LEN]u8 = undefined;
     const k = idKey(&kb, c.key_id);
     const row = (try view.get(KeyFam, k)) orelse return out.refuse(.not_found, .not_found, "no such key");
+    if (!std.mem.eql(u8, row.v.sha256, c.sha256)) return out.refuse(.bad_request, .condition_failed, "the key has another hash");
     if (!row.v.revoked) return out.refuse(.conflict, .condition_failed, "only a revoked key is deleted; revoke it first");
     try view.delete(KeyFam, k);
+    var hb: [HASH_KEY_LEN]u8 = undefined;
+    try view.delete(HashFam, hashKey(&hb, c.sha256));
     const m = try getMeta(view);
-    try putMeta(view, .{ .next_principal_id = m.next_principal_id, .next_key_id = m.next_key_id, .principals = m.principals, .keys = m.keys - 1 });
+    try putMeta(view, .{ .next_principal_id = m.next_principal_id, .next_key_id = m.next_key_id, .principals = m.principals, .keys = m.keys - 1, .admin_key_id = m.admin_key_id });
+}
+
+/// The first admin, whole or not at all: every check before any write. It
+/// is the one writer of `admin_key_id`, and once that is set it refuses,
+/// so keys are initialized once whatever later happens to that key.
+fn applyAuthInit(view: *View, e: *const Entry, c: access_entries.AuthInit.Value, out: *Result) ApplyError!void {
+    if (c.sha256.len != 32) return out.refuse(.bad_request, .malformed, "a key's hash is 32 bytes");
+    const m = try getMeta(view);
+    if (m.admin_key_id != 0) return out.refuse(.conflict, .condition_failed, "keys are already initialized");
+    if (reserved(c.principal_id)) return out.refuse(.bad_request, .reserved_key, "principal id reserved for the node");
+    if (c.principal_id < m.next_principal_id) return out.refuse(.conflict, .condition_failed, "principal id already given");
+    if (!offServer(c.key_id)) return out.refuse(.bad_request, .reserved_key, "the first admin's key id must be in the range kept for keys made off the server");
+    if (m.principals >= MAX_PRINCIPALS) return out.refuse(.limit, .out_of_range, "the most principals exist");
+    if (m.keys >= MAX_KEYS) return out.refuse(.limit, .out_of_range, "4096 keys exist, revoked ones included; delete a revoked key to make room");
+    var nb: [1 + access_entries.Name.bound]u8 = undefined;
+    const nk = nameKey(&nb, ADMIN_NAME);
+    if (try view.get(NameFam, nk) != null) return out.refuse(.conflict, .condition_failed, "a principal named admin exists");
+    var kb: [ID_KEY_LEN]u8 = undefined;
+    const k = idKey(&kb, c.key_id);
+    if (try view.get(KeyFam, k) != null) return out.refuse(.conflict, .condition_failed, "the first admin's key id is taken");
+    var hb: [HASH_KEY_LEN]u8 = undefined;
+    const hk = hashKey(&hb, c.sha256);
+    if (try view.get(HashFam, hk) != null) return out.refuse(.conflict, .condition_failed, "another key has the first admin's secret: revoke and delete that key, then restart the node");
+
+    var gk: [GRANT_KEY_LEN]u8 = undefined;
+    try view.put(GrantFam, grantKey(&gk, c.principal_id, "*"), .{ .v = .{ .role = .admin, .set_index = e.header.index } });
+    var ib: [ID_KEY_LEN]u8 = undefined;
+    try view.put(PrincipalFam, idKey(&ib, c.principal_id), .{ .v = .{ .name = ADMIN_NAME, .enabled = true, .enabled_index = e.header.index, .created_index = e.header.index, .grants = 1, .live_keys = 1 } });
+    try view.put(NameFam, nk, .{ .v = .{ .principal_id = c.principal_id } });
+    try view.put(KeyFam, k, .{ .v = .{ .principal_id = c.principal_id, .sha256 = c.sha256, .revoked = false, .created_index = e.header.index } });
+    try view.put(HashFam, hk, .{ .v = .{ .key_id = c.key_id } });
+    // The counter is the socket's: an off-server id never moves it.
+    try putMeta(view, .{ .next_principal_id = c.principal_id + 1, .next_key_id = m.next_key_id, .principals = m.principals + 1, .keys = m.keys + 1, .admin_key_id = c.key_id });
 }
 
 fn applyGrant(view: *View, e: *const Entry, c: access_entries.GrantSet.Value, out: *Result) ApplyError!void {
@@ -470,8 +577,8 @@ fn applyEnable(view: *View, e: *const Entry, c: access_entries.Enable.Value, out
 
 pub const machine: machine_mod.Machine = .{
     .name = "access",
-    .entry_types = &.{ .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete },
-    .families = &.{ machine_mod.info(PrincipalFam), machine_mod.info(NameFam), machine_mod.info(KeyFam), machine_mod.info(GrantFam), machine_mod.info(MetaFam) },
+    .entry_types = &.{ .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete, .access_auth_init },
+    .families = &.{ machine_mod.info(PrincipalFam), machine_mod.info(NameFam), machine_mod.info(KeyFam), machine_mod.info(GrantFam), machine_mod.info(MetaFam), machine_mod.info(HashFam) },
     .keys = keys,
     .apply = apply,
 };
@@ -480,8 +587,6 @@ pub const machine: machine_mod.Machine = .{
 
 const testing = std.testing;
 const Store = @import("../contract/store.zig").Store;
-
-const HASH: [32]u8 = @splat(0xab);
 
 pub const Fixture = struct {
     store: Store,
@@ -524,8 +629,25 @@ pub const Fixture = struct {
         return f.run(access_entries.PrincipalCreate, .access_principal_create, index, .{ .principal_id = id, .name = name, .grants = .{ .bytes = lb[0..w.pos], .count = @intCast(grants.len) } });
     }
 
+    /// A test key's hash: its id's, so every key has its own.
+    pub fn hashOf(key_id: u64) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&key_id), &out, .{});
+        return out;
+    }
+
     pub fn keyCreate(f: *Fixture, index: u64, key_id: u64, principal_id: u64) !?@import("../protocol/proto.zig").Reason {
-        return f.run(access_entries.KeyCreate, .access_key_create, index, .{ .key_id = key_id, .principal_id = principal_id, .sha256 = &HASH });
+        const h = hashOf(key_id);
+        return f.run(access_entries.KeyCreate, .access_key_create, index, .{ .key_id = key_id, .principal_id = principal_id, .sha256 = &h });
+    }
+
+    pub fn keyDelete(f: *Fixture, index: u64, key_id: u64) !?@import("../protocol/proto.zig").Reason {
+        const h = hashOf(key_id);
+        return f.run(access_entries.KeyDelete, .access_key_delete, index, .{ .key_id = key_id, .sha256 = &h });
+    }
+
+    pub fn authInit(f: *Fixture, index: u64, principal_id: u64, key_id: u64, sha256: []const u8) !?@import("../protocol/proto.zig").Reason {
+        return f.run(access_entries.AuthInit, .access_auth_init, index, .{ .principal_id = principal_id, .key_id = key_id, .sha256 = sha256 });
     }
 };
 
@@ -545,7 +667,7 @@ test "access machine: a principal is created with its grants; a key is given to 
     const k = key(f.read(), 10).?;
     try testing.expectEqual(@as(u64, 1), k.principal_id);
     try testing.expect(!k.revoked);
-    try testing.expectEqual(Meta.Value{ .next_principal_id = 2, .next_key_id = 11, .principals = 1, .keys = 1 }, meta(f.read()));
+    try testing.expectEqual(Meta.Value{ .next_principal_id = 2, .next_key_id = 11, .principals = 1, .keys = 1, .admin_key_id = 0 }, meta(f.read()));
 }
 
 test "access machine: every refusal is a named no-op that writes nothing; only a non-shard-0 entry halts" {
@@ -566,7 +688,7 @@ test "access machine: every refusal is a named no-op that writes nothing; only a
     try testing.expect(try f.keyCreate(10, 8, 99) != null);
     // Revoke unknown; delete unrevoked; ungrant absent; enable enabled.
     try testing.expect(try f.run(access_entries.KeyRevoke, .access_key_revoke, 11, .{ .key_id = 99, .principal_id = 5 }) != null);
-    try testing.expect(try f.run(access_entries.KeyId, .access_key_delete, 12, .{ .key_id = 7 }) != null);
+    try testing.expect(try f.keyDelete(12, 7) != null);
     try testing.expect(try f.run(access_entries.Ungrant, .access_ungrant, 13, .{ .principal_id = 5, .pattern = "x" }) != null);
     try testing.expect(try f.run(access_entries.Enable, .access_principal_enable, 14, .{ .principal_id = 5, .enabled = true }) != null);
     try testing.expectEqual(before, meta(f.read()));
@@ -595,7 +717,7 @@ test "access machine: a grant sets one role per pattern and counts toward 64; un
     try testing.expectEqual(null, try f.keyCreate(202, 1, 1));
     try testing.expectEqual(null, try f.run(access_entries.KeyRevoke, .access_key_revoke, 203, .{ .key_id = 1, .principal_id = 1 }));
     try testing.expect(key(f.read(), 1).?.revoked);
-    try testing.expectEqual(null, try f.run(access_entries.KeyId, .access_key_delete, 204, .{ .key_id = 1 }));
+    try testing.expectEqual(null, try f.keyDelete(204, 1));
     try testing.expect(key(f.read(), 1) == null);
     try testing.expectEqual(@as(u32, 0), meta(f.read()).keys);
     // A deleted key's id is never given again.
@@ -653,4 +775,79 @@ test "access machine: key ids reserved for the node are refused; a pattern named
     try testing.expect(try f.keyCreate(3, SYSTEM, 1) != null);
     try testing.expectEqual(@as(u32, 0), meta(f.read()).keys);
     try testing.expectEqual(null, try f.keyCreate(4, 1, 1));
+}
+
+test "access machine: auth_init writes the first admin whole, keeps the counter, and is refused once keys are initialized" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const kid = OFF_SERVER_FIRST + 7;
+    const h = Fixture.hashOf(kid);
+    try testing.expectEqual(null, try f.authInit(1, 1, kid, &h));
+    const p = principal(f.read(), 1).?;
+    try testing.expectEqualStrings(ADMIN_NAME, p.name);
+    try testing.expectEqual(@as(u32, 1), p.grants);
+    try testing.expectEqual(@as(u32, 1), p.live_keys);
+    try testing.expectEqual(Role.admin, grant(f.read(), 1, "*").?.role);
+    try testing.expectEqual(@as(?u64, 1), principalByName(f.read(), ADMIN_NAME));
+    try testing.expectEqual(@as(u64, 1), key(f.read(), kid).?.principal_id);
+    try testing.expectEqual(@as(?u64, kid), keyByHash(f.read(), &h));
+    // The off-server id leaves the socket's counter where it was.
+    try testing.expectEqual(Meta.Value{ .next_principal_id = 2, .next_key_id = FIRST_ID, .principals = 1, .keys = 1, .admin_key_id = kid }, meta(f.read()));
+    try testing.expectEqual(null, try f.keyCreate(2, 1, 1));
+
+    // Once set, never again: not after its key is revoked and deleted.
+    const h2 = Fixture.hashOf(kid + 1);
+    try testing.expect(try f.authInit(3, 2, kid + 1, &h2) != null);
+    try testing.expectEqual(null, try f.run(access_entries.KeyRevoke, .access_key_revoke, 4, .{ .key_id = kid, .principal_id = 1 }));
+    try testing.expectEqual(null, try f.keyDelete(5, kid));
+    try testing.expect(try f.authInit(6, 2, kid + 1, &h2) != null);
+    try testing.expectEqual(kid, meta(f.read()).admin_key_id);
+}
+
+test "access machine: auth_init refuses a counter-range key id, a secret another key has, and a bad hash, writing nothing" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    try testing.expectEqual(null, try f.principalCreate(1, 1, "ci", &.{}));
+    try testing.expectEqual(null, try f.keyCreate(2, 1, 1));
+    const before = meta(f.read());
+    const taken = Fixture.hashOf(1);
+    const fresh = Fixture.hashOf(OFF_SERVER_FIRST);
+    // A counter id; the node's own ids; a secret key 1 holds; a short hash.
+    try testing.expect(try f.authInit(3, 2, 5, &fresh) != null);
+    try testing.expect(try f.authInit(4, 2, SYSTEM, &fresh) != null);
+    try testing.expect(try f.authInit(5, 2, LOCAL_ADMIN, &fresh) != null);
+    try testing.expect(try f.authInit(6, 2, OFF_SERVER_FIRST, &taken) != null);
+    try testing.expect(try f.authInit(7, 2, OFF_SERVER_FIRST, fresh[0..31]) != null);
+    // A principal id already given.
+    try testing.expect(try f.authInit(8, 1, OFF_SERVER_FIRST, &fresh) != null);
+    try testing.expectEqual(before, meta(f.read()));
+    try testing.expect(principalByName(f.read(), ADMIN_NAME) == null);
+    try testing.expect(key(f.read(), OFF_SERVER_FIRST) == null);
+    try testing.expect(keyByHash(f.read(), &fresh) == null);
+    try testing.expectEqual(null, try f.authInit(9, 2, OFF_SERVER_LAST, &fresh));
+}
+
+test "access machine: the name admin is kept for auth_init; a key created takes a counter id and a secret no other key has; delete frees the secret" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    try testing.expect(try f.principalCreate(1, 1, ADMIN_NAME, &.{}) != null);
+    try testing.expectEqual(null, try f.principalCreate(2, 1, "ci", &.{}));
+    try testing.expectEqual(null, try f.principalCreate(3, 2, "other", &.{}));
+    const h = Fixture.hashOf(1);
+    try testing.expect(try f.run(access_entries.KeyCreate, .access_key_create, 4, .{ .key_id = OFF_SERVER_FIRST, .principal_id = 1, .sha256 = &h }) != null);
+    try testing.expectEqual(null, try f.keyCreate(5, 1, 1));
+    try testing.expectEqual(@as(?u64, 1), keyByHash(f.read(), &h));
+    // The same secret again, for either principal.
+    try testing.expect(try f.run(access_entries.KeyCreate, .access_key_create, 6, .{ .key_id = 2, .principal_id = 1, .sha256 = &h }) != null);
+    try testing.expect(try f.run(access_entries.KeyCreate, .access_key_create, 7, .{ .key_id = 2, .principal_id = 2, .sha256 = &h }) != null);
+    try testing.expectEqual(@as(u32, 1), meta(f.read()).keys);
+    // A delete naming another hash is refused; the right one frees it.
+    try testing.expectEqual(null, try f.run(access_entries.KeyRevoke, .access_key_revoke, 8, .{ .key_id = 1, .principal_id = 1 }));
+    const other = Fixture.hashOf(2);
+    try testing.expect(try f.run(access_entries.KeyDelete, .access_key_delete, 9, .{ .key_id = 1, .sha256 = &other }) != null);
+    try testing.expect(key(f.read(), 1) != null);
+    try testing.expectEqual(null, try f.keyDelete(10, 1));
+    try testing.expect(keyByHash(f.read(), &h) == null);
+    try testing.expectEqual(null, try f.run(access_entries.KeyCreate, .access_key_create, 11, .{ .key_id = 2, .principal_id = 2, .sha256 = &h }));
+    try testing.expectEqual(@as(?u64, 2), keyByHash(f.read(), &h));
 }
