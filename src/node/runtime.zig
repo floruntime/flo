@@ -133,6 +133,8 @@ pub const RuntimeConfig = struct {
     max_connections: u32 = 0,
     /// `[server] request_receive_timeout_ms`: each shard's receive deadline.
     request_receive_timeout_ms: u32 = 15_000,
+    /// How many of those one address may hold; 0 = no per-address cap.
+    max_connections_per_address: u32 = @import("acceptor.zig").DEFAULT_CONNECTIONS_PER_ADDRESS,
     /// With async_flush, refuse new writes once flushing has been failing for
     /// this many seconds, or this many MiB sit unflushed — rather than ack more
     /// writes that aren't on disk. 0 on either disables that bound. No effect
@@ -367,6 +369,9 @@ pub const Runtime = struct {
     /// whether or not metrics are on, and lives as long as the shards and the
     /// acceptor that point at it.
     active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Client connections per peer address, for the same lifetime: the
+    /// acceptor takes a slot, the closing shard gives it back.
+    per_address: @import("acceptor.zig").PerAddress,
 
     /// Per-shard state. Each shard runs on its own thread.
     shards: ?[]Shard,
@@ -508,6 +513,7 @@ pub const Runtime = struct {
             .data_dir_lock = null,
             .peer_mailboxes_slice = null,
             .peer_shards_slice = null,
+            .per_address = .init(allocator, config.max_connections_per_address),
         };
     }
 
@@ -531,6 +537,7 @@ pub const Runtime = struct {
         if (self.started) {
             self.stop();
         }
+        defer self.per_address.deinit();
 
         // Clean up dashboard
         if (self.dashboard_server) |server| {
@@ -925,6 +932,7 @@ pub const Runtime = struct {
         // Also wire shard back-pointers for handlers that need Raft access.
         for (0..self.shard_count) |i| {
             shards[i].active_connections = &self.active_connections;
+            shards[i].per_address = &self.per_address;
             shards[i].worker_handler.heartbeat_timeout_ms = self.config.worker_heartbeat_timeout_ms;
             shards[i].kv_handler.txn_table.max_ops = self.config.max_txn_ops;
             shards[i].kv_handler.txn_table.max_bytes = self.config.max_txn_bytes;
@@ -1102,8 +1110,15 @@ pub const Runtime = struct {
         const cap = acceptor_mod.connectionCap(self.config.max_connections, soft_limit, self.shard_count);
         acceptor.active_connections = &self.active_connections;
         acceptor.max_connections = cap.value;
+        // Sized for the node's cap now, so the table doesn't grow while the
+        // node holds no more than that.
+        if (self.per_address.cap > 0) try self.per_address.reserve(cap.value);
+        acceptor.per_address = &self.per_address;
+        if (self.per_address.cap >= cap.value) {
+            log.warn("[server] max_connections_per_address = {d} is at or above the {d} client connections the node holds, so one address can still take them all; set it lower, or 0 to say the cap is off on purpose", .{ self.per_address.cap, cap.value });
+        }
         if (self.metrics_registry) |m| acceptor.server_metrics = &m.server;
-        log.info("holding up to {d} client connections at once; over that, a connection is accepted and closed", .{cap.value});
+        log.info("holding up to {d} client connections at once, {d} from any one address; over that, a connection is accepted and closed", .{ cap.value, self.per_address.cap });
         if (cap.limit_unreadable) {
             log.warn("could not read the open-file limit; holding a fixed {d} client connections. Set [server] max_connections, or check the limit", .{cap.value});
         } else if (cap.floored or cap.value < 1024) {
@@ -2060,6 +2075,17 @@ test "Runtime: a cluster member's shutdown writes nothing to its metrics after f
     a_up = false;
     try std.testing.expectEqual(@as(usize, 2), poison.kept_n);
     try std.testing.expect(poison.untouched());
+}
+
+test "runtime: the per-address connection cap reaches the shared table, and 0 leaves it off" {
+    inline for (.{ 0, 5 }) |cap| {
+        var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .max_connections_per_address = cap });
+        defer runtime.deinit();
+        try std.testing.expectEqual(@as(u32, cap), runtime.per_address.cap);
+    }
+    var defaults = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0 });
+    defer defaults.deinit();
+    try std.testing.expectEqual(@import("acceptor.zig").DEFAULT_CONNECTIONS_PER_ADDRESS, defaults.per_address.cap);
 }
 
 test "Runtime: a cluster member, first or joining, is refused snapshots; a server alone takes them, and any role takes off" {

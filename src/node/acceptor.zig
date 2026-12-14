@@ -14,9 +14,10 @@
 //!
 //! ## FD Hand-Off
 //!
-//! All threads share the same process fd table, so the Acceptor just
-//! writes the `i32` fd through a pipe. The shard's Reactor wakes on
-//! the pipe becoming readable, reads the fd, and registers it.
+//! All threads share the same process fd table, so the Acceptor writes a
+//! `Handoff` (the fd and the peer address it was counted under) through a
+//! pipe. The shard's Reactor wakes on the pipe becoming readable, reads it,
+//! and registers the fd.
 
 const std = @import("std");
 const log = @import("stdx").log;
@@ -53,6 +54,180 @@ pub const MAX_CONNECTIONS_CEILING: u32 = 16_384;
 /// The cap when the open-file limit can't be read: a fixed, usable number
 /// rather than a derived one (and never 1), with a warning at start.
 pub const UNREADABLE_LIMIT_CAP: u32 = 1024;
+
+/// How many client connections one address may hold at once, unless
+/// `[server] max_connections_per_address` says otherwise. The node-wide cap
+/// alone lets one source hold every slot, and a held connection need never
+/// send anything.
+pub const DEFAULT_CONNECTIONS_PER_ADDRESS: u32 = 256;
+
+/// What the acceptor writes to a shard's pipe for each connection: one write
+/// of at most PIPE_BUF bytes, so it arrives whole. `peer` is the IPv4 address
+/// (network order) the connection was counted under in `PerAddress`, which
+/// the shard gives back on close; 0 when it wasn't counted (an admin
+/// connection, or no per-address cap). No peer is 0.0.0.0.
+pub const Handoff = extern struct {
+    fd: i32,
+    peer: u32 = 0,
+};
+
+/// Live client connections per peer address, shared by the acceptor (which
+/// takes a slot before hand-off) and the shards (which give it back on
+/// close). Guarded by a mutex: both sides run once per connection, not per
+/// request. An address with no connections has no entry, so the table holds
+/// at most one entry per live connection; `reserve` sizes it for the node's
+/// cap up front, so it doesn't grow while the node holds no more than that.
+pub const PerAddress = struct {
+    mutex: @import("stdx").Mutex = .{},
+    counts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    gpa: std.mem.Allocator,
+    /// Connections one address may hold; 0 = no cap (nothing is counted).
+    cap: u32,
+    /// Entries removed since the table was last rehashed. A removal leaves a
+    /// tombstone that lookups probe past, and the map never clears them by
+    /// itself; with many addresses coming and going, probes grow until a
+    /// take costs microseconds under the lock. Rehashing in place once half
+    /// the capacity is tombstones keeps a probe short, at a cost (one pass
+    /// over the table) spread over those removals.
+    removed: u32 = 0,
+    rehashes: u32 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, cap: u32) PerAddress {
+        return .{ .gpa = gpa, .cap = cap };
+    }
+
+    pub fn deinit(self: *PerAddress) void {
+        self.counts.deinit(self.gpa);
+    }
+
+    /// Room for `connections` addresses, so `take` doesn't allocate while
+    /// the node holds no more than that.
+    pub fn reserve(self: *PerAddress, connections: u32) !void {
+        try self.counts.ensureTotalCapacity(self.gpa, connections);
+    }
+
+    /// Take a slot for `peer`: false when it already holds `cap`, or the
+    /// table can't grow (refused rather than held uncounted).
+    pub fn take(self: *PerAddress, peer: u32) bool {
+        std.debug.assert(self.cap > 0 and peer != 0);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.counts.getOrPut(self.gpa, peer) catch return false;
+        if (!slot.found_existing) slot.value_ptr.* = 0;
+        if (slot.value_ptr.* >= self.cap) return false;
+        slot.value_ptr.* += 1;
+        return true;
+    }
+
+    /// Give back the slot a connection from `peer` took.
+    pub fn release(self: *PerAddress, peer: u32) void {
+        if (peer == 0) return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const held_now = self.counts.getPtr(peer) orelse unreachable; // released more than taken
+        held_now.* -= 1;
+        if (held_now.* > 0) return;
+        _ = self.counts.remove(peer);
+        self.removed += 1;
+        if (self.removed >= @max(self.counts.capacity() / 2, 1)) {
+            self.counts.rehash(std.hash_map.AutoContext(u32){});
+            self.removed = 0;
+            self.rehashes += 1;
+        }
+    }
+
+    pub fn held(self: *PerAddress, peer: u32) u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.counts.get(peer) orelse 0;
+    }
+
+    pub fn addresses(self: *PerAddress) u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.counts.count();
+    }
+};
+
+/// Refusals for an address at its cap, reported at most once a minute for
+/// the whole node however many addresses are refused, each line counting
+/// those since the last. A per-address stamp would go with the address's
+/// entry when its last connection closes, so an address that fills, is
+/// refused and empties again would be reported every cycle.
+pub const RefusalReport = struct {
+    since: u64 = 0,
+    /// When the last line was written (monotonic ms); null = never.
+    last_ms: ?u64 = null,
+
+    pub const EVERY_MS: u64 = 60_000;
+
+    /// Count a refusal at `now_ms`: the number to report, this one
+    /// included, when a line is due.
+    pub fn note(self: *RefusalReport, now_ms: u64) ?u64 {
+        self.since += 1;
+        if (self.last_ms) |last| if (now_ms -| last < EVERY_MS) return null;
+        defer self.since = 0;
+        self.last_ms = now_ms;
+        return self.since;
+    }
+};
+
+test "acceptor: an address holds at most its cap, and an address that closes everything leaves no entry" {
+    var pa = PerAddress.init(std.testing.allocator, 2);
+    defer pa.deinit();
+    const a: u32 = 0x0100007f;
+    const b: u32 = 0x0200007f;
+    try std.testing.expect(pa.take(a));
+    try std.testing.expect(pa.take(a));
+    try std.testing.expect(!pa.take(a)); // at its cap
+    try std.testing.expect(pa.take(b)); // another address isn't
+    try std.testing.expectEqual(@as(u32, 2), pa.held(a));
+    pa.release(a);
+    try std.testing.expect(pa.take(a)); // a closed one frees its slot
+    pa.release(a);
+    pa.release(a);
+    pa.release(b);
+    try std.testing.expectEqual(@as(u32, 0), pa.addresses());
+    pa.release(0); // an uncounted connection gives nothing back
+}
+
+test "acceptor: refusals are reported once a minute for the node, counting those since, however addresses come and go" {
+    var r: RefusalReport = .{};
+    try std.testing.expectEqual(@as(?u64, 1), r.note(0)); // the first is reported at once
+    try std.testing.expectEqual(@as(?u64, null), r.note(1_000));
+    try std.testing.expectEqual(@as(?u64, null), r.note(59_999));
+    try std.testing.expectEqual(@as(?u64, 3), r.note(60_000));
+    // Twenty fill/refuse/empty cycles within a minute: one line, not twenty.
+    var lines: usize = 0;
+    for (0..20) |i| {
+        if (r.note(60_001 + i * 400) != null) lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), lines);
+    try std.testing.expectEqual(@as(?u64, 21), r.note(120_000));
+}
+
+test "acceptor: many addresses coming and going keep the table rehashed, so a probe stays short" {
+    var pa = PerAddress.init(std.testing.allocator, 4);
+    defer pa.deinit();
+    try pa.reserve(1024);
+    const capacity = pa.counts.capacity();
+    // One address stays, so the table never empties on its own.
+    try std.testing.expect(pa.take(1));
+    var addr: u32 = 2;
+    for (0..200_000) |_| {
+        try std.testing.expect(pa.take(addr));
+        pa.release(addr);
+        addr +%= 1;
+        if (addr < 2) addr = 2;
+    }
+    // Never more than half the table is tombstones, it never grew, and it
+    // was rehashed about once per half-capacity of removals.
+    try std.testing.expect(pa.removed < capacity / 2);
+    try std.testing.expectEqual(capacity, pa.counts.capacity());
+    try std.testing.expect(pa.rehashes >= 200_000 / capacity);
+    try std.testing.expectEqual(@as(u32, 1), pa.addresses());
+    pa.release(1);
+}
 
 /// The reserve to leave below the open-file limit, given the shard count.
 pub fn connectionReserve(shards: u16) u32 {
@@ -148,6 +323,11 @@ pub const Acceptor = struct {
     /// sets it from `connectionCap` after init.
     max_connections: u32 = 0,
 
+    /// Connections per peer address, when that cap is on. Null in unit tests
+    /// that don't exercise it.
+    per_address: ?*PerAddress = null,
+    refusals: RefusalReport = .{},
+
     pub fn init(
         shard_pipes: []i32,
         router: Router,
@@ -205,7 +385,9 @@ pub const Acceptor = struct {
     /// Returns the target shard_id, or null if no connection was pending.
     pub fn acceptOne(self: *Acceptor) !?u16 {
         const stdx_net = @import("stdx").net;
-        const client_fd = stdx_net.sysAccept(self.listen_fd, null, null, std.posix.SOCK.NONBLOCK) catch |err| {
+        var peer_addr: std.posix.sockaddr.in = undefined;
+        var peer_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+        const client_fd = stdx_net.sysAccept(self.listen_fd, @ptrCast(&peer_addr), &peer_len, std.posix.SOCK.NONBLOCK) catch |err| {
             if (err == error.AcceptFailed) {
                 // Could be WouldBlock — surface as null
                 const errno = std.posix.errno(@as(c_int, -1));
@@ -238,6 +420,29 @@ pub const Acceptor = struct {
             _ = active.fetchSub(1, .monotonic);
         };
 
+        // Then the address's own share, so one source can't hold every slot
+        // with connections that send nothing. Refused the same way: closed at
+        // once, unread. The listener is IPv4 only (`bindSocket`), so the
+        // address is the peer's IPv4; a proxied client counts as its proxy.
+        var peer: u32 = 0;
+        if (self.per_address) |pa| if (pa.cap > 0 and peer_len >= @sizeOf(std.posix.sockaddr.in) and peer_addr.family == std.posix.AF.INET and peer_addr.addr != 0) {
+            if (!pa.take(peer_addr.addr)) {
+                if (self.max_connections > 0) if (self.active_connections) |active| {
+                    _ = active.fetchSub(1, .monotonic);
+                };
+                tellRefused(client_fd);
+                _ = std.c.close(client_fd);
+                if (self.server_metrics) |sm| sm.recordConnectionRejectedForAddress();
+                if (self.refusals.note(@import("stdx").time.monotonicMs())) |n| {
+                    const b: [4]u8 = @bitCast(peer_addr.addr);
+                    log.warn("refused {d} connection(s) since the last report for an address already holding {d}, the most one address may ([server] max_connections_per_address); the latest from {d}.{d}.{d}.{d}", .{ n, pa.cap, b[0], b[1], b[2], b[3] });
+                }
+                return null;
+            }
+            peer = peer_addr.addr;
+        };
+        errdefer if (peer != 0) self.per_address.?.release(peer);
+
         // Make socket non-blocking explicitly (since SOCK.NONBLOCK on accept
         // is not portable across all macOS releases).
         stdx_net.sysFcntlSetNonblocking(client_fd) catch {};
@@ -250,10 +455,24 @@ pub const Acceptor = struct {
         log.debug("Acceptor accepted fd={d} → shard {d} (total={d})", .{ client_fd, target, self.accepted_total + 1 });
 
         // Hand off fd to shard via pipe
-        try self.handoff(client_fd, target);
+        try self.handoff(.{ .fd = client_fd, .peer = peer }, target);
 
         self.accepted_total += 1;
         return target;
+    }
+
+    /// Tell a connection refused for its address why, before it's closed:
+    /// one frame, written once without waiting. A fresh socket's send buffer
+    /// is empty, so it goes unless the client has already gone (SIGPIPE is
+    /// ignored server-wide); nothing the client sent is read.
+    fn tellRefused(fd: i32) void {
+        var buf: [@sizeOf(proto.ResponseHeader) + 128]u8 = undefined;
+        const frame = proto.Response.serializeRefusal(.limit, 0, .{
+            .reason = .connections_per_address,
+            .ran = .no,
+            .message = "too many connections from your address",
+        }, &buf);
+        _ = std.c.send(fd, frame.ptr, frame.len, std.posix.MSG.DONTWAIT);
     }
 
     /// Accept one connection on the admin socket, if one is waiting, and
@@ -267,7 +486,7 @@ pub const Acceptor = struct {
         errdefer _ = std.c.close(fd);
         std.debug.assert(fd & ADMIN_TAG == 0);
         @import("stdx").net.sysFcntlSetNonblocking(fd) catch {};
-        try self.handoff(fd | ADMIN_TAG, 0);
+        try self.handoff(.{ .fd = fd | ADMIN_TAG }, 0);
         self.accepted_total += 1;
     }
 
@@ -381,11 +600,11 @@ pub const Acceptor = struct {
     }
 
     /// Hand off an fd to a shard via its pipe.
-    fn handoff(self: *Acceptor, client_fd: i32, shard_id: u16) !void {
+    fn handoff(self: *Acceptor, h: Handoff, shard_id: u16) !void {
+        comptime std.debug.assert(@sizeOf(Handoff) <= 512); // POSIX PIPE_BUF minimum: one write arrives whole
         const pipe_fd = self.shard_pipes[shard_id];
-        const fd_bytes = std.mem.asBytes(&client_fd);
-        const written = try @import("stdx").net.sysWrite(pipe_fd, fd_bytes);
-        if (written != @sizeOf(i32)) return error.ShortWrite;
+        const written = try @import("stdx").net.sysWrite(pipe_fd, std.mem.asBytes(&h));
+        if (written != @sizeOf(Handoff)) return error.ShortWrite;
     }
 
     /// Stop the acceptor loop.
@@ -503,6 +722,162 @@ test "Acceptor: at the connection cap, a new connection is accepted and closed, 
     try std.testing.expectEqual(@as(u32, 2), active.load(.monotonic));
 }
 
+test "Acceptor: an address at its cap has a new connection accepted and closed, counted, with no slot kept; one under it is handed off with its address" {
+    const c = std.c;
+    const listener = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(listener);
+    var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try std.testing.expectEqual(@as(c_int, 0), c.bind(listener, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), c.listen(listener, 4));
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    @import("stdx").net.sysFcntlSetNonblocking(listener) catch {};
+
+    const pipe = try @import("stdx").io.pipe();
+    defer _ = c.close(pipe[0]);
+    defer _ = c.close(pipe[1]);
+    var pipes: [1]i32 = .{pipe[1]};
+    var acceptor = Acceptor.init(&pipes, @import("layout.zig").Layout.forTest(1).router(0));
+    acceptor.listen_fd = listener;
+    var active = std.atomic.Value(u32).init(0);
+    var sm = ServerMetrics.init();
+    var pa = PerAddress.init(std.testing.allocator, 1);
+    defer pa.deinit();
+    acceptor.active_connections = &active;
+    acceptor.server_metrics = &sm;
+    acceptor.max_connections = 100;
+    acceptor.per_address = &pa;
+    const loopback = std.mem.nativeToBig(u32, 0x7f000001);
+
+    // The first from 127.0.0.1 is under the cap: handed off with its address.
+    const first = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(first);
+    try std.testing.expectEqual(@as(c_int, 0), c.connect(first, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    var target: ?u16 = null;
+    for (0..200) |_| {
+        target = try acceptor.acceptOne();
+        if (target != null) break;
+        @import("stdx").time.sleep(1_000_000);
+    }
+    try std.testing.expect(target != null);
+    var h: Handoff = undefined;
+    try std.testing.expectEqual(@as(usize, @sizeOf(Handoff)), try std.posix.read(pipe[0], std.mem.asBytes(&h)));
+    defer _ = c.close(h.fd);
+    try std.testing.expectEqual(loopback, h.peer);
+    try std.testing.expectEqual(@as(u32, 1), pa.held(loopback));
+
+    // The second is over it: closed at once, counted, nothing kept or handed off.
+    const second = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(second);
+    try std.testing.expectEqual(@as(c_int, 0), c.connect(second, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    var tries: usize = 0;
+    while (sm.connections_rejected_per_address_total.load(.monotonic) == 0 and tries < 100) : (tries += 1) {
+        try std.testing.expectEqual(@as(?u16, null), try acceptor.acceptOne());
+        @import("stdx").time.sleep(2 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u64, 1), sm.connections_rejected_per_address_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), sm.connections_rejected_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), active.load(.monotonic)); // the node-wide slot it took is given back
+    try std.testing.expectEqual(@as(u32, 1), pa.held(loopback));
+    // It was told why, unasked (request id 0), then closed: the read after
+    // the frame sees the end, not a hang.
+    var answer: [256]u8 = undefined;
+    var have: usize = 0;
+    var ended = false;
+    for (0..200) |_| {
+        const got = c.recv(second, answer[have..].ptr, answer.len - have, std.posix.MSG.DONTWAIT);
+        if (got == 0) {
+            ended = true;
+            break;
+        }
+        if (got > 0) have += @intCast(got) else @import("stdx").time.sleep(2 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(ended);
+    const r = try proto.Response.parse(answer[0..have]);
+    try std.testing.expectEqual(proto.StatusCode.limit, r.getStatus());
+    try std.testing.expectEqual(@as(u64, 0), r.header.request_id);
+    const refusal = try r.refused();
+    try std.testing.expectEqual(proto.Reason.connections_per_address, refusal.reason);
+    try std.testing.expectEqual(proto.Ran.no, refusal.ran);
+}
+
+test "Acceptor: a hand-off the shard's pipe refuses gives the address's and the node's slots back" {
+    const c = std.c;
+    const listener = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(listener);
+    var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try std.testing.expectEqual(@as(c_int, 0), c.bind(listener, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), c.listen(listener, 4));
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    @import("stdx").net.sysFcntlSetNonblocking(listener) catch {};
+
+    // No descriptor (-1, never reused as a closed one could be): the
+    // hand-off's write fails.
+    var pipes: [1]i32 = .{-1};
+    var acceptor = Acceptor.init(&pipes, @import("layout.zig").Layout.forTest(1).router(0));
+    acceptor.listen_fd = listener;
+    var active = std.atomic.Value(u32).init(0);
+    var pa = PerAddress.init(std.testing.allocator, 4);
+    defer pa.deinit();
+    acceptor.active_connections = &active;
+    acceptor.max_connections = 100;
+    acceptor.per_address = &pa;
+
+    const dialer = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(dialer);
+    try std.testing.expectEqual(@as(c_int, 0), c.connect(dialer, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    var failed = false;
+    for (0..200) |_| {
+        _ = acceptor.acceptOne() catch {
+            failed = true;
+            break;
+        };
+        @import("stdx").time.sleep(1_000_000);
+    }
+    try std.testing.expect(failed);
+    try std.testing.expectEqual(@as(u32, 0), pa.addresses());
+    try std.testing.expectEqual(@as(u32, 0), active.load(.monotonic));
+}
+
+test "Acceptor: with the per-address cap off (0), a connection is handed off uncounted" {
+    const c = std.c;
+    const listener = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(listener);
+    var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try std.testing.expectEqual(@as(c_int, 0), c.bind(listener, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), c.listen(listener, 4));
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    @import("stdx").net.sysFcntlSetNonblocking(listener) catch {};
+
+    const pipe = try @import("stdx").io.pipe();
+    defer _ = c.close(pipe[0]);
+    defer _ = c.close(pipe[1]);
+    var pipes: [1]i32 = .{pipe[1]};
+    var acceptor = Acceptor.init(&pipes, @import("layout.zig").Layout.forTest(1).router(0));
+    acceptor.listen_fd = listener;
+    var pa = PerAddress.init(std.testing.allocator, 0);
+    defer pa.deinit();
+    acceptor.per_address = &pa;
+
+    const dialer = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(dialer);
+    try std.testing.expectEqual(@as(c_int, 0), c.connect(dialer, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    var target: ?u16 = null;
+    for (0..200) |_| {
+        target = try acceptor.acceptOne();
+        if (target != null) break;
+        @import("stdx").time.sleep(1_000_000);
+    }
+    try std.testing.expect(target != null);
+    var h: Handoff = undefined;
+    try std.testing.expectEqual(@as(usize, @sizeOf(Handoff)), try std.posix.read(pipe[0], std.mem.asBytes(&h)));
+    defer _ = c.close(h.fd);
+    try std.testing.expectEqual(@as(u32, 0), h.peer);
+    try std.testing.expectEqual(@as(u32, 0), pa.addresses());
+}
+
 test "Acceptor: round-robin routing" {
     var pipes: [2]i32 = .{ -1, -1 }; // dummy pipe fds
     const router = @import("layout.zig").Layout.forTest(2).router(0);
@@ -596,13 +971,14 @@ test "Acceptor: listen and accept via TCP" {
 
     // Read the handed-off fd from the target shard's pipe
     const pipe_rd = if (target.? == 0) pipe0[0] else pipe1[0];
-    var fd_buf: [@sizeOf(i32)]u8 = undefined;
-    const n = try std.posix.read(pipe_rd, &fd_buf);
-    try std.testing.expectEqual(@as(usize, @sizeOf(i32)), n);
+    var h: Handoff = undefined;
+    const n = try std.posix.read(pipe_rd, std.mem.asBytes(&h));
+    try std.testing.expectEqual(@as(usize, @sizeOf(Handoff)), n);
 
-    const handed_fd = std.mem.bytesAsValue(i32, &fd_buf).*;
+    const handed_fd = h.fd;
     defer _ = std.c.close(handed_fd);
     try std.testing.expect(handed_fd >= 0);
+    try std.testing.expectEqual(@as(u32, 0), h.peer); // no per-address cap here: not counted
 
     try std.testing.expectEqual(@as(u64, 1), acceptor.accepted_total);
 }

@@ -592,6 +592,10 @@ pub const ServerMetrics = struct {
     /// Connections closed because their client took none of its answers for
     /// 30 s.
     write_stalls_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Connections accepted and closed at once because their address already
+    /// held `max_connections_per_address`. Rising means one source (or a
+    /// proxy in front of many) opens more connections than the cap.
+    connections_rejected_per_address_total: Atomic(u64) = Atomic(u64).init(0),
     /// Enqueues this node applied under caps other than its own `[queues]`
     /// settings: the leader that proposed them has different ones, and
     /// governs. Nonzero means the nodes' settings differ.
@@ -651,6 +655,10 @@ pub const ServerMetrics = struct {
         _ = self.connections_rejected_total.fetchAdd(1, .monotonic);
     }
 
+    pub fn recordConnectionRejectedForAddress(self: *ServerMetrics) void {
+        _ = self.connections_rejected_per_address_total.fetchAdd(1, .monotonic);
+    }
+
     pub fn recordQueueCapMismatch(self: *ServerMetrics) void {
         _ = self.queue_cap_mismatch_total.fetchAdd(1, .monotonic);
     }
@@ -678,6 +686,7 @@ pub const ServerMetrics = struct {
         connections_rejected_total: u64,
         receive_timeouts_total: u64,
         write_stalls_total: u64,
+        connections_rejected_per_address_total: u64,
         queue_cap_mismatch_total: u64,
         namespace_ids_unknown: u64,
         data_dir_tightened: u64,
@@ -696,6 +705,7 @@ pub const ServerMetrics = struct {
             .connections_rejected_total = self.connections_rejected_total.load(.monotonic),
             .receive_timeouts_total = self.receive_timeouts_total.load(.monotonic),
             .write_stalls_total = self.write_stalls_total.load(.monotonic),
+            .connections_rejected_per_address_total = self.connections_rejected_per_address_total.load(.monotonic),
             .queue_cap_mismatch_total = self.queue_cap_mismatch_total.load(.monotonic),
             .namespace_ids_unknown = self.namespace_ids_unknown.load(.monotonic),
             .data_dir_tightened = self.data_dir_tightened.load(.monotonic),
@@ -1963,6 +1973,10 @@ fn writeServerMetrics(writer: anytype, snapshot: ServerMetrics.Snapshot) !void {
     try writer.print("# HELP flo_write_stalls_total Connections closed because their client took none of its answers for 30 s\n", .{});
     try writer.print("# TYPE flo_write_stalls_total counter\n", .{});
     try writer.print("flo_write_stalls_total {d}\n", .{snapshot.write_stalls_total});
+
+    try writer.print("# HELP flo_connections_rejected_per_address_total Connections accepted and closed at once because their address held the most one address may\n", .{});
+    try writer.print("# TYPE flo_connections_rejected_per_address_total counter\n", .{});
+    try writer.print("flo_connections_rejected_per_address_total {d}\n", .{snapshot.connections_rejected_per_address_total});
 
     try writer.print("# HELP flo_queue_cap_mismatch_total Enqueues applied under a leader's queue caps that differ from this node's own\n", .{});
     try writer.print("# TYPE flo_queue_cap_mismatch_total counter\n", .{});

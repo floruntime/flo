@@ -116,6 +116,12 @@ pub const Reason = enum(u16) {
     /// start again. The message names the namespace's id, the shard and the
     /// rate.
     start_rate = 41,
+    /// The address this connection came from already holds as many
+    /// connections as one address may: close some, or ask the operator to
+    /// raise `max_connections_per_address` (a proxy in front of many
+    /// clients counts as one address). Sent unasked, with request id 0,
+    /// before the server closes the connection unread.
+    connections_per_address = 43,
 };
 
 /// Whether a refused request took effect.

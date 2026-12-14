@@ -306,6 +306,10 @@ pub const Connection = struct {
     principal: @import("run.zig").Principal = .anonymous,
     /// Accepted on the node's admin socket.
     admin: bool = false,
+    /// The IPv4 address (network order) this connection holds a slot under
+    /// in the acceptor's per-address counts, given back when it closes; 0
+    /// when it holds none.
+    peer: u32 = 0,
 
     /// The client's requests are not read or run while its unsent answers
     /// pile up; resumed once they drain, or once it has read nothing for a

@@ -112,6 +112,14 @@ fn closedByServer(fd: c_int) bool {
     return false;
 }
 
+/// Held open and told nothing: a read finds no data and no end. A connection
+/// refused for its address has a refusal frame waiting, so it fails this.
+fn heldQuiet(fd: c_int) bool {
+    var buf: [1]u8 = undefined;
+    const n = c.read(fd, &buf, 1);
+    return n < 0 and std.posix.errno(@as(c_int, -1)) == .AGAIN;
+}
+
 fn waitClosedByServer(fd: c_int) bool {
     var tries: usize = 0;
     while (tries < 200) : (tries += 1) {
@@ -621,4 +629,161 @@ test "e2e/connections: a client that reads none of its answers is closed after t
     // seconds in while its receive buffer fills.
     try testing.expect(at - asked >= WRITE_STALL_MS and at - asked <= WRITE_STALL_MS + 8_000);
     try expectKvServes(allocator, server);
+}
+
+test "e2e/connections: an address at its own cap has a new connection refused while the node has room, and a freed slot is reused" {
+    const allocator = testing.allocator;
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 2, .extra_config = "[server]\nmax_connections = 100\nmax_connections_per_address = 3\n" });
+    defer server.deinit();
+    try server.start();
+    const port = server.getPort();
+
+    // Three connections from 127.0.0.1 that send nothing hold its three slots.
+    var held: [3]c_int = .{ -1, -1, -1 };
+    defer for (held) |fd| {
+        if (fd >= 0) _ = c.close(fd);
+    };
+    for (&held) |*fd| fd.* = try connectKept(port);
+    stdx.time.sleep(150 * std.time.ns_per_ms);
+
+    // A fourth from the same address is told why and closed at once, though
+    // the node holds only three of its hundred; the three held ones stay open.
+    const fourth = try connectKept(port);
+    defer _ = c.close(fourth);
+    var answer: [256]u8 = undefined;
+    var have: usize = 0;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        const n = c.read(fourth, answer[have..].ptr, answer.len - have);
+        if (n == 0) break;
+        if (n > 0) have += @intCast(n) else stdx.time.sleep(5 * std.time.ns_per_ms);
+    }
+    try testing.expect(tries < 200); // the server closed it
+    const r = try proto.Response.parse(answer[0..have]);
+    try testing.expectEqual(proto.StatusCode.limit, r.getStatus());
+    try testing.expectEqual(@as(u64, 0), r.header.request_id);
+    try testing.expectEqual(proto.Reason.connections_per_address, (try r.refused()).reason);
+    for (held) |fd| try testing.expect(heldQuiet(fd));
+
+    // A closed one gives its slot back, on whichever shard held it.
+    _ = c.close(held[0]);
+    held[0] = -1;
+    stdx.time.sleep(150 * std.time.ns_per_ms);
+    const fifth = try connectKept(port);
+    defer _ = c.close(fifth);
+    stdx.time.sleep(50 * std.time.ns_per_ms);
+    try testing.expect(heldQuiet(fifth));
+
+    // Free the rest: a request on a new connection is answered.
+    for (&held) |*fd| if (fd.* >= 0) {
+        _ = c.close(fd.*);
+        fd.* = -1;
+    };
+    _ = c.close(fifth);
+    stdx.time.sleep(150 * std.time.ns_per_ms);
+    try expectKvServes(allocator, server);
+}
+
+test "e2e/connections: connections closed with requests in flight on another shard, by reset or by close, give their address's slots back" {
+    const allocator = testing.allocator;
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 2, .extra_config = "[server]\nmax_connections = 100\nmax_connections_per_address = 3\n" });
+    defer server.deinit();
+    try server.start();
+    const port = server.getPort();
+
+    // Requests for keys spread over both shards, in one write: whichever
+    // shard holds the connection, some are forwarded to the other.
+    var builder = RequestBuilder.init(allocator);
+    var batch: [16 * 256]u8 = undefined;
+    var len: usize = 0;
+    for (0..16) |k| {
+        var key: [8]u8 = undefined;
+        const request = builder.build(proto.OpCode.kv_get, "default", try std.fmt.bufPrint(&key, "k{d}", .{k}), "", "");
+        len += (try request.serialize(batch[len..])).len;
+    }
+
+    // Many more than the cap, closed as soon as the requests are sent:
+    // half reset, half closed. Each must give its slot back, or the address
+    // runs out of slots.
+    const addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    for (0..48) |i| {
+        const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        try testing.expect(fd >= 0);
+        try testing.expectEqual(@as(c_int, 0), c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+        _ = c.write(fd, &batch, len);
+        if (i % 2 == 0) {
+            const no_linger = extern struct { onoff: c_int, linger: c_int }{ .onoff = 1, .linger = 0 };
+            _ = c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.LINGER, &no_linger, @sizeOf(@TypeOf(no_linger)));
+        }
+        _ = c.close(fd);
+        // Below the cap at any moment, so none is refused for its address.
+        if (i % 2 == 1) stdx.time.sleep(20 * std.time.ns_per_ms);
+    }
+    stdx.time.sleep(300 * std.time.ns_per_ms);
+
+    // Every slot came back: exactly the cap is held again, and one more refused.
+    var held: [3]c_int = .{ -1, -1, -1 };
+    defer for (held) |fd| {
+        if (fd >= 0) _ = c.close(fd);
+    };
+    for (&held) |*fd| fd.* = try connectKept(port);
+    stdx.time.sleep(150 * std.time.ns_per_ms);
+    for (held) |fd| try testing.expect(heldQuiet(fd));
+    const over = try connectKept(port);
+    defer _ = c.close(over);
+    try testing.expect(waitClosedByServer(over));
+}
+
+test "e2e/connections: clients that send part of a request and close or half-close give their address's slots back" {
+    const allocator = testing.allocator;
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 2, .extra_config = "[server]\nmax_connections = 100\nmax_connections_per_address = 4\n" });
+    defer server.deinit();
+    try server.start();
+    const port = server.getPort();
+
+    var builder = RequestBuilder.init(allocator);
+    const request = builder.build(proto.OpCode.kv_get, "default", "a-key", "", "");
+    var frame: [256]u8 = undefined;
+    const whole = try request.serialize(&frame);
+    const part = whole[0 .. whole.len / 2];
+
+    // Rounds that use every one of the address's slots, each connection
+    // sending half a request: in even rounds it half-closes (FIN, socket
+    // kept) and waits for the server to close; in odd ones it closes outright.
+    // Each must give its slot back for the next round to be admitted.
+    for (0..12) |round| {
+        var fds: [4]c_int = .{ -1, -1, -1, -1 };
+        defer for (fds) |fd| {
+            if (fd >= 0) _ = c.close(fd);
+        };
+        if (round % 2 == 0) {
+            try sendAndShutWrite(port, part, &fds);
+            for (fds) |fd| try testing.expect(waitClosedByServer(fd));
+        } else {
+            for (&fds) |*fd| {
+                fd.* = try connectKept(port);
+                _ = c.write(fd.*, part.ptr, part.len);
+                // None was refused: a refused one has a frame to read.
+                try testing.expect(heldQuiet(fd.*));
+            }
+            for (&fds) |*fd| {
+                _ = c.close(fd.*);
+                fd.* = -1;
+            }
+        }
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    }
+
+    // Every slot came back: the address holds its full four again, and a
+    // fifth is told why and closed.
+    var held: [4]c_int = .{ -1, -1, -1, -1 };
+    defer for (held) |fd| {
+        if (fd >= 0) _ = c.close(fd);
+    };
+    for (&held) |*fd| fd.* = try connectKept(port);
+    stdx.time.sleep(150 * std.time.ns_per_ms);
+    for (held) |fd| try testing.expect(heldQuiet(fd));
+    const fifth = try connectKept(port);
+    defer _ = c.close(fifth);
+    try testing.expect(waitClosedByServer(fifth));
 }
