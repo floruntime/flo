@@ -1031,6 +1031,9 @@ pub const Shard = struct {
     /// connection (not an admin one, which the cap never reserved). The runtime
     /// wires it; null in tests and when there is no cap.
     active_connections: ?*std.atomic.Value(u32) = null,
+    /// Per-address connection counts shared with the acceptor: a connection's
+    /// slot is given back when it closes.
+    per_address: ?*acceptor_mod.PerAddress = null,
 
     /// What booting a shard needs from the runtime. Both are optional: a
     /// shard built in a test has neither.
@@ -2297,10 +2300,16 @@ pub const Shard = struct {
         self.waiting_fds.deinit(self.allocator);
         self.pending_cancels.deinit(self.allocator);
         self.resume_running.deinit(self.allocator);
-        // Close all connections (close fds + free buffers)
+        // Close all connections (close fds + free buffers), giving back the
+        // slots they hold in the counts shared with the acceptor, as a close
+        // in service does.
         var it = self.connections.iterator();
         while (it.next()) |entry| {
             const fd = entry.key_ptr.*;
+            if (self.per_address) |pa| pa.release(entry.value_ptr.*.peer);
+            if (!entry.value_ptr.*.admin) if (self.active_connections) |active| {
+                _ = active.fetchSub(1, .monotonic);
+            };
             entry.value_ptr.*.deinit();
             self.allocator.destroy(entry.value_ptr.*);
             _ = std.c.close(fd);
@@ -2458,8 +2467,11 @@ pub const Shard = struct {
         if (self.connections.fetchRemove(fd)) |kv| {
             if (kv.value.reads_paused) self.paused_count -= 1;
             self.endWait(kv.value);
-            // Release the cap slot the acceptor reserved for a client connection
-            // (an admin one was never counted). Read before deinit.
+            // Release the slots the acceptor reserved for a client connection
+            // (an admin one was never counted). Read before deinit. The
+            // address's first: once the node's count drops, the acceptor may
+            // admit another connection, whose take should find this one gone.
+            if (self.per_address) |pa| pa.release(kv.value.peer);
             if (!kv.value.admin) if (self.active_connections) |active| {
                 _ = active.fetchSub(1, .monotonic);
             };
@@ -9003,23 +9015,27 @@ pub const Shard = struct {
     fn acceptFromPipe(self: *Shard) void {
         // May have multiple fds pending — drain them all
         while (true) {
-            var fd_buf: [@sizeOf(i32)]u8 = undefined;
-            const n = posix.read(self.acceptor_pipe_rd, &fd_buf) catch return;
-            if (n != @sizeOf(i32)) return;
+            var h: acceptor_mod.Handoff = undefined;
+            const n = posix.read(self.acceptor_pipe_rd, std.mem.asBytes(&h)) catch return;
+            // Each hand-off is one pipe write of at most PIPE_BUF bytes, so it
+            // reads whole or not at all.
+            if (n != @sizeOf(acceptor_mod.Handoff)) return;
 
-            const tagged: i32 = @as(*align(1) const i32, @ptrCast(&fd_buf)).*;
+            const tagged: i32 = h.fd;
             const client_fd = tagged & ~acceptor_mod.ADMIN_TAG;
 
             const conn = self.addConnection(client_fd) catch {
                 _ = std.c.close(client_fd);
-                // A client slot the acceptor reserved is released; an admin fd
-                // was never counted.
+                // The slots the acceptor reserved for a client are released;
+                // an admin fd was never counted.
+                if (self.per_address) |pa| pa.release(h.peer);
                 if (tagged & acceptor_mod.ADMIN_TAG == 0) if (self.active_connections) |active| {
                     _ = active.fetchSub(1, .monotonic);
                 };
                 continue;
             };
             conn.admin = tagged & acceptor_mod.ADMIN_TAG != 0;
+            conn.peer = h.peer;
 
             self.reactor.addSource(.{
                 .fd = client_fd,
@@ -13357,8 +13373,14 @@ fn acceptorPipe() ![2]std.posix.fd_t {
 
 /// Hand `fd` to `shard` as the acceptor does: written to its acceptor pipe.
 fn handOver(pipe_wr: std.posix.fd_t, fd: std.posix.fd_t) !void {
-    const v: i32 = fd;
-    try std.testing.expectEqual(@as(isize, @sizeOf(i32)), std.c.write(pipe_wr, std.mem.asBytes(&v).ptr, @sizeOf(i32)));
+    return handOverFrom(pipe_wr, fd, 0);
+}
+
+/// `handOver`, counted under `peer` in the per-address table as the acceptor
+/// would have.
+fn handOverFrom(pipe_wr: std.posix.fd_t, fd: std.posix.fd_t, peer: u32) !void {
+    const h: acceptor_mod.Handoff = .{ .fd = fd, .peer = peer };
+    try std.testing.expectEqual(@as(isize, @sizeOf(acceptor_mod.Handoff)), std.c.write(pipe_wr, std.mem.asBytes(&h).ptr, @sizeOf(acceptor_mod.Handoff)));
 }
 
 /// Answers on `fd` after the shard's own ticks, up to `max_ticks`: nothing
@@ -13399,6 +13421,169 @@ test "Shard: a connection whose request arrived before it was handed over is ans
     try std.testing.expect(got >= want);
     const r = try proto.Response.parse(out[0..got]);
     try std.testing.expectEqual(@as(u64, 7), r.header.request_id);
+}
+
+test "Shard: a connection handed over under an address gives its slot back when the client goes" {
+    const pipe_fds = try acceptorPipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    var pa = acceptor_mod.PerAddress.init(std.testing.allocator, 2);
+    defer pa.deinit();
+    shard.per_address = &pa;
+    _ = try shard.tick(0);
+
+    const peer: u32 = std.mem.nativeToBig(u32, 0x0a000001);
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
+    try std.testing.expect(pa.take(peer)); // as the acceptor does before hand-off
+    try handOverFrom(pipe_fds[1], pair[0], peer);
+    for (0..20) |_| {
+        _ = try shard.tick(0);
+        if (shard.getConnection(pair[0]) != null) break;
+    }
+    try std.testing.expectEqual(peer, shard.getConnection(pair[0]).?.peer);
+    try std.testing.expectEqual(@as(u32, 1), pa.held(peer));
+
+    _ = std.c.close(pair[1]); // the client goes
+    for (0..50) |_| {
+        _ = try shard.tick(0);
+        if (pa.held(peer) == 0) break;
+    }
+    try std.testing.expectEqual(@as(u32, 0), pa.held(peer));
+    try std.testing.expectEqual(@as(u32, 0), pa.addresses());
+}
+
+/// A connected loopback TCP pair, both ends non-blocking: [0] the accepted
+/// (server) end, [1] the client's. Unlike a socketpair, the client can reset it.
+fn tcpPair() ![2]std.posix.fd_t {
+    const c = std.c;
+    const listener = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(listener);
+    var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try std.testing.expectEqual(@as(c_int, 0), c.bind(listener, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), c.listen(listener, 1));
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const client = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    try std.testing.expectEqual(@as(c_int, 0), c.connect(client, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    const server = c.accept(listener, null, null);
+    try std.testing.expect(server >= 0);
+    try @import("stdx").net.sysFcntlSetNonblocking(server);
+    try @import("stdx").net.sysFcntlSetNonblocking(client);
+    return .{ server, client };
+}
+
+/// Tick `shard` until `peer` holds no slot, or `max_ticks` pass.
+fn tickUntilReleased(shard: *Shard, pa: *acceptor_mod.PerAddress, peer: u32, max_ticks: usize) !void {
+    for (0..max_ticks) |_| {
+        _ = try shard.tick(0);
+        if (pa.held(peer) == 0) return;
+        @import("stdx").time.sleep(1 * std.time.ns_per_ms);
+    }
+}
+
+test "Shard: a connection reset by its client gives its address's slot back" {
+    const pipe_fds = try acceptorPipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var pa = acceptor_mod.PerAddress.init(std.testing.allocator, 4);
+    defer pa.deinit();
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    shard.per_address = &pa;
+    _ = try shard.tick(0);
+
+    const peer: u32 = std.mem.nativeToBig(u32, 0x0a000002);
+    const pair = try tcpPair();
+    try std.testing.expect(pa.take(peer));
+    try handOverFrom(pipe_fds[1], pair[0], peer);
+    // Half a request, so the reset lands mid-read rather than on an idle socket.
+    const ping = try testRequest(.ping, 9, "", "");
+    defer std.testing.allocator.free(ping);
+    _ = std.c.write(pair[1], ping.ptr, ping.len / 2);
+    for (0..20) |_| {
+        _ = try shard.tick(0);
+        if (shard.getConnection(pair[0]) != null) break;
+    }
+    try std.testing.expect(shard.getConnection(pair[0]) != null);
+    const no_linger = extern struct { onoff: c_int, linger: c_int }{ .onoff = 1, .linger = 0 };
+    _ = std.c.setsockopt(pair[1], std.posix.SOL.SOCKET, std.posix.SO.LINGER, &no_linger, @sizeOf(@TypeOf(no_linger)));
+    _ = std.c.close(pair[1]); // RST
+    try tickUntilReleased(&shard, &pa, peer, 200);
+    try std.testing.expectEqual(@as(u32, 0), pa.held(peer));
+    try std.testing.expect(shard.getConnection(pair[0]) == null);
+}
+
+test "Shard: a hand-off the shard can't register gives its address's and the node's slots back" {
+    const pipe_fds = try acceptorPipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var pa = acceptor_mod.PerAddress.init(std.testing.allocator, 4);
+    defer pa.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var shard = try Shard.init(failing.allocator(), 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    var active = std.atomic.Value(u32).init(1); // the acceptor's reservation
+    shard.active_connections = &active;
+    shard.per_address = &pa;
+    _ = try shard.tick(0);
+
+    const peer: u32 = std.mem.nativeToBig(u32, 0x0a000003);
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    try std.testing.expect(pa.take(peer));
+    try handOverFrom(pipe_fds[1], pair[0], peer);
+    // The next allocation fails: the connection's own, in addConnection.
+    failing.fail_index = failing.alloc_index;
+    shard.acceptFromPipe();
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(shard.getConnection(pair[0]) == null);
+    try std.testing.expectEqual(@as(u32, 0), pa.held(peer));
+    try std.testing.expectEqual(@as(u32, 0), active.load(.monotonic));
+}
+
+test "Shard: connections still open when the shard stops give their address's slots back" {
+    const pipe_fds = try acceptorPipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var pa = acceptor_mod.PerAddress.init(std.testing.allocator, 4);
+    defer pa.deinit();
+    const peer: u32 = std.mem.nativeToBig(u32, 0x0a000004);
+    var clients: [2]std.posix.fd_t = .{ -1, -1 };
+    defer for (clients) |fd| {
+        if (fd >= 0) _ = std.c.close(fd);
+    };
+    {
+        var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+        defer shard.deinit();
+        shard.wireHandlerShardPtrs();
+        shard.per_address = &pa;
+        _ = try shard.tick(0);
+        for (&clients) |*client| {
+            var pair: [2]std.posix.fd_t = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+            try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
+            client.* = pair[1];
+            try std.testing.expect(pa.take(peer));
+            try handOverFrom(pipe_fds[1], pair[0], peer);
+        }
+        for (0..20) |_| {
+            _ = try shard.tick(0);
+            if (shard.connections.count() == 2) break;
+        }
+        try std.testing.expectEqual(@as(u32, 2), shard.connections.count());
+        try std.testing.expectEqual(@as(u32, 2), pa.held(peer));
+    }
+    try std.testing.expectEqual(@as(u32, 0), pa.held(peer));
+    try std.testing.expectEqual(@as(u32, 0), pa.addresses());
 }
 
 test "Shard: several connections handed over in one wake, each with its request sent, are all answered" {

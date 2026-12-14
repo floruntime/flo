@@ -99,6 +99,7 @@ const clock_allowed = [_]struct { []const u8, []const u8 }{
     .{ "src/node/connection.zig", "client connection idle times" },
     .{ "src/node/health.zig", "health probe timing" },
     .{ "src/node/reactor.zig", "the event loop's waits" },
+    .{ "src/node/acceptor.zig", "the accept thread: when an address refused at its connection cap was last logged" },
     .{ "src/node/runtime.zig", "node start-up and the loop's timing" },
     .{ "src/node/task_scheduler.zig", "periodic task timing" },
     .{ "src/node/waiter_pool.zig", "a blocked request's deadline" },
