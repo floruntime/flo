@@ -7003,9 +7003,10 @@ pub const Shard = struct {
         //    inbound moves its mark at propose; a hand-back leaves its
         //    list. These propose once and wait however long the hold.
         //  - Nothing remembered, only an interval longer than the hold:
-        //    stream retention trims and reclaim (every 10 s), the sweep of
-        //    finished calls (every 60 s). A channel trim is taken as lost
-        //    after a second and proposed again.
+        //    the sweep of finished calls (every 60 s).
+        //  - Held off until the hold ends: stream retention trims and
+        //    reclaim (the pass skips) and channel trims (refused at
+        //    propose). Both decide from acks the hold keeps still.
         //  - New work each pass, bounded by the outstanding cap alone: a
         //    stream trigger's starts, and steps of distinct runs. A busy
         //    one fills the cap, and client writes are refused until the
