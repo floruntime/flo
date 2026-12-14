@@ -10888,8 +10888,10 @@ pub const DEFAULT_REQUEST_RECEIVE_TIMEOUT_MS: u64 = 15_000;
 /// 2.5 MB here) and then reads slower than about 8 KiB/s can be closed as
 /// stalled: its kernel announces no free space for 30 s, and from the
 /// server that is the same as not reading. A client that keeps up, or whose
-/// unread answers fit the buffers, is never closed by this. Raising it
-/// keeps a client that never reads in its slot that much longer.
+/// unread answers fit the buffers, is never closed by this. What counts
+/// is the rate the client drains a large backlog, not how often it reads:
+/// 64 KiB every 25 s is closed. Raising it keeps a client that never reads
+/// in its slot that much longer.
 /// One parked on a long poll has nothing unsent. One that also has a
 /// request half sent meets the receive deadline first: its pause lifts
 /// after `STALL_MS`, and that request's clock runs from then.
