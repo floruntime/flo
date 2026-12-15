@@ -7215,7 +7215,9 @@ pub const Shard = struct {
             self.recordApplied(entry, result);
         }
         self.namespace_handler.afterApply(entry);
-        if (self.id == 0) if (self.access_hub) |hub| self.access_builder.applied(hub, self.access_local.copy, entry, result.refused() != null);
+        if (self.id == 0) if (self.access_hub) |hub| {
+            _ = self.access_builder.applied(hub, self.access_local.copy, entry, result.refused() != null);
+        };
         // The leader's workflow caches follow what applied; a follower,
         // and a replay at boot, keep none (`WorkflowHandler.leadCaches`).
         if (self.raft_node.role == .leader) self.workflow_handler.entryApplied(entry, result, .{ .term = self.raft_node.current_term, .last_index = self.raft_node.log.lastIndex() });
@@ -7608,7 +7610,7 @@ pub const Shard = struct {
         const now: i64 = @intCast(nowMs());
         if (!b.shouldBuild(hub, now)) return;
         const fenced = b.removalPending(hub);
-        b.buildAll(hub, &self.access_local, .{ .store = &self.defaultPartition().store }, self.accessWatermark(), now) catch |err| {
+        b.buildAll(hub, &self.access_local, .{ .store = &self.defaultPartition().store }, self.raft_node.last_applied, self.accessWatermark(), now) catch |err| {
             if (now - self.access_build_warn_ms >= 30_000) {
                 self.access_build_warn_ms = now;
                 if (fenced)
@@ -7633,7 +7635,7 @@ pub const Shard = struct {
         const c = hub.take(self.id) orelse return;
         self.access_local.install(hub, self.id, c);
         // An admin answer may be waiting for every shard to install.
-        if (self.id != 0 and hub.install_waiters.load(.acquire) > 0) if (self.peer_mailboxes) |all| all[0].wake.set(.access_published);
+        if (self.id != 0 and hub.install_waiters.load(.seq_cst) > 0) if (self.peer_mailboxes) |all| all[0].wake.set(.access_published);
     }
 
     pub fn wakePeerShards(self: *Shard) void {
@@ -10907,7 +10909,7 @@ pub fn installAccessAtBoot(shards: []Shard) access_hub_mod.table.BuildError!void
     const hub = shards[0].access_hub orelse return;
     const s0 = &shards[0];
     s0.access_builder.dirty = true;
-    try s0.access_builder.buildAll(hub, &s0.access_local, .{ .store = &s0.defaultPartition().store }, s0.accessWatermark(), @intCast(Shard.nowMs()));
+    try s0.access_builder.buildAll(hub, &s0.access_local, .{ .store = &s0.defaultPartition().store }, s0.raft_node.last_applied, s0.accessWatermark(), @intCast(Shard.nowMs()));
     for (shards[1..]) |*s| s.access_local.install(hub, s.id, hub.take(s.id).?);
 }
 
