@@ -375,6 +375,10 @@ test "e2e/connections: on several shards, a half-closed client's parked reads ar
 
 /// The server's `flo_connections_current`.
 fn connectionsNow(port: u16) !u64 {
+    return metricNow(port, "flo_connections_current");
+}
+
+fn metricNow(port: u16, metric: []const u8) !u64 {
     const fd = try connectKept(port);
     defer _ = c.close(fd);
     const req = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -390,7 +394,8 @@ fn connectionsNow(port: u16) !u64 {
         }
         total += @intCast(r);
     }
-    const name = "\nflo_connections_current ";
+    var name_buf: [96]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "\n{s} ", .{metric});
     const at = std.mem.indexOf(u8, body[0..total], name) orelse return error.NoMetric;
     const rest = body[at + name.len .. total];
     const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
@@ -424,6 +429,206 @@ test "e2e/connections: clients that are answered and close free their connection
     for (fds) |fd| _ = c.close(fd);
     stdx.time.sleep(std.time.ns_per_s);
     try testing.expectEqual(baseline, try connectionsNow(server.getMetricsPort()));
+}
+
+test "e2e/connections: a request not sent in full in time is refused and closed; a silent connection is kept" {
+    const allocator = testing.allocator;
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .metrics_enabled = true, .extra_config = "[server]\nrequest_receive_timeout_ms = 1000\n" });
+    defer server.deinit();
+    try server.start();
+    const port = server.getPort();
+
+    var builder = RequestBuilder.init(allocator);
+    var body: [64]u8 = undefined;
+    const request = builder.build(proto.OpCode.kv_get, "default", "a-key", try kv_ops.plainGetBody(&body), "");
+    var frame: [256]u8 = undefined;
+    const whole = try request.serialize(&frame);
+
+    const silent = try connectKept(port);
+    defer _ = c.close(silent);
+    const cut = try connectKept(port);
+    defer _ = c.close(cut);
+    const header = @sizeOf(proto.RequestHeader);
+    try testing.expectEqual(@as(isize, header + 3), c.write(cut, whole.ptr, header + 3));
+
+    // Refused with its request id, then closed, within the second's walk.
+    var got: [512]u8 = undefined;
+    var total: usize = 0;
+    var ended = false;
+    for (0..600) |_| {
+        const n = c.read(cut, got[total..].ptr, got.len - total);
+        if (n == 0) {
+            ended = true;
+            break;
+        }
+        if (n > 0) total += @intCast(n) else stdx.time.sleep(10 * std.time.ns_per_ms);
+    }
+    try testing.expect(ended);
+    const resp = try proto.Response.parse(got[0..total]);
+    try testing.expectEqual(request.header.request_id, resp.header.request_id);
+    try testing.expectEqual(@backingInt(proto.StatusCode.bad_request), resp.header.status);
+    try testing.expectEqualStrings("bad request: request not received in full in time", (try resp.refused()).message);
+    try testing.expectEqual(@as(u64, 1), try metricNow(server.getMetricsPort(), "flo_receive_timeouts_total"));
+
+    // Nothing sent: no deadline. Nor between requests: one answered, then
+    // quiet for several times the limit, is kept and serves again.
+    const between = try connectKept(port);
+    defer _ = c.close(between);
+    try testing.expectEqual(@as(isize, @intCast(whole.len)), c.write(between, whole.ptr, whole.len));
+    try testing.expect(try readAnswers(between, 1, 5_000) == 1);
+    stdx.time.sleep(3_500 * std.time.ns_per_ms);
+    for ([_]c_int{ silent, between }) |fd| {
+        try testing.expect(!closedByServer(fd));
+        try testing.expectEqual(@as(isize, @intCast(whole.len)), c.write(fd, whole.ptr, whole.len));
+        try testing.expect(try readAnswers(fd, 1, 5_000) == 1);
+    }
+    try expectKvServes(allocator, server);
+}
+
+/// Reads answers off `fd` until `want` have come whole or `timeout_ms`
+/// passes; how many came.
+fn readAnswers(fd: c_int, want: usize, timeout_ms: u64) !usize {
+    var buf: [4096]u8 = undefined;
+    var have: usize = 0;
+    var got: usize = 0;
+    const deadline = stdx.time.monotonicMs() + timeout_ms;
+    while (got < want and stdx.time.monotonicMs() < deadline) {
+        const n = c.read(fd, buf[have..].ptr, buf.len - have);
+        if (n == 0) return error.Closed;
+        if (n < 0) {
+            stdx.time.sleep(5 * std.time.ns_per_ms);
+            continue;
+        }
+        have += @intCast(n);
+        while (have >= @sizeOf(proto.ResponseHeader)) {
+            const h = std.mem.bytesToValue(proto.ResponseHeader, buf[0..@sizeOf(proto.ResponseHeader)]);
+            const size = @sizeOf(proto.ResponseHeader) + h.data_len;
+            if (have < size) break;
+            got += 1;
+            std.mem.copyForwards(u8, &buf, buf[size..have]);
+            have -= size;
+        }
+    }
+    return got;
+}
+
+const WRITE_STALL_MS = @import("src").node.shard.WRITE_STALL_MS;
+const BIG_VALUE = 250_000;
+const BIG_ANSWERS = 12;
+
+/// `BIG_ANSWERS` keys of `BIG_VALUE` bytes each, and a connection that has
+/// asked for all of them and read nothing yet.
+fn askForBigAnswers(allocator: std.mem.Allocator, port: u16) !c_int {
+    const value = try allocator.alloc(u8, BIG_VALUE);
+    defer allocator.free(value);
+    @memset(value, 'v');
+    const body = try allocator.alloc(u8, BIG_VALUE + 64);
+    defer allocator.free(body);
+    const frame = try allocator.alloc(u8, BIG_VALUE + 512);
+    defer allocator.free(frame);
+    var builder = RequestBuilder.init(allocator);
+    const writer = try connectKept(port);
+    defer _ = c.close(writer);
+    var key: [16]u8 = undefined;
+    for (0..BIG_ANSWERS) |i| {
+        const req = builder.build(proto.OpCode.kv_put, "default", try std.fmt.bufPrint(&key, "big-{d}", .{i}), try kv_ops.plainSetBody(body, value), "");
+        try writeAll(writer, try req.serialize(frame));
+        try testing.expect(try readAnswers(writer, 1, 10_000) == 1);
+    }
+    const reader = try connectSegmented(port);
+    errdefer _ = c.close(reader);
+    var get_body: [64]u8 = undefined;
+    var get_frame: [256]u8 = undefined;
+    for (0..BIG_ANSWERS) |i| {
+        const req = builder.build(proto.OpCode.kv_get, "default", try std.fmt.bufPrint(&key, "big-{d}", .{i}), try kv_ops.plainGetBody(&get_body), "");
+        try writeAll(reader, try req.serialize(&get_frame));
+    }
+    return reader;
+}
+
+/// A connection whose segments are an Ethernet path's 1,460 bytes, not
+/// loopback's 64 KiB, so its window reopens as it would over a network.
+/// Linux only: macOS refuses to set a client's segment size.
+fn connectSegmented(port: u16) !c_int {
+    const addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.Socket;
+    errdefer _ = c.close(fd);
+    const mss: c_int = 1460;
+    if (@import("builtin").os.tag == .linux and c.setsockopt(fd, c.IPPROTO.TCP, c.TCP.MAXSEG, std.mem.asBytes(&mss), @sizeOf(c_int)) != 0) return error.SetMss;
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return error.Connect;
+    stdx.net.sysFcntlSetNonblocking(fd) catch {};
+    return fd;
+}
+
+fn writeAll(fd: c_int, bytes: []const u8) !void {
+    var off: usize = 0;
+    var tries: usize = 0;
+    while (off < bytes.len) : (tries += 1) {
+        if (tries > 100_000) return error.WriteStuck;
+        const n = c.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (n > 0) off += @intCast(n) else stdx.time.sleep(std.time.ns_per_ms);
+    }
+}
+
+test "e2e/connections: a client reading its answers at 16 KiB/s is kept past the stall, and gets every byte" {
+    // Needs a network-sized segment; see `connectSegmented`.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .metrics_enabled = true });
+    defer server.deinit();
+    try server.start();
+    const reader = try askForBigAnswers(allocator, server.getPort());
+    defer _ = c.close(reader);
+
+    // 90 s at 16 KiB/s, three stall windows, behind more unread answers
+    // than the kernel buffers hold. The old stall, which counted only the
+    // server's own writes, cut this reader.
+    var total: usize = 0;
+    var chunk: [16 * 1024]u8 = undefined;
+    for (0..90) |_| {
+        stdx.time.sleep(std.time.ns_per_s);
+        const n = c.read(reader, &chunk, chunk.len);
+        try testing.expect(n != 0);
+        if (n > 0) total += @intCast(n);
+    }
+    // Then the rest, as fast as it comes.
+    const want = BIG_ANSWERS * (@sizeOf(proto.ResponseHeader) + BIG_VALUE);
+    var big: [1 << 16]u8 = undefined;
+    const deadline = stdx.time.monotonicMs() + 30_000;
+    while (total < want and stdx.time.monotonicMs() < deadline) {
+        const n = c.read(reader, &big, big.len);
+        try testing.expect(n != 0);
+        if (n > 0) total += @intCast(n) else stdx.time.sleep(std.time.ns_per_ms);
+    }
+    try testing.expect(total >= want);
+    try testing.expectEqual(@as(u64, 0), try metricNow(server.getMetricsPort(), "flo_write_stalls_total"));
+}
+
+test "e2e/connections: a client that reads none of its answers is closed after the 30 s stall" {
+    const allocator = testing.allocator;
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .metrics_enabled = true });
+    defer server.deinit();
+    try server.start();
+    const reader = try askForBigAnswers(allocator, server.getPort());
+    defer _ = c.close(reader);
+    const asked = stdx.time.monotonicMs();
+    // Read nothing. The close sits behind the unread answers, out of the
+    // client's sight: the server's count shows it.
+    var closed_at: ?u64 = null;
+    while (stdx.time.monotonicMs() - asked < 40_000) {
+        stdx.time.sleep(250 * std.time.ns_per_ms);
+        if (try metricNow(server.getMetricsPort(), "flo_write_stalls_total") == 1) {
+            closed_at = stdx.time.monotonicMs();
+            break;
+        }
+    }
+    const at = closed_at orelse return error.NotClosed;
+    std.debug.print("never-reader closed {d} ms after asking\n", .{at - asked});
+    // The stall runs from the last byte the client's kernel took, a few
+    // seconds in while its receive buffer fills.
+    try testing.expect(at - asked >= WRITE_STALL_MS and at - asked <= WRITE_STALL_MS + 8_000);
+    try expectKvServes(allocator, server);
 }
 
 test "e2e/connections: an address at its own cap has a new connection refused while the node has room, and a freed slot is reused" {

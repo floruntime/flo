@@ -131,6 +131,8 @@ pub const RuntimeConfig = struct {
     /// value is used as given. Over it, a new connection is accepted and closed
     /// at once rather than held.
     max_connections: u32 = 0,
+    /// `[server] request_receive_timeout_ms`: each shard's receive deadline.
+    request_receive_timeout_ms: u32 = 15_000,
     /// How many of those one address may hold; 0 = no per-address cap.
     max_connections_per_address: u32 = @import("acceptor.zig").DEFAULT_CONNECTIONS_PER_ADDRESS,
     /// With async_flush, refuse new writes once flushing has been failing for
@@ -1479,6 +1481,7 @@ const ShardBoot = struct {
                     .async_flush_bound_ms = @as(u64, rt.config.async_flush_bound_seconds) * 1000,
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
                     .snapshots = rt.config.snapshots == .write,
+                    .request_receive_timeout_ms = rt.config.request_receive_timeout_ms,
                 },
             )) |shard| {
                 self.shards[i] = shard;
@@ -1659,6 +1662,7 @@ test "Runtime: boot 2 shards and shutdown" {
         .num_shards = 2,
         .listen_port = 0, // ephemeral port
         .data_dir = data_dir,
+        .request_receive_timeout_ms = 2_500,
     });
     defer runtime.deinit();
 
@@ -1666,6 +1670,8 @@ test "Runtime: boot 2 shards and shutdown" {
     try std.testing.expect(runtime.started);
     try std.testing.expect(runtime.shards != null);
     try std.testing.expectEqual(@as(usize, 2), runtime.shards.?.len);
+    // Each shard runs the configured receive deadline, not its default.
+    for (runtime.shards.?) |shard| try std.testing.expectEqual(@as(u64, 2_500), shard.request_receive_timeout_ms);
 
     // Let it run briefly
     stdx.time.sleep(10_000_000); // 10ms
