@@ -6392,6 +6392,14 @@ pub const Shard = struct {
             sm.history_usage_drift.store(self.defaultPartition().store.history_usage_drift, .monotonic);
             sm.quota_reserve_drift.store(self.defaultPartition().store.quota_reserve_drift, .monotonic);
             sm.quota_refusals.store(self.defaultPartition().store.quota_refusals, .monotonic);
+            sm.share_refusals_own.store(self.defaultPartition().store.share_refusals_own, .monotonic);
+            sm.share_refusals_full.store(self.defaultPartition().store.share_refusals_full, .monotonic);
+            sm.share_drift.store(self.defaultPartition().store.share_drift, .monotonic);
+            const runs = @import("../budget/run_share.zig").shardFigures(.{ .store = &self.defaultPartition().store });
+            sm.run_budget_bytes.store(if (runs) |d| d.budget else 0, .monotonic);
+            sm.run_limit_bytes.store(if (runs) |d| d.limit else 0, .monotonic);
+            sm.run_bytes.store(if (runs) |d| d.total else 0, .monotonic);
+            sm.run_namespaces.store(if (runs) |d| d.namespaces else 0, .monotonic);
             sm.quota_held_runs.store(if (self.raft_node.role == .leader) self.workflow_handler.quota_held_runs else 0, .monotonic);
             sm.runs_unlisted[0].store(self.workflow_handler.missing_runs, .monotonic);
             sm.runs_unlisted[1].store(self.actions_handler.unlisted_runs, .monotonic);
@@ -7278,13 +7286,21 @@ pub const Shard = struct {
         // The leader's workflow caches follow what applied; a follower,
         // and a replay at boot, keep none (`WorkflowHandler.leadCaches`).
         if (self.raft_node.role == .leader) self.workflow_handler.entryApplied(entry, result, .{ .term = self.raft_node.current_term, .last_index = self.raft_node.log.lastIndex() });
-        // What the entry eased goes to the leader's quota holds; every
-        // replica clears it, so nothing outlives the apply.
+        // What the entry eased goes to the leader's holds, each to its own:
+        // the quota's to the runs held at it, the run limit's to
+        // the schedules and triggers held at it. Every replica clears both,
+        // so nothing outlives the apply. A call held at either is on its
+        // caller's shard, which may be another, and asks again on its
+        // backoff, whichever eased.
         {
             const st = &self.defaultPartition().store;
             if (st.quota_eased.any()) {
                 if (self.raft_node.role == .leader) self.workflow_handler.noteEased(st.quota_eased);
                 st.quota_eased = .{};
+            }
+            if (st.share_eased.any()) {
+                if (self.raft_node.role == .leader) self.workflow_handler.noteShareEased(st.share_eased);
+                st.share_eased = .{};
             }
         }
         self.wakeApplied(entry);
@@ -7577,6 +7593,18 @@ pub const Shard = struct {
             .budget_bytes = budget,
         }) catch return;
         self.bind_pending = proposeOrNull(raft, .settings_budget_bind, bytes);
+        if (self.bind_pending != null) warnSmallRunGuarantee(self.id, share);
+    }
+
+    /// Said once a bind: a share so small each namespace is guaranteed
+    /// less than the smallest run, so one holding nothing may be refused
+    /// once the shard's run budget is full.
+    fn warnSmallRunGuarantee(id: u16, share: u64) void {
+        const run_share = @import("../budget/run_share.zig");
+        const smallest = @import("../workflow/runs_machine.zig").startReserve(.default, "", "", "", "");
+        const g = if (run_share.limitsFor(share)) |l| l.always else 0;
+        if (g >= smallest) return;
+        log.warn("shard {d}: a memory share of {d} bytes guarantees each namespace {d} bytes of runs, less than one run ({d}); a namespace holding none may be refused while the shard's run budget is full", .{ id, share, g, smallest });
     }
 
     pub const quotaPart = quota_walk.part;
@@ -39254,6 +39282,10 @@ test "Shard: a trigger whose starts its shard's memory share refuses at random, 
     try t.init();
     defer t.deinit();
     const store = &t.two.shards[0].defaultPartition().store;
+    // Data fills most of the share, so the runs' budget, a third of it,
+    // has room for every start: memory is what refuses them.
+    const filler: [1 << 20]u8 = @splat('d');
+    store.link(@import("../kv/machine.zig").Values.ID, try store.allocRecord("\x00\x00\x00\x01filler"), try store.allocator.dupe(u8, &filler));
     for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 }) |seed| {
         errdefer std.debug.print("trigger refusal test failed at seed {d}\n", .{seed});
         var prng = std.Random.DefaultPrng.init(seed);
@@ -39305,6 +39337,28 @@ test "Shard: a trigger whose starts its shard's memory share refuses at random, 
         defer past.deinit(sh.allocator);
         try std.testing.expectEqual(@as(usize, 0), past.payloads.len);
     }
+}
+
+test "Shard: a trigger with room in its namespace's runs for three starts reads three events of many, and none of its starts is refused" {
+    const settings = @import("../settings/machine.zig");
+    const run_share = @import("../budget/run_share.zig");
+    var t: TriggerPair = .{};
+    try t.init();
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const store = &a.defaultPartition().store;
+    try settings.bindForTest(store, 64 << 20);
+    const read: @import("../contract/view.zig").ReadView = .{ .store = store };
+    // The namespace's runs held to its limit less three and a half starts.
+    const r = WorkflowHandler.sourceReserve(.default, t.wf);
+    const l = run_share.limits(read).?;
+    try run_share.setForTest(store, .default, l.limit - 3 * r - r / 2);
+    try std.testing.expectEqual(@as(?u64, 3), run_share.roomFor(read, .default, r));
+    const refused = store.share_refusals_own + store.share_refusals_full;
+    try t.append(10);
+    t.round();
+    try std.testing.expectEqual(@as(usize, 3), t.runs());
+    try std.testing.expectEqual(refused, store.share_refusals_own + store.share_refusals_full);
 }
 
 test "Shard: a halted leader holds no trigger at its memory share: the halt holds it" {

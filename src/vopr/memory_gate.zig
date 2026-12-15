@@ -22,6 +22,7 @@ const machine_mod = @import("../contract/machine.zig");
 const gate = @import("../budget/gate.zig");
 const start_verdict = @import("../budget/start_verdict.zig");
 const pool = @import("../budget/pool.zig");
+const run_share = @import("../budget/run_share.zig");
 const settings = @import("../settings/machine.zig");
 const group_machine = @import("../stream/group_machine.zig");
 
@@ -82,6 +83,21 @@ fn watch(m: *const machine_mod.Machine, store: *Store, e: *const Entry, out: *co
     const memory = if (out.refused()) |r| r.refusal.reason == .memory_budget else false;
     if (memory) refused += 1;
     if (refusable) judged += 1;
+    // A run-limit refusal: only of a start or an invoke, with a budget
+    // bound; whether the rule refused it rightly is the runs models' to
+    // judge. A signal never is.
+    if (out.refused()) |r| if (r.refusal.reason == .memory_share) {
+        if (t != .workflow_start and t != .action_invoke) return fail(e, "an entry the run limit never judges was refused for it");
+        const ns: @import("../namespace/table.zig").Id = if (t == .workflow_start) (entry_mod.CommandPayload.deserialize(e.payload) orelse return fail(e, "a start refused for its share has no command")).namespace_id else blk: {
+            var diag: @import("../protocol/schema.zig").Diagnostic = .{};
+            const p = @import("../protocol/action_entries.zig").Invoke.decodeAll(e.payload, &diag) catch return fail(e, "an invoke refused for its share doesn't decode");
+            break :blk .of(p.ns);
+        };
+        // Its reserve is the runs machines' to judge, and their models'.
+        _ = run_share.limits(.{ .store = store }) orelse return fail(e, "refused for a run limit with no share bound");
+        _ = ns;
+        return;
+    };
     if (t == .group_deliver) return judgeDeliver(store, e, memory, before, share);
     if (t == .workflow_start) return judgeStart(m, store, e, out, memory, before, share);
     if (t == .workflow_signal) return judgeSignal(m, store, e, out, memory, before, share);
@@ -106,7 +122,7 @@ fn judgeDeliver(store: *Store, e: *const Entry, memory: bool, before: u64, share
 fn judgeStart(m: *const machine_mod.Machine, store: *Store, e: *const Entry, out: *const persistence.Result, memory: bool, before: u64, share: u64) void {
     judged += 1;
     if (memory) {
-        const add = wouldAddData(m, store, e) orelse return;
+        const add = startAddData(m, store, e) orelse return;
         if (gate.fits(before, add, share)) return fail(e, "a run's start within its shard's share was refused for memory");
         return;
     }
@@ -134,13 +150,20 @@ fn judgeSignal(m: *const machine_mod.Machine, store: *Store, e: *const Entry, ou
 /// What `e` would add to the charged families but the channels' of `store`,
 /// applied on a copy of it with no share bound: what a run's start is judged
 /// by, its sends written after. Null when the copy can't be made.
+/// A start's: its verdict is judged before its start bucket is written,
+/// so the bucket's own change isn't in it.
+pub fn startAddData(m: *const machine_mod.Machine, store: *Store, e: *const Entry) ?i64 {
+    const d = deltas(m, store, e) orelse return null;
+    return d.data - d.rate;
+}
+
 pub fn wouldAddData(m: *const machine_mod.Machine, store: *Store, e: *const Entry) ?i64 {
     return (deltas(m, store, e) orelse return null).data;
 }
 
 /// What `e` adds, applied on a copy of `store` with no share bound: to the
 /// whole pool, and to its families but the channels'.
-const Deltas = struct { use: i64, data: i64 };
+const Deltas = struct { use: i64, data: i64, rate: i64 };
 
 /// An entry as applied to a store: every replica applies one at the same
 /// place to the same store (the state checks hold them to it), and the
@@ -165,11 +188,17 @@ fn deltas(m: *const machine_mod.Machine, store: *Store, e: *const Entry) ?Deltas
     const d: Deltas = .{
         .use = @as(i64, @intCast(pool.useOf(&copy))) - @as(i64, @intCast(key.use)),
         .data = @as(i64, @intCast(pool.dataUseOf(&copy))) - @as(i64, @intCast(key.data)),
+        .rate = @as(i64, @intCast(rateUse(&copy))) - @as(i64, @intCast(rateUse(store))),
     };
     if (known.count() >= KNOWN_MAX) known.clearRetainingCapacity();
     // The process's own: it lives as long as the swarm's seed does.
     known.put(std.heap.page_allocator, key, d) catch {};
     return d;
+}
+
+fn rateUse(store: *const Store) u64 {
+    const f = store.family(@import("../workflow/runs_machine.zig").StartRateFam.ID);
+    return f.encoded_bytes + f.count * (pool.RESIDENT_RECORD - store_mod.RECORD_OVERHEAD);
 }
 
 fn copyUnbound(a: std.mem.Allocator, store: *Store) ?Store {

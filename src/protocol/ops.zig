@@ -662,7 +662,7 @@ test "ops: the table hash of a fixed table is pinned" {
     // Changing anything the hash covers, the refusal reasons included,
     // changes this value; so does an accidental change to how it's computed.
     // Update it only together with a deliberate change to the hash.
-    try testing.expectEqual(@as(u64, 0x7f83513a181baf9b), comptime tableHash(&test_table, NoEntries));
+    try testing.expectEqual(@as(u64, 0x23aa09d6d2da3811), comptime tableHash(&test_table, NoEntries));
 }
 
 test "ops: the hash covers a wait's default" {

@@ -738,8 +738,8 @@ pub const Actions = struct {
     /// slice, which draws for it.
     bulk_percent: u8 = 0,
 
-    pub const FAMILIES = [_]u16{ action_machine.Defs.ID, action_machine.Runs.ID, action_machine.Ready.ID, action_machine.Deadlines.ID, action_machine.Requests.ID, hm.Actions.ID, action_machine.RunAt.ID, action_machine.Counts.ID, hm.UsageFam.ID, @import("../budget/history_quota.zig").ActionReserved.ID, action_machine.EndedAt.ID };
-    pub const NAMES = [_][]const u8{ "action.def", "action.run", "action.ready", "action.deadline", "action.request", "history.act", "action.run_at", "action.counts", "history.usage", "action.reserved", "action.ended_at" };
+    pub const FAMILIES = [_]u16{ action_machine.Defs.ID, action_machine.Runs.ID, action_machine.Ready.ID, action_machine.Deadlines.ID, action_machine.Requests.ID, hm.Actions.ID, action_machine.RunAt.ID, action_machine.Counts.ID, hm.UsageFam.ID, @import("../budget/history_quota.zig").ActionReserved.ID, action_machine.EndedAt.ID, @import("../budget/run_share.zig").RunsFam.ID, @import("../budget/run_share.zig").TotalFam.ID };
+    pub const NAMES = [_][]const u8{ "action.def", "action.run", "action.ready", "action.deadline", "action.request", "history.act", "action.run_at", "action.counts", "history.usage", "action.reserved", "action.ended_at", "runs.held", "runs.total" };
     const PLACE: view_mod.Place = .{ .group = 0, .count = 1 };
 
     pub const Kind = enum { register, delete, invoke, deliver, settle, release, extend, expire, run_delete, runs_delete };
@@ -900,6 +900,14 @@ pub const Actions = struct {
             const own = @import("../budget/history_reserve.zig").action(p.action.len, p.run.len, d.max_attempts, 0, 0, 0, false);
             break :blk @import("../budget/history_quota.zig").preCheck(self.read(), .of(p.ns), own) != null;
         } else false else false;
+        // Whether its namespace's runs here were at their limit, or the
+        // shard's run budget full, as committed: from the figures, not the
+        // verdict, so a verdict that admits past them is caught.
+        const share_over: bool = if (kind == .invoke and def_before != null and !quota_over) blk: {
+            const p = ae.Invoke.decodeAll(e.payload, &diag) catch return error.Halt;
+            const reserve = try action_machine.invokeReserveOf(self.scratch.allocator(), p);
+            break :blk @import("../budget/run_share.zig").wouldRefuse(self.read(), .of(p.ns), reserve) != null;
+        } else false;
 
         const applied = try self.rewritten(e, r);
         var out: persistence.Result = .{};
@@ -911,6 +919,9 @@ pub const Actions = struct {
             if (!std.mem.eql(u64, &before, &self.commits()) or all_before != self.allCommits()) return error.RefusalChangedState;
             const reason = out.refused().?.refusal.reason;
             if (reason == .history_quota) return .{ .kind = kind, .refused = true, .broke = if (quota_over) null else "an invoke was refused at its namespace's quota with room for its reserve" };
+            if (reason == .memory_share) return .{ .kind = kind, .refused = true, .broke = if (share_over) null else "an invoke was refused at its namespace's run limit with room for it" };
+            // The share is judged before memory too.
+            if (share_over and reason == .memory_budget) return .{ .kind = kind, .refused = true, .broke = "an invoke past its namespace's run limit was refused for memory" };
             const memory = reason == .memory_budget;
             // The quota is judged before memory: one over both answers it.
             if (quota_over and memory) return .{ .kind = kind, .refused = true, .broke = "an invoke past its namespace's quota was refused for memory" };
@@ -918,6 +929,7 @@ pub const Actions = struct {
         }
         var effect: Effect = .{ .kind = kind, .refused = false };
         if (quota_over) effect.broke = "an invoke was admitted past its namespace's quota";
+        if (share_over) effect.broke = "an invoke was admitted past its namespace's run limit";
         // A settle's resend, or one a run already ended names, changes
         // nothing at all: no row, and no send.
         if (kind == .settle) if (touched.items[0].before) |pre| if (pre.completed_ns != 0 and all_before != self.allCommits()) {
@@ -1357,7 +1369,8 @@ pub const Actions = struct {
         if (self.store.history_usage_drift != 0) return "a history usage subtract went past zero";
         if (hm.usageRule(self.read(), arena.allocator()) catch return "the history rows could not be read") |why| return why;
         if (@import("../contract/channels.zig").historyTakenRule(self.read(), arena.allocator()) catch return "the history lane could not be read") |why| return why;
-        return action_machine.reserveRule(&self.store, arena.allocator()) catch "the runs could not be read";
+        if (action_machine.reserveRule(&self.store, arena.allocator()) catch return "the runs could not be read") |why| return why;
+        return @import("simulator.zig").Simulator.shareBroke(&self.store, arena.allocator()) catch "the runs could not be read";
     }
 
     /// Every request record names its run's live delivery. Walks the

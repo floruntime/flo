@@ -200,6 +200,18 @@ pub const Store = struct {
     quota_refusals: u64 = 0,
     /// What the last entry eased (`Eased`), cleared after each.
     quota_eased: Eased = .{},
+    /// Starts and invokes refused, and calls answered, at a namespace's run
+    /// limit and at a shard's full run budget (`budget/run_share.zig`),
+    /// since this node started; a leader's checks before it proposes count
+    /// on the leader only.
+    share_refusals_own: u64 = 0,
+    share_refusals_full: u64 = 0,
+    /// Runs-held moves below zero or past a run's reserve (a Flo bug),
+    /// saturated as the history reserve's are.
+    share_drift: u64 = 0,
+    /// The namespaces whose runs the last entry lowered, cleared after
+    /// each: starts held at the run limit may go again.
+    share_eased: Eased = .{},
     /// Time-series points this node applied late, past each lateness edge
     /// (`ts/machine.zig`), added as each entry commits. A count of applies,
     /// not state: no snapshot carries it, it starts again from zero with

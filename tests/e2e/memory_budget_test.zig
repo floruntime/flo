@@ -329,7 +329,7 @@ test "e2e/memory_budget: past its share a shard holds a run's child, its parent 
     } else return error.ShareNeverBound;
 
     // A child that ends on its own, and a parent that calls it once told to.
-    const kid = "kind: Workflow\nname: mb-kid\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n    timeout_ms: 100\n  transitions:\n    success: flo.Completed\n    timeout: flo.Completed\n";
+    const kid = "kind: Workflow\nname: mb-kid\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n    timeout_ms: 100\n    on_timeout: flo.Completed\n  transitions:\n    success: flo.Completed\n";
     const par = "kind: Workflow\nname: mb-par\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n  transitions:\n    success: call\nsteps:\n  call:\n    run: \"@workflow/mb-kid\"\n    transitions:\n      success: flo.Completed\n      failure: flo.Failed\n";
     for ([_][2][]const u8{ .{ kid, "memory-budget-kid.yaml" }, .{ par, "memory-budget-par.yaml" } }) |d| {
         const path = try stdx.testing.writeTempYaml(testing.allocator, d[0], d[1]);
@@ -380,17 +380,7 @@ test "e2e/memory_budget: past its share a shard holds a run's child, its parent 
     // Memory frees: asked again, the child runs and ends, and so does the
     // parent.
     for (0..filled) |i| try ctx.exec(&.{ "kv", "delete", try std.fmt.bufPrint(&key_buf, "wfill-{d}", .{i}) });
-    var done = false;
-    for (0..300) |_| {
-        var h = try ctx.execResult(&.{ "workflow", "history", "mb-par-1" });
-        defer h.deinit();
-        if (std.mem.indexOf(u8, h.stdout, "child_completed") != null) {
-            done = true;
-            break;
-        }
-        stdx.time.sleep(100 * std.time.ns_per_ms);
-    }
-    try testing.expect(done);
+    if (!try statusIs(ctx, "default", "mb-par-1", "completed")) return error.RunNeverCompleted;
 }
 
 test "e2e/memory_budget: past its share a shard refuses a signal, but takes one that wakes its run" {
@@ -464,4 +454,360 @@ test "e2e/memory_budget: past its share a shard refuses a signal, but takes one 
         stdx.time.sleep(50 * std.time.ns_per_ms);
     }
     try testing.expect(done);
+}
+
+/// A workflow `wf` in `ns` whose runs wait for a signal, and a run of it
+/// started then cancelled: one completed run. Returns the run's start
+/// result, or null when the start was refused (its result in `refused`).
+fn endOneRun(ctx: *stdx.testing.TestContext, ns: []const u8, wf: []const u8, refused: *?stdx.testing.CommandResult, ids: *std.ArrayList([]u8)) !bool {
+    var r = try ctx.execResult(&.{ "workflow", "start", wf, "{}", "-o", "json", "-n", ns });
+    if (r.exit_code != 0) {
+        refused.* = r;
+        return false;
+    }
+    defer r.deinit();
+    const parsed = try std.json.parseFromSlice(struct { run_id: []const u8 }, testing.allocator, r.stdout, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try ctx.exec(&.{ "workflow", "cancel", parsed.value.run_id, "-n", ns });
+    try ids.append(testing.allocator, try testing.allocator.dupe(u8, parsed.value.run_id));
+    return true;
+}
+
+fn createWaitingWorkflow(ctx: *stdx.testing.TestContext, ns: []const u8, wf: []const u8) !void {
+    var yb: [512]u8 = undefined;
+    const def = try std.fmt.bufPrint(&yb,
+        \\kind: Workflow
+        \\name: {s}
+        \\version: 1.0.0
+        \\start:
+        \\  wait_for_signal:
+        \\    type: proceed
+        \\  transitions:
+        \\    success: flo.Completed
+        \\
+    , .{wf});
+    var fb: [64]u8 = undefined;
+    const path = try stdx.testing.writeTempYaml(testing.allocator, def, try std.fmt.bufPrint(&fb, "completed-share-{s}-{s}.yaml", .{ ns, wf }));
+    defer stdx.testing.cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", ns });
+}
+
+test "e2e/memory_budget: a namespace at its run limit is refused memory_share on a start, and another at the full run budget too, each told which; data writes are taken; the refusals survive a restart, and deletes let both start again" {
+    const env: []const [2][]const u8 = &.{.{ src.node.test_faults.SHARE_ENV, "262144" }};
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .dashboard_enabled = true, .metrics_enabled = true, .faults = true },
+        .env = env,
+    });
+    defer ctx.deinit();
+    var http = try ctx.createDashboardHttp();
+    defer http.deinit();
+    for (0..100) |_| {
+        var resp = try http.get("/api/v1/metrics");
+        defer resp.deinit();
+        if (std.mem.indexOf(u8, resp.body, "\"share_bytes\":262144") != null) break;
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    } else return error.ShareNeverBound;
+    try ctx.exec(&.{ "namespace", "create", "heavy" });
+    try ctx.exec(&.{ "namespace", "create", "light" });
+    try createWaitingWorkflow(ctx, "heavy", "hw");
+    try createWaitingWorkflow(ctx, "light", "lw");
+
+    var ids: std.ArrayList([]u8) = .empty;
+    defer {
+        for (ids.items) |id| testing.allocator.free(id);
+        ids.deinit(testing.allocator);
+    }
+    var refused: ?stdx.testing.CommandResult = null;
+    defer if (refused) |*r| r.deinit();
+    // A third of the share is the shard's run budget; a share this small
+    // is one namespace's whole limit: tens of runs.
+    while (ids.items.len < 400) if (!try endOneRun(ctx, "heavy", "hw", &refused, &ids)) break;
+    const r = refused orelse return error.NeverRefused;
+    try testing.expectEqual(@as(u8, 3), r.exit_code);
+    try testing.expect(r.stderrContains("[limit/memory_share]"));
+    try testing.expect(r.stderrContains("delete runs to start more"));
+    try testing.expect(ids.items.len > 10);
+    // Another namespace, the budget full, is told so, with no figure.
+    var light = try ctx.execResult(&.{ "workflow", "start", "lw", "{}", "-n", "light" });
+    defer light.deinit();
+    try testing.expectEqual(@as(u8, 3), light.exit_code);
+    try testing.expect(light.stderrContains("[limit/memory_share]"));
+    try testing.expect(light.stderrContains("memory for runs is full: delete runs or retry later"));
+    try testing.expect(!light.stderrContains("bytes"));
+    // Data writes are the gate's, not the runs': both namespaces' land.
+    for ([_][]const u8{ "heavy", "light" }) |ns| {
+        try ctx.exec(&.{ "kv", "set", "k", "v", "-n", ns });
+        var got = try ctx.execResult(&.{ "kv", "get", "k", "-n", ns });
+        defer got.deinit();
+        try testing.expect(std.mem.indexOf(u8, got.stdout, "v") != null);
+    }
+    // The operator sees the shard's figures, the two refusals apart, and
+    // the namespace's own on the admin socket.
+    {
+        var metrics = try ctx.createMetricsHttp();
+        defer metrics.deinit();
+        // Refreshed on the shard's tick: asked until it shows.
+        for (0..100) |i| {
+            var resp = try metrics.get("/status");
+            defer resp.deinit();
+            if (std.mem.indexOf(u8, resp.body, "\"namespaces\":1,\"refused_at_limit\":1,\"refused_full\":1}") != null) break;
+            if (i == 99) {
+                std.debug.print("status: {s}\n", .{resp.body});
+                return error.RunsMemoryNeverShown;
+            }
+            stdx.time.sleep(50 * std.time.ns_per_ms);
+        }
+        var info = try ctx.execResult(&.{ "namespace", "info", "heavy", "-o", "json", "--config", ctx.server.config_file });
+        defer info.deinit();
+        try testing.expect(std.mem.indexOf(u8, info.stdout, "\"runs_bytes\":0") == null);
+        try testing.expect(std.mem.indexOf(u8, info.stdout, "\"runs_bytes\":") != null);
+    }
+    // Restarted, the runs' charge is rebuilt from the log: still refused.
+    try ctx.restartServer();
+    var after = try ctx.execResult(&.{ "workflow", "start", "hw", "{}", "-n", "heavy" });
+    defer after.deinit();
+    try testing.expect(after.stderrContains("[limit/memory_share]"));
+    // Deletes bring it under: it starts again, and so does the other.
+    for (ids.items[0..8]) |id| try ctx.exec(&.{ "workflow", "run-delete", id, "-n", "heavy" });
+    var again = try ctx.execResult(&.{ "workflow", "start", "hw", "{}", "-n", "heavy" });
+    defer again.deinit();
+    try testing.expectEqual(@as(u8, 0), again.exit_code);
+    var light_again = try ctx.execResult(&.{ "workflow", "start", "lw", "{}", "-n", "light" });
+    defer light_again.deinit();
+    try testing.expectEqual(@as(u8, 0), light_again.exit_code);
+}
+
+/// The shard `name` routes to among `shards`, in the first namespace made.
+fn shardOf(shards: u16, name: []const u8) u16 {
+    if (shards == 1) return 0;
+    const router = src.node.layout.Layout.forTest(shards).router(0);
+    return switch (router.route(src.node.router.routeNsKey(src.namespace_table.FIRST_ALLOCATED, name))) {
+        .local => 0,
+        .shard => |sh| sh.shard_id,
+    };
+}
+
+/// The first `prefix`-N on shard `at` if given, else on none of `not` nor
+/// shard 0; on one shard, the first.
+fn nameAt(buf: []u8, prefix: []const u8, shards: u16, at: ?u16, not: []const u16) ![]const u8 {
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const name = try std.fmt.bufPrint(buf, "{s}{d}", .{ prefix, i });
+        if (shards == 1) return name;
+        const s = shardOf(shards, name);
+        if (at) |want| {
+            if (s == want) return name;
+            continue;
+        }
+        if (s == 0) continue;
+        for (not) |n| {
+            if (n == s) break;
+        } else return name;
+    }
+}
+
+fn createDef(ctx: *stdx.testing.TestContext, ns: []const u8, yaml: []const u8, name: []const u8) !void {
+    var fb: [64]u8 = undefined;
+    const path = try stdx.testing.writeTempYaml(testing.allocator, yaml, try std.fmt.bufPrint(&fb, "share-wait-{s}.yaml", .{name}));
+    defer stdx.testing.cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", ns });
+}
+
+/// Polls `run`'s history in `ns` until it shows `what`.
+fn historyHas(ctx: *stdx.testing.TestContext, ns: []const u8, run: []const u8, what: []const u8) !bool {
+    for (0..300) |_| {
+        var h = try ctx.execResult(&.{ "workflow", "history", run, "-n", ns });
+        defer h.deinit();
+        if (std.mem.indexOf(u8, h.stdout, what) != null) return true;
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    return false;
+}
+
+/// How many runs of `wf` in `ns` the server lists.
+fn runsOfWf(ctx: *stdx.testing.TestContext, ns: []const u8, wf: []const u8) !usize {
+    var r = try ctx.execResult(&.{ "workflow", "list-runs", "--workflow", wf, "--limit", "1000", "-n", ns, "-o", "json" });
+    defer r.deinit();
+    return std.mem.count(u8, r.stdout, "\"run_id\"");
+}
+
+/// The task id `worker await` printed, if it printed one.
+fn taskOf(out: []const u8) ?[]const u8 {
+    const start = (std.mem.indexOf(u8, out, "Task: ") orelse return null) + "Task: ".len;
+    const end = std.mem.indexOfScalarPos(u8, out, start, '\n') orelse out.len;
+    return if (end > start and end - start <= 128) out[start..end] else null;
+}
+
+/// Polls `run`'s status in `ns` until its status line is `want`.
+fn statusIs(ctx: *stdx.testing.TestContext, ns: []const u8, run: []const u8, want: []const u8) !bool {
+    var wb: [48]u8 = undefined;
+    const needle = try std.fmt.bufPrint(&wb, "Status:   {s}\n", .{want});
+    for (0..300) |_| {
+        var st = try ctx.execResult(&.{ "workflow", "status", run, "-n", ns });
+        defer st.deinit();
+        if (std.mem.indexOf(u8, st.stdout, needle) != null) return true;
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    return false;
+}
+
+/// The node's count of calls asked for again.
+fn callRetries(ctx: *stdx.testing.TestContext) !u64 {
+    var metrics = try ctx.createMetricsHttp();
+    defer metrics.deinit();
+    var resp = try metrics.get("/metrics");
+    defer resp.deinit();
+    const tag = "\nflo_workflow_action_call_retries_total ";
+    const at = std.mem.indexOf(u8, resp.body, tag) orelse return error.NoRetryMetric;
+    const rest = resp.body[at + tag.len ..];
+    return std.fmt.parseInt(u64, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], 10);
+}
+
+/// A workflow's call to an action and a parent's child, each answered
+/// over_quota while its target's shard holds its namespace at its run
+/// limit, wait, said once, and go on after runs are deleted, asked again a
+/// bounded number of times; a schedule held at the limit fires after.
+fn waitsAtShare(shards: u16) !void {
+    const env: []const [2][]const u8 = &.{.{ src.node.test_faults.SHARE_ENV, "262144" }};
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .dashboard_enabled = true, .metrics_enabled = true, .faults = true, .shards = @intCast(shards) },
+        .env = env,
+    });
+    defer ctx.deinit();
+    var http = try ctx.createDashboardHttp();
+    defer http.deinit();
+    for (0..100) |_| {
+        var resp = try http.get("/api/v1/metrics");
+        defer resp.deinit();
+        if (std.mem.indexOf(u8, resp.body, "\"share_bytes\":262144") != null) break;
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    } else return error.ShareNeverBound;
+    const ns = "sw-ns";
+    try ctx.exec(&.{ "namespace", "create", ns });
+
+    // The targets, a filler on each target's shard, and the callers on
+    // shards of their own.
+    var ab: [16]u8 = undefined;
+    const act = try nameAt(&ab, "sw-act-", shards, null, &.{});
+    var kb: [16]u8 = undefined;
+    const kid = try nameAt(&kb, "sw-kid-", shards, null, &.{});
+    var fab: [16]u8 = undefined;
+    const fill_a = try nameAt(&fab, "sw-fa-", shards, shardOf(shards, act), &.{});
+    var fkb: [16]u8 = undefined;
+    const fill_k = try nameAt(&fkb, "sw-fk-", shards, shardOf(shards, kid), &.{});
+    var cb: [16]u8 = undefined;
+    const caller = try nameAt(&cb, "sw-caller-", shards, null, &.{ shardOf(shards, act), shardOf(shards, kid) });
+    var pb: [16]u8 = undefined;
+    const parent = try nameAt(&pb, "sw-par-", shards, null, &.{ shardOf(shards, act), shardOf(shards, kid), shardOf(shards, caller) });
+    var sb: [16]u8 = undefined;
+    const sched = try nameAt(&sb, "sw-sched-", shards, shardOf(shards, act), &.{});
+    try ctx.exec(&.{ "action", "register", act, "-n", ns });
+    try ctx.exec(&.{ "worker", "register", "sw-w", act, "-n", ns });
+    var y: [5][512]u8 = undefined;
+    try createDef(ctx, ns, try std.fmt.bufPrint(&y[0], "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n    timeout_ms: 100\n    on_timeout: flo.Completed\n  transitions:\n    success: flo.Completed\n", .{kid}), kid);
+    try createDef(ctx, ns, try std.fmt.bufPrint(&y[1], "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n  transitions:\n    success: call\nsteps:\n  call:\n    run: \"@actions/{s}\"\n    transitions:\n      success: flo.Completed\n      failure: flo.Failed\n", .{ caller, act }), caller);
+    try createDef(ctx, ns, try std.fmt.bufPrint(&y[2], "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n  transitions:\n    success: call\nsteps:\n  call:\n    run: \"@workflow/{s}\"\n    transitions:\n      success: flo.Completed\n      failure: flo.Failed\n", .{ parent, kid }), parent);
+    try createWaitingWorkflow(ctx, ns, fill_a);
+    if (!std.mem.eql(u8, fill_k, fill_a)) try createWaitingWorkflow(ctx, ns, fill_k);
+    // The callers' runs, started before their shards could fill.
+    try ctx.exec(&.{ "workflow", "start", caller, "{}", "--run-id", "sw-call-1", "-n", ns });
+    try ctx.exec(&.{ "workflow", "start", parent, "{}", "--run-id", "sw-par-1", "-n", ns });
+
+    // Each target's shard filled with runs to the namespace's limit.
+    var ids: std.ArrayList([]u8) = .empty;
+    defer {
+        for (ids.items) |id| testing.allocator.free(id);
+        ids.deinit(testing.allocator);
+    }
+    for ([_][]const u8{ fill_a, fill_k }) |filler| {
+        var refused: ?stdx.testing.CommandResult = null;
+        defer if (refused) |*r| r.deinit();
+        var n: usize = 0;
+        while (n < 400) : (n += 1) if (!try endOneRun(ctx, ns, filler, &refused, &ids)) break;
+        const r = refused orelse return error.NeverRefused;
+        try testing.expect(r.stderrContains("[limit/memory_share]"));
+    }
+    // A schedule on the action's shard: held there, it starts nothing.
+    try createDef(ctx, ns, try std.fmt.bufPrint(&y[3], "kind: Workflow\nname: {s}\nversion: 1.0.0\nschedule:\n  interval: 200\nstart:\n  wait_for_signal:\n    type: never\n  transitions:\n    success: flo.Completed\n", .{sched}), sched);
+
+    const retries_before = try callRetries(ctx);
+    try ctx.exec(&.{ "workflow", "signal", "sw-call-1", "--type", "go", "-n", ns });
+    try ctx.exec(&.{ "workflow", "signal", "sw-par-1", "--type", "go", "-n", ns });
+    // Both wait, said once, with the share's words; neither fails.
+    for ([_][]const u8{ "sw-call-1", "sw-par-1" }) |run| {
+        if (!try historyHas(ctx, ns, run, "call_held_over_quota")) return error.NotHeld;
+        var h = try ctx.execResult(&.{ "workflow", "history", run, "-n", ns });
+        defer h.deinit();
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.stdout, "call_held_over_quota"));
+        try testing.expect(std.mem.indexOf(u8, h.stdout, "bytes of runs, its limit here") != null);
+        var st = try ctx.execResult(&.{ "workflow", "status", run, "-n", ns });
+        defer st.deinit();
+        try testing.expect(std.mem.indexOf(u8, st.stdout, "failed") == null);
+    }
+    stdx.time.sleep(1000 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(usize, 0), try runsOfWf(ctx, ns, sched));
+
+    // Each asks again once, 5 s after its hold, and is held again.
+    var first: u64 = 0;
+    for (0..150) |_| {
+        first = try callRetries(ctx) - retries_before;
+        if (first >= 2) break;
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u64, 2), first);
+    // The quota raised: an ease, on every shard, that frees no share room.
+    // It wakes neither call: no retry until their next backoff, 10 s on.
+    var qb: [32]u8 = undefined;
+    try ctx.exec(&.{ "namespace", "alter", ns, "--history-quota", try std.fmt.bufPrint(&qb, "{d}", .{@as(u64, 1) << 40}), "--config", ctx.server.config_file });
+    stdx.time.sleep(4000 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u64, 2), try callRetries(ctx) - retries_before);
+    for ([_][]const u8{ "sw-call-1", "sw-par-1" }) |run| {
+        var h = try ctx.execResult(&.{ "workflow", "history", run, "-n", ns });
+        defer h.deinit();
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.stdout, "call_held_over_quota"));
+        try testing.expect(std.mem.indexOf(u8, h.stdout, "call_started") == null);
+    }
+
+    // Deleted: each goes on, on its backoff, and the schedule fires.
+    for (ids.items) |id| try ctx.exec(&.{ "workflow", "run-delete", id, "-n", ns });
+    if (!try historyHas(ctx, ns, "sw-par-1", "child_completed")) return error.ChildNeverRan;
+    var task_buf: [128]u8 = undefined;
+    var task: ?[]const u8 = null;
+    for (0..60) |_| {
+        var got = try ctx.execResult(&.{ "worker", "await", act, "--worker-id", "sw-w", "--block", "1000", "-n", ns });
+        defer got.deinit();
+        if (taskOf(got.stdout)) |t| {
+            @memcpy(task_buf[0..t.len], t);
+            task = task_buf[0..t.len];
+            break;
+        }
+    }
+    try ctx.exec(&.{ "worker", "complete", task orelse return error.CallNeverRan, "--worker-id", "sw-w", "-n", ns });
+    for ([_][]const u8{ "sw-call-1", "sw-par-1" }) |run| {
+        if (!try statusIs(ctx, ns, run, "completed")) return error.RunNeverCompleted;
+    }
+    var fired = false;
+    for (0..50) |_| {
+        if (try runsOfWf(ctx, ns, sched) > 0) {
+            fired = true;
+            break;
+        }
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    try testing.expect(fired);
+    // Asked again on a doubling backoff from 5 s: a few times each, never
+    // in a loop.
+    // Each asks on its backoff alone, at 5, 15 and 35 s after its hold,
+    // until one goes on: two or three asks each, never a loop.
+    const retries = try callRetries(ctx) - retries_before;
+    if (retries < 4 or retries > 6) std.debug.print("call retries while held: {d}\n", .{retries});
+    try testing.expect(retries >= 4 and retries <= 6);
+}
+
+test "e2e/memory_budget: a call and a child held at their namespace's run limit wait over_quota, said once, and go on after runs are deleted; a held schedule fires" {
+    try waitsAtShare(1);
+}
+
+test "e2e/memory_budget: on 12 shards, a call and a child whose targets' shards hold the namespace at its run limit wait over_quota and go on after runs are deleted; a held schedule fires" {
+    try waitsAtShare(12);
 }

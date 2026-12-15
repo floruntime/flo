@@ -53,6 +53,7 @@ const calls_mod = @import("../actions/calls_machine.zig");
 const gate = @import("../budget/gate.zig");
 const start_verdict = @import("../budget/start_verdict.zig");
 const hq = @import("../budget/history_quota.zig");
+const run_share = @import("../budget/run_share.zig");
 const history_reserve = @import("../budget/history_reserve.zig");
 const parser = @import("parser.zig");
 const jsonpath = @import("jsonpath.zig");
@@ -155,7 +156,15 @@ pub const Run = Record(&.{
     // that no wait has taken: those `MAX_SIGNALS` bounds.
     .{ .name = "sig_next", .T = Int(u64) },
     .{ .name = "sig_held", .T = Int(u64) },
+    // What its start charged its namespace's runs (`run_share`): the most
+    // its rows hold once it ends, trued down to what they hold then. 0 for
+    // one that started ended, charged what it held.
+    .{ .name = "share_reserve", .T = Int(u32) },
 });
+
+/// The most of an ended run's last step name its record keeps: a reserve
+/// taken at its start bounds what its end holds.
+pub const STEP_KEPT: usize = 128;
 
 /// The most signals one run holds that no wait has taken; one past it is
 /// refused. A wait takes the oldest it holds of its type, so each signal
@@ -818,13 +827,22 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
             const ms = msOfNs(e.header.timestamp_ns);
             try out.addIn(RunAtFam.ID, n.ns, (try runAtKey(arena, n.ns, s.workflow, ms, n.run))[KEY_PREFIX..]);
             try out.addIn(RunAllFam.ID, n.ns, (try runAllKey(arena, n.ns, ms, n.run))[KEY_PREFIX..]);
-            if (s.status.isTerminal()) try out.addIn(EndedAtFam.ID, n.ns, (try endedAtKey(arena, n.ns, s.workflow, ms, n.run))[KEY_PREFIX..]);
+            // Its runs' charge, judged and raised.
+            try run_share.addKeys(out, n.ns);
+            if (s.status.isTerminal()) {
+                try out.addIn(EndedAtFam.ID, n.ns, (try endedAtKey(arena, n.ns, s.workflow, ms, n.run))[KEY_PREFIX..]);
+                const range = (try runRange(arena, n.ns, n.run))[KEY_PREFIX..];
+                out.addRangeIn(OutFam.ID, n.ns, range) catch return error.OutOfMemory;
+                out.addRangeIn(SigFam.ID, n.ns, range) catch return error.OutOfMemory;
+            }
         },
         .workflow_step => {
             const cmd = command(e).?;
             try out.addIn(RunFam.ID, n.ns, n.run);
-            // A step that ends its run releases its reserve.
+            // A step that ends its run releases its reserve, and counts it
+            // completed.
             try hq.addKeys(hq.WorkflowReserved, out, n.ns);
+            try run_share.addKeys(out, n.ns);
             const range = (try runRange(arena, n.ns, n.run))[KEY_PREFIX..];
             out.addRangeIn(OutFam.ID, n.ns, range) catch return error.OutOfMemory;
             // A wait on a signal: whether the run holds one of its type.
@@ -851,6 +869,7 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
             const cmd = command(e).?;
             try out.addIn(RunFam.ID, n.ns, n.run);
             try hq.addKeys(hq.WorkflowReserved, out, n.ns);
+            try run_share.addKeys(out, n.ns);
             const range = (try runRange(arena, n.ns, n.run))[KEY_PREFIX..];
             // Not the invalid namespace, checked above.
             out.addRangeIn(OutFam.ID, n.ns, range) catch return error.OutOfMemory;
@@ -863,6 +882,7 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
         .workflow_run_delete => {
             const cmd = command(e).?;
             try out.addIn(RunFam.ID, n.ns, n.run);
+            try run_share.addKeys(out, n.ns);
             const range = (try runRange(arena, n.ns, n.run))[KEY_PREFIX..];
             out.addRangeIn(OutFam.ID, n.ns, range) catch return error.OutOfMemory;
             out.addRangeIn(SigFam.ID, n.ns, range) catch return error.OutOfMemory;
@@ -891,6 +911,7 @@ fn runsDeleteKeys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
     if (ns == .invalid) return;
     const arena = out.allocator;
     try out.addIn(PerDefFam.ID, ns, p.owner);
+    try run_share.addKeys(out, ns);
     const under = (try underWorkflow(arena, ns, p.owner))[KEY_PREFIX..];
     out.addRangeIn(IdemFam.ID, ns, under) catch return error.OutOfMemory;
     out.addRangeIn(EndedAtFam.ID, ns, under) catch return error.OutOfMemory;
@@ -956,6 +977,45 @@ pub fn reserveRule(store: *const @import("../contract/store.zig").Store, a: std.
         e.value_ptr.* +|= reserveOf(item.value.v.workflow, item.key[KEY_PREFIX..]);
     }
     return hq.ruleAgainst(hq.WorkflowReserved, read, &sums);
+}
+
+/// Add each run's charge in `store` to its namespace in `sums`: a live
+/// run's reserve, and an ended run's rows as the pool charges them, read
+/// from the rows themselves, with its ended history row. For the VOPR's
+/// rule (`run_share.rowsRule`).
+pub fn heldSums(store: *const @import("../contract/store.zig").Store, a: std.mem.Allocator, sums: *run_share.Sums) error{OutOfMemory}!?[]const u8 {
+    const read: ReadView = .{ .store = @constCast(store) };
+    const st = @constCast(store);
+    const charge = run_share.storedCharge;
+    var it = read.range(RunFam, "");
+    while (it.next() catch return "a run could not be read") |item| {
+        const run = item.value.v;
+        if (item.key.len <= KEY_PREFIX) return "a run's key names no run";
+        if (!statusOf(run).isTerminal()) {
+            try run_share.addTo(sums, a, std.mem.readInt(u32, item.key[0..4], .big), run.share_reserve);
+            continue;
+        }
+        const nsi = std.mem.readInt(u32, item.key[0..4], .big);
+        const ns: NamespaceId = .of(nsi);
+        const id = item.key[KEY_PREFIX..];
+        var total = charge(store, RunFam.ID, item.key);
+        total += charge(store, RunAtFam.ID, try runAtKey(a, ns, run.workflow, run.created_at_ms, id));
+        total += charge(store, RunAllFam.ID, try runAllKey(a, ns, run.created_at_ms, id));
+        total += charge(store, EndedAtFam.ID, try endedAtKey(a, ns, run.workflow, run.completed_at_ms, id));
+        if (run.idempotency_key.len > 0) {
+            const ik = try idemKey(a, ns, run.workflow, run.idempotency_key);
+            if (read.get(IdemFam, ik) catch return "an idempotency row could not be read") |r| {
+                if (std.mem.eql(u8, r.v.run, id)) total += charge(store, IdemFam.ID, ik);
+            }
+        }
+        const range = try runRange(a, ns, id);
+        inline for (.{ OutFam.ID, SigFam.ID }) |fam| {
+            var rows = st.range(fam, range);
+            while (rows.next()) |rec| total += run_share.recordCharge(rec.key().len, rec.value.len);
+        }
+        try run_share.addTo(sums, a, nsi, total + he_machine.endedRowCharge(run.workflow, id));
+    }
+    return null;
 }
 
 fn statusOf(r: Run.Value) RunStatus {
@@ -1076,6 +1136,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
         .created_ns = stamp_ns,
         .sig_next = 0,
         .sig_held = 0,
+        .share_reserve = 0,
         .step = "",
         .rev = 0,
         .wait = .none,
@@ -1153,6 +1214,33 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
         out.putInt(u8, 0);
         return;
     };
+    // Its namespace's runs here at their limit, or the shard's run budget
+    // full: nothing of it is written, as at the quota, and a child's parent
+    // is told over_quota and asks again. Judged on its reserve, after the
+    // quota and before the shard's memory; charged once admitted, so a
+    // refused start raises nothing. One that starts ended is charged what
+    // it holds, never more than a reserve.
+    const reserve = startReserve(n.ns, n.run, run.workflow, run.version, run.idempotency_key);
+    if (try run_share.verdict(view, n.ns, reserve)) |o| {
+        if (!s.isChild()) return run_share.refuse(out, view, o);
+        try view.rollback(mark);
+        var wb: [160]u8 = undefined;
+        const k = parent_key orelse return run_share.refuse(out, view, o);
+        const p = (try view.get(Parents, k)) orelse return run_share.refuse(out, view, o);
+        // Answered, not refused: counted here, once.
+        run_share.count(view.store, o);
+        try reply(view, n.ns, n.run, p.v.parent_slot, .over_quota, run_share.why(&wb, if (view.store.place) |pl| pl.group else 0, o));
+        try view.delete(Parents, k);
+        out.putInt(u8, 0);
+        return;
+    }
+    if (s.status.isTerminal()) {
+        if (!plant.is(.share_end_uncounted)) try run_share.move(view, n.ns, try completedBytes(view, n, cmd.key, &run), 0);
+    } else {
+        run.share_reserve = @intCast(reserve);
+        try view.put(RunFam, cmd.key, .{ .v = run });
+        try run_share.move(view, n.ns, reserve, 0);
+    }
     // Held past its shard's share: nothing of it is written. A child's
     // parent is told instead, its record gone, and asks again; dropping the
     // entry would drop that answer too.
@@ -1349,6 +1437,7 @@ fn summarize(view: *View, n: Named, run: *Run.Value, output: ?[]const u8, has_st
     run.output = out[0..@min(out.len, OUTPUT_PREVIEW)];
     run.input = "";
     run.search_tags = "";
+    run.step = run.step[0..@min(run.step.len, STEP_KEPT)];
     if (has_steps and !plant.is(.runs_end_keeps_outputs)) try view.deleteRange(OutFam, try runRange(view.arena, n.ns, n.run), null);
     try flushHist(view, n, run, stamp_ms);
 }
@@ -1493,6 +1582,9 @@ fn applyDelete(view: *View, n: Named, cmd: entry_mod.CommandPayload, out: *Resul
 /// lane, after its last chunk. One send, the drop.
 fn deleteEnded(view: *View, n: Named, run_key: []const u8, run: *const Run.Value) ApplyError!void {
     const arena = view.arena;
+    // What its end trued it to, from the same record and rows, before they
+    // go. Its ended row goes with its drop, a hop later on the history lane.
+    if (!plant.is(.share_delete_keeps)) try run_share.move(view, n.ns, 0, try completedBytes(view, n, run_key, run));
     if (!plant.is(.runs_delete_keeps_idem) and run.idempotency_key.len > 0) {
         const k = try idemKey(arena, n.ns, run.workflow, run.idempotency_key);
         if (try view.get(IdemFam, k)) |i| if (std.mem.eql(u8, i.v.run, n.run)) try view.delete(IdemFam, k);
@@ -1565,6 +1657,93 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     out.putInt(u32, left.left);
 }
 
+/// What ended run `n` holds of the pool as a completed run, as its
+/// namespace's share counts it (`run_share`): its row, its idempotency row,
+/// its places in the lists and the ended index, and the rows under it. One
+/// figure at its end and at its delete: its record and the rows under it
+/// don't change once it has ended. The list and index rows are keys alone,
+/// and its idempotency row is its own while it exists, so those are
+/// counted from its record.
+fn completedBytes(view: *View, n: Named, run_key: []const u8, run: *const Run.Value) ApplyError!u64 {
+    const arena = view.arena;
+    const charge = run_share.recordCharge;
+    var total = charge(run_key.len, try encodedLen(RunFam, arena, .{ .v = run.* }));
+    total += charge((try runAtKey(arena, n.ns, run.workflow, run.created_at_ms, n.run)).len, 0);
+    total += charge((try runAllKey(arena, n.ns, run.created_at_ms, n.run)).len, 0);
+    total += charge((try endedAtKey(arena, n.ns, run.workflow, run.completed_at_ms, n.run)).len, 0);
+    if (run.idempotency_key.len > 0) total += charge((try idemKey(arena, n.ns, run.workflow, run.idempotency_key)).len, try encodedLen(IdemFam, arena, .{ .v = .{ .run = n.run } }));
+    const range = try runRange(arena, n.ns, n.run);
+    var outs = try view.range(OutFam, range);
+    while (try outs.next()) |o| total += charge(o.key.len, o.len);
+    var sigs = try view.range(SigFam, range);
+    while (try sigs.next()) |g| total += charge(g.key.len, g.len);
+    return total + he_machine.endedRowCharge(run.workflow, n.run);
+}
+
+/// What a run's start charges its namespace's runs: the most its rows hold
+/// once it ends. Its end clears the input, tags, outputs and signals, and
+/// keeps an output's first `OUTPUT_PREVIEW` bytes and a step's first
+/// `STEP_KEPT`; everything else it keeps the start knows: its record, its
+/// places in the lists, its idempotency row and its ended history row.
+pub fn startReserve(ns: NamespaceId, run: []const u8, workflow: []const u8, version: []const u8, idem: []const u8) u64 {
+    _ = ns;
+    const charge = run_share.recordCharge;
+    const record = emptyRunLen() + workflow.len + version.len + idem.len + OUTPUT_PREVIEW + STEP_KEPT;
+    var total = charge(KEY_PREFIX + run.len, record);
+    total += charge(KEY_PREFIX + 2 + workflow.len + 8 + run.len, 0); // run_at
+    total += charge(KEY_PREFIX + 8 + run.len, 0); // run_all
+    total += charge(KEY_PREFIX + 2 + workflow.len + 8 + run.len, 0); // ended_at
+    if (idem.len > 0) total += charge(KEY_PREFIX + 2 + workflow.len + idem.len, idemLen(run));
+    return total + he_machine.endedRowCharge(workflow, run);
+}
+
+/// A run record's encoded bytes with every bytes field empty.
+fn emptyRunLen() usize {
+    var buf: [512]u8 = undefined;
+    const empty: Run.Value = .{
+        .workflow = "",
+        .version = "",
+        .input = "",
+        .idempotency_key = "",
+        .status = 0,
+        .created_at_ms = 0,
+        .completed_at_ms = 0,
+        .has_output = 0,
+        .output = "",
+        .output_truncated = false,
+        .search_tags = "",
+        .hist_next = 0,
+        .hist_flushed = 0,
+        .hist_pending = "",
+        .created_ns = 0,
+        .step = "",
+        .rev = 0,
+        .wait = .none,
+        .wait_kind = .action,
+        .wait_slot = 0,
+        .wait_on = "",
+        .wait_due_ms = 0,
+        .wait_timeout_to = "",
+        .progress = "",
+        .sig_next = 0,
+        .sig_held = 0,
+        .share_reserve = 0,
+    };
+    return (Run.encodeInto(&buf, empty) catch unreachable).len;
+}
+
+fn idemLen(run: []const u8) usize {
+    var buf: [64]u8 = undefined;
+    return (Idem.encodeInto(&buf, .{ .run = "" }) catch unreachable).len + run.len;
+}
+
+/// The bytes a store record of family `F` holding `value` is.
+fn encodedLen(comptime F: type, arena: std.mem.Allocator, value: F.Value) error{OutOfMemory}!usize {
+    var w: std.Io.Writer.Allocating = .init(arena);
+    value.encode(&w.writer) catch return error.OutOfMemory;
+    return w.written().len;
+}
+
 /// A run's pace as it ended, told its caller: its bucket, which the caller
 /// takes over, and its paced time, as its leader logged them with the entry
 /// that ended it. Never a stamp.
@@ -1592,6 +1771,8 @@ fn endRun(view: *View, n: Named, run_key: []const u8, run: *Run.Value, status: R
         run.sig_held = 0;
     }
     try view.put(RunFam, run_key, .{ .v = run.* });
+    // Its charge trued down to what it holds, from its reserve.
+    if (!plant.is(.share_end_uncounted)) try run_share.trueUp(view, n.ns, run.share_reserve, try completedBytes(view, n, run_key, run));
 
     const def_key = try idKeyAlloc(arena, n.ns, run.workflow);
     var per = if (try view.get(PerDefFam, def_key)) |found| found.v else PER_DEF_NONE;
@@ -1762,6 +1943,8 @@ pub const machine: machine_mod.Machine = .{
         machine_mod.info(EndedAtFam),
         machine_mod.info(hq.WorkflowReserved),
         machine_mod.info(StartRateFam),
+        machine_mod.info(run_share.RunsFam),
+        machine_mod.info(run_share.TotalFam),
     },
     .keys = keys,
     .apply = apply,
@@ -3428,6 +3611,18 @@ test "workflow runs machine: a leader's over_quota refusal of a child counts onc
     try testing.expect(f.get("kid2") != null);
 }
 
+/// A live run with a large input: what fills a share bound at the pool's
+/// use is live payload, which the gate counts and the runs' budget
+/// doesn't, so that budget has room and the gate is what refuses.
+fn fillLive(f: *Fixture) !void {
+    const input: [48 * 1024]u8 = @splat('i');
+    var kb: [64]u8 = undefined;
+    const vb = try testing.allocator.alloc(u8, MAX_PERSIST_PAYLOAD);
+    defer testing.allocator.free(vb);
+    const st = (Start{ .workflow = "wf", .version = "1", .status = .running, .event = "workflow_started", .idem = null, .trigger = null, .input = &input }).encode(vb).?;
+    try testing.expect((try f.command(.workflow_start, view_mod.idKey(&kb, .default, "fill") catch unreachable, st, 1)).refused() == null);
+}
+
 test "workflow runs machine: past its shard's share a client's, a schedule's and a trigger's start are refused, writing nothing" {
     const pool = @import("../budget/pool.zig");
     const settings = @import("../settings/machine.zig");
@@ -3435,6 +3630,7 @@ test "workflow runs machine: past its shard's share a client's, a schedule's and
     defer f.deinit();
     try f.create("wf");
     try testing.expect((try f.start("first", "wf", "workflow_started", "k0", 1)).refused() == null);
+    try fillLive(&f);
     const per = f.active("wf").?;
     try settings.bindForTest(&f.store, pool.useOf(&f.store));
     const use = pool.useOf(&f.store);
@@ -3468,6 +3664,7 @@ test "workflow runs machine: a child started past its shard's share tells its pa
     defer f.deinit();
     try f.create("wf");
     try askChild(&f, "kid");
+    try fillLive(&f);
     try settings.bindForTest(&f.store, pool.useOf(&f.store));
     const r = try f.start("kid", "wf", "child_started", "", 2);
     // Not refused: the parent's answer leaves with it.
@@ -3633,4 +3830,228 @@ test "completion: a cancel's end pace round-trips, size counts it, and a cut or 
     var bad = buf;
     bad[bytes.len - 5] = 2;
     try testing.expect(Complete.parse(bad[0..bytes.len]) == null);
+}
+
+/// Whether `r` was refused for `reason`.
+fn refusedFor(r: Result, reason: proto.Reason) bool {
+    return if (r.refused()) |rf| rf.refusal.reason == reason else false;
+}
+
+/// The bytes namespace `ns`'s runs hold in `f`'s store.
+fn completedOf(f: *Fixture, ns: NamespaceId) u64 {
+    return run_share.heldOf(.{ .store = &f.store }, ns).own;
+}
+
+/// Whether `f`'s runs-held rows are what its runs hold.
+fn completedRight(f: *Fixture) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var sums: run_share.Sums = .empty;
+    const left: run_share.Sums = .empty;
+    try testing.expect(try heldSums(&f.store, arena.allocator(), &sums) == null);
+    if (run_share.rowsRule(&f.store, &sums, &left)) |why| {
+        std.debug.print("{s}\n", .{why});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "workflow runs machine: a start charges its reserve, every way a run ends trues it down to its rows, a start that ends at once is charged its rows; each delete takes off what is charged" {
+    const settings = @import("../settings/machine.zig");
+    var f = Fixture.init();
+    defer f.deinit();
+    try settings.bindForTest(&f.store, std.math.maxInt(u64));
+    _ = try f.start("r1", "wf", "workflow_started", "", 1);
+    _ = try f.start("r2", "wf", "workflow_started", "", 1);
+    const reserved = completedOf(&f, .default);
+    try testing.expectEqual(@as(u64, f.get("r1").?.share_reserve) + f.get("r2").?.share_reserve, reserved);
+    try testing.expectEqual(startReserve(.default, "r1", "wf", "1", ""), f.get("r1").?.share_reserve);
+    try completedRight(&f);
+    var kb: [64]u8 = undefined;
+    var sb: [128]u8 = undefined;
+    // A signal r2 holds when it ends.
+    _ = try f.command(.workflow_signal, view_mod.idKey(&kb, .default, "r2") catch unreachable, try Signal.encodeInto(&sb, .{ .type = "early", .payload = "p" }), 5);
+    var vb: [512]u8 = undefined;
+    _ = try f.complete("r1", completeValue(&vb, .cancelled, "wf"), 50);
+    try testing.expect(completedOf(&f, .default) < reserved);
+    try completedRight(&f);
+    try testing.expect((try f.step("r2", .{ .rev = f.get("r2").?.rev, .ends = .completed })).refused() == null);
+    try completedRight(&f);
+    var stb: [512]u8 = undefined;
+    const ended = (Start{ .workflow = "wf", .version = "1", .status = .completed, .event = "workflow_started", .idem = "key-3", .trigger = null, .input = "" }).encode(&stb).?;
+    try testing.expect((try f.command(.workflow_start, view_mod.idKey(&kb, .default, "r3") catch unreachable, ended, 60)).refused() == null);
+    try completedRight(&f);
+    const three = completedOf(&f, .default);
+    // A second end of an ended run moves nothing.
+    _ = try f.complete("r1", completeValue(&vb, .cancelled, "wf"), 70);
+    try testing.expectEqual(three, completedOf(&f, .default));
+    try testing.expect((try f.deleteOf("r1")).refused() == null);
+    try completedRight(&f);
+    const out = try f.bulkDelete("wf", 1000, &.{ f.deletedOf("r2"), f.deletedOf("r3") }, &.{});
+    try testing.expectEqual(@as(u32, 2), Fixture.bulkAnswer(&out).deleted);
+    try testing.expectEqual(@as(usize, 0), f.store.families[run_share.RunsFam.ID].count);
+    try testing.expectEqual(@as(u64, 0), f.store.share_drift);
+}
+
+test "workflow runs machine: a start past its namespace's limit is refused memory_share, writing and charging nothing; its signals apply, and a delete lets it start again" {
+    const settings = @import("../settings/machine.zig");
+    var f = Fixture.init();
+    defer f.deinit();
+    try settings.bindForTest(&f.store, std.math.maxInt(u64));
+    _ = try f.start("live", "wf", "workflow_started", "", 1);
+    _ = try f.start("r1", "wf", "workflow_started", "", 1);
+    var vb: [512]u8 = undefined;
+    _ = try f.complete("r1", completeValue(&vb, .cancelled, "wf"), 50);
+    const own = completedOf(&f, .default);
+    // A budget a little short of what it holds and another reserve: its
+    // limit, the whole budget, has no room for one more until it deletes.
+    try settings.bindForTest(&f.store, (own + startReserve(.default, "r2", "wf", "1", "") - 1) * 1000 / run_share.RUN_SHARE_PERMILLE);
+    const rf = (try f.start("r2", "wf", "workflow_started", "", 60)).refused().?;
+    try testing.expectEqual(proto.StatusCode.limit, rf.status);
+    try testing.expectEqual(proto.Reason.memory_share, rf.refusal.reason);
+    try testing.expect(std.mem.indexOf(u8, rf.refusal.message, "bytes of runs, its limit here: delete runs to start more") != null);
+    try testing.expect(f.get("r2") == null);
+    try testing.expectEqual(own, completedOf(&f, .default));
+    try testing.expectEqual(@as(u64, 1), f.store.share_refusals_own);
+    // A start that ends at once is judged alike.
+    var stb: [512]u8 = undefined;
+    var kb: [64]u8 = undefined;
+    const ended = (Start{ .workflow = "wf", .version = "1", .status = .completed, .event = "workflow_started", .idem = null, .trigger = null, .input = "" }).encode(&stb).?;
+    try testing.expectEqual(proto.Reason.memory_share, (try f.command(.workflow_start, view_mod.idKey(&kb, .default, "r3") catch unreachable, ended, 61)).refused().?.refusal.reason);
+    // A live run's signal is never refused by it (the shard's memory, this
+    // budget being tiny, may refuse it: that is the gate's).
+    var sb: [128]u8 = undefined;
+    try testing.expect(!refusedFor(try f.command(.workflow_signal, view_mod.idKey(&kb, .default, "live") catch unreachable, try Signal.encodeInto(&sb, .{ .type = "go", .payload = "" }), 62), .memory_share));
+    // Deleted, it holds less: admitted again.
+    try testing.expect((try f.deleteOf("r1")).refused() == null);
+    try testing.expect(!refusedFor(try f.start("r2", "wf", "workflow_started", "", 63), .memory_share));
+    try testing.expectEqual(@as(u64, 2), f.store.share_refusals_own);
+}
+
+test "workflow runs machine: with the shard's run budget full a start past what a namespace may always hold is refused as full, naming no figure but its own; within it, admitted" {
+    const settings = @import("../settings/machine.zig");
+    var f = Fixture.init();
+    defer f.deinit();
+    // A budget of 64 MiB: a limit of 8 MiB, and 16 KiB every namespace may
+    // always hold. Another namespace holds all of it.
+    try settings.bindForTest(&f.store, (64 << 20) * 1000 / run_share.RUN_SHARE_PERMILLE + 1000);
+    const l = run_share.limits(.{ .store = &f.store }).?;
+    try run_share.setForTest(&f.store, .of(9), l.budget);
+    _ = try f.start("r1", "wf", "workflow_started", "", 1);
+    try testing.expect(completedOf(&f, .default) <= l.always);
+    // Past it: refused as full.
+    try run_share.setForTest(&f.store, .default, l.always);
+    const rf = (try f.start("r2", "wf", "workflow_started", "", 2)).refused().?;
+    try testing.expectEqual(proto.Reason.memory_share, rf.refusal.reason);
+    try testing.expect(std.mem.indexOf(u8, rf.refusal.message, "memory for runs is full: delete runs or retry later") != null);
+    try testing.expect(std.mem.indexOf(u8, rf.refusal.message, "bytes") == null);
+    try testing.expectEqual(@as(u64, 1), f.store.share_refusals_full);
+}
+
+test "workflow runs machine: a child's start past its namespace's limit is answered over_quota, its parent's record gone, nothing charged" {
+    const settings = @import("../settings/machine.zig");
+    var f = Fixture.init();
+    defer f.deinit();
+    try settings.bindForTest(&f.store, std.math.maxInt(u64));
+    _ = try f.start("r1", "wf", "workflow_started", "", 1);
+    var vb: [512]u8 = undefined;
+    _ = try f.complete("r1", completeValue(&vb, .cancelled, "wf"), 50);
+    try askChild(&f, "kid1");
+    const own = completedOf(&f, .default);
+    try settings.bindForTest(&f.store, own * 1000 / run_share.RUN_SHARE_PERMILLE + 1000);
+    try testing.expect((try f.start("kid1", "wf", "child_started", "", 60)).refused() == null);
+    try testing.expect(f.get("kid1") == null);
+    try testing.expect(parentOf(.{ .store = &f.store }, .default, "kid1") == null);
+    const told = lastReply(&f).?;
+    try testing.expectEqual(ae.Answer.over_quota, told.answer);
+    try testing.expect(std.mem.indexOf(u8, told.why.?, "its limit here") != null);
+    try testing.expectEqual(@as(u64, 1), f.store.share_refusals_own);
+    try testing.expectEqual(own, completedOf(&f, .default));
+}
+
+test "workflow runs machine: every way a run ends trues its reserve down, never up, with a long output and a long step name; a burst of ends raises neither its namespace's bytes nor the total" {
+    const settings = @import("../settings/machine.zig");
+    var f = Fixture.init();
+    defer f.deinit();
+    try settings.bindForTest(&f.store, std.math.maxInt(u64));
+    const long_step: [300]u8 = @splat('s');
+    const long_out: [4000]u8 = @splat('o');
+    const ends = [_]RunStatus{ .completed, .failed, .cancelled, .timed_out };
+    var ids: [ends.len + 1][8]u8 = undefined;
+    for (&ids, 0..) |*id, i| {
+        _ = try std.fmt.bufPrint(id, "burst-{d:0>2}", .{i});
+        _ = try f.start(id, "wf", "workflow_started", "", 1);
+        // At a step whose name is longer than an ended run keeps.
+        try testing.expect((try f.step(id, .{ .rev = f.get(id).?.rev, .at = &long_step })).refused() == null);
+    }
+    try completedRight(&f);
+    var was = completedOf(&f, .default);
+    for (ends, ids[0..ends.len]) |status, *id| {
+        var vb: [MAX_PERSIST_PAYLOAD]u8 = undefined;
+        const c: Complete = .{ .status = status, .output = &long_out, .event = "workflow_ended", .detail = "stop", .workflow = "wf", .created_ns = f.get(id).?.created_ns };
+        try testing.expect((try f.completeAs(id, c.encode(&vb).?, 50)).refused() == null);
+        const now = completedOf(&f, .default);
+        try testing.expect(now <= was);
+        was = now;
+        try completedRight(&f);
+    }
+    // The last by its step.
+    const last = &ids[ends.len];
+    try testing.expect((try f.step(last, .{ .rev = f.get(last).?.rev, .at = &long_step, .ends = .completed })).refused() == null);
+    try testing.expect(completedOf(&f, .default) <= was);
+    try completedRight(&f);
+    try testing.expectEqual(@as(u64, 0), f.store.share_drift);
+}
+
+test "workflow runs machine: a run ended carrying a large input, 64 signals, many step outputs, progress and a long output is charged at most its reserve, and keeps none of them: no signal or output row of it remains" {
+    const settings = @import("../settings/machine.zig");
+    var f = Fixture.init();
+    defer f.deinit();
+    try settings.bindForTest(&f.store, std.math.maxInt(u64));
+    const input = try testing.allocator.alloc(u8, 32 * 1024);
+    defer testing.allocator.free(input);
+    @memset(input, 'i');
+    var kb: [64]u8 = undefined;
+    const idem: [64]u8 = @splat('k');
+    const payload: [200]u8 = @splat('p');
+    const step_name: [300]u8 = @splat('s');
+    const progress: [200]u8 = @splat('g');
+    const vb = try testing.allocator.alloc(u8, MAX_PERSIST_PAYLOAD);
+    defer testing.allocator.free(vb);
+    const start = (Start{ .workflow = "wf", .version = "1", .status = .running, .event = "workflow_started", .idem = &idem, .trigger = null, .input = input }).encode(vb).?;
+    try testing.expect((try f.command(.workflow_start, view_mod.idKey(&kb, .default, "big") catch unreachable, start, 1)).refused() == null);
+    const r = f.get("big").?.share_reserve;
+    try testing.expectEqual(@as(u64, r), completedOf(&f, .default));
+    var sb: [512]u8 = undefined;
+    for (0..64) |i| {
+        var tb: [16]u8 = undefined;
+        _ = try f.command(.workflow_signal, view_mod.idKey(&kb, .default, "big") catch unreachable, try Signal.encodeInto(&sb, .{ .type = try std.fmt.bufPrint(&tb, "sig-{d}", .{i}), .payload = &payload }), 2);
+    }
+    for (0..16) |i| {
+        var ob: [16]u8 = undefined;
+        try testing.expect((try f.step("big", .{ .rev = f.get("big").?.rev, .at = &step_name, .output_step = try std.fmt.bufPrint(&ob, "out-{d}", .{i}), .progress = &progress })).refused() == null);
+    }
+    const a = f.scratch.allocator();
+    var sigs = (ReadView{ .store = &f.store }).range(SigFam, try runRange(a, .default, "big"));
+    try testing.expect((try sigs.next()) != null);
+    const long_out = try testing.allocator.alloc(u8, 8000);
+    defer testing.allocator.free(long_out);
+    @memset(long_out, 'o');
+    const c: Complete = .{ .status = .completed, .output = long_out, .event = "workflow_completed", .detail = "", .workflow = "wf", .created_ns = f.get("big").?.created_ns };
+    try testing.expect((try f.completeAs("big", c.encode(vb).?, 9)).refused() == null);
+    // Charged what it holds, no more than its reserve.
+    const held = completedOf(&f, .default);
+    try testing.expect(held > 0 and held <= r);
+    try completedRight(&f);
+    try testing.expectEqual(@as(u64, 0), f.store.share_drift);
+    // Nothing it carried is kept, counted or not.
+    const run = f.get("big").?;
+    try testing.expectEqualStrings("", run.input);
+    try testing.expectEqualStrings("", run.search_tags);
+    try testing.expectEqualStrings("", run.progress);
+    try testing.expect(run.step.len <= STEP_KEPT);
+    try testing.expect(run.output.len <= OUTPUT_PREVIEW);
+    sigs = (ReadView{ .store = &f.store }).range(SigFam, try runRange(a, .default, "big"));
+    try testing.expect((try sigs.next()) == null);
+    var outs = (ReadView{ .store = &f.store }).range(OutFam, try runRange(a, .default, "big"));
+    try testing.expect((try outs.next()) == null);
 }
