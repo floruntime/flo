@@ -1749,6 +1749,14 @@ pub const Shard = struct {
 
         pub fn propose(io: ChannelIo, etype: entry_mod.EntryType, payload: []const u8) bool {
             if (io.shard.halted != null) return false;
+            // A trim proposed under a snapshot's hold can't apply until the
+            // hold ends, so the driver would take it as lost and propose it
+            // again. Refused, the driver tries again after. The hold's
+            // backlog may still be applying then, so that trim can be
+            // decided from acks behind the log; applying it is safe all
+            // the same: a trim at or below what is acked is a no-op, and
+            // one that overlaps trims only past it (`applyTrim`).
+            if (etype == .channel_trim and io.shard.applyHeld()) return false;
             _ = io.shard.raft_node.propose(etype, entry_mod.Flags.NONE, payload) catch return false;
             return true;
         }
@@ -7059,9 +7067,10 @@ pub const Shard = struct {
         //    inbound moves its mark at propose; a hand-back leaves its
         //    list. These propose once and wait however long the hold.
         //  - Nothing remembered, only an interval longer than the hold:
-        //    stream retention trims and reclaim (every 10 s), the sweep of
-        //    finished calls (every 60 s). A channel trim is taken as lost
-        //    after a second and proposed again.
+        //    the sweep of finished calls (every 60 s).
+        //  - Held off until the hold ends: stream retention trims and
+        //    reclaim (the pass skips) and channel trims (refused at
+        //    propose). Both decide from acks the hold keeps still.
         //  - New work each pass, bounded by the outstanding cap alone: a
         //    stream trigger's starts, and steps of distinct runs. A busy
         //    one fills the cap, and client writes are refused until the
@@ -8728,6 +8737,10 @@ pub const Shard = struct {
         const self: *Shard = @ptrCast(@alignCast(ctx));
         // Trims are proposals: only the leader makes them.
         if (self.raft_node.role != .leader) return 0;
+        // Each pass decides from applied state, which a snapshot's hold
+        // keeps still: under it, a pass can't see trims already proposed
+        // and would propose them again. The next pass runs after the hold.
+        if (self.applyHeld()) return 0;
         const proj = self.stream_handler.stream;
         const read: view_mod.ReadView = .{ .store = &self.defaultPartition().store };
         if (self.heldIfHalted(.stream_retention, self.halted != null and (anyRetention(read) or anyReclaim(read)))) return 0;
@@ -29806,6 +29819,33 @@ test "a stream's retention age counts in seconds when the sweeper trims by it" {
     try std.testing.expectEqual(@as(u64, 1), Shard.streamRetentionTask(@ptrCast(&shard)));
     try std.testing.expect(shard.applyCommitted());
     try std.testing.expectEqual(@as(u64, 1), stream.streamLogicalCount(h));
+}
+
+test "Shard: under a snapshot's hold, the retention duty proposes no trim and a channel trim is refused; both go after it" {
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    try std.testing.expect(shard.applyCommitted());
+
+    const h = stream_mod.streamKey(.default, "aged");
+    try streamSettings(&shard, "aged", 5, 0);
+    const now_ms: u64 = @intCast(@import("stdx").time.milliTimestamp());
+    try testStreamAppend(shard.defaultPartition(), "aged", 1, now_ms - 10_000, 1);
+    try testStreamAppend(shard.defaultPartition(), "aged", 2, now_ms - 1_000, 1);
+
+    shard.snapshot_window = .{ .s = 0, .opened_ms = 0, .slices_left = 1 };
+    const proposed = shard.raft_node.log.lastIndex();
+    try std.testing.expectEqual(@as(u64, 0), Shard.streamRetentionTask(@ptrCast(&shard)));
+    try std.testing.expect(!(Shard.ChannelIo{ .shard = &shard }).propose(.channel_trim, "held"));
+    try std.testing.expectEqual(proposed, shard.raft_node.log.lastIndex());
+
+    shard.snapshot_window = null;
+    try std.testing.expectEqual(@as(u64, 1), Shard.streamRetentionTask(@ptrCast(&shard)));
+    try std.testing.expect(shard.applyCommitted());
+    try std.testing.expectEqual(@as(u64, 1), shard.stream_handler.stream.streamLogicalCount(h));
 }
 
 test "Shard: the retention duty removes the appends a trim left below the floor, whether or not the stream has a policy" {
