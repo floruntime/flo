@@ -837,6 +837,19 @@ pub const Shard = struct {
     /// (cumulative): followers at the same bar take theirs, and this leader's
     /// next is at the next bar.
     snapshot_skips_leader_not_ready: u64 = 0,
+    /// The log's last index when the last snapshot stopped holding apply.
+    /// A bar at or below it fell among the writes that waited, and is
+    /// passed: holding again there would stop writes for a second window
+    /// before the first's backlog had applied, and with a stuck disk for
+    /// one window after another.
+    snapshot_backlog_through: u64 = 0,
+    /// Until when, on the monotonic clock, a bar is passed: the last
+    /// snapshot's hold ended, plus as long as it held. A shard is then
+    /// held at most half the time, however close its bars fall; the
+    /// backlog rule alone lets one fall right behind the writes that
+    /// waited. This node's clock decides only whether a snapshot is
+    /// tried, never where a bar is.
+    snapshot_cooling_until_ms: u64 = 0,
     /// Hand-backs no client waits on (`proposeHandBack`) refused at propose
     /// for a while (a full log, writes stopped): retried each tick until
     /// proposed, until their lease would end anyway, or until this node
@@ -6339,7 +6352,7 @@ pub const Shard = struct {
             sm.snapshot_skipped_leader_not_ready.store(self.snapshot_skips_leader_not_ready, .monotonic);
             if (self.snapshot_writer) |*w| {
                 const st = w.stats;
-                for (&sm.snapshot_skipped, [_]u64{ st.skipped_busy, st.skipped_too_large, st.skipped_memory }) |*m, n| m.store(n, .monotonic);
+                for (&sm.snapshot_skipped, [_]u64{ st.skipped_busy, st.skipped_too_large, st.skipped_memory, st.skipped_backing_off, st.skipped_backlog, st.skipped_cooling }) |*m, n| m.store(n, .monotonic);
                 for (&sm.snapshot_ended, [_]u64{ st.written, st.abandoned, st.failed, st.dropped, st.superseded }) |*m, n| m.store(n, .monotonic);
                 sm.snapshot_bars_since_root.store(w.bars_since_root, .monotonic);
                 sm.snapshot_root_age_ms.store(if (w.last_root == 0) 0 else nowMs() -| w.last_root_ms, .monotonic);
@@ -6457,6 +6470,11 @@ pub const Shard = struct {
             sn.skipped_busy.store(w.stats.skipped_busy, .monotonic);
             sn.skipped_too_large.store(w.stats.skipped_too_large, .monotonic);
             sn.skipped_memory.store(w.stats.skipped_memory, .monotonic);
+            sn.skipped_backing_off.store(w.stats.skipped_backing_off, .monotonic);
+            sn.skipped_backlog.store(w.stats.skipped_backlog, .monotonic);
+            sn.skipped_cooling.store(w.stats.skipped_cooling, .monotonic);
+            sn.above_log.store(w.stats.above, .monotonic);
+            sn.already_written.store(w.stats.already_written, .monotonic);
             sn.skip_bar.store(w.last_skip.bar, .monotonic);
             sn.skip_memory.store(w.last_skip.reason == .memory, .monotonic);
             sn.skip_store_bytes.store(w.last_skip.store_bytes, .monotonic);
@@ -6775,7 +6793,17 @@ pub const Shard = struct {
             return false;
         }
         const now = nowMs();
-        const writing = at_bar and self.beginSnapshot(e, now);
+        const backlog = at_bar and s <= self.snapshot_backlog_through;
+        if (backlog) {
+            self.snapshot_writer.?.passBacklog();
+            log.warn("shard {d}: passed snapshot bar {d} without a snapshot: it fell among the writes that waited while the last snapshot was written; its next snapshot is at the next bar", .{ self.id, s });
+        }
+        const cooling = at_bar and !backlog and now < self.snapshot_cooling_until_ms;
+        if (cooling) {
+            self.snapshot_writer.?.passCooling();
+            log.warn("shard {d}: passed snapshot bar {d} without a snapshot: the last one stopped holding writes {d} ms short of as long ago as it held them; its next snapshot is at the next bar", .{ self.id, s, self.snapshot_cooling_until_ms - now });
+        }
+        const writing = at_bar and !backlog and !cooling and self.beginSnapshot(e, now);
         // Passed over, and no test asked for a window here.
         if (at_bar and !writing and self.test_bar != s and hold_ms == 0) return false;
         self.snapshot_window = .{ .s = s, .opened_ms = now, .slices_left = if (writing) 0 else TEST_BAR_SLICES, .hold_until_ms = if (hold_ms > 0) now + hold_ms else 0, .writing = writing };
@@ -6828,6 +6856,7 @@ pub const Shard = struct {
         switch (skip) {
             .busy => log.warn("shard {d}: passed snapshot bar {d} without a snapshot: the last one's files are still being written ({d} so far)", .{ self.id, s, w.stats.skipped_busy }),
             .too_large => log.err("shard {d}: passed snapshot bar {d} without a snapshot: its state is {d} MiB, and a snapshot may hold writes for {d} ms, about {d} MiB on this disk; no log is reclaimed on this shard while its state is this large (namespace id {d} has the most log, {d} MiB)", .{ self.id, s, w.last_skip.store_bytes >> 20, w.window_ms, w.last_skip.ceiling_bytes >> 20, w.last_skip.top_ns, w.last_skip.top_ns_bytes >> 20 }),
+            .backing_off => log.warn("shard {d}: passed snapshot bar {d} without a snapshot: the last one tried was abandoned for time, and one bar in {d} is tried until a snapshot completes ({d} passed so far)", .{ self.id, s, w.reprobe_bars, w.stats.skipped_backing_off }),
             .memory => log.err("shard {d}: passed snapshot bar {d} without a snapshot: its state is {d} MiB, the node's stores hold {d} MiB, and writing it would not fit in the node's {d} MiB of memory; no log is reclaimed on this shard until it does (namespace id {d} has the most log, {d} MiB)", .{ self.id, s, w.last_skip.store_bytes >> 20, stores >> 20, self.snapshot_memory >> 20, w.last_skip.top_ns, w.last_skip.top_ns_bytes >> 20 }),
             .out_of_memory => log.err("shard {d}: passed snapshot bar {d} without a snapshot: out of memory starting it", .{ self.id, s }),
         }
@@ -6914,7 +6943,10 @@ pub const Shard = struct {
                 .working, .waiting => return,
                 .closed, .ended => {},
             }
+            const closed_ms = nowMs();
+            self.snapshot_cooling_until_ms = closed_ms + (closed_ms -| w.opened_ms);
             self.snapshot_window = null;
+            self.snapshot_backlog_through = self.raft_node.log.lastIndex();
             _ = self.applyCommitted();
             self.advanceSnapshot();
             return;
@@ -39914,6 +39946,9 @@ const SnapTest = struct {
         while (sh.snapshot_writer.?.busy()) sh.stepSnapshotWindow();
         sh.stepSnapshotWindow();
         while (sh.snapshot_writer.?.busy()) sh.stepSnapshotWindow();
+        // The tests that take one snapshot after another aren't about the
+        // gap between them; the one that is sets this itself.
+        sh.snapshot_cooling_until_ms = 0;
     }
 
     fn path(self: *SnapTest, buf: *[std.fs.max_path_bytes:0]u8, comptime fmt: []const u8, args: anytype) ![:0]const u8 {
@@ -40301,6 +40336,110 @@ test "Shard: a snapshot whose pieces are down and whose root waits for the log g
     r.last_applied = applied;
 }
 
+test "Shard: a bar among the writes that waited while a snapshot held apply is passed, after one that completed and after one abandoned; the next bar past them is tried" {
+    for ([_]bool{ false, true }) |abandon| {
+        var t: SnapTest = undefined;
+        try t.init();
+        defer t.deinit();
+        var sh = try t.open(.sync, true);
+        defer sh.deinit();
+        // For the abandoned one: a bulk thread that never starts, and no
+        // room in flight, so nothing is encoded or written.
+        var bulk = try BulkTasks.init();
+        defer bulk.deinit();
+        if (abandon) {
+            sh.attachBulkTasks(&bulk);
+            sh.snapshot_writer.?.max_in_flight = 0;
+        }
+        const w = &sh.snapshot_writer.?;
+
+        const s = (try t.writeToBar(&sh, 40)).?;
+        // While it holds: a bar's worth of writes, none applied.
+        const payload = @as([200]u8, @splat('w'));
+        for (0..3) |_| _ = try sh.stream_handler.appendPayloadToStream("s", "default", &payload);
+        _ = sh.applyCommitted();
+        try std.testing.expectEqual(s, sh.raft_node.last_applied);
+        const waited_through = sh.raft_node.log.lastIndex();
+
+        if (abandon) {
+            w.cur.?.deadline_ms = Shard.nowMs();
+            sh.stepSnapshotWindow();
+            try std.testing.expectEqual(@as(u64, 1), w.stats.abandoned);
+            // This is about the backlog, not the gap after it.
+            sh.snapshot_cooling_until_ms = 0;
+        } else {
+            try SnapTest.finish(&sh);
+            try std.testing.expectEqual(@as(u64, 1), w.stats.written);
+        }
+        // What waited applied, a bar fell in it, and nothing held for it.
+        try std.testing.expect(sh.snapshot_window == null);
+        try std.testing.expectEqual(waited_through, sh.raft_node.last_applied);
+        const passed = sh.defaultPartition().last_bar;
+        try std.testing.expect(passed > s and passed <= waited_through);
+        try std.testing.expectEqual(@as(u64, 1), w.stats.skipped_backlog);
+        try std.testing.expectEqual(@as(u64, 0), w.stats.skipped_backing_off + w.stats.skipped_busy);
+
+        // The next bar is of writes made since: it is the writer's to take
+        // or pass again.
+        const next = try t.writeToBar(&sh, 40);
+        try std.testing.expectEqual(@as(u64, 1), w.stats.skipped_backlog);
+        try std.testing.expect(sh.defaultPartition().last_bar > waited_through);
+        if (abandon) {
+            // Abandoned, with no snapshot since: backing off.
+            try std.testing.expect(next == null);
+            try std.testing.expect(w.stats.skipped_backing_off >= 1);
+        } else {
+            try std.testing.expectEqual(sh.defaultPartition().last_bar, next.?);
+            try SnapTest.finish(&sh);
+            try std.testing.expectEqual(@as(u64, 2), w.stats.written);
+        }
+    }
+}
+
+test "Shard: a bar sooner after a snapshot stopped holding apply than it held it for is passed; one after is tried" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var sh = try t.open(.sync, true);
+    defer sh.deinit();
+    const w = &sh.snapshot_writer.?;
+
+    _ = (try t.writeToBar(&sh, 40)).?;
+    // A hold of a second and some.
+    sh.snapshot_window.?.opened_ms -= 1000;
+    const opened = sh.snapshot_window.?.opened_ms;
+    const before = Shard.nowMs();
+    var steps: u32 = 0;
+    while (sh.snapshot_window != null) : (steps += 1) {
+        try std.testing.expect(steps < 1000);
+        sh.stepSnapshotWindow();
+    }
+    const after = Shard.nowMs();
+    // As long again as it held, from when it stopped.
+    const until = sh.snapshot_cooling_until_ms;
+    try std.testing.expect(until >= before + (before - opened));
+    try std.testing.expect(until <= after + (after - opened));
+    try SnapTest.finish(&sh);
+    try std.testing.expectEqual(@as(u64, 1), w.stats.written);
+
+    // Bars of writes made since, inside that second: each passed.
+    sh.snapshot_cooling_until_ms = until;
+    try std.testing.expect((try t.writeToBar(&sh, 40)) == null);
+    try std.testing.expect(w.stats.skipped_cooling >= 1);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.skipped_backlog);
+    try std.testing.expectEqual(@as(u64, 1), w.stats.written);
+    try std.testing.expectEqual(sh.raft_node.commit_index, sh.raft_node.last_applied);
+
+    // The second is up: the next bar is tried.
+    sh.snapshot_cooling_until_ms = Shard.nowMs();
+    const passed = w.stats.skipped_cooling;
+    const next = (try t.writeToBar(&sh, 40)).?;
+    try std.testing.expectEqual(sh.defaultPartition().last_bar, next);
+    try std.testing.expectEqual(passed, w.stats.skipped_cooling);
+    try SnapTest.finish(&sh);
+    try std.testing.expectEqual(@as(u64, 2), w.stats.written);
+}
+
 test "Shard: while a snapshot being written holds apply, the reap and step duties propose once and wait, tick after tick, and a client's write is still taken" {
     var t: SnapTest = undefined;
     try t.init();
@@ -40340,6 +40479,9 @@ test "Shard: while a snapshot being written holds apply, the reap and step dutie
     try std.testing.expectEqual(@as(u32, 1), sh.workflow_handler.to_step.count());
     @import("stdx").time.sleep(3 * std.time.ns_per_ms);
 
+    // The 300 ticks below take what they take: this is about what the
+    // duties do while apply is held, not about how long it may be.
+    sh.snapshot_writer.?.window_ms = 10 * std.time.ms_per_min;
     const s = (try t.writeToBar(&sh, 40)).?;
     try std.testing.expect(sh.applyHeld() and sh.snapshot_window.?.writing);
     const from = r.log.lastIndex() + 1;

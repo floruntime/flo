@@ -807,7 +807,7 @@ pub const Reclaim = struct {
 };
 
 /// Why a bar was passed with no snapshot started, as its metric labels it.
-pub const SNAPSHOT_SKIPS = [_][]const u8{ "busy", "too_large", "memory" };
+pub const SNAPSHOT_SKIPS = [_][]const u8{ "busy", "too_large", "memory", "backing_off", "backlog", "cooling" };
 /// How a snapshot that was started ended.
 pub const SNAPSHOT_ENDS = [_][]const u8{ "written", "abandoned", "failed", "dropped", "superseded" };
 
