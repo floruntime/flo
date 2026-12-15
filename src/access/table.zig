@@ -70,9 +70,13 @@ pub const Copy = struct {
     /// allocate.
     arena: std.heap.ArenaAllocator,
     stamp: Stamp,
-    /// Key ids at or past this may exist but aren't in this copy yet: the
-    /// lowest id whose create is past the watermark, else the next id.
+    /// Counter ids at or past this may exist but aren't in this copy yet:
+    /// the lowest id whose create is past the watermark, else the next id.
     next_key_id: u64,
+    /// The first admin's key, or 0 while keys aren't initialized or that
+    /// key is held back: an id made off the server may exist until then.
+    /// It stays set once that key is deleted.
+    admin_key_id: u64,
     /// Sorted by id.
     keys: []const Key,
     /// Sorted by id.
@@ -121,8 +125,11 @@ pub const Copy = struct {
 
     /// Who a presented key is, judged against this copy alone.
     pub fn authenticate(c: *const Copy, key_id: u64, sha256: *const [32]u8) Authentication {
-        if (key_id >= c.next_key_id) return .not_visible;
-        const k = c.key(key_id) orelse return .unknown_key;
+        // An id made off the server isn't the counter's, so its horizon
+        // says nothing of one: it is looked up.
+        const off_server = machine.offServer(key_id);
+        if (!off_server and key_id >= c.next_key_id) return .not_visible;
+        const k = c.key(key_id) orelse return if (off_server and c.admin_key_id == 0) .not_visible else .unknown_key;
         // A wrong secret answers as an unknown key does: no oracle on which
         // ids exist below the horizon beyond what `unknown_key` gives.
         if (!std.crypto.timing_safe.eql([32]u8, k.sha256, sha256.*)) return .unknown_key;
@@ -182,6 +189,7 @@ pub fn build(gpa: Allocator, read: ReadView, prev: ?*const Copy, stamp: Stamp) B
     // copy at the cap). Appends still check, should a count be off.
     var keys: std.ArrayList(Key) = try .initCapacity(a, m.keys);
     var horizon: u64 = m.next_key_id;
+    var admin_key_id: u64 = m.admin_key_id;
     {
         var it = read.range(machine.KeyFam, "\x00");
         while (try it.next()) |item| {
@@ -192,6 +200,7 @@ pub fn build(gpa: Allocator, read: ReadView, prev: ?*const Copy, stamp: Stamp) B
                 const was = if (prev) |p| p.key(id) else null;
                 if (was == null) {
                     if (id < horizon) horizon = id;
+                    if (id == admin_key_id) admin_key_id = 0;
                     continue;
                 }
             }
@@ -247,6 +256,7 @@ pub fn build(gpa: Allocator, read: ReadView, prev: ?*const Copy, stamp: Stamp) B
         .arena = undefined,
         .stamp = stamp,
         .next_key_id = horizon,
+        .admin_key_id = admin_key_id,
         .keys = keys.items,
         .principals = principals.items,
         .grants = grants.items,
@@ -598,4 +608,40 @@ test "access table: every read of a shared copy takes it const, so no read can r
         const prev = @typeInfo(@TypeOf(f)).@"fn".param_types[if (@TypeOf(f) == @TypeOf(build)) 2 else 0].?;
         if (prev != ?*const Copy) @compileError("a build reads the previous copy const");
     }
+}
+
+test "access table: an id made off the server is looked up past the counter's horizon: not visible until keys are initialized, then unknown unless it is the admin's key with its secret" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const off = machine.OFF_SERVER_FIRST + 42;
+    const other = off + 1;
+    const sha = Fixture.hashOf(off);
+    const wrong: [32]u8 = @splat(0xee);
+    const before = try build(testing.allocator, f.read(), null, stampAt(1, 0));
+    defer before.destroy(testing.allocator);
+    try testing.expectEqual(Authentication.not_visible, before.authenticate(off, &sha));
+
+    try testing.expectEqual(null, try f.authInit(5, 1, off, &sha));
+    // Held back for its flush: still not a definite no.
+    const held = try build(testing.allocator, f.read(), before, stampAt(2, 4));
+    defer held.destroy(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), held.admin_key_id);
+    try testing.expectEqual(Authentication.not_visible, held.authenticate(off, &sha));
+    try testing.expectEqual(Authentication.not_visible, held.authenticate(other, &sha));
+
+    const after = try build(testing.allocator, f.read(), held, stampAt(3, 5));
+    defer after.destroy(testing.allocator);
+    try testing.expectEqual(Authentication{ .ok = 1 }, after.authenticate(off, &sha));
+    // A wrong secret answers as an id that isn't there.
+    try testing.expectEqual(Authentication.unknown_key, after.authenticate(off, &wrong));
+    try testing.expectEqual(Authentication.unknown_key, after.authenticate(other, &sha));
+    // A counter id past the horizon is as it was.
+    try testing.expectEqual(Authentication.not_visible, after.authenticate(1, &sha));
+
+    _ = try f.run(ae.KeyRevoke, .access_key_revoke, 6, .{ .key_id = off, .principal_id = 1 });
+    _ = try f.keyDelete(7, off);
+    const gone = try build(testing.allocator, f.read(), after, stampAt(4, 7));
+    defer gone.destroy(testing.allocator);
+    try testing.expectEqual(@as(u64, off), gone.admin_key_id);
+    try testing.expectEqual(Authentication.unknown_key, gone.authenticate(off, &sha));
 }

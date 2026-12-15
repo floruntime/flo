@@ -44,6 +44,11 @@ pub const KeyInfo = Record(&.{
     .{ .name = "revoked", .T = schema.Bool, .doc = "Whether it is revoked" },
 });
 
+/// A change is answered once every shard of the node judges by it, or after
+/// a second with the shard still behind: the change holds either way.
+const lagging_shard: schema.Field = .{ .name = "lagging_shard", .T = Optional(Int(u16)), .doc = "A shard still judging by what was there before, soon to catch up; none once every shard judges by the change" };
+pub const Changed = Record(&.{lagging_shard});
+
 const principal_key: ops.KeyArg = .{ .name = "principal", .doc = "The principal's name" };
 
 pub const table = [_]ops.Op{
@@ -58,6 +63,7 @@ pub const table = [_]ops.Op{
         }),
         .response = Record(&.{
             .{ .name = "id", .T = Int(u64), .doc = "The principal's id" },
+            lagging_shard,
         }),
         .cli = .{ .expose = .hand, .key = principal_key, .examples = &.{ "flo auth principal create ci", "flo auth principal create ci --grant writer:team-a-*" } },
         .doc = "Create a principal, with grants and no key; on the admin socket only.",
@@ -69,7 +75,7 @@ pub const table = [_]ops.Op{
         .scope = .server,
         .route = .shard0,
         .request = Record(&.{}),
-        .response = Record(&.{}),
+        .response = Changed,
         .cli = .{ .key = principal_key, .examples = &.{"flo auth principal disable ci"} },
         .doc = "Stop every key of a principal authenticating, until it is enabled; on the admin socket only.",
     },
@@ -80,7 +86,7 @@ pub const table = [_]ops.Op{
         .scope = .server,
         .route = .shard0,
         .request = Record(&.{}),
-        .response = Record(&.{}),
+        .response = Changed,
         .cli = .{ .key = principal_key, .examples = &.{"flo auth principal enable ci"} },
         .doc = "Let a disabled principal's keys authenticate again; on the admin socket only.",
     },
@@ -91,7 +97,7 @@ pub const table = [_]ops.Op{
         .scope = .server,
         .route = .shard0,
         .request = Record(&.{}),
-        .response = Record(&.{}),
+        .response = Changed,
         .cli = .{ .key = principal_key, .examples = &.{"flo auth principal delete ci"} },
         .doc = "Delete a principal with no key not revoked and no grant, freeing its name; its id is never given again. On the admin socket only.",
     },
@@ -106,6 +112,7 @@ pub const table = [_]ops.Op{
         }),
         .response = Record(&.{
             .{ .name = "id", .T = Int(u64), .doc = "The key's id: the one already given if this secret's key exists for this principal" },
+            lagging_shard,
         }),
         // Makes the secret and prints it once, which the generated command can't.
         .cli = .{ .expose = .hand, .key = principal_key, .examples = &.{"flo auth key create ci"} },
@@ -120,7 +127,7 @@ pub const table = [_]ops.Op{
         .request = Record(&.{
             .{ .name = "id", .T = Int(u64), .doc = "The key's id" },
         }),
-        .response = Record(&.{}),
+        .response = Changed,
         .cli = .{ .key = null, .args = &.{"id"}, .examples = &.{"flo auth key revoke 7"} },
         .doc = "Revoke a key: it never authenticates again, and its id stays taken. On the admin socket only.",
     },
@@ -133,7 +140,7 @@ pub const table = [_]ops.Op{
         .request = Record(&.{
             .{ .name = "id", .T = Int(u64), .doc = "The key's id" },
         }),
-        .response = Record(&.{}),
+        .response = Changed,
         .cli = .{ .key = null, .args = &.{"id"}, .examples = &.{"flo auth key delete 7"} },
         .doc = "Delete a revoked key's row, to make room under the cap on keys; its id is never given again. On the admin socket only.",
     },
@@ -147,7 +154,7 @@ pub const table = [_]ops.Op{
             .{ .name = "role", .T = schema.Enum(Role), .doc = "reader, writer or admin, each covering the ones before it" },
             .{ .name = "pattern", .T = Pattern, .doc = "A namespace's name, prefix-* or *" },
         }),
-        .response = Record(&.{}),
+        .response = Changed,
         .cli = .{ .key = principal_key, .args = &.{ "role", "pattern" }, .examples = &.{"flo auth grant ci writer team-a-*"} },
         .doc = "Set a principal's role on the namespaces a pattern matches, replacing its role on that pattern. On the admin socket only.",
     },
@@ -160,7 +167,7 @@ pub const table = [_]ops.Op{
         .request = Record(&.{
             .{ .name = "pattern", .T = Pattern, .doc = "The pattern whose grant goes" },
         }),
-        .response = Record(&.{}),
+        .response = Changed,
         .cli = .{ .key = principal_key, .args = &.{"pattern"}, .examples = &.{"flo auth ungrant ci team-a-*"} },
         .doc = "Remove a principal's grant on a pattern. On the admin socket only.",
     },

@@ -1,18 +1,15 @@
-//! Answers to key and grant changes, held until every shard of this node
-//! judges requests by the change. An entry applying is not enough: shards
-//! authorize against a copy, and one that hasn't installed a copy with the
-//! change would refuse the key just handed out, or still hold an old role.
+//! Answers to key and grant changes that applied, held until every shard
+//! of this node judges requests by the change. An entry applying is not
+//! enough: shards authorize against a copy, and one that hasn't installed a
+//! copy with the change would refuse the key just handed out.
 //!
-//! A wait goes through three states, all on shard 0:
-//! - `proposed`: its entry hasn't applied here. Matched by index and term:
-//!   another term's entry at the same index means this one was cut from the
-//!   log and never ran.
-//! - `applied`: until a build shows the entry. A removal shows once a build
-//!   is stamped with its fence. Anything else also waits for the disk: a
-//!   copy leaves out what isn't flushed.
-//! - `built`: until every shard installed that build or a later one.
-//!
-//! The deadline runs from the apply, so a slow commit doesn't spend it.
+//! Until its entry applies, a change waits as any write does (`Shard.park`),
+//! which also answers one that was cut from the log, refused, or left when
+//! the node stopped leading. Then, on shard 0:
+//! - until a build shows the entry. A removal shows once a build is stamped
+//!   with its fence. Anything else also waits for the disk: a copy leaves
+//!   out what isn't flushed.
+//! - until every shard installed that build or a later one.
 
 const std = @import("std");
 const hub_mod = @import("hub.zig");
@@ -20,19 +17,16 @@ const Hub = hub_mod.Hub;
 const Builder = hub_mod.Builder;
 
 /// How long an applied change may take to reach every shard before its
-/// answer says what it is waiting on instead.
+/// answer says what it is waiting on instead. From the apply, so a slow
+/// commit doesn't spend it.
 pub const WAIT_MS: i64 = 1_000;
 
 pub const Outcome = union(enum) {
     /// Every shard judges by the change.
     usable,
-    /// Another term's entry holds its index: it never ran.
-    lost,
-    /// Its apply refused it: nothing changed.
-    refused,
-    /// Applied, but this shard hasn't installed it in time.
+    /// A build shows it, but this shard hasn't installed one in time.
     lagging: usize,
-    /// Applied, but no build shows it in time.
+    /// No build shows it in time.
     not_built,
 };
 
@@ -40,14 +34,8 @@ pub fn Waits(comptime T: type) type {
     return struct {
         const Self = @This();
 
-        const State = union(enum) {
-            proposed,
-            applied: struct { removal: bool, deadline_ms: i64 },
-            built: struct { seq: u64, deadline_ms: i64 },
-            done: Outcome,
-        };
-
-        pub const Wait = struct { index: u64, term: u64, what: T, state: State };
+        /// `seq` is the build that shows the entry, 0 until one does.
+        pub const Wait = struct { index: u64, removal: bool, deadline_ms: i64, seq: u64 = 0, what: T };
         pub const Done = struct { what: T, outcome: Outcome };
 
         items: std.ArrayListUnmanaged(Wait) = .empty,
@@ -59,44 +47,14 @@ pub fn Waits(comptime T: type) type {
             self.items.deinit(gpa);
         }
 
-        /// Room for one more, before its entry is proposed: an entry in the
-        /// log can't be taken back for want of memory to answer it.
-        pub fn reserve(self: *Self, gpa: std.mem.Allocator) error{OutOfMemory}!void {
-            try self.items.ensureUnusedCapacity(gpa, 1);
-        }
-
-        /// The entry proposed at (`index`, `term`); needs `reserve`.
-        pub fn addProposed(self: *Self, hub: *Hub, index: u64, term: u64, what: T) void {
-            self.add(hub, .{ .index = index, .term = term, .what = what, .state = .proposed });
-        }
-
-        /// An entry that already applied, by its index: a create sent again
-        /// answers with the key it made, which may not be usable yet. Waits
-        /// as an addition, which is never early. Needs `reserve`.
-        pub fn addApplied(self: *Self, hub: *Hub, index: u64, now_ms: i64, what: T) void {
-            self.add(hub, .{ .index = index, .term = 0, .what = what, .state = .{ .applied = .{ .removal = false, .deadline_ms = now_ms + WAIT_MS } } });
-        }
-
-        fn add(self: *Self, hub: *Hub, w: Wait) void {
-            self.items.appendAssumeCapacity(w);
+        /// The entry at `index` applied. `removal` is whether it moved the
+        /// fence, as `Builder.applied` answered: what the apply did, not
+        /// what the op was called. False is always safe, only slower.
+        pub fn add(self: *Self, gpa: std.mem.Allocator, hub: *Hub, index: u64, removal: bool, now_ms: i64, what: T) error{OutOfMemory}!void {
+            try self.items.append(gpa, .{ .index = index, .removal = removal, .deadline_ms = now_ms + WAIT_MS, .what = what });
             // Before any look at what is installed: a shard installs, then
             // reads this, so one of the two sees the other.
             _ = hub.install_waiters.fetchAdd(1, .seq_cst);
-        }
-
-        /// The entry at (`index`, `term`) applied here. `removal` is whether
-        /// it moved the fence, as `Builder.applied` answered: what the apply
-        /// did, not what the op was called.
-        pub fn applied(self: *Self, index: u64, term: u64, removal: bool, refused: bool, now_ms: i64) void {
-            for (self.items.items) |*w| {
-                if (w.state != .proposed or w.index != index) continue;
-                w.state = if (w.term != term)
-                    .{ .done = .lost }
-                else if (refused)
-                    .{ .done = .refused }
-                else
-                    .{ .applied = .{ .removal = removal, .deadline_ms = now_ms + WAIT_MS } };
-            }
         }
 
         /// The lowest index some wait needs a build to reach the disk for,
@@ -105,76 +63,44 @@ pub fn Waits(comptime T: type) type {
         /// for another build.
         pub fn needsFlush(self: *const Self, b: *const Builder) u64 {
             var low: u64 = 0;
-            for (self.items.items) |w| switch (w.state) {
-                .applied => |a| if (!a.removal and !shows(b, w.index, false) and (low == 0 or w.index < low)) {
-                    low = w.index;
-                },
-                else => {},
-            };
+            for (self.items.items) |w| {
+                if (w.seq != 0 or w.removal or shows(b, w.index, false)) continue;
+                if (low == 0 or w.index < low) low = w.index;
+            }
             return low;
         }
 
         /// The next wait that is over, taken out; call until null.
         pub fn next(self: *Self, hub: *Hub, b: *const Builder, now_ms: i64) ?Done {
             for (self.items.items, 0..) |*w, i| {
-                if (w.state == .applied) {
-                    const a = w.state.applied;
-                    if (shows(b, w.index, a.removal))
-                        w.state = .{ .built = .{ .seq = b.seq, .deadline_ms = a.deadline_ms } }
-                    else if (now_ms >= a.deadline_ms)
-                        w.state = .{ .done = .not_built };
-                }
-                if (w.state == .built) {
-                    const s = w.state.built;
-                    if (hub.lagging(s.seq)) |shard| {
-                        if (now_ms >= s.deadline_ms) w.state = .{ .done = .{ .lagging = shard } };
-                    } else w.state = .{ .done = .usable };
-                }
-                if (w.state == .done) {
-                    const d: Done = .{ .what = w.what, .outcome = w.state.done };
-                    self.remove(hub, i);
-                    return d;
-                }
+                if (w.seq == 0 and shows(b, w.index, w.removal)) w.seq = b.seq;
+                const outcome: Outcome = if (w.seq == 0) late: {
+                    if (now_ms < w.deadline_ms) continue;
+                    break :late .not_built;
+                } else if (hub.lagging(w.seq)) |shard| late: {
+                    if (now_ms < w.deadline_ms) continue;
+                    break :late .{ .lagging = shard };
+                } else .usable;
+                return .{ .what = self.remove(hub, i), .outcome = outcome };
             }
-            return null;
-        }
-
-        /// The next wait whose entry hasn't applied, taken out: this node
-        /// stopped leading, so it can't say whether the entry will commit.
-        pub fn takeProposed(self: *Self, hub: *Hub) ?T {
-            for (self.items.items, 0..) |w, i| if (w.state == .proposed) {
-                self.remove(hub, i);
-                return w.what;
-            };
             return null;
         }
 
         /// Any wait, taken out: the node is stopping.
         pub fn takeAny(self: *Self, hub: *Hub) ?T {
-            if (self.items.items.len == 0) return null;
-            const what = self.items.items[0].what;
-            self.remove(hub, 0);
-            return what;
+            return if (self.items.items.len == 0) null else self.remove(hub, 0);
         }
 
-        fn remove(self: *Self, hub: *Hub, i: usize) void {
-            _ = self.items.orderedRemove(i);
+        fn remove(self: *Self, hub: *Hub, i: usize) T {
             _ = hub.install_waiters.fetchSub(1, .seq_cst);
+            return self.items.orderedRemove(i).what;
         }
 
         /// How long shard 0 may sleep with these waits, or null for as long
         /// as it likes. Builds and installs wake it by themselves.
         pub fn timeoutMs(self: *const Self, now_ms: i64) ?u32 {
             var at: ?i64 = null;
-            for (self.items.items) |w| {
-                const t = switch (w.state) {
-                    .proposed => continue,
-                    .applied => |a| a.deadline_ms,
-                    .built => |s| s.deadline_ms,
-                    .done => return 0,
-                };
-                if (at == null or t < at.?) at = t;
-            }
+            for (self.items.items) |w| at = @min(at orelse w.deadline_ms, w.deadline_ms);
             const t = at orelse return null;
             return if (t <= now_ms) 0 else @intCast(t - now_ms);
         }
@@ -210,9 +136,8 @@ const Rig = struct {
         t.hub.destroy();
     }
 
-    fn propose(t: *Rig, index: u64, term: u64, what: u32) !void {
-        try t.w.reserve(testing.allocator);
-        t.w.addProposed(t.hub, index, term, what);
+    fn applied(t: *Rig, index: u64, removal: bool, now: i64, what: u32) !void {
+        try t.w.add(testing.allocator, t.hub, index, removal, now, what);
     }
 
     /// A build from rows that had applied `at`, with `disk` flushed and the
@@ -237,14 +162,11 @@ const Rig = struct {
 test "access waits: an addition answers once a build holds it from disk and every shard installed that build" {
     var t = try Rig.init();
     defer t.deinit();
-    try t.propose(5, 1, 50);
-    try testing.expectEqual(@as(u32, 1), t.hub.install_waiters.load(.seq_cst));
     t.build(4, 9, 0);
     t.install(1);
-    // Not applied: no build or deadline answers it.
-    try testing.expect(t.next(1_000_000) == null);
     try testing.expectEqual(@as(?u32, null), t.w.timeoutMs(0));
-    t.w.applied(5, 1, false, false, 100);
+    try t.applied(5, false, 100, 50);
+    try testing.expectEqual(@as(u32, 1), t.hub.install_waiters.load(.seq_cst));
     // The disk passed it, but that build's rows lacked it.
     try testing.expect(t.next(101) == null);
     // Its rows hold it, but the copy left it out: not on disk.
@@ -261,10 +183,8 @@ test "access waits: an addition answers once a build holds it from disk and ever
 test "access waits: a build that holds one create doesn't answer a later one" {
     var t = try Rig.init();
     defer t.deinit();
-    try t.propose(5, 1, 50);
-    try t.propose(6, 1, 60);
-    t.w.applied(5, 1, false, false, 0);
-    t.w.applied(6, 1, false, false, 0);
+    try t.applied(5, false, 0, 50);
+    try t.applied(6, false, 0, 60);
     t.build(6, 5, 0);
     t.install(1);
     try testing.expectEqual(@as(u32, 50), t.next(1).?.what);
@@ -277,8 +197,7 @@ test "access waits: a build that holds one create doesn't answer a later one" {
 test "access waits: a removal waits for its fence, not the disk" {
     var t = try Rig.init();
     defer t.deinit();
-    try t.propose(5, 1, 50);
-    t.w.applied(5, 1, true, false, 0);
+    try t.applied(5, true, 0, 50);
     try testing.expectEqual(@as(u64, 0), t.w.needsFlush(&t.b));
     t.build(5, 0, 5);
     t.install(1);
@@ -290,8 +209,7 @@ test "access waits: a revoke of a key no copy showed asks for the flush and buil
     defer t.deinit();
     // A create at 4, flushed; its revoke at 5 moved no fence. The build is
     // stamped 4, and its rows hold no addition left to flush.
-    try t.propose(5, 1, 50);
-    t.w.applied(5, 1, false, false, 0);
+    try t.applied(5, false, 0, 50);
     t.build(5, 4, 0);
     t.install(1);
     try testing.expect(t.next(1) == null);
@@ -312,41 +230,16 @@ test "access waits: a revoke of a key no copy showed asks for the flush and buil
     try testing.expectEqual(@as(u64, 3), t.b.oldest_unflushed);
 }
 
-test "access waits: another term's entry at the index is a change that never ran; a refused one answers at once" {
-    var t = try Rig.init();
-    defer t.deinit();
-    try t.propose(5, 1, 50);
-    try t.propose(6, 2, 60);
-    t.w.applied(5, 2, false, false, 0);
-    t.w.applied(6, 2, false, true, 0);
-    try testing.expectEqual(@as(?u32, 0), t.w.timeoutMs(0));
-    try testing.expectEqual(TestWaits.Done{ .what = 50, .outcome = .lost }, t.next(0).?);
-    try testing.expectEqual(TestWaits.Done{ .what = 60, .outcome = .refused }, t.next(0).?);
-}
-
 test "access waits: the deadline runs from the apply and names the shard behind, or no build" {
     var t = try Rig.init();
     defer t.deinit();
-    try t.propose(5, 1, 50);
-    t.w.applied(5, 1, false, false, 500);
+    try t.applied(5, false, 500, 50);
     try testing.expectEqual(@as(?u32, WAIT_MS), t.w.timeoutMs(500));
     try testing.expect(t.next(500 + WAIT_MS - 1) == null);
     try testing.expectEqual(Outcome.not_built, t.next(500 + WAIT_MS).?.outcome);
-    try t.w.reserve(testing.allocator);
-    t.w.addApplied(t.hub, 5, 2_000, 51);
+    try t.applied(5, false, 2_000, 51);
     t.build(5, 5, 0);
     try testing.expect(t.next(2_001) == null);
     // The second phase keeps the first's deadline.
     try testing.expectEqual(Outcome{ .lagging = 1 }, t.next(2_000 + WAIT_MS).?.outcome);
-}
-
-test "access waits: losing the lead takes back only what hasn't applied" {
-    var t = try Rig.init();
-    defer t.deinit();
-    try t.propose(5, 1, 50);
-    try t.propose(6, 1, 60);
-    t.w.applied(5, 1, false, false, 0);
-    try testing.expectEqual(@as(?u32, 60), t.w.takeProposed(t.hub));
-    try testing.expectEqual(@as(?u32, null), t.w.takeProposed(t.hub));
-    try testing.expectEqual(@as(u32, 1), t.hub.install_waiters.load(.seq_cst));
 }

@@ -84,6 +84,7 @@ pub fn offServer(id: u64) bool {
 
 /// The first admin's name: kept for `auth_init`, refused to any other.
 pub const ADMIN_NAME = "admin";
+pub const SECRET_TAKEN = "a key with this secret exists";
 
 pub const PrincipalRow = Record(&.{
     .{ .name = "name", .T = access_entries.Name },
@@ -422,6 +423,7 @@ fn applyPrincipalCreate(view: *View, e: *const Entry, c: access_entries.Principa
     try view.put(PrincipalFam, idKey(&ib, c.principal_id), .{ .v = .{ .name = c.name, .enabled = true, .enabled_index = e.header.index, .created_index = e.header.index, .grants = distinct, .live_keys = 0 } });
     try view.put(NameFam, nk, .{ .v = .{ .principal_id = c.principal_id } });
     try putMeta(view, .{ .next_principal_id = c.principal_id + 1, .next_key_id = m.next_key_id, .principals = m.principals + 1, .keys = m.keys, .admin_key_id = m.admin_key_id });
+    out.putInt(u64, c.principal_id);
 }
 
 fn applyKeyCreate(view: *View, e: *const Entry, c: access_entries.KeyCreate.Value, out: *Result) ApplyError!void {
@@ -437,8 +439,14 @@ fn applyKeyCreate(view: *View, e: *const Entry, c: access_entries.KeyCreate.Valu
     if (m.keys >= MAX_KEYS) return out.refuse(.limit, .out_of_range, "4096 keys exist, revoked ones included; delete a revoked key to make room");
     var hb: [HASH_KEY_LEN]u8 = undefined;
     const hk = hashKey(&hb, c.sha256);
-    // Names nothing of the key that holds it: it may be another principal's.
-    if (try view.get(HashFam, hk) != null) return out.refuse(.conflict, .condition_failed, "a key with this secret exists");
+    // The refusal names nothing of the key that holds it: it may be another
+    // principal's. Its id and the asker's go beside it for the op that
+    // answers, which tells a create sent twice from another's secret.
+    if (try view.get(HashFam, hk)) |held| {
+        out.putInt(u64, held.v.key_id);
+        out.putInt(u64, c.principal_id);
+        return out.refuse(.conflict, .condition_failed, SECRET_TAKEN);
+    }
     var pb: [ID_KEY_LEN]u8 = undefined;
     const pk = idKey(&pb, c.principal_id);
     const p = (try view.get(PrincipalFam, pk)) orelse return out.refuse(.not_found, .not_found, "no such principal");
@@ -449,6 +457,7 @@ fn applyKeyCreate(view: *View, e: *const Entry, c: access_entries.KeyCreate.Valu
     try view.put(KeyFam, idKey(&kb, c.key_id), .{ .v = .{ .principal_id = c.principal_id, .sha256 = c.sha256, .revoked = false, .created_index = e.header.index } });
     try view.put(HashFam, hk, .{ .v = .{ .key_id = c.key_id } });
     try putMeta(view, .{ .next_principal_id = m.next_principal_id, .next_key_id = c.key_id + 1, .principals = m.principals, .keys = m.keys + 1, .admin_key_id = m.admin_key_id });
+    out.putInt(u64, c.key_id);
 }
 
 fn applyKeyRevoke(view: *View, c: access_entries.KeyRevoke.Value, out: *Result) ApplyError!void {

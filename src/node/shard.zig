@@ -114,6 +114,7 @@ const TSHandler = @import("../ts/handler.zig").TSHandler;
 const handler_mod = @import("../namespace/handler.zig");
 const ns_table = @import("../namespace/table.zig");
 const access_hub_mod = @import("../access/hub.zig");
+const AccessHandler = @import("../access/handler.zig").AccessHandler;
 const settings_entries = @import("../protocol/settings_entries.zig");
 const edge_mod = @import("edge.zig");
 const reentry_mod = @import("reentry.zig");
@@ -523,6 +524,8 @@ pub const Shard = struct {
     access_local: access_hub_mod.Local = .{},
     /// Shard 0's: when to build access copies, and what waits for a flush.
     access_builder: access_hub_mod.Builder = .{},
+    /// Key and principal ops, and their answers waiting for every shard.
+    access_handler: AccessHandler = .{},
 
     /// Actions handler instance.
     actions_handler: *ActionsHandler,
@@ -1074,6 +1077,7 @@ pub const Shard = struct {
         QueueHandler.register(dispatcher);
         TSHandler.register(dispatcher);
         NamespaceHandler.register(dispatcher);
+        AccessHandler.register(dispatcher);
         ActionsHandler.register(dispatcher);
         WorkerHandler.register(dispatcher);
         WorkflowHandler.register(dispatcher);
@@ -2280,7 +2284,10 @@ pub const Shard = struct {
 
     pub fn deinit(self: *Shard) void {
         self.marker.close();
-        if (self.access_hub) |hub| self.access_local.deinit(hub);
+        if (self.access_hub) |hub| {
+            self.access_handler.deinit(self.allocator, hub);
+            self.access_local.deinit(hub);
+        }
         self.channel.deinit();
         // Freed only: the registry may be gone, and expiry returns them.
         for (self.handbacks.items) |h| self.allocator.free(h.payload);
@@ -4580,8 +4587,9 @@ pub const Shard = struct {
     // ─── Writes waiting for commit ───────────────────────────────────────
 
     /// Answers a parked write from what its entry's applier recorded. Runs
-    /// only for an entry that applied and was not refused; it reads nothing
-    /// but `result`.
+    /// only for an entry that applied and was not refused, or as
+    /// `Park.refused` for one that was. It reads nothing but `result`, or
+    /// sets `response_deferred` and has another waiter answer later.
     pub const AnswerFn = *const fn (shard: *Shard, conn: *Connection, request_id: u64, result: *const persistence_mod.Result) void;
 
     /// Frees what a parked write holds (`ctx`, as `parkHolding` was given
@@ -4594,11 +4602,12 @@ pub const Shard = struct {
     /// committed (a group of one) that is right away, on the client's own
     /// connection.
     pub fn park(self: *Shard, conn: *Connection, req: proto.Request, proposed: raft_node_mod.ProposeResult, answer: AnswerFn) void {
-        self.parkHolding(conn, req, proposed, answer, null, 0);
+        self.parkHolding(conn, req, .{ .proposed = proposed, .answer = answer });
     }
 
     /// `park`, for a write that holds something until it is answered.
-    pub fn parkHolding(self: *Shard, conn: *Connection, req: proto.Request, proposed: raft_node_mod.ProposeResult, answer: AnswerFn, release: ?ReleaseFn, ctx: u64) void {
+    pub fn parkHolding(self: *Shard, conn: *Connection, req: proto.Request, p: table_run.Park) void {
+        const proposed, const answer, const release, const ctx = .{ p.proposed, p.answer, p.release, p.ctx };
         // Inside the apply loop `applyCommitted` returns without draining:
         // a single node's write would be answered before its entry applied.
         std.debug.assert(!self.applying);
@@ -4633,7 +4642,10 @@ pub const Shard = struct {
                 self.sendRefusal(conn, req.header.request_id, .internal_error, persistence_mod.COMMITTED_REFUSAL);
                 return;
             }
-            if (self.last_result.refused()) |r| return self.sendRefusal(conn, req.header.request_id, r.status, r.refusal);
+            if (self.last_result.refused()) |r| {
+                if (p.refused) |f| return f(self, conn, req.header.request_id, &self.last_result);
+                return self.sendRefusal(conn, req.header.request_id, r.status, r.refusal);
+            }
             if (self.last_result.overflowed) return self.sendRefusal(conn, req.header.request_id, .internal_error, persistence_mod.ANSWER_LOST_REFUSAL);
             answer(self, conn, req.header.request_id, &self.last_result);
             return;
@@ -4650,7 +4662,7 @@ pub const Shard = struct {
             self.sendRefusal(conn, req.header.request_id, .overloaded, .{ .reason = .unclassified, .ran = .unknown, .message = persistence_mod.failureMessage(error.Overloaded, "") });
             return;
         }
-        slot.* = .{ .active = true, .index = proposed.index, .term = proposed.term, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .answer = answer, .release = release, .ctx = ctx };
+        slot.* = .{ .active = true, .index = proposed.index, .term = proposed.term, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .answer = answer, .refused = p.refused, .release = release, .ctx = ctx };
         self.pending_count += 1;
         conn.response_deferred = true;
         // Under sync durability its own copy is flushed with the rest of
@@ -4675,15 +4687,18 @@ pub const Shard = struct {
         if (term != 0 and slot.term != term)
             return self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .unavailable, proto.notRun("unavailable: leader changed, write not applied — retry"));
         if (!applied) return self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .internal_error, persistence_mod.COMMITTED_REFUSAL);
-        if (result.refused()) |r| return self.deliverDeferredRefusal(slot.reply_to, slot.request_id, r.status, r.refusal);
+        var answer = slot.answer;
+        if (result.refused()) |r| answer = slot.refused orelse return self.deliverDeferredRefusal(slot.reply_to, slot.request_id, r.status, r.refusal);
         if (result.overflowed) return self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .internal_error, persistence_mod.ANSWER_LOST_REFUSAL);
         const proxy = self.respond_proxy;
         loadProxy(proxy, slot.reply_to);
-        slot.answer(self, proxy, slot.request_id, result);
+        answer(self, proxy, slot.request_id, result);
+        // Held on past the apply: its holder answers it.
+        if (proxy.response_deferred) return;
         var err_buf: [256]u8 = undefined;
-        if (self.takeProxyAnswer(proxy, slot.request_id, &err_buf)) |answer| {
-            defer answer.free(self.allocator);
-            self.deliverDeferred(slot.reply_to, answer.bytes());
+        if (self.takeProxyAnswer(proxy, slot.request_id, &err_buf)) |bytes| {
+            defer bytes.free(self.allocator);
+            self.deliverDeferred(slot.reply_to, bytes.bytes());
         } else {
             self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .internal_error, persistence_mod.ANSWER_LOST_REFUSAL);
         }
@@ -5532,7 +5547,7 @@ pub const Shard = struct {
 
     /// A clock that never jumps: timeouts must not fire, or fail to, on
     /// an NTP step.
-    fn nowMs() u64 {
+    pub fn nowMs() u64 {
         return @import("stdx").time.monotonicMs();
     }
 
@@ -6575,6 +6590,7 @@ pub const Shard = struct {
         if (self.catch_up) |cu| cu.forget();
         self.workflow_handler.dropStartedRuns(self);
         self.namespace_handler.forgetImplicitCreates(self);
+        self.access_handler.stoppedLeading();
         self.actions_handler.stoppedLeading(self);
         self.queue_handler.stoppedLeading(self);
         group_handler.stoppedLeading(self);
@@ -7216,7 +7232,7 @@ pub const Shard = struct {
         }
         self.namespace_handler.afterApply(entry);
         if (self.id == 0) if (self.access_hub) |hub| {
-            _ = self.access_builder.applied(hub, self.access_local.copy, entry, result.refused() != null);
+            if (self.access_builder.applied(hub, self.access_local.copy, entry, result.refused() != null)) self.access_handler.fence_moved_at = entry.header.index;
         };
         // The leader's workflow caches follow what applied; a follower,
         // and a replay at boot, keep none (`WorkflowHandler.leadCaches`).
@@ -7597,6 +7613,7 @@ pub const Shard = struct {
         if (self.id != 0) return;
         const hub = self.access_hub orelse return;
         const b = &self.access_builder;
+        b.holdFor(self.access_handler.waits.needsFlush(b));
         if (b.oldest_unflushed != 0 and self.accessWatermark() < b.oldest_unflushed) {
             self.flushSegmentToDisk() catch |err| {
                 const now: i64 = @intCast(nowMs());
@@ -8017,6 +8034,7 @@ pub const Shard = struct {
         // node's table, and what waited for them is answered.
         self.namespace_handler.settle(self);
         self.settleAccess();
+        self.access_handler.settle(self);
         // After shard 0 publishes, so a forward held there for this tick's
         // creates runs now, and so does a read held for them: on a node
         // with no peers too, whose ticks take no membership steps.
@@ -8084,8 +8102,10 @@ pub const Shard = struct {
         }
         // Shard 0's access builder: 0 only for a removal not yet built and
         // not backing off from a failed build.
-        if (self.id == 0) if (self.access_hub) |hub| if (self.access_builder.timeoutMs(hub, @intCast(Shard.nowMs()))) |at| return @min(ms, at);
-        return ms;
+        // And its answers waiting on the shards, by their deadlines.
+        const hub = if (self.id == 0) self.access_hub orelse return ms else return ms;
+        const at: i64 = @intCast(Shard.nowMs());
+        return @min(ms, self.access_builder.timeoutMs(hub, at) orelse ms, self.access_handler.waits.timeoutMs(at) orelse ms);
     }
 
     /// How long an idle tick may sleep: the loop's 100 ms, or less when a
@@ -9683,6 +9703,9 @@ pub const Shard = struct {
         for (self.namespace_handler.waiters.items) |w| if (w.reply_to.isSocket(me, fd, id)) {
             n += 1;
         };
+        for (self.access_handler.waits.items.items) |w| if (w.what.reply_to.isSocket(me, fd, id)) {
+            n += 1;
+        };
         for (self.stream_handler.groups.pending.items) |p| if (p.reply_to.isSocket(me, fd, id)) {
             n += 1;
         };
@@ -10610,6 +10633,7 @@ pub const Pending = struct {
     reply_to: ReplyTo = undefined,
     request_id: u64 = 0,
     answer: Shard.AnswerFn = undefined,
+    refused: ?Shard.AnswerFn = null,
     release: ?Shard.ReleaseFn = null,
     ctx: u64 = 0,
 };
@@ -14007,6 +14031,349 @@ test "Shard: an access removal applied on shard 0 moves the fence without buildi
     try std.testing.expectEqual(rv, hub.fence());
     try std.testing.expect(!s0.access_builder.removalPending(hub));
     try std.testing.expectEqual(seq, s0.access_builder.seq);
+}
+
+/// Two shards with the node's key tables, and a client of the admin socket,
+/// whose connections all go to shard 0.
+const AccessTest = struct {
+    hub: *access_hub_mod.Hub,
+    two: TwoShards,
+    client: TestClient,
+    id: u64 = 0,
+    out: [4096]u8 = undefined,
+
+    const auth_ops = @import("../protocol/access_ops.zig");
+    const Created = auth_ops.op("auth.key.create").response;
+
+    fn init(t: *AccessTest) !void {
+        t.id = 0;
+        t.hub = try access_hub_mod.Hub.create(std.testing.allocator, 2);
+        try t.two.initWith(null, t.hub);
+        for (&t.two.shards) |*s| s.wireHandlerShardPtrs();
+        try installAccessAtBoot(&t.two.shards);
+        t.client = try TestClient.open(&t.two.shards[0]);
+    }
+
+    fn deinit(t: *AccessTest) void {
+        _ = std.c.close(t.client.pair[1]);
+        t.two.deinit();
+        t.hub.destroy();
+    }
+
+    /// Sends op `name`; nothing is read yet.
+    fn ask(t: *AccessTest, comptime name: []const u8, key: []const u8, v: auth_ops.op(name).request.Value) !void {
+        var buf: [1024]u8 = undefined;
+        const op = auth_ops.op(name);
+        t.id += 1;
+        const body = try op.request.encodeInto(&buf, v);
+        t.two.shards[0].runRequest(t.client.conn, .{ .header = proto.RequestHeader.init(@fromBackingInt(op.code), t.id), .namespace = "", .key = key, .value = body }, .admin);
+    }
+
+    /// Shard 0 applies and builds, as a tick does with its window past.
+    fn build(t: *AccessTest) !void {
+        const s0 = &t.two.shards[0];
+        s0.access_builder.last_build_ms -= 1000;
+        _ = try s0.tick(0);
+    }
+
+    /// Shard 1 installs, then shard 0 looks again.
+    fn install(t: *AccessTest) !void {
+        _ = try t.two.shards[1].tick(0);
+        _ = try t.two.shards[0].tick(0);
+    }
+
+    /// The answer, or null when none came.
+    fn answer(t: *AccessTest) !?proto.Response {
+        t.two.shards[0].flushToClient(t.client.conn.fd);
+        const n = std.c.read(t.client.pair[1], &t.out, t.out.len);
+        if (n <= 0) return null;
+        return try proto.Response.parse(t.out[0..@intCast(n)]);
+    }
+
+    fn call(t: *AccessTest, comptime name: []const u8, key: []const u8, v: auth_ops.op(name).request.Value) !proto.Response {
+        try t.ask(name, key, v);
+        for (0..4) |_| {
+            try t.build();
+            try t.install();
+        }
+        const r = (try t.answer()) orelse return error.NoAnswer;
+        try std.testing.expectEqual(t.id, r.header.request_id);
+        return r;
+    }
+
+    /// `call`, for one that succeeds: its answer's fields.
+    fn ok(t: *AccessTest, comptime name: []const u8, key: []const u8, v: auth_ops.op(name).request.Value) !auth_ops.op(name).response.Value {
+        const r = try t.call(name, key, v);
+        errdefer std.debug.print("{s}: {s}\n", .{ name, if (r.refused()) |why| why.message else |_| "?" });
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), r.header.status);
+        var diag: schema.Diagnostic = .{};
+        return auth_ops.op(name).response.decodeAll(r.data, &diag);
+    }
+
+    fn refuses(t: *AccessTest, comptime name: []const u8, key: []const u8, v: auth_ops.op(name).request.Value, want: []const u8) !void {
+        const last = t.two.shards[0].raft_node.log.lastIndex();
+        const r = try t.call(name, key, v);
+        try std.testing.expect(r.header.status != @backingInt(proto.StatusCode.ok));
+        const why = try r.refused();
+        try std.testing.expectEqual(proto.Ran.no, why.ran);
+        try std.testing.expectEqualStrings(want, why.message);
+        // Told apart before the log, not by the applier.
+        try std.testing.expectEqual(last, t.two.shards[0].raft_node.log.lastIndex());
+    }
+
+    fn grants(buf: []u8, list: []const auth_ops.Grant.Value) auth_ops.Grants.Value {
+        var b = auth_ops.Grants.Builder.init(buf);
+        for (list) |g| std.debug.assert(b.add(g) catch unreachable);
+        return b.value();
+    }
+
+    fn check(t: *AccessTest, shard: usize, key_id: u64, sha: *const [32]u8, ns: []const u8, role: access_hub_mod.table.Role) access_hub_mod.Verdict {
+        return t.two.shards[shard].access_local.check(t.hub, false, key_id, sha, ns, role);
+    }
+};
+
+test "Shard: auth ops over the admin socket: a key answered works on every shard, a role given or taken holds on every shard, and a revoked key is refused on every shard" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var gb: [256]u8 = undefined;
+    const sha: [32]u8 = @splat(7);
+    const p = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "orders" }}) });
+    try std.testing.expectEqual(@as(?u16, null), p.lagging_shard);
+    const k = try t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+    const V = access_hub_mod.Verdict;
+    for (0..2) |s| {
+        try std.testing.expectEqual(V.ok, t.check(s, k.id, &sha, "orders", .reader));
+        try std.testing.expectEqual(V.forbidden, t.check(s, k.id, &sha, "orders", .writer));
+        try std.testing.expectEqual(V.no_namespace, t.check(s, k.id, &sha, "team-a-x", .reader));
+    }
+    _ = try t.ok("auth.grant", "ci", .{ .role = .writer, .pattern = "team-a-*" });
+    for (0..2) |s| try std.testing.expectEqual(V.ok, t.check(s, k.id, &sha, "team-a-x", .writer));
+    _ = try t.ok("auth.ungrant", "ci", .{ .pattern = "team-a-*" });
+    for (0..2) |s| try std.testing.expectEqual(V.no_namespace, t.check(s, k.id, &sha, "team-a-x", .writer));
+    _ = try t.ok("auth.principal.disable", "ci", .{});
+    for (0..2) |s| try std.testing.expectEqual(V.disabled, t.check(s, k.id, &sha, "orders", .reader));
+    _ = try t.ok("auth.principal.enable", "ci", .{});
+    for (0..2) |s| try std.testing.expectEqual(V.ok, t.check(s, k.id, &sha, "orders", .reader));
+    _ = try t.ok("auth.key.revoke", "", .{ .id = k.id });
+    for (0..2) |s| try std.testing.expectEqual(V.revoked, t.check(s, k.id, &sha, "orders", .reader));
+    _ = try t.ok("auth.ungrant", "ci", .{ .pattern = "orders" });
+    _ = try t.ok("auth.principal.delete", "ci", .{});
+    _ = try t.ok("auth.key.delete", "", .{ .id = k.id });
+    for (0..2) |s| try std.testing.expectEqual(V.unknown_key, t.check(s, k.id, &sha, "orders", .reader));
+    try std.testing.expectEqual(@as(u32, 0), t.hub.install_waiters.load(.seq_cst));
+}
+
+test "Shard: an auth op's answer waits for the last shard, names it when it is late, and says no table is built when none is" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    const none: AccessTest.auth_ops.Grants.Value = .{ .bytes = "", .count = 0 };
+    try t.ask("auth.principal.create", "ci", .{ .grants = none });
+    // Applied, built and on shard 0; shard 1 hasn't installed it.
+    try t.build();
+    try std.testing.expect(t.hub.installed_seq[1].load(.seq_cst) < s0.access_builder.seq);
+    try std.testing.expect((try t.answer()) == null);
+    // The client is owed an answer, and shard 0 sleeps no longer than it.
+    try std.testing.expect(s0.owedListed(t.client.conn) >= 1);
+    try std.testing.expect(s0.loopTimeoutMs(false) <= 1000);
+    s0.access_handler.waits.items.items[0].deadline_ms = 0;
+    _ = try s0.tick(0);
+    var diag: schema.Diagnostic = .{};
+    const late = try AccessTest.Created.decodeAll((try t.answer()).?.data, &diag);
+    try std.testing.expectEqual(@as(?u16, 1), late.lagging_shard);
+    try std.testing.expect(late.id != 0);
+
+    // No build at all: told it is committed, and no shard is named.
+    try t.ask("auth.principal.disable", "ci", .{});
+    s0.access_handler.waits.items.items[0].deadline_ms = 0;
+    s0.access_handler.settle(s0);
+    const why = try (try t.answer()).?.refused();
+    try std.testing.expectEqual(proto.Reason.committed_not_applied, why.reason);
+    try std.testing.expectEqual(proto.Ran.yes, why.ran);
+
+    // One left waiting when the node stops is dropped with it: `deinit`
+    // asserts the hub counts none.
+    try t.ask("auth.principal.enable", "ci", .{});
+    try std.testing.expectEqual(@as(u32, 1), t.hub.install_waiters.load(.seq_cst));
+}
+
+test "Shard: auth.key.create sent again with its secret answers the same key and logs nothing; a revoked key's or another principal's secret is refused, naming nothing; deleted, the secret makes a new key" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    const none: AccessTest.auth_ops.Grants.Value = .{ .bytes = "", .count = 0 };
+    const sha: [32]u8 = @splat(7);
+    _ = try t.ok("auth.principal.create", "ci", .{ .grants = none });
+    _ = try t.ok("auth.principal.create", "web", .{ .grants = none });
+    // Applied but in no table yet: the retry waits for it too.
+    try t.ask("auth.key.create", "ci", .{ .sha256 = &sha });
+    const last = s0.raft_node.log.lastIndex();
+    try t.ask("auth.key.create", "ci", .{ .sha256 = &sha });
+    s0.access_handler.settle(s0);
+    try std.testing.expectEqual(@as(usize, 2), s0.access_handler.waits.items.items.len);
+    try std.testing.expect((try t.answer()) == null);
+    try t.build();
+    try t.install();
+    var diag: schema.Diagnostic = .{};
+    var resps: [2]proto.Response = undefined;
+    try ParkTest.responses(s0, t.client.conn, t.client.pair[1], &t.out, &resps);
+    const first = try AccessTest.Created.decodeAll(resps[0].data, &diag);
+    const again = try AccessTest.Created.decodeAll(resps[1].data, &diag);
+    try std.testing.expectEqual(first.id, again.id);
+    try std.testing.expectEqual(last, s0.raft_node.log.lastIndex());
+
+    try t.refuses("auth.key.create", "web", .{ .sha256 = &sha }, "a key with this secret exists");
+    _ = try t.ok("auth.key.revoke", "", .{ .id = first.id });
+    try t.refuses("auth.key.create", "ci", .{ .sha256 = &sha }, "that key was revoked");
+    try t.refuses("auth.key.create", "web", .{ .sha256 = &sha }, "a key with this secret exists");
+    _ = try t.ok("auth.key.delete", "", .{ .id = first.id });
+    const fresh = try t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+    try std.testing.expect(fresh.id > first.id);
+}
+
+test "Shard: auth ops that can't succeed are refused before the log, and every one is refused by a leader still catching up" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    const none: AccessTest.auth_ops.Grants.Value = .{ .bytes = "", .count = 0 };
+    var gb: [64]u8 = undefined;
+    const sha: [32]u8 = @splat(7);
+    _ = try t.ok("auth.principal.create", "ci", .{ .grants = none });
+    const k = try t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+    _ = try t.ok("auth.grant", "ci", .{ .role = .reader, .pattern = "*" });
+
+    try t.refuses("auth.principal.create", "ci", .{ .grants = none }, "a principal with this name exists");
+    try t.refuses("auth.principal.create", "admin", .{ .grants = none }, "the name admin is kept for the first admin");
+    try t.refuses("auth.principal.create", "x", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "a*" }}) }, "invalid pattern: '*' only as the whole pattern or after a trailing '-'");
+    try t.refuses("auth.key.create", "nobody", .{ .sha256 = &@as([32]u8, @splat(8)) }, "no such principal");
+    try t.refuses("auth.key.create", "ci", .{ .sha256 = "short" }, "a key's hash is 32 bytes");
+    try t.refuses("auth.key.delete", "", .{ .id = k.id }, "only a revoked key is deleted; revoke it first");
+    try t.refuses("auth.key.revoke", "", .{ .id = 99 }, "no such key");
+    try t.refuses("auth.grant", "ci", .{ .role = .reader, .pattern = "*" }, "grant already held");
+    try t.refuses("auth.ungrant", "ci", .{ .pattern = "orders" }, "no such grant");
+    try t.refuses("auth.principal.enable", "ci", .{}, "principal already enabled");
+    try t.refuses("auth.principal.delete", "ci", .{}, "the principal has keys not revoked; revoke them first");
+
+    const ready = s0.raft_node.ready_index;
+    s0.raft_node.ready_index = std.math.maxInt(u64);
+    defer s0.raft_node.ready_index = ready;
+    const why = Shard.LEADER_NOT_READY_REFUSAL;
+    try t.refuses("auth.principal.create", "new", .{ .grants = none }, why);
+    try t.refuses("auth.principal.disable", "ci", .{}, why);
+    try t.refuses("auth.principal.enable", "ci", .{}, why);
+    try t.refuses("auth.principal.delete", "ci", .{}, why);
+    try t.refuses("auth.key.create", "ci", .{ .sha256 = &sha }, why);
+    try t.refuses("auth.key.revoke", "", .{ .id = k.id }, why);
+    try t.refuses("auth.key.delete", "", .{ .id = k.id }, why);
+    try t.refuses("auth.grant", "ci", .{ .role = .admin, .pattern = "*" }, why);
+    try t.refuses("auth.ungrant", "ci", .{ .pattern = "*" }, why);
+}
+
+test "Shard: auth.list pages principals with their grants, and keys, each by its own cursor" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const none: AccessTest.auth_ops.Grants.Value = .{ .bytes = "", .count = 0 };
+    var ids: [3]u64 = undefined;
+    for ([_][]const u8{ "a", "b", "c" }, &ids) |name, *id| id.* = (try t.ok("auth.principal.create", name, .{ .grants = none })).id;
+    _ = try t.ok("auth.grant", "a", .{ .role = .writer, .pattern = "orders" });
+    const k1 = try t.ok("auth.key.create", "a", .{ .sha256 = &@as([32]u8, @splat(1)) });
+    const k2 = try t.ok("auth.key.create", "b", .{ .sha256 = &@as([32]u8, @splat(2)) });
+    _ = try t.ok("auth.key.revoke", "", .{ .id = k2.id });
+
+    const one = try t.ok("auth.list", "", .{ .limit = 1, .principal_cursor = null, .key_cursor = null });
+    try std.testing.expectEqual(@as(u32, 1), one.principals.count);
+    var ps = one.principals.iterator();
+    const a = (try ps.next()).?;
+    try std.testing.expectEqualStrings("a", a.name);
+    try std.testing.expectEqual(@as(u32, 1), a.live_keys);
+    var gs = a.grants.iterator();
+    const g = (try gs.next()).?;
+    try std.testing.expectEqualStrings("orders", g.pattern);
+    try std.testing.expectEqual(access_hub_mod.table.Role.writer, g.role);
+    try std.testing.expectEqual(@as(?u64, ids[0]), one.principal_cursor);
+    try std.testing.expectEqual(@as(?u64, k1.id), one.key_cursor);
+
+    // Each cursor moves on its own.
+    const rest = try t.ok("auth.list", "", .{ .limit = 10, .principal_cursor = one.principal_cursor, .key_cursor = std.math.maxInt(u64) });
+    try std.testing.expectEqual(@as(u32, 2), rest.principals.count);
+    try std.testing.expectEqual(@as(?u64, null), rest.principal_cursor);
+    try std.testing.expectEqual(@as(u32, 0), rest.keys.count);
+    const keys = try t.ok("auth.list", "", .{ .limit = 10, .principal_cursor = std.math.maxInt(u64), .key_cursor = one.key_cursor });
+    try std.testing.expectEqual(@as(u32, 0), keys.principals.count);
+    var ks = keys.keys.iterator();
+    const b = (try ks.next()).?;
+    try std.testing.expect(b.id == k2.id and b.revoked and b.principal_id == ids[1]);
+    try std.testing.expectEqual(@as(?u64, null), keys.key_cursor);
+}
+
+test "Shard: two key creates at once with one secret both answer the first's key; two principals created at once get two ids, forgotten when the node stops leading" {
+    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1);
+    defer hub.destroy();
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer for (pipe_fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    var shards: [1]Shard = undefined;
+    shards[0] = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .bootstrap, .{}, .{ .access = hub });
+    const s = &shards[0];
+    defer s.deinit();
+    s.wireHandlerShardPtrs();
+    try installAccessAtBoot(&shards);
+    // A second voter: nothing commits until it acks, so two are in flight.
+    try ParkTest.joinPeer(s);
+    const c = try TestClient.open(s);
+    defer _ = std.c.close(c.pair[1]);
+    const auth_ops = AccessTest.auth_ops;
+    var body: [128]u8 = undefined;
+    const Ask = struct {
+        fn ask(sh: *Shard, cl: TestClient, buf: []u8, comptime name: []const u8, id: u64, key: []const u8, v: auth_ops.op(name).request.Value) !void {
+            const b = try auth_ops.op(name).request.encodeInto(buf, v);
+            sh.runRequest(cl.conn, .{ .header = proto.RequestHeader.init(@fromBackingInt(auth_ops.op(name).code), id), .namespace = "", .key = key, .value = b }, .admin);
+        }
+
+        /// Both answers, once what was asked commits and is built.
+        fn both(sh: *Shard, cl: TestClient) ![2]AccessTest.Created.Value {
+            try ParkTest.ack(sh);
+            for (0..3) |_| {
+                sh.access_builder.last_build_ms -= 1000;
+                sh.settleAccess();
+                sh.access_handler.settle(sh);
+            }
+            var out: [1024]u8 = undefined;
+            var resps: [2]proto.Response = undefined;
+            try ParkTest.responses(sh, cl.conn, cl.pair[1], &out, &resps);
+            var got: [2]AccessTest.Created.Value = undefined;
+            for (resps, &got) |r, *g| {
+                try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), r.header.status);
+                var diag: schema.Diagnostic = .{};
+                g.* = try AccessTest.Created.decodeAll(r.data, &diag);
+            }
+            return got;
+        }
+    };
+    const none: auth_ops.Grants.Value = .{ .bytes = "", .count = 0 };
+    try Ask.ask(s, c, &body, "auth.principal.create", 1, "a", .{ .grants = none });
+    try Ask.ask(s, c, &body, "auth.principal.create", 2, "b", .{ .grants = none });
+    const ps = try Ask.both(s, c);
+    try std.testing.expect(ps[0].id != ps[1].id);
+
+    const sha: [32]u8 = @splat(7);
+    const before = s.raft_node.log.lastIndex();
+    try Ask.ask(s, c, &body, "auth.key.create", 3, "a", .{ .sha256 = &sha });
+    try Ask.ask(s, c, &body, "auth.key.create", 4, "a", .{ .sha256 = &sha });
+    // Neither saw the other's: the applier decides.
+    try std.testing.expectEqual(before + 2, s.raft_node.log.lastIndex());
+    const ks = try Ask.both(s, c);
+    try std.testing.expectEqual(ks[0].id, ks[1].id);
+
+    try std.testing.expect(s.access_handler.next_key_id != 0 and s.access_handler.next_principal_id != 0);
+    s.stoppedLeading("test");
+    try std.testing.expect(s.access_handler.next_key_id == 0 and s.access_handler.next_principal_id == 0);
 }
 
 // Routing reads the shard's layout and apply reads its store's Place; both
