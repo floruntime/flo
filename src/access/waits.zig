@@ -243,3 +243,24 @@ test "access waits: the deadline runs from the apply and names the shard behind,
     // The second phase keeps the first's deadline.
     try testing.expectEqual(Outcome{ .lagging = 1 }, t.next(2_000 + WAIT_MS).?.outcome);
 }
+
+test "access waits: many changes no build shows ask for one flush and one build between them" {
+    var t = try Rig.init();
+    defer t.deinit();
+    t.build(4, 4, 0);
+    t.install(1);
+    for (5..105) |i| try t.applied(i, false, 0, @intCast(i));
+    // The lowest index alone is asked for; a flush takes the log to its
+    // end, so one covers them all, and the build after it waits out the
+    // window every addition shares.
+    t.b.last_build_ms = 0;
+    t.b.holdFor(t.w.needsFlush(&t.b));
+    try testing.expectEqual(@as(u64, 5), t.b.oldest_unflushed);
+    t.b.flushed(104);
+    try testing.expect(!t.b.shouldBuild(t.hub, hub_mod.ADDITION_BUILD_MS - 1));
+    try testing.expect(t.b.shouldBuild(t.hub, hub_mod.ADDITION_BUILD_MS));
+    t.build(104, 104, 0);
+    t.install(1);
+    try testing.expectEqual(@as(u64, 0), t.w.needsFlush(&t.b));
+    for (5..105) |i| try testing.expectEqual(TestWaits.Done{ .what = @intCast(i), .outcome = .usable }, t.next(1).?);
+}

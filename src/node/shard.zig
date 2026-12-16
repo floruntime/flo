@@ -4588,8 +4588,8 @@ pub const Shard = struct {
 
     /// Answers a parked write from what its entry's applier recorded. Runs
     /// only for an entry that applied and was not refused, or as
-    /// `Park.refused` for one that was. It reads nothing but `result`, or
-    /// sets `response_deferred` and has another waiter answer later.
+    /// `Park.refused` for one that was. It reads nothing but `result`,
+    /// unless the write parked with `may_defer`.
     pub const AnswerFn = *const fn (shard: *Shard, conn: *Connection, request_id: u64, result: *const persistence_mod.Result) void;
 
     /// Frees what a parked write holds (`ctx`, as `parkHolding` was given
@@ -4662,7 +4662,7 @@ pub const Shard = struct {
             self.sendRefusal(conn, req.header.request_id, .overloaded, .{ .reason = .unclassified, .ran = .unknown, .message = persistence_mod.failureMessage(error.Overloaded, "") });
             return;
         }
-        slot.* = .{ .active = true, .index = proposed.index, .term = proposed.term, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .answer = answer, .refused = p.refused, .release = release, .ctx = ctx };
+        slot.* = .{ .active = true, .index = proposed.index, .term = proposed.term, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .answer = answer, .refused = p.refused, .may_defer = p.may_defer, .release = release, .ctx = ctx };
         self.pending_count += 1;
         conn.response_deferred = true;
         // Under sync durability its own copy is flushed with the rest of
@@ -4694,7 +4694,7 @@ pub const Shard = struct {
         loadProxy(proxy, slot.reply_to);
         answer(self, proxy, slot.request_id, result);
         // Held on past the apply: its holder answers it.
-        if (proxy.response_deferred) return;
+        if (slot.may_defer and proxy.response_deferred) return;
         var err_buf: [256]u8 = undefined;
         if (self.takeProxyAnswer(proxy, slot.request_id, &err_buf)) |bytes| {
             defer bytes.free(self.allocator);
@@ -10634,6 +10634,7 @@ pub const Pending = struct {
     request_id: u64 = 0,
     answer: Shard.AnswerFn = undefined,
     refused: ?Shard.AnswerFn = null,
+    may_defer: bool = false,
     release: ?Shard.ReleaseFn = null,
     ctx: u64 = 0,
 };
@@ -14371,9 +14372,61 @@ test "Shard: two key creates at once with one secret both answer the first's key
     const ks = try Ask.both(s, c);
     try std.testing.expectEqual(ks[0].id, ks[1].id);
 
+    // One applied and waiting when its client closes: the wait ends, and
+    // its answer finds no one.
+    try Ask.ask(s, c, &body, "auth.principal.disable", 5, "a", .{});
+    try ParkTest.ack(s);
+    const gone = try TestClient.open(s);
+    try Ask.ask(s, gone, &body, "auth.principal.disable", 6, "b", .{});
+    try ParkTest.ack(s);
+    try std.testing.expectEqual(@as(usize, 2), s.access_handler.waits.items.items.len);
+    s.closeConnection(gone.conn.fd);
+    _ = std.c.close(gone.pair[1]);
+    s.settleAccess();
+    s.access_handler.settle(s);
+    try std.testing.expectEqual(@as(usize, 0), s.access_handler.waits.items.items.len);
+    var out: [1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(s, c.conn, c.pair[1], &out, &one);
+    try std.testing.expectEqual(@as(u64, 5), one[0].header.request_id);
+
+    // One not yet committed when the node stops leading is answered by the
+    // table, once, and no wait takes it up when its entry applies after all.
+    try Ask.ask(s, c, &body, "auth.principal.enable", 7, "a", .{});
     try std.testing.expect(s.access_handler.next_key_id != 0 and s.access_handler.next_principal_id != 0);
     s.stoppedLeading("test");
+    try ParkTest.responses(s, c.conn, c.pair[1], &out, &one);
+    try std.testing.expectEqual(@as(u64, 7), one[0].header.request_id);
+    try ParkTest.ack(s);
+    try std.testing.expectEqual(@as(usize, 0), s.access_handler.waits.items.items.len);
+    try ParkTest.responses(s, c.conn, c.pair[1], &out, &.{});
     try std.testing.expect(s.access_handler.next_key_id == 0 and s.access_handler.next_principal_id == 0);
+}
+
+test "Shard: a write parked without may_defer is never left unanswered by an answer that defers; with it, its holder answers" {
+    var t: RaceTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const S = struct {
+        fn defers(_: *Shard, conn: *Connection, _: u64, _: *const persistence_mod.Result) void {
+            conn.response_deferred = true;
+        }
+    };
+    for ([_]bool{ false, true }, 1..) |may_defer, id| {
+        const proposed = try t.shard.raft_node.propose(.raft_noop, entry_mod.Flags.NONE, "");
+        const req = testReq(.kv_get, id, "", "k", "", "");
+        t.shard.parkHolding(t.conn, req, .{ .proposed = proposed, .answer = S.defers, .may_defer = may_defer });
+        try ParkTest.ack(&t.shard);
+        try std.testing.expectEqual(@as(u32, 0), t.shard.pending_count);
+        var buf: [1024]u8 = undefined;
+        if (may_defer) {
+            try ParkTest.responses(&t.shard, t.conn, t.pair[1], &buf, &.{});
+        } else {
+            var one: [1]proto.Response = undefined;
+            try ParkTest.responses(&t.shard, t.conn, t.pair[1], &buf, &one);
+            try std.testing.expectEqual(proto.Reason.answer_lost, (try one[0].refused()).reason);
+        }
+    }
 }
 
 // Routing reads the shard's layout and apply reads its store's Place; both

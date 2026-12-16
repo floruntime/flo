@@ -147,7 +147,7 @@ pub const AccessHandler = struct {
     }
 
     fn change(shard: *Shard, comptime P: type, t: entry_mod.EntryType, v: P.Value) Error!Outcome(Changed) {
-        return .{ .park = .{ .proposed = try propose(shard, P, t, v), .answer = changed } };
+        return .{ .park = .{ .proposed = try propose(shard, P, t, v), .answer = changed, .may_defer = true } };
     }
 
     fn runPrincipalCreate(shard: *Shard, _: *Connection, req: Request, grants: access_ops.Grants.Value) Error!Outcome(Created) {
@@ -163,7 +163,7 @@ pub const AccessHandler = struct {
         const id = @max(m.next_principal_id, self.next_principal_id);
         const proposed = try propose(shard, ae.PrincipalCreate, .access_principal_create, .{ .principal_id = id, .name = req.key, .grants = grants });
         self.next_principal_id = id + 1;
-        return .{ .park = .{ .proposed = proposed, .answer = created } };
+        return .{ .park = .{ .proposed = proposed, .answer = created, .may_defer = true } };
     }
 
     /// A create is retried with the same secret when its answer was lost,
@@ -185,7 +185,7 @@ pub const AccessHandler = struct {
         const id = @max(m.next_key_id, self.next_key_id);
         const proposed = try propose(shard, ae.KeyCreate, .access_key_create, .{ .key_id = id, .principal_id = owner, .sha256 = sha256 });
         self.next_key_id = id + 1;
-        return .{ .park = .{ .proposed = proposed, .answer = created, .refused = createRefused } };
+        return .{ .park = .{ .proposed = proposed, .answer = created, .refused = createRefused, .may_defer = true } };
     }
 
     const Existing = union(enum) {

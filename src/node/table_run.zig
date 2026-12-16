@@ -35,7 +35,13 @@ pub fn Outcome(comptime Response: type) type {
 /// `refused` answers an entry refused as it applied; without one the client
 /// is told the refusal itself. `release`, given `ctx`, frees what the write
 /// holds however its wait ends.
-pub const Park = struct { proposed: ProposeResult, answer: Shard.AnswerFn, refused: ?Shard.AnswerFn = null, release: ?Shard.ReleaseFn = null, ctx: u64 = 0 };
+///
+/// With `may_defer`, `answer` and `refused` may set `response_deferred`
+/// rather than answer, having given the request to another waiter: that
+/// waiter alone answers it then, once. Either runs only after the write has
+/// left the table, and neither runs when the node stops leading first or the
+/// entry was cut: the table answers those itself.
+pub const Park = struct { proposed: ProposeResult, answer: Shard.AnswerFn, refused: ?Shard.AnswerFn = null, may_defer: bool = false, release: ?Shard.ReleaseFn = null, ctx: u64 = 0 };
 
 /// A refusal and the status it goes with: what a family's `refusal` gives.
 pub const Refused = struct { status: proto.StatusCode, refusal: proto.Refusal };
