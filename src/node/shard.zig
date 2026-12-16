@@ -1446,6 +1446,8 @@ pub const Shard = struct {
                     if (replayed.cancelled) return error.BootCancelled;
                     if (replayed.blocked) |b| return refuseBlockedRead(shard_id, b.name, b.err);
                     boot_damage = replayed.damage;
+                    // Segment 1 missing, or damaged at its first entry.
+                    if (boot_damage) |*d| d.unsalvageable = raft_node.log.isEmpty() and !d.unread;
                     boot_halt = replayed.halt;
                     raft_node.last_applied = replayed.applied_through;
                     replayed_stamp = replayed.last_stamp;
@@ -11608,9 +11610,16 @@ fn bootRefuses(err: anyerror) bool {
 
 /// What a segment that won't open is, as damage.
 fn segmentOpenDamage(name: []const u8, err: anyerror) silent_loss.Damage {
-    if (DurableLog.isPermission(err)) return silent_loss.Damage.init(.segment_unreadable, "segment {s}: permission denied; fix the file's permissions and restart", .{name});
-    if (DurableLog.readBlockClass(err) == .disk) return silent_loss.Damage.init(.segment_unreadable, "segment {s} is unreadable ({s}); the disk may be failing", .{ name, @errorName(err) });
-    return silent_loss.Damage.init(.segment_unreadable, "segment {s} is unreadable ({s})", .{ name, @errorName(err) });
+    const denied = DurableLog.isPermission(err);
+    const disk = DurableLog.readBlockClass(err) == .disk;
+    var damage = if (denied)
+        silent_loss.Damage.init(.segment_unreadable, "segment {s}: permission denied; fix the file's permissions and restart", .{name})
+    else if (disk)
+        silent_loss.Damage.init(.segment_unreadable, "segment {s} is unreadable ({s}); the disk may be failing", .{ name, @errorName(err) })
+    else
+        silent_loss.Damage.init(.segment_unreadable, "segment {s} is unreadable ({s})", .{ name, @errorName(err) });
+    damage.unread = denied or disk;
+    return damage;
 }
 
 /// How often a long replay says how far it has got.
@@ -31594,6 +31603,9 @@ test "at boot only a resource failure refuses; an IO failure is damage, and says
     try std.testing.expect(std.mem.indexOf(u8, io.reason(), "the disk may be failing") != null);
     const gone = segmentOpenDamage("00000000000000000004.flseg", error.FileNotFound);
     try std.testing.expect(std.mem.indexOf(u8, gone.reason(), "disk") == null);
+    // Neither says the file itself is bad.
+    try std.testing.expect(io.unread and segmentOpenDamage("00000000000000000004.flseg", error.AccessDenied).unread);
+    try std.testing.expect(!segmentOpenDamage("00000000000000000004.flseg", error.BadChecksum).unread);
 }
 
 test "a segment whose header is denied to this user at boot takes its shard offline, saying so plainly" {
@@ -31686,6 +31698,37 @@ test "a segment shorter than its header takes its shard offline, the newest too,
         const want = if (n == 0) "no salvage can repair it: copy out" else "the data directory needs repair";
         try std.testing.expect(std.mem.indexOf(u8, shard.offlineMessage(&msg), want) != null);
     }
+}
+
+test "a first segment that is missing or damaged says no salvage can help; a later one, or a first one only denied, doesn't" {
+    const stdx_ = @import("stdx");
+    const Case = enum { missing, checksum, denied };
+    for ([_]Case{ .missing, .checksum, .denied }) |case| for ([_]usize{ 0, 2 }) |n| {
+        if (case == .denied and std.c.geteuid() == 0) continue; // root reads anything
+        var t: DamageTest = undefined;
+        try t.init();
+        defer t.deinit();
+        var buf: [512]u8 = undefined;
+        const path = try t.segment(n, &buf);
+        switch (case) {
+            .missing => try stdx_.fs.deleteFile(path),
+            .checksum => {
+                const bytes = try DamageTest.readFile(path);
+                defer std.testing.allocator.free(bytes);
+                bytes[@import("../storage/ual/segment.zig").HEADER_SIZE + 8] ^= 0xff;
+                try DamageTest.writeFile(path, bytes);
+            },
+            .denied => {
+                var z: [513]u8 = undefined;
+                try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(try std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0), 0));
+            },
+        }
+        var shard = try t.open();
+        defer shard.deinit();
+        var msg: [320]u8 = undefined;
+        const said = std.mem.indexOf(u8, shard.offlineMessage(&msg), "no salvage can repair it") != null;
+        try std.testing.expectEqual(n == 0 and case != .denied, said);
+    };
 }
 
 test "a segment whose header will not read takes its shard offline, not the node" {

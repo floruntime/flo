@@ -152,18 +152,23 @@ pub fn ensureTopology(
     data_path: []const u8,
     requested_shards: u16,
 ) !void {
-    // Ensure data directory exists
-    @import("stdx").fs.makePathDurable(data_path) catch |err| {
-        if (err != error.PathAlreadyExists) {
-            log.err("cannot create or sync data directory {s}: {s}", .{ data_path, @errorName(err) });
-            return err;
-        }
+    @import("stdx").fs.makePath(data_path) catch |err| {
+        log.err("cannot create data directory {s}: {s}", .{ data_path, @errorName(err) });
+        return err;
     };
 
     if (try SystemManifest.load(allocator, data_path)) |manifest| {
         try manifest.validate(requested_shards);
         log.info("topology verified: shards={d} path={s}", .{ manifest.shards, data_path });
     } else {
+        // The lock made the directory, or a start that was killed, or an
+        // operator: whichever it was, its name must be on disk before
+        // anything in it is answered for. The manifest, written after, says
+        // that it is.
+        @import("stdx").fs.syncParents(data_path) catch |err| {
+            log.err("cannot sync the directories above {s}: {s}", .{ data_path, @errorName(err) });
+            return err;
+        };
         try SystemManifest.create(allocator, data_path, requested_shards);
         log.info("topology manifest created: shards={d} path={s}", .{ requested_shards, data_path });
     }
@@ -237,19 +242,23 @@ test "ensureTopology creates new manifest" {
     try std.testing.expectError(error.ShardCountChanged, result);
 }
 
-test "ensureTopology syncs a data directory it creates and its SYSTEM file, and nothing on a restart" {
+test "ensureTopology syncs every directory above a new data directory, whoever made it, and nothing on a restart" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(@import("stdx").io.instance(), ".", allocator);
     defer allocator.free(root);
-    const data = try std.fs.path.join(allocator, &.{ root, "data" });
+    const data = try std.fs.path.join(allocator, &.{ root, "new", "data" });
     defer allocator.free(data);
+    // As the data directory's lock makes it, before this runs.
+    try @import("stdx").fs.makePath(data);
 
     const syncs = &@import("stdx").fs.dir_syncs;
     const before = syncs.load(.monotonic);
     try ensureTopology(allocator, data, 4);
-    try std.testing.expectEqual(before + 2, syncs.load(.monotonic));
+    // One for each directory above it, and its own for SYSTEM's name.
+    const above = std.mem.count(u8, data, "/");
+    try std.testing.expectEqual(before + above + 1, syncs.load(.monotonic));
     try ensureTopology(allocator, data, 4);
-    try std.testing.expectEqual(before + 2, syncs.load(.monotonic));
+    try std.testing.expectEqual(before + above + 1, syncs.load(.monotonic));
 }
