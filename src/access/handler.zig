@@ -345,6 +345,9 @@ pub const AccessHandler = struct {
     fn runUngrant(shard: *Shard, conn: *Connection, req: Request, pattern: []const u8) Error!Outcome(Changed) {
         const read = try ready(shard);
         const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        // For the disk alone, though a shard may not have the table without
+        // it yet: the fence moved as it went, so that shard refuses every key
+        // rather than honor it.
         if (machine.grant(read, id, pattern) == null) return rests(Changed, shard, conn, req, refused(.not_found, .not_found, machine.NO_GRANT));
         return change(shard, ae.Ungrant, .access_ungrant, .{ .principal_id = id, .pattern = pattern });
     }
@@ -467,6 +470,13 @@ pub const AccessHandler = struct {
     /// After what a request that changed nothing found.
     pub const FOUND_UNSAVED = ", but that isn't known to be on disk: a crash now could undo it. This request changed nothing; run it again before relying on it";
 
+    pub const FOUND_NOT_BUILT = ", but this node hasn't built the key table that shows it yet. This request changed nothing; run it again before relying on it";
+
+    fn unavailableFound(shard: *Shard, reply: Reply, reason: proto.Reason, found: []const u8, comptime but: []const u8) void {
+        var buf: ["unavailable: ".len + 128 + but.len]u8 = undefined;
+        unavailable(shard, reply, reason, std.fmt.bufPrint(&buf, "unavailable: {s}" ++ but, .{found}) catch unreachable);
+    }
+
     fn unavailable(shard: *Shard, reply: Reply, reason: proto.Reason, message: []const u8) void {
         const ran: proto.Ran = switch (reply.what) {
             .changed, .created => .yes,
@@ -479,7 +489,11 @@ pub const AccessHandler = struct {
         const lagging: ?u16 = switch (outcome) {
             .usable => null,
             .lagging => |s| @intCast(s),
-            .not_built => return unavailable(shard, reply, .committed_not_applied, NOT_BUILT),
+            .not_built => switch (reply.what) {
+                .changed, .created => return unavailable(shard, reply, .committed_not_applied, NOT_BUILT),
+                .again => |already| return unavailableFound(shard, reply, .unclassified, already, FOUND_NOT_BUILT),
+                .refused => unreachable, // it waits for no build
+            },
             .in_force_unsaved => return unavailable(shard, reply, .unsaved, IN_FORCE_UNSAVED),
             .unsaved => {
                 const found = switch (reply.what) {
@@ -487,8 +501,7 @@ pub const AccessHandler = struct {
                     .again => |already| already,
                     .refused => |*h| h.message(),
                 };
-                var buf: ["unavailable: ".len + 128 + FOUND_UNSAVED.len]u8 = undefined;
-                return unavailable(shard, reply, .unsaved, std.fmt.bufPrint(&buf, "unavailable: {s}" ++ FOUND_UNSAVED, .{found}) catch unreachable);
+                return unavailableFound(shard, reply, .unsaved, found, FOUND_UNSAVED);
             },
         };
         switch (reply.what) {

@@ -15501,7 +15501,7 @@ test "Shard: a key revoked or a grant taken holds on every shard before the disk
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), (try t.answer()).?.header.status);
 
     // On disk, and shard 1 hasn't taken the table: no answer yet, and out
-    // of time it names that shard, which still lets the key in.
+    // of time it names that shard, which refuses keys until it does.
     _ = try t.ok("auth.grant", "ci", .{ .role = .reader, .pattern = "orders" });
     try t.ask("auth.ungrant", "ci", .{ .pattern = "orders" });
     s0.settleAccess();
@@ -15691,6 +15691,17 @@ test "Shard: a removal asked for twice: a revoke and a disable are answered the 
     _ = try t.ok("auth.key.revoke", "", .{ .id = k.id });
     _ = try t.ok("auth.ungrant", "ci", .{ .pattern = "orders" });
     try t.refuses("auth.ungrant", "ci", .{ .pattern = "orders" }, "no such grant");
+
+    // A repeat no table shows in time isn't said to be a change of its own.
+    const s0 = &t.two.shards[0];
+    try t.ask("auth.grant", "ci", .{ .role = .reader, .pattern = "ledger" });
+    try t.ask("auth.key.revoke", "", .{ .id = k.id });
+    s0.access_handler.waits.items.items[1].deadline_ms = 0;
+    s0.access_handler.settle(s0);
+    const why = try (try t.answer()).?.refused();
+    try std.testing.expectEqual(proto.Ran.no, why.ran);
+    try std.testing.expectEqual(proto.Reason.unclassified, why.reason);
+    try std.testing.expectEqualStrings("unavailable: key already revoked" ++ AccessHandler.FOUND_NOT_BUILT, why.message);
 }
 
 test "Shard: a revoke of a key no table ever showed is answered usable: the wait asks for the flush and build nothing else needs" {

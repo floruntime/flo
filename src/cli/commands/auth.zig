@@ -76,7 +76,7 @@ pub fn createAuthCommand(allocator: Allocator) !*commander.Command {
 }
 
 fn lagging(ctx: *commander.Context, shard: ?u16) void {
-    if (shard) |s| ctx.printErr("Note: shard {d} still judges by what was there before; it will catch up by itself.\n", .{s});
+    if (shard) |s| ctx.printErr("Note: shard {d} has yet to catch up with this: until it does, by itself, it may refuse keys or judge by what was there before.\n", .{s});
 }
 
 fn runPrincipalCreate(ctx: *commander.Context) commander.Error!void {

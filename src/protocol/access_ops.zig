@@ -46,7 +46,7 @@ pub const KeyInfo = Record(&.{
 
 /// A change is answered once every shard of the node judges by it, or after
 /// a second with the shard still behind: the change holds either way.
-const lagging_shard: schema.Field = .{ .name = "lagging_shard", .T = Optional(Int(u16)), .doc = "A shard still judging by what was there before, soon to catch up; none once every shard judges by the change" };
+const lagging_shard: schema.Field = .{ .name = "lagging_shard", .T = Optional(Int(u16)), .doc = "A shard yet to catch up with the change: after a removal it refuses keys until it has, otherwise it judges by what was there before. None once every shard judges by the change" };
 pub const Changed = Record(&.{lagging_shard});
 
 const principal_key: ops.KeyArg = .{ .name = "principal", .doc = "The principal's name" };
@@ -190,7 +190,7 @@ pub const table = [_]ops.Op{
         }),
         // It follows both cursors to their last pages, so it stays written by hand.
         .cli = .{ .expose = .hand, .key = null, .render = .table, .examples = &.{"flo auth list"} },
-        .doc = "List principals, their grants, and keys as shard 0 has applied them, which may be ahead of what clients authenticate against. On the admin socket only.",
+        .doc = "List principals, their grants, and keys as shard 0 has applied them, which may be ahead of what clients authenticate against, and of the disk: a change listed but not yet answered as done can still be undone by a crash. On the admin socket only.",
     },
 };
 
