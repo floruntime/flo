@@ -74,19 +74,30 @@ pub const Skip = struct {
 pub const Skips = struct {
     named: std.ArrayListUnmanaged(Named) = .empty,
 
-    const Named = struct { index: u64, term: u64, crc: u32, seq: u64 = 0, halt_seq: u64 = 0 };
+    /// `at` is the index of the repair's own entry.
+    const Named = struct { index: u64, term: u64, crc: u32, seq: u64 = 0, halt_seq: u64 = 0, at: u64 };
 
     pub fn deinit(self: *Skips, allocator: std.mem.Allocator) void {
         self.named.deinit(allocator);
     }
 
-    /// Add `s`; one that skips nothing more than the set already does, or
+    /// Add `s`, from the repair at index `at`; one that skips nothing more than the set already does, or
     /// is `stale`, adds nothing. Boot adds the log's skips in log order and
     /// a halted shard adds each as it goes past a halt, so the set an
     /// inbound applies under is the same on both paths.
-    pub fn add(self: *Skips, allocator: std.mem.Allocator, s: *const Skip) !void {
+    pub fn add(self: *Skips, allocator: std.mem.Allocator, s: *const Skip, at: u64) !void {
         if (self.holds(s) or self.stale(s)) return;
-        try self.named.append(allocator, .{ .index = s.index, .term = s.term, .crc = s.crc, .seq = s.seq, .halt_seq = s.halt_seq });
+        try self.named.append(allocator, .{ .index = s.index, .term = s.term, .crc = s.crc, .seq = s.seq, .halt_seq = s.halt_seq, .at = at });
+    }
+
+    /// Whether a repair above `index` skips an entry at or below it: state
+    /// taken at `index` may hold what that entry did. It may not, when the
+    /// shard had halted at the entry and passed over it; that isn't known.
+    pub fn changesBelow(self: *const Skips, index: u64) bool {
+        for (self.named.items) |n| {
+            if (n.index <= index and n.at > index) return true;
+        }
+        return false;
     }
 
     /// Whether a committed skip names `e`, all of it or one of its messages.
@@ -160,6 +171,16 @@ pub const Skips = struct {
 
 const testing = std.testing;
 
+test "repair skip: state between an entry and the repair that skips it may hold what the entry did; before the one or from the other on, it doesn't" {
+    var set: Skips = .{};
+    defer set.deinit(testing.allocator);
+    const s: Skip = .{ .index = 7, .term = 2, .crc = 1 };
+    try set.add(testing.allocator, &s, 12);
+    // A second repair of the same entry changes nothing the first didn't.
+    try set.add(testing.allocator, &s, 20);
+    for (1..25) |i| try testing.expectEqual(i >= 7 and i < 12, set.changesBelow(i));
+}
+
 fn testEntry(index: u64, term: u64) entry_mod.Entry {
     var e = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, term, index, index, "x");
     e.header.crc32c = e.computeCrc();
@@ -176,22 +197,22 @@ test "repair skip: a skip proposed at a halt the set got past is stale and adds 
     var one = Skip.of(&halted, "");
     one.seq = 1;
     one.halt_seq = 1;
-    try set.add(allocator, &one);
+    try set.add(allocator, &one, 100);
     // The whole entry, proposed at the same halt: stale.
     var whole = Skip.of(&halted, "");
     whole.halt_seq = 1;
     try testing.expect(set.stale(&whole));
-    try set.add(allocator, &whole);
+    try set.add(allocator, &whole, 100);
     try testing.expect(!set.inboundOf(&halted).?.whole);
     // Proposed at the next halt, message 2: taken.
     whole.halt_seq = 2;
     try testing.expect(!set.stale(&whole));
-    try set.add(allocator, &whole);
+    try set.add(allocator, &whole, 100);
     try testing.expect(set.inboundOf(&halted).?.whole);
     // A whole skip whose halt isn't known is never stale.
     var set2: Skips = .{};
     defer set2.deinit(allocator);
-    try set2.add(allocator, &one);
+    try set2.add(allocator, &one, 100);
     whole.halt_seq = 0;
     try testing.expect(!set2.stale(&whole));
 }
@@ -211,7 +232,7 @@ test "repair skip: a skip round-trips through its entry, and names only its entr
     try testing.expectEqualStrings("bad payload", back.reason);
     var set: Skips = .{};
     defer set.deinit(testing.allocator);
-    try set.add(testing.allocator, &back);
+    try set.add(testing.allocator, &back, 100);
     const in = set.inboundOf(&halted).?;
     try testing.expect(in.skips(5) and !in.skips(4) and !in.whole);
     try testing.expect(set.inboundOf(&testEntry(8, 2)) == null);
@@ -227,8 +248,8 @@ test "repair skip: a second skip for the same entry adds nothing" {
     defer set.deinit(testing.allocator);
     const halted = testEntry(7, 2);
     const s = Skip.of(&halted, "");
-    try set.add(testing.allocator, &s);
-    try set.add(testing.allocator, &s);
+    try set.add(testing.allocator, &s, 100);
+    try set.add(testing.allocator, &s, 100);
     try testing.expectEqual(@as(usize, 1), set.named.items.len);
     try testing.expect(set.skips(&halted));
     try testing.expect(!set.skips(&testEntry(7, 3)));
@@ -241,12 +262,12 @@ test "repair skip: an inbound's skips widen, a message at a time, then whole" {
     const halted = testEntry(7, 2);
     var s = Skip.of(&halted, "");
     s.seq = 3;
-    try set.add(testing.allocator, &s);
+    try set.add(testing.allocator, &s, 100);
     // The next message to halt it is skipped too: the first doesn't hold it.
     s.seq = 4;
     try testing.expect(!set.holds(&s));
-    try set.add(testing.allocator, &s);
-    try set.add(testing.allocator, &s);
+    try set.add(testing.allocator, &s, 100);
+    try set.add(testing.allocator, &s, 100);
     try testing.expectEqual(@as(usize, 2), set.named.items.len);
     var in = set.inboundOf(&halted).?;
     try testing.expect(in.skips(3) and in.skips(4) and !in.skips(5) and !in.whole);
@@ -254,7 +275,7 @@ test "repair skip: an inbound's skips widen, a message at a time, then whole" {
     s.seq = 0;
     s.halt_seq = 5;
     try testing.expect(!set.holds(&s));
-    try set.add(testing.allocator, &s);
+    try set.add(testing.allocator, &s, 100);
     in = set.inboundOf(&halted).?;
     try testing.expect(in.whole and in.skips(5) and in.skips(9));
     try testing.expectEqual(@as(u64, 5), in.halt_seq);

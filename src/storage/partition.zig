@@ -11,6 +11,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const entry_mod = @import("ual/entry.zig");
 const log_bytes_mod = @import("log_bytes.zig");
+const snapshot = @import("snapshot.zig");
 const kv_entries = @import("../protocol/kv_entries.zig");
 const ual_mod = @import("ual/ual.zig");
 const tombstones = @import("tombstones.zig");
@@ -310,6 +311,25 @@ pub const Partition = struct {
         self.last_bar = e.header.index;
         self.bar_bytes = 0;
         self.bar_state_bytes = self.store.encodedBytes();
+    }
+
+    /// Takes from a snapshot's root everything this partition counts beside
+    /// its store, which the caller fills from the pieces: where the next
+    /// bar falls, the log's bytes, and what it has applied. All of it is
+    /// the root's, none worked out from the store: the store at `s` holds
+    /// the bar's own entry, and the size the next bar is measured against
+    /// is from before it. Only on a partition that has taken no entry.
+    pub fn restoreCounters(self: *Partition, root: *const snapshot.Root) void {
+        std.debug.assert(self.bar_counted_through == 0 and self.router.applied_index == 0);
+        self.last_bar = root.last_bar;
+        self.bar_bytes = root.bar_bytes;
+        self.bar_counted_through = root.bar_counted_through;
+        self.bar_state_bytes = root.bar_state_bytes;
+        self.log_bytes.total = root.log_total;
+        for (root.log_bytes) |n| self.log_bytes.by_ns[n.ns] = n.bytes;
+        self.committed_index = root.s;
+        self.router.applied_index = root.s;
+        self.router.applied_stamp = root.applied_stamp;
     }
 
     fn lowerIndexFirst(_: void, a: u64, b: u64) std.math.Order {
@@ -897,4 +917,67 @@ test "Partition: only stream reads' entries and those no machine owns stay in th
     // Held by a machine's families, passed over by the router when repeated.
     // A hand-back comes only inside an inbound, which the ring keeps.
     for ([_]EntryType{ .kv_put, .ts_write, .queue_enqueue, .action_invoke, .action_abandon, .group_deliver, .stream_trim, .workflow_start, .workflow_complete }) |t| try testing.expect(!Partition.keptInRing(t));
+}
+
+test "partition: restored from a root at any index, it finds the bars and counts the bytes a partition that took the whole log does" {
+    const allocator = testing.allocator;
+    Partition.test_bar_min_bytes = 300;
+    defer Partition.test_bar_min_bytes = null;
+    const of = struct {
+        fn ns(e: *const Entry) ?u32 {
+            return @intCast(1 + e.header.index % 3);
+        }
+    }.ns;
+    const n = 60;
+    var payloads: [n][64]u8 = undefined;
+    var entries: [n]Entry = undefined;
+    for (&entries, 0..) |*e, i| {
+        const len = (i * 7) % 60;
+        @memset(payloads[i][0..len], 'p');
+        e.* = makeEntry(.stream_append, i + 1, 1, payloads[i][0..len]);
+        e.header.timestamp_ns = 1000 + i;
+        e.header.crc32c = e.computeCrc();
+    }
+    for (1..n + 1) |s| {
+        var whole = try Partition.init(allocator, 0, 8192, 0);
+        defer whole.deinit();
+        whole.log_ns_of = of;
+        for (entries[0..s]) |*e| _ = try whole.apply(e);
+        // A size no store here has, and past the minimum, so one taken from
+        // the store shows.
+        whole.bar_state_bytes += 500;
+
+        var by_ns: [3]snapshot.NsBytes = undefined;
+        for (&by_ns, 1..) |*b, ns| b.* = .{ .ns = @intCast(ns), .bytes = whole.log_bytes.by_ns[ns] };
+        var root: snapshot.Root = undefined;
+        root.s = s;
+        root.applied_stamp = entries[s - 1].header.timestamp_ns;
+        root.last_bar = whole.last_bar;
+        root.bar_bytes = whole.bar_bytes;
+        root.bar_counted_through = whole.bar_counted_through;
+        root.bar_state_bytes = whole.bar_state_bytes;
+        root.log_total = whole.log_bytes.total;
+        root.log_bytes = &by_ns;
+
+        var part = try Partition.init(allocator, 0, 8192, 0);
+        defer part.deinit();
+        part.log_ns_of = of;
+        part.restoreCounters(&root);
+        try testing.expectEqual(whole.barThreshold(), part.barThreshold());
+        // The entry at the snapshot is applied already: the router passes
+        // it over, and it counts toward nothing again.
+        try testing.expectEqual(router_mod.ApplyResult.skipped_already_applied, part.router.apply(&entries[s - 1]));
+        part.countForBar(&entries[s - 1]);
+        for (entries[s..]) |*e| {
+            _ = try whole.apply(e);
+            _ = try part.apply(e);
+            try testing.expectEqual(whole.last_bar, part.last_bar);
+            try testing.expectEqual(whole.bar_bytes, part.bar_bytes);
+        }
+        try testing.expectEqual(whole.committed_index, part.committed_index);
+        try testing.expectEqual(whole.router.applied_index, part.router.applied_index);
+        try testing.expectEqual(whole.router.applied_stamp, part.router.applied_stamp);
+        try testing.expectEqual(whole.log_bytes.total, part.log_bytes.total);
+        try testing.expectEqualSlices(u64, &whole.log_bytes.by_ns, &part.log_bytes.by_ns);
+    }
 }

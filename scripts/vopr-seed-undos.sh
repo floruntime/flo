@@ -110,7 +110,7 @@ scenario() {
 }
 
 # The --groups=N of a row's slice flag, which a replay needs too.
-groups_of() { [[ "$1" == --groups=* ]] && echo "$1"; return 0; }
+groups_of() { [[ "$1" == --groups=* ]] && echo "${1%% *}"; return 0; }
 
 record() {
   local file=$1 iterations=${2:-200} first=${3:-1} row plant flag values want says seed got

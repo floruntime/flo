@@ -831,7 +831,7 @@ pub const Reclaim = struct {
 /// Why a bar was passed with no snapshot started, as its metric labels it.
 pub const SNAPSHOT_SKIPS = [_][]const u8{ "busy", "too_large", "memory", "backing_off", "backlog", "cooling" };
 /// How a snapshot that was started ended.
-pub const SNAPSHOT_ENDS = [_][]const u8{ "written", "abandoned", "failed", "dropped", "superseded" };
+pub const SNAPSHOT_ENDS = [_][]const u8{ "written", "abandoned", "failed", "dropped", "superseded", "already_written" };
 
 /// Per-shard metrics for the thread-per-shard architecture.
 ///
@@ -981,6 +981,8 @@ pub const ShardMetrics = struct {
     /// Bars seen since the last root was written, and that root's age.
     snapshot_bars_since_root: Atomic(u64) = Atomic(u64).init(0),
     snapshot_root_age_ms: Atomic(u64) = Atomic(u64).init(0),
+    /// Snapshots on disk above the last one written, as that write found them.
+    snapshots_above_log: Atomic(u64) = Atomic(u64).init(0),
     /// Time-series points the shard holds, and the store bytes they take.
     ts_points: Atomic(u64) = Atomic(u64).init(0),
     ts_point_bytes: Atomic(u64) = Atomic(u64).init(0),
@@ -1283,6 +1285,7 @@ pub const ShardMetrics = struct {
         snapshot_ended: [SNAPSHOT_ENDS.len]u64,
         snapshot_bars_since_root: u64,
         snapshot_root_age_ms: u64,
+        snapshots_above_log: u64,
         ts_points: u64,
         ts_point_bytes: u64,
         pool_use_bytes: u64,
@@ -1384,6 +1387,7 @@ pub const ShardMetrics = struct {
             },
             .snapshot_bars_since_root = self.snapshot_bars_since_root.load(.monotonic),
             .snapshot_root_age_ms = self.snapshot_root_age_ms.load(.monotonic),
+            .snapshots_above_log = self.snapshots_above_log.load(.monotonic),
             .ts_points = self.ts_points.load(.monotonic),
             .ts_point_bytes = self.ts_point_bytes.load(.monotonic),
             .pool_use_bytes = self.pool_use_bytes.load(.monotonic),
@@ -2379,6 +2383,7 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     for (SNAPSHOT_ENDS, snap.snapshot_ended) |result, n| try writer.print("flo_shard_snapshots_total{{shard_id=\"{d}\",result=\"{s}\"}} {d}\n", .{ snap.shard_id, result, n });
     try writer.print("flo_shard_snapshot_bars_since_root{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.snapshot_bars_since_root });
     try writer.print("flo_shard_snapshot_root_age_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ snap.shard_id, snap.snapshot_root_age_ms / 1000, snap.snapshot_root_age_ms % 1000 });
+    try writer.print("flo_shard_snapshots_above_log{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.snapshots_above_log });
     try writer.print("flo_shard_ts_points{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.ts_points });
     try writer.print("flo_shard_ts_point_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.ts_point_bytes });
     try writer.print("flo_shard_pool_use_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.pool_use_bytes });

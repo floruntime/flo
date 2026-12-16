@@ -82,3 +82,8 @@ channel-stamp-high-epoch.json	stamp_high_epoch	--groups=4	-	crash	refused as mov
 workflow-share-end-uncounted.json	share_end_uncounted	--workflows	-	workflow_run_rule	runs-held row isn.t what its runs hold
 actions-share-delete-keeps.json	share_delete_keeps	--actions	-	action_rule	runs-held (row|total)
 workflow-share-admits-over.json	share_admits_over	--workflows	memory_share=24576	workflow_run_rule	applied a start the ledger refuses: its namespace.s runs at their limit
+snapshot-before-durable.json	snapshot_before_durable	--groups=4 --snapshots	-	snapshot_state	a boot refuses a snapshot on an undamaged disk: it reaches past the end of the log
+snapshot-drops-family.json	snapshot_drops_family	--snapshots	-	snapshot_state	a snapshot loaded other kv.value than replaying the log to it builds
+snapshot-stamp-unrestored.json	snapshot_stamp_unrestored	--snapshots	-	snapshot_state	a snapshot's applied stamp isn't that of the last entry applied below it
+snapshot-tail-repeats-one.json	snapshot_tail_repeats_one	--snapshots	-	stamp_order	boot replay found an entry stamped no later than the one before it
+snapshot-tail-skips-one.json	snapshot_tail_skips_one	--snapshots	-	crash	sim boot replay hit a durable-log gap

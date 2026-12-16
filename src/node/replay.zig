@@ -163,6 +163,9 @@ pub const Applying = @import("../contract/store.zig").Applying;
 /// sites, so same-typed inputs can't be transposed.
 pub const ReplayCtx = struct {
     raft_log: *RaftLog,
+    /// The index of the snapshot the boot started from, 0 for none. The
+    /// segments still hold entries at and below it.
+    snapshot_at: u64,
     watermark: u64,
     skips: *const repair.Skips,
     shard_id: u16,
@@ -176,6 +179,9 @@ pub const ReplayCtx = struct {
 /// the replay; `out.halt` restores the rest without applying it; neither is set
 /// on a clean apply. The file (or the sim's disk) reading stays with the caller.
 pub fn replayOneEntry(ctx: ReplayCtx, entry: *const entry_mod.Entry, out: *ReplayOutcome) void {
+    // In the state the boot started from, and below the Raft log's start.
+    const covered = if (ctx.snapshot_at == 0) 0 else if (plant.is(.snapshot_tail_repeats_one)) ctx.snapshot_at - 1 else if (plant.is(.snapshot_tail_skips_one)) ctx.snapshot_at + 1 else ctx.snapshot_at;
+    if (entry.header.index <= covered) return;
     // Every durable entry is part of the Raft log.
     switch (restoreRaftEntry(ctx.shard_id, ctx.raft_log, entry)) {
         .ok => {},
@@ -259,6 +265,7 @@ test "replay: a boot replay halts at an entry stamped no later than the one befo
     var unused: u8 = 0;
     const ctx: ReplayCtx = .{
         .raft_log = &raft_log,
+        .snapshot_at = 0,
         .watermark = 100,
         .skips = &skips,
         .shard_id = 0,
@@ -343,7 +350,7 @@ test "replay: a skipped inbound replays with its skip set, and the skip is clear
     e.header.crc32c = e.computeCrc();
     var skip = repair.Skip.of(&e, "");
     skip.seq = 4;
-    try skips.add(allocator, &skip);
+    try skips.add(allocator, &skip, 100);
     const Seen = struct {
         var during: ?InboundSkip = null;
         var now: ?InboundSkip = null;
@@ -362,7 +369,7 @@ test "replay: a skipped inbound replays with its skip set, and the skip is clear
     };
     var unused: u8 = 0;
     var out: ReplayOutcome = .{};
-    replayOneEntry(.{ .raft_log = &raft_log, .watermark = 1, .skips = &skips, .shard_id = 0, .apply = .{ .ctx = &unused, .apply = Seen.apply, .pass_over = Seen.passOver, .inbound_skip = Seen.set } }, &e, &out);
+    replayOneEntry(.{ .raft_log = &raft_log, .snapshot_at = 0, .watermark = 1, .skips = &skips, .shard_id = 0, .apply = .{ .ctx = &unused, .apply = Seen.apply, .pass_over = Seen.passOver, .inbound_skip = Seen.set } }, &e, &out);
     try std.testing.expect(Seen.applied);
     try std.testing.expect(Seen.during.?.skips(4) and !Seen.during.?.skips(3));
     try std.testing.expectEqual(@as(u64, 1), Seen.during.?.index);

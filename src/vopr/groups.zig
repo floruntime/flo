@@ -498,8 +498,13 @@ pub const GroupChannel = struct {
         c.driver.reset(0);
     }
 
+    fn storeHook(ctx: *anyopaque, _: @import("network.zig").NodeId) *store_mod.Store {
+        const c: *GroupChannel = @ptrCast(@alignCast(ctx));
+        return &c.store;
+    }
+
     fn extension(c: *GroupChannel) simulator.Extension {
-        return .{ .ctx = c, .owns = owns, .apply = applyHook, .reset = resetHook };
+        return .{ .ctx = c, .owns = owns, .apply = applyHook, .reset = resetHook, .store = storeHook };
     }
 
     fn read(c: *GroupChannel) view_mod.ReadView {

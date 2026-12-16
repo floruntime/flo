@@ -41,6 +41,11 @@
 //!        [--access]                 beside any slice: a share of the ops
 //!                                   access entries, each checked against
 //!                                   the copy shards authorize against
+//!        [--snapshots]              beside any slice: nodes snapshot their
+//!                                   state, and most restarts start from the
+//!                                   newest and replay the log after it; a
+//!                                   swarm fails if none did, or none whose
+//!                                   log ended there
 //!        [--catching-up]            namespace creates, and nodes that fall
 //!                                   behind on applying and win elections
 //!        [--txn-limits]             each node has its own limit on the KV
@@ -89,6 +94,7 @@ const Args = struct {
     plant: src.plant.Plant = .none,
     catching_up: bool = false,
     access: bool = false,
+    snapshots: bool = false,
     txn_limits: bool = false,
     /// Run this many groups on one node, through the mailbox, instead of
     /// one replicated group (0: one group, as always).
@@ -120,7 +126,7 @@ const Args = struct {
 fn usage() void {
     std.debug.print(
         "usage: vopr [--seed=N] [--iterations=K] [--seed-timeout=SECS] [--jobs=N] [--out-dir=DIR] " ++
-            "[--skip=N,M,...] [--mode=volatile|persisted] [--small-ring] [--pending-reads] [--wipes] [--membership] [--byzantine] [--halts] [--actions] [--queues] [--consumer-groups] [--processing] [--workflows|--actions [--bulk-deletes]] [--kv-reaps] [--catching-up] [--access] [--txn-limits] [--groups=N] [--max-delivered=N] " ++
+            "[--skip=N,M,...] [--mode=volatile|persisted] [--small-ring] [--pending-reads] [--wipes] [--membership] [--byzantine] [--halts] [--actions] [--queues] [--consumer-groups] [--processing] [--workflows|--actions [--bulk-deletes]] [--kv-reaps] [--catching-up] [--access] [--snapshots] [--txn-limits] [--groups=N] [--max-delivered=N] " ++
             "[--family-mutant=NAME] [--plant=NAME] [--scenario-out=PATH] [--scenario-in=PATH] [--verbose]\n",
         .{},
     );
@@ -171,6 +177,8 @@ fn parseArgs(argv: []const []const u8) !Args {
             args.family_mutant = std.meta.stringToEnum(vopr.families.Mutant, arg["--family-mutant=".len..]) orelse return error.Usage;
         } else if (std.mem.eql(u8, arg, "--access")) {
             args.access = true;
+        } else if (std.mem.eql(u8, arg, "--snapshots")) {
+            args.snapshots = true;
         } else if (std.mem.eql(u8, arg, "--catching-up")) {
             args.catching_up = true;
         } else if (std.mem.startsWith(u8, arg, "--max-delivered=")) {
@@ -284,6 +292,8 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
         }
         if (args.scenario_in == null) scenario.makeOneNode();
     }
+    // After the node count is settled: it decides the durability mode.
+    if (args.snapshots) scenario.addSnapshots();
     // A planted bug the run never reaches would pass, and say nothing.
     if (args.family_mutant.needsTxnLimits() and !scenario.hasTxnLimits()) {
         std.debug.print("--family-mutant={t} is in a node's transaction limit: run it with --txn-limits, or a scenario that has them\n", .{args.family_mutant});
@@ -388,6 +398,10 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
     if (scenario.hasTxnLimits()) printTxnCounts(s.txn);
     if (scenario.pending_read_permille > 0) std.debug.print("[vopr] pending reads served: {d}\n", .{s.pending_reads});
     if (scenario.namespace_creates) std.debug.print("[vopr] namespace creates: proposed={d} catching_up={d} refused={d} stale_host={d}; applied created={d} past_next={d} stale_id={d} (from ready leaders {d}) refused={d}\n", .{ s.ns_submits.proposed, s.ns_submits.catching_up, s.ns_submits.refused, s.ns_submits.stale_host, s.ns.created, s.ns.past_next, s.ns.stale_ids, s.ns_stale_from_ready, s.ns.refusals });
+    if (scenario.snapshot_permille > 0) {
+        printSnapshotCounts(.of(&sim));
+        noteNoSnapshotBoot(.of(&sim));
+    }
     if (scenario.access_percent > 0) std.debug.print("[vopr] access entries: applied={d} refused={d} revokes={d} principal_deletes={d} inits={d} inits_refused={d}\n", .{ s.access.applied, s.access.refused, s.access.revokes, s.access.principal_deletes, s.access.inits, s.access.inits_refused });
     if (scenario.outsider_permille > 0) std.debug.print("[vopr] outsider sent {d} vote requests, {d} appends, {d} term checks\n", .{ sim.outsider_sent[0], sim.outsider_sent[1], sim.outsider_sent[2] });
     if (!s.ok) {
@@ -408,7 +422,7 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
                 "",
             });
         } else {
-            std.debug.print("[vopr] reproduce with: vopr --seed={d}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{
+            std.debug.print("[vopr] reproduce with: vopr --seed={d}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{
                 s.seed,
                 mutant,
                 if (args.actions) (if (args.bulk_deletes) " --actions --bulk-deletes" else " --actions") else "",
@@ -425,6 +439,7 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
                 if (args.halts) " --halts" else "",
                 if (args.catching_up) " --catching-up" else "",
                 if (args.access) " --access" else "",
+                if (args.snapshots) " --snapshots" else "",
                 if (args.txn_limits) " --txn-limits" else "",
                 if (args.volatile_mode) " --mode=volatile" else "",
                 if (args.memory_gate) " --memory-gate" else "",
@@ -473,6 +488,12 @@ fn runGroups(allocator: std.mem.Allocator, args: Args, scenario: Scenario) !bool
         .{ scenario.seed, if (s.ok) "OK" else "FAILED", s.groups.len, s.crashes, s.probes_proposed, s.frames_sent, s.frames_delivered, s.frames_refused, s.flush_stalls, s.frames_lost_in_crash, s.channel_applies, s.channel_violations, s.held_by_halts, s.left_in_mailbox, s.unparks, s.busy, s.pressured, s.over_share },
     );
     for (s.groups, 0..) |g, i| std.debug.print("[vopr]   group {d} {s}: ticks={d} acked={d} lost={d} committed={d} state_checks={d}\n", .{ i, if (g.ok) "OK" else "FAILED", g.ticks, g.ops_acked, g.ops_lost, g.max_committed, g.state_checks });
+    if (scenario.snapshot_permille > 0) {
+        var c: SnapshotCounts = .{};
+        for (groups.sims) |*sim| c.add(.of(sim));
+        printSnapshotCounts(c);
+        noteNoSnapshotBoot(c);
+    }
     if (!s.ok) {
         var vbuf: [16384]u8 = undefined;
         var vw: std.Io.Writer = .fixed(&vbuf);
@@ -489,7 +510,7 @@ fn runGroups(allocator: std.mem.Allocator, args: Args, scenario: Scenario) !bool
         const from = if (args.scenario_in) |pin| std.fmt.bufPrint(&sb, "--scenario-in={s}", .{pin}) catch pin else std.fmt.bufPrint(&sb, "--seed={d}", .{scenario.seed}) catch "";
         var cmb: [48]u8 = undefined;
         const cmutant = if (args.channel_mutant == .none) "" else std.fmt.bufPrint(&cmb, " --channel-mutant={t}", .{args.channel_mutant}) catch "";
-        std.debug.print("[vopr] reproduce with: vopr {s} --groups={d}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{
+        std.debug.print("[vopr] reproduce with: vopr {s} --groups={d}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{
             from,
             args.groups,
             mutant,
@@ -503,10 +524,55 @@ fn runGroups(allocator: std.mem.Allocator, args: Args, scenario: Scenario) !bool
             if (args.scenario_in == null and args.pending_reads) " --pending-reads" else "",
             if (args.scenario_in == null and args.halts) " --halts" else "",
             if (args.scenario_in == null and args.txn_limits) " --txn-limits" else "",
+            if (args.snapshots) " --snapshots" else "",
             if (args.volatile_mode) " --mode=volatile" else "",
         });
     }
     return s.ok;
+}
+
+const SnapshotCounts = struct {
+    taken: u64 = 0,
+    boots: u64 = 0,
+    /// Boots whose log ended at the snapshot.
+    at_end: u64 = 0,
+
+    fn of(sim: *const Simulator) SnapshotCounts {
+        return .{ .taken = sim.snapshots_taken, .boots = sim.snapshot_boots, .at_end = sim.snapshot_boots_at_end };
+    }
+
+    fn add(self: *SnapshotCounts, other: SnapshotCounts) void {
+        self.taken += other.taken;
+        self.boots += other.boots;
+        self.at_end += other.at_end;
+    }
+};
+
+/// One line a parent can read back, as the queues' line is.
+fn printSnapshotCounts(c: SnapshotCounts) void {
+    std.debug.print("[vopr] snapshots: taken={d} boots={d} at_end={d}\n", .{ c.taken, c.boots, c.at_end });
+}
+
+/// One seed may well restart no node from a snapshot. It passes, and says
+/// that it checked none.
+fn noteNoSnapshotBoot(c: SnapshotCounts) void {
+    if (c.boots == 0) std.debug.print("[vopr] NOTE: no node started from a snapshot; this seed checks nothing of loading one\n", .{});
+}
+
+/// A child's snapshot counts, from its log.
+fn readSnapshotCounts(allocator: std.mem.Allocator, log_path: []const u8) ?SnapshotCounts {
+    const text = stdx.fs.readFileAlloc(allocator, log_path, 4 * 1024 * 1024) catch return null;
+    defer allocator.free(text);
+    const tag = "[vopr] snapshots:";
+    const at = std.mem.indexOf(u8, text, tag) orelse return null;
+    const line = text[at..(std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len)];
+    var c: SnapshotCounts = .{};
+    inline for (comptime std.meta.fieldNames(SnapshotCounts)) |name| {
+        const f = std.mem.indexOf(u8, line, " " ++ name ++ "=") orelse return null;
+        const digits = line[f + name.len + 2 ..];
+        @field(c, name) = std.fmt.parseInt(u64, digits[0 .. std.mem.indexOfScalar(u8, digits, ' ') orelse digits.len], 10) catch return null;
+    }
+    return c;
 }
 
 const GroupCounts = vopr.group_family.ConsumerGroups.Counts;
@@ -778,6 +844,7 @@ fn spawnChild(allocator: std.mem.Allocator, args: Args, seed: u64, log_path: []c
     if (args.plant != .none) try argv.append(allocator, try std.fmt.bufPrint(&plant_arg, "--plant={t}", .{args.plant}));
     if (args.catching_up) try argv.append(allocator, "--catching-up");
     if (args.access) try argv.append(allocator, "--access");
+    if (args.snapshots) try argv.append(allocator, "--snapshots");
     if (args.txn_limits) try argv.append(allocator, "--txn-limits");
     var groups_arg: [16]u8 = undefined;
     if (args.groups > 0) try argv.append(allocator, try std.fmt.bufPrint(&groups_arg, "--groups={d}", .{args.groups}));
@@ -876,6 +943,7 @@ fn runSwarm(allocator: std.mem.Allocator, args: Args) !SwarmEnd {
     var expire_seeds: u64 = 0;
     var unread_counts: u64 = 0;
     var txn_totals: TxnCounts = .{};
+    var snapshot_totals: SnapshotCounts = .{};
     var txn_seeds: struct { refused: u64 = 0, large: u64 = 0, past_own: u64 = 0, replayed: u64 = 0, across_leaders: u64 = 0 } = .{};
 
     while (next < iterations or running.items.len > 0) {
@@ -940,6 +1008,9 @@ fn runSwarm(allocator: std.mem.Allocator, args: Args) !SwarmEnd {
                         }
                         if (args.workflows) {
                             if (readWorkflowRunCounts(allocator, r.log_path)) |c| wf_run_totals.add(c) else unread_counts += 1;
+                        }
+                        if (args.snapshots) {
+                            if (readSnapshotCounts(allocator, r.log_path)) |c| snapshot_totals.add(c) else unread_counts += 1;
                         }
                         if (args.txn_limits) {
                             if (readTxnCounts(allocator, r.log_path)) |c| {
@@ -1098,6 +1169,17 @@ fn runSwarm(allocator: std.mem.Allocator, args: Args) !SwarmEnd {
             covered = false;
         }
     }
+    if (args.snapshots) {
+        printSnapshotCounts(snapshot_totals);
+        if (unread_counts > 0) {
+            std.debug.print("[vopr] FAILED: {d} passing seeds printed no snapshot counts\n", .{unread_counts});
+            counted = false;
+        }
+        if (ok_count > 0 and (snapshot_totals.at_end == 0 or snapshot_totals.boots == snapshot_totals.at_end)) {
+            std.debug.print("[vopr] UNCOVERED: no seed started a node from a snapshot with log after it, or none without\n", .{});
+            covered = false;
+        }
+    }
     if (failures.items.len > 0 or !counted) return .failed;
     return if (covered) .ok else .uncovered;
 }
@@ -1145,6 +1227,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (@as(u8, @intFromBool(args.small_ring)) + @intFromBool(args.pending_reads) + @intFromBool(args.wipes) + @intFromBool(args.membership) + @intFromBool(args.byzantine) + @intFromBool(args.halts) + @intFromBool(args.actions) + @intFromBool(args.queues) + @intFromBool(args.consumer_groups) + @intFromBool(args.catching_up) + @intFromBool(args.txn_limits) > 1) {
         std.debug.print("--small-ring, --pending-reads, --wipes, --membership, --byzantine, --halts, --actions, --queues, --consumer-groups, --catching-up and --txn-limits are separate slices; pick one\n", .{});
+        std.process.exit(2);
+    }
+
+    if (args.scenario_in != null and args.snapshots) {
+        std.debug.print("--snapshots is for a seed: a pinned scenario carries its own\n", .{});
         std.process.exit(2);
     }
 
