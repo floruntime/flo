@@ -26518,6 +26518,11 @@ test "Shard: alone with async_flush, a flush that only failed to write its mark 
     try std.testing.expectEqual(@as(u32, 0), dl.writer.entry_count);
     try std.testing.expectEqual(before, s.shard.channelDurable());
 
+    // It fails again: still not counted.
+    dl.test_mark_error = error.InputOutput;
+    try std.testing.expectError(error.MarkUnwritten, s.shard.flushSegmentToDisk());
+    try std.testing.expectEqual(before, s.shard.channelDurable());
+
     // The shard is idle: the next flush has only the mark to write. What
     // waits for the entry, a channel message or an access change, must go.
     try s.shard.flushSegmentToDisk();
@@ -38178,6 +38183,32 @@ test "Shard: a call its scan can't send yet, its entry not yet on disk, doesn't 
     try a.flushSegmentToDisk();
     a.tickChannels();
     try std.testing.expect(b.mailbox.inbox.pending() > before);
+}
+
+test "Shard: a message held by a flush whose mark failed is sent once the mark is written, with no new write" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer std.testing.allocator.free(data_dir);
+    var two: TwoShards = undefined;
+    try two.initAt(data_dir);
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    var rb: [run_id_mod.MAX_ID_LEN]u8 = undefined;
+    try callAppliedUnscanned(&two, &rb);
+    const before = b.mailbox.inbox.pending();
+
+    a.durable_log.?.test_mark_error = error.InputOutput;
+    try std.testing.expectError(error.MarkUnwritten, a.flushSegmentToDisk());
+    a.tickChannels();
+    try std.testing.expectEqual(before, b.mailbox.inbox.pending());
+
+    const last = a.raft_node.log.lastIndex();
+    try a.flushSegmentToDisk();
+    a.tickChannels();
+    try std.testing.expect(b.mailbox.inbox.pending() > before);
+    try std.testing.expectEqual(last, a.raft_node.log.lastIndex());
 }
 
 test "Shard: a step's call whose start a repair skipped is refused, saying so, and its action never runs" {
