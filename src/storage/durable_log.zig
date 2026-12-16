@@ -163,6 +163,8 @@ pub const DurableLog = struct {
     /// Tests only: an error a seal returns once its index and footer are
     /// written, before the mark that seals it. Null in production.
     test_seal_error: ?anyerror = null,
+    /// Tests only: where creating a segment stops. Null in production.
+    test_create_stop: ?CreateStop = null,
     /// Tests only: an error the next mark write after an append returns.
     test_mark_error: ?anyerror = null,
     /// The active segment's newest mark failed to write: its entries are
@@ -307,6 +309,10 @@ pub const DurableLog = struct {
         if (files.len > 0) {
             const newest = files[files.len - 1];
             if (!newest.sealed and newest.last_index + 1 == first) {
+                // One with no entry may be a create whose directory sync
+                // failed, kept by a cut just below it: its name may not be
+                // on disk.
+                if (newest.last_index < newest.first_index) try self.syncName();
                 try self.openActive(newest.path);
                 return &self.active.?;
             }
@@ -316,8 +322,21 @@ pub const DurableLog = struct {
         return &self.active.?;
     }
 
+    /// Tests only: `full` and `dir_sync` are errors, returned as a disk's
+    /// are; the rest leave the directory as a crash there would.
+    pub const CreateStop = union(enum) {
+        /// This many bytes of the header written.
+        header: usize,
+        header_synced,
+        renamed,
+        full,
+        dir_sync,
+    };
+
     /// A new segment for entries from `first`: its header with an empty mark,
     /// synced with its directory entry, so the appends after need neither.
+    /// Named only once its header is on disk: one cut short under its own
+    /// name is damage, and takes the shard offline at the next start.
     fn createActive(self: *DurableLog, first: u64, first_ts_ns: u64) !void {
         var name_buf: [32]u8 = undefined;
         const name = segment.segmentFilename(&name_buf, first) orelse return error.FilenameTooLong;
@@ -325,11 +344,30 @@ pub const DurableLog = struct {
         const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.segs_path, name }) catch return error.PathTooLong;
         const fixed = segment.fixedFor(self.writer.partition_id, first, first_ts_ns);
         const empty: segment.Mark = .{ .seq = 1, .flags = 0, .data_size = 0, .entry_count = 0, .last_index = first - 1, .last_ts_ns = 0, .commit_index = 0, .crc32c = 0 };
-        const file = try stdx.fs.createFile(path, .{ .read = true, .truncate = true });
+        var tmp_buf: [520]u8 = undefined;
+        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return error.PathTooLong;
+        const header = segment.encodeHeader(fixed, empty);
+        const file = try stdx.fs.createFile(tmp_path, .{ .read = true, .truncate = true });
         errdefer stdx.fs.closeFile(file);
-        try stdx.fs.writeAll(file, &segment.encodeHeader(fixed, empty));
-        try stdx.fs.sync(file);
-        try stdx.fs.syncDir(self.segs_path);
+        {
+            errdefer if (self.test_create_stop == null or self.test_create_stop.? == .full) stdx.fs.deleteFile(tmp_path) catch {};
+            if (self.test_create_stop) |stop| switch (stop) {
+                .header => |n| {
+                    try stdx.fs.writeAll(file, header[0..n]);
+                    return error.TestStopped;
+                },
+                .full => return error.NoSpaceLeft,
+                else => {},
+            };
+            try stdx.fs.writeAll(file, &header);
+            try stdx.fs.sync(file);
+            did(.header_synced);
+            try self.stopAt(.header_synced);
+            try stdx.fs.rename(tmp_path, path);
+            did(.renamed);
+        }
+        try self.stopAt(.renamed);
+        try self.syncName();
         self.active = .{
             .file = file,
             .fixed = fixed,
@@ -346,6 +384,17 @@ pub const DurableLog = struct {
             .crc = checksum_mod.ChecksumStream.init(),
         };
         self.creates += 1;
+    }
+
+    /// Sync the directory, so a segment's name outlives a power cut.
+    fn syncName(self: *DurableLog) !void {
+        try self.stopAt(.dir_sync);
+        try stdx.fs.syncDir(self.segs_path);
+        did(.dir_synced);
+    }
+
+    fn stopAt(self: *const DurableLog, comptime at: std.meta.Tag(CreateStop)) !void {
+        if (self.test_create_stop) |stop| if (stop == at) return error.TestStopped;
     }
 
     /// The unsealed segment at `path`, opened for appends: its entries read
@@ -400,6 +449,7 @@ pub const DurableLog = struct {
         try a.reserve(self.allocator, w.entry_count);
         try stdx.fs.writeAt(a.file, data, segment.HEADER_SIZE + a.data_size);
         try stdx.fs.sync(a.file);
+        did(.entries_synced);
         self.appends += 1;
         var off: usize = 0;
         while (off < data.len) {
@@ -889,6 +939,8 @@ pub const DurableLog = struct {
     /// `freeSegments`.
     pub fn listSegments(self: *DurableLog, strict: bool) ![]SegmentFile {
         self.listings += 1;
+        // A name from an earlier listing may have been repaired since.
+        self.bad_header_len = 0;
         var files: std.ArrayListUnmanaged(SegmentFile) = .empty;
         errdefer {
             for (files.items) |f| self.allocator.free(f.path);
@@ -984,10 +1036,10 @@ pub const DurableLog = struct {
         return self.bad_header[0..self.bad_header_len];
     }
 
-    /// Delete the `.tmp` files rewrites left behind. A whole segment (a
-    /// cut's rewrite, an offline tool's) is written to `<name>.flseg.tmp`
-    /// and renamed into place only once it is on disk, so one still named
-    /// `.tmp` is a write a crash cut short: never part of the log. The
+    /// Delete the `.tmp` files a crash left behind. A whole segment (a
+    /// cut's rewrite, an offline tool's) and a new one's header are written
+    /// to `<name>.flseg.tmp` and renamed into place only once on disk, so
+    /// one still named `.tmp` is a write cut short: never part of the log. The
     /// active segment's torn tail is `recoverActive`'s. Returns how many
     /// went.
     pub fn removeTornTail(self: *DurableLog) !usize {
@@ -1012,7 +1064,7 @@ pub const DurableLog = struct {
             const name = found orelse return removed;
             const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.segs_path, name }) catch return error.PathTooLong;
             try stdx.fs.deleteFile(path);
-            log.info("durable log: removed {s}, a segment flush an unclean shutdown cut short (never part of the log)", .{name});
+            log.info("durable log: removed {s}, a segment write an unclean shutdown cut short (never part of the log)", .{name});
             removed += 1;
         }
     }
@@ -1220,6 +1272,19 @@ pub const DurableLog = struct {
         return a.first_index < b.first_index;
     }
 };
+
+/// What a flush did on disk, as a test reads it back: an entry is safe only
+/// if its file's header, name and directory came before it.
+const Step = enum { header_synced, renamed, dir_synced, entries_synced };
+
+/// Tests only: where each step is noted as it happens.
+var test_steps: ?*std.ArrayListUnmanaged(Step) = null;
+
+fn did(step: Step) void {
+    if (!@import("builtin").is_test) return;
+    const steps = test_steps orelse return;
+    steps.append(std.testing.allocator, step) catch @panic("out of memory noting a step");
+}
 
 /// Read only the header: listing a directory of large segments must not
 /// read them.
@@ -2865,4 +2930,103 @@ test "durable log: a mark that fails to write fails its flush, and the next flus
     var buf: [16]Entry = undefined;
     var arena: [512]u8 = undefined;
     try testing.expectEqual(@as(usize, 9), dl.readRange(1, &buf, &arena).count);
+}
+
+const CREATE_STOPS = [_]DurableLog.CreateStop{ .{ .header = 0 }, .{ .header = 1 }, .{ .header = segment.HEADER_SIZE - 1 }, .header_synced, .renamed, .full, .dir_sync };
+
+test "durable log: a stop while a segment is being created leaves a log that lists whole, and a retry in the same run creates it" {
+    for (CREATE_STOPS) |stop| for ([_]bool{ true, false }) |restart| {
+        var td = try TestDir.init();
+        defer td.deinit();
+        var writer = SegmentWriter.init(testing.allocator, 0);
+        defer writer.deinit();
+        var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+        defer dl.deinit();
+        dl.max_segment_bytes = 1;
+        try flushRun(&dl, &writer, 1, 3, "a");
+        dl.test_create_stop = stop;
+        if (flushRun(&dl, &writer, 4, 6, "b")) |_| return error.DidNotStop else |_| {}
+        dl.test_create_stop = null;
+        // The stop left what it says: a name only once the header is whole.
+        const named = stop == .renamed or stop == .dir_sync;
+        try testing.expectEqual(@as(usize, if (named) 2 else 1), try countSegments(td.path));
+        if (restart) {
+            // Without the buffer the process held.
+            writer.reset();
+            dl.deinit();
+            dl = try DurableLog.init(testing.allocator, &writer, td.path);
+            const torn = stop == .header or stop == .header_synced;
+            try testing.expectEqual(@as(usize, if (torn) 1 else 0), try dl.removeTornTail());
+            try testing.expectEqual(@as(usize, if (named) 1 else 0), (try dl.recoverActive()).removed);
+            try testing.expectEqual(@as(u64, 3), try dl.lastSealedIndex());
+            try flushRun(&dl, &writer, 4, 6, "b");
+        } else try dl.flush(6);
+        try testing.expectEqual(@as(u64, 6), try dl.lastSealedIndex());
+        try testing.expectEqual(@as(usize, 2), try countSegments(td.path));
+        try testing.expectEqual(@as(usize, 0), try dl.removeTornTail());
+    };
+}
+
+test "durable log: a segment's header is synced, then named, then its name synced, before an entry goes in it" {
+    var steps: std.ArrayListUnmanaged(Step) = .empty;
+    defer steps.deinit(testing.allocator);
+    test_steps = &steps;
+    defer test_steps = null;
+    var td = try TestDir.init();
+    defer td.deinit();
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+    // Counted too: a step is only noted beside its sync.
+    const syncs = stdx.fs.file_syncs.load(.monotonic);
+    try flushRun(&dl, &writer, 1, 3, "a");
+    try testing.expectEqual(syncs + 2, stdx.fs.file_syncs.load(.monotonic));
+    try flushRun(&dl, &writer, 4, 6, "a");
+    try testing.expectEqual(syncs + 3, stdx.fs.file_syncs.load(.monotonic));
+    try testing.expectEqualSlices(Step, &.{ .header_synced, .renamed, .dir_synced, .entries_synced, .entries_synced }, steps.items);
+}
+
+test "durable log: a segment whose directory sync failed has it synced before an entry goes in it, through a cut just below it" {
+    var steps: std.ArrayListUnmanaged(Step) = .empty;
+    defer steps.deinit(testing.allocator);
+    defer test_steps = null;
+    var td = try TestDir.init();
+    defer td.deinit();
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+    dl.max_segment_bytes = 1;
+    try flushRun(&dl, &writer, 1, 3, "a");
+    dl.test_create_stop = .dir_sync;
+    try testing.expectError(error.TestStopped, flushRun(&dl, &writer, 4, 6, "b"));
+    // As Raft does when the flush of a config entry fails.
+    try dl.truncateAfter(3);
+    // Still failing: no entry goes in, however often it is tried.
+    test_steps = &steps;
+    for (0..2) |_| {
+        writer.reset();
+        try testing.expectError(error.TestStopped, flushRun(&dl, &writer, 4, 5, "c"));
+    }
+    try testing.expectEqual(@as(usize, 0), steps.items.len);
+    dl.test_create_stop = null;
+    try dl.flush(5);
+    try testing.expectEqualSlices(Step, &.{ .dir_synced, .entries_synced }, steps.items);
+    try testing.expectEqual(@as(u64, 5), try dl.lastSealedIndex());
+}
+
+test "durable log: a header that was repaired isn't named by a listing that fails later" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+    try flushRun(&dl, &writer, 1, 3, "a");
+    dl.closeActive();
+    try tearMarks((try dl.segments())[0].path, true);
+    _ = try dl.recoverActive();
+    _ = try dl.segments();
+    try testing.expectEqual(@as(usize, 0), dl.badHeaderSegment().len);
 }
