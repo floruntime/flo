@@ -6,11 +6,15 @@
 //! Each change is answered once every shard of this node judges requests by
 //! it (`waits.zig`), so a key handed out works, and a revoked one is
 //! refused, from the answer on. That is a promise about this node alone.
+//! Its answer, and any refusal that rests on keys, principals or grants as
+//! they stand, also waits until this node's disk has what it rests on:
+//! "no such key" is read as "it is gone", and a crash must not undo that.
 //!
 //! No line here logs a key's hash, and a secret never reaches the server.
 
 const std = @import("std");
 const stdx = @import("stdx");
+const log = stdx.log;
 const proto = @import("../protocol/proto.zig");
 const ae = @import("../protocol/access_entries.zig");
 const access_ops = @import("../protocol/access_ops.zig");
@@ -41,10 +45,36 @@ const ListResponse = access_ops.op("auth.list").response;
 pub const Reply = struct {
     reply_to: ReplyTo,
     request_id: u64,
-    /// The id a create gave, or 0 for a change that answers none.
-    id: u64,
-    /// The grant to remove isn't there: refused so, rather than answered.
-    no_grant: bool = false,
+    what: What,
+
+    pub const What = union(enum) {
+        changed,
+        /// The id a create gave.
+        created: u64,
+        /// The removal was made before this one: what would have refused it.
+        again: []const u8,
+        refused: Held,
+    };
+
+    /// A refusal, its message copied: an applier's is in a buffer the next
+    /// entry reuses.
+    pub const Held = struct {
+        status: proto.StatusCode,
+        reason: proto.Reason,
+        ran: proto.Ran,
+        len: usize,
+        text: [128]u8,
+
+        fn of(r: Refused) Held {
+            var h: Held = .{ .status = r.status, .reason = r.refusal.reason, .ran = r.refusal.ran, .len = @min(r.refusal.message.len, 128), .text = undefined };
+            @memcpy(h.text[0..h.len], r.refusal.message[0..h.len]);
+            return h;
+        }
+
+        fn message(h: *const Held) []const u8 {
+            return h.text[0..h.len];
+        }
+    };
 };
 
 pub const AccessHandler = struct {
@@ -77,9 +107,9 @@ pub const AccessHandler = struct {
     /// ran its stop drops them here.
     pub fn deinit(self: *AccessHandler, gpa: std.mem.Allocator, hub: *hub_mod.Hub) void {
         const Drop = struct {
-            pub fn waitStopped(_: @This(), _: Reply) void {}
+            pub fn waitStopped(_: @This(), _: Reply, _: bool) void {}
         };
-        self.waits.takeAll(hub, Drop{});
+        self.waits.takeAll(hub, 0, Drop{});
         self.waits.deinit(gpa);
         if (self.list_buf) |b| gpa.destroy(b);
     }
@@ -114,15 +144,13 @@ pub const AccessHandler = struct {
         self.mint.stoppedLeading();
     }
 
-    pub const Error = error{ OutOfMemory, NotReady, TooManyWaiting, NoPrincipal, NoKey, LeaderUnknown, WritesStopped, TooManyProposals, Internal };
+    pub const Error = error{ OutOfMemory, NotReady, TooManyWaiting, LeaderUnknown, WritesStopped, TooManyProposals, Internal };
 
     pub fn refusal(err: Error) Refused {
         return switch (err) {
             error.OutOfMemory => refused(.internal_error, .internal, "internal error: out of memory"),
             error.NotReady => refused(.unavailable, .leader_unknown, "unavailable: a new leader is catching up; nothing was changed — retry"),
             error.TooManyWaiting => refused(.overloaded, .too_many_waiters, "overloaded: too many key and grant changes under way; nothing was changed — retry"),
-            error.NoPrincipal => refused(.not_found, .not_found, "no such principal"),
-            error.NoKey => refused(.not_found, .not_found, "no such key"),
             error.LeaderUnknown => refused(.unavailable, .leader_unknown, persistence.failureMessage(error.NotLeader, "")),
             error.WritesStopped => refused(.unavailable, .writes_stopped, persistence.failureMessage(error.WritesStopped, "")),
             error.TooManyProposals => refused(.overloaded, .too_many_proposals, persistence.failureMessage(error.Overloaded, "")),
@@ -132,6 +160,18 @@ pub const AccessHandler = struct {
 
     fn refused(status: proto.StatusCode, reason: proto.Reason, message: []const u8) Refused {
         return .{ .status = status, .refusal = .{ .reason = reason, .ran = .no, .message = message } };
+    }
+
+    const NO_PRINCIPAL = refused(.not_found, .not_found, "no such principal");
+    const NO_KEY = refused(.not_found, .not_found, "no such key");
+
+    /// `r`, which rests on the rows as they stand: at once when all that
+    /// applied is on disk, as on a quiet node, or else once it is.
+    fn rests(comptime T: type, shard: *Shard, conn: *Connection, req: Request, r: Refused) Outcome(T) {
+        const index = shard.raft_node.last_applied;
+        if (conn.replyTo() == .remote or shard.accessWatermark() >= index) return .{ .refused = r };
+        shard.access_handler.holdReply(shard, conn, index, .refusal, .{ .reply_to = conn.replyTo(), .request_id = req.header.request_id, .what = .{ .refused = .of(r) } });
+        return .wait;
     }
 
     // ── Changes ─────────────────────────────────────────────────────────
@@ -178,9 +218,9 @@ pub const AccessHandler = struct {
 
     /// A proposed change, counted until its entry's answer runs or the
     /// table answers for it.
-    fn park(shard: *Shard, proposed: persistence.ProposeResult, answer: Shard.AnswerFn, refusedAtApply: ?Shard.AnswerFn) table_run.Park {
+    fn park(shard: *Shard, proposed: persistence.ProposeResult, answer: Shard.AnswerFn, on_refusal: ?Shard.AnswerFn) table_run.Park {
         shard.access_handler.parked += 1;
-        return .{ .proposed = proposed, .answer = answer, .refused = refusedAtApply, .may_defer = true, .release = unparked };
+        return .{ .proposed = proposed, .answer = answer, .refused = on_refusal, .may_defer = true, .release = unparked };
     }
 
     fn unparked(shard: *Shard, _: u64) void {
@@ -191,20 +231,20 @@ pub const AccessHandler = struct {
         return .{ .park = park(shard, try propose(shard, P, t, v), changed, changeRefused) };
     }
 
-    fn runPrincipalCreate(shard: *Shard, _: *Connection, req: Request, grants: access_ops.Grants.Value) Error!Outcome(Created) {
+    fn runPrincipalCreate(shard: *Shard, conn: *Connection, req: Request, grants: access_ops.Grants.Value) Error!Outcome(Created) {
         const read = try ready(shard);
         const self = &shard.access_handler;
         if (ns_machine.nameRefusal(req.key)) |why| return .{ .refused = refused(.bad_request, .malformed, why) };
         if (std.mem.eql(u8, req.key, machine.ADMIN_NAME)) return .{ .refused = refused(.bad_request, .reserved_key, "the name admin is kept for the first admin") };
-        if (machine.principalByName(read, req.key) != null) return .{ .refused = refused(.conflict, .condition_failed, "a principal with this name exists") };
+        if (machine.principalByName(read, req.key) != null) return rests(Created, shard, conn, req, refused(.conflict, .condition_failed, "a principal with this name exists"));
         var it = grants.iterator();
         while (it.next() catch return error.Internal) |g| if (machine.patternRefusal(g.pattern)) |why| return .{ .refused = refused(.bad_request, .malformed, why) };
         const m = machine.meta(read);
-        if (m.principals >= machine.MAX_PRINCIPALS) return .{ .refused = refused(.limit, .out_of_range, "the most principals exist") };
+        if (m.principals >= machine.MAX_PRINCIPALS) return rests(Created, shard, conn, req, refused(.limit, .out_of_range, "the most principals exist"));
         const id = @max(m.next_principal_id, self.next_principal_id);
         const proposed = try propose(shard, ae.PrincipalCreate, .access_principal_create, .{ .principal_id = id, .name = req.key, .grants = grants });
         self.next_principal_id = id + 1;
-        return .{ .park = park(shard, proposed, created, null) };
+        return .{ .park = park(shard, proposed, created, changeRefused) };
     }
 
     /// A create is retried with the same secret when its answer was lost,
@@ -213,16 +253,16 @@ pub const AccessHandler = struct {
         const read = try ready(shard);
         const self = &shard.access_handler;
         if (sha256.len != 32) return .{ .refused = refused(.bad_request, .malformed, "a key's hash is 32 bytes") };
-        const owner = machine.principalByName(read, req.key) orelse return error.NoPrincipal;
+        const owner = machine.principalByName(read, req.key) orelse return rests(Created, shard, conn, req, NO_PRINCIPAL);
         if (machine.keyByHash(read, sha256)) |id| switch (existing(read, id, owner)) {
             .live => |index| {
-                self.hold(shard, conn, req.header.request_id, index, false, id);
+                self.hold(shard, conn, req.header.request_id, index, .addition, .{ .created = id });
                 return .wait;
             },
-            .refused => |r| return .{ .refused = r },
+            .refused => |r| return rests(Created, shard, conn, req, r),
         };
         const m = machine.meta(read);
-        if (m.keys >= machine.MAX_KEYS) return .{ .refused = refused(.limit, .out_of_range, "4096 keys exist, revoked ones included; delete a revoked key to make room") };
+        if (m.keys >= machine.MAX_KEYS) return rests(Created, shard, conn, req, refused(.limit, .out_of_range, "4096 keys exist, revoked ones included; delete a revoked key to make room"));
         const id = @max(m.next_key_id, self.next_key_id);
         const proposed = try propose(shard, ae.KeyCreate, .access_key_create, .{ .key_id = id, .principal_id = owner, .sha256 = sha256 });
         self.next_key_id = id + 1;
@@ -249,20 +289,20 @@ pub const AccessHandler = struct {
     /// answer may have been lost, or have said a crash could undo it. Waits
     /// for everything applied here, the removal with it, to be on disk and
     /// judged by.
-    fn again(shard: *Shard, conn: *Connection, request_id: u64, no_grant: bool) Outcome(Changed) {
-        shard.access_handler.holdReply(shard, conn, shard.raft_node.last_applied, false, .{ .reply_to = conn.replyTo(), .request_id = request_id, .id = 0, .no_grant = no_grant });
+    fn again(shard: *Shard, conn: *Connection, request_id: u64, already: []const u8) Outcome(Changed) {
+        shard.access_handler.hold(shard, conn, request_id, shard.raft_node.last_applied, .addition, .{ .again = already });
         return .wait;
     }
 
     fn runKeyRevoke(shard: *Shard, conn: *Connection, req: Request, id: u64) Error!Outcome(Changed) {
-        const k = machine.key(try ready(shard), id) orelse return error.NoKey;
-        if (k.revoked) return again(shard, conn, req.header.request_id, false);
+        const k = machine.key(try ready(shard), id) orelse return rests(Changed, shard, conn, req, NO_KEY);
+        if (k.revoked) return again(shard, conn, req.header.request_id, machine.REVOKED_ALREADY);
         return change(shard, ae.KeyRevoke, .access_key_revoke, .{ .key_id = id, .principal_id = k.principal_id });
     }
 
-    fn runKeyDelete(shard: *Shard, _: *Connection, _: Request, id: u64) Error!Outcome(Changed) {
-        const k = machine.key(try ready(shard), id) orelse return error.NoKey;
-        if (!k.revoked) return .{ .refused = refused(.conflict, .condition_failed, "only a revoked key is deleted; revoke it first") };
+    fn runKeyDelete(shard: *Shard, conn: *Connection, req: Request, id: u64) Error!Outcome(Changed) {
+        const k = machine.key(try ready(shard), id) orelse return rests(Changed, shard, conn, req, NO_KEY);
+        if (!k.revoked) return rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "only a revoked key is deleted; revoke it first"));
         return change(shard, ae.KeyDelete, .access_key_delete, .{ .key_id = id, .sha256 = k.sha256 });
     }
 
@@ -276,36 +316,36 @@ pub const AccessHandler = struct {
 
     fn enable(shard: *Shard, conn: *Connection, req: Request, enabled: bool) Error!Outcome(Changed) {
         const read = try ready(shard);
-        const id = machine.principalByName(read, req.key) orelse return error.NoPrincipal;
-        const p = machine.principal(read, id) orelse return error.NoPrincipal;
-        if (p.enabled == enabled) return if (enabled) .{ .refused = refused(.conflict, .condition_failed, "principal already enabled") } else again(shard, conn, req.header.request_id, false);
+        const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const p = machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        if (p.enabled == enabled) return if (enabled) rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "principal already enabled")) else again(shard, conn, req.header.request_id, machine.DISABLED_ALREADY);
         return change(shard, ae.Enable, .access_principal_enable, .{ .principal_id = id, .enabled = enabled });
     }
 
-    fn runPrincipalDelete(shard: *Shard, _: *Connection, req: Request) Error!Outcome(Changed) {
+    fn runPrincipalDelete(shard: *Shard, conn: *Connection, req: Request) Error!Outcome(Changed) {
         const read = try ready(shard);
-        const id = machine.principalByName(read, req.key) orelse return error.NoPrincipal;
-        const p = machine.principal(read, id) orelse return error.NoPrincipal;
-        if (p.live_keys != 0) return .{ .refused = refused(.conflict, .condition_failed, "the principal has keys not revoked; revoke them first") };
-        if (p.grants != 0) return .{ .refused = refused(.conflict, .condition_failed, "the principal holds grants; remove them first") };
+        const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const p = machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        if (p.live_keys != 0) return rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "the principal has keys not revoked; revoke them first"));
+        if (p.grants != 0) return rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "the principal holds grants; remove them first"));
         return change(shard, ae.PrincipalDelete, .access_principal_delete, .{ .principal_id = id, .name = req.key });
     }
 
-    fn runGrant(shard: *Shard, _: *Connection, req: Request, role: ae.Role, pattern: []const u8) Error!Outcome(Changed) {
+    fn runGrant(shard: *Shard, conn: *Connection, req: Request, role: ae.Role, pattern: []const u8) Error!Outcome(Changed) {
         const read = try ready(shard);
         if (machine.patternRefusal(pattern)) |why| return .{ .refused = refused(.bad_request, .malformed, why) };
-        const id = machine.principalByName(read, req.key) orelse return error.NoPrincipal;
-        const p = machine.principal(read, id) orelse return error.NoPrincipal;
+        const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const p = machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
         if (machine.grant(read, id, pattern)) |held| {
-            if (held.role == role) return .{ .refused = refused(.conflict, .condition_failed, "grant already held") };
-        } else if (p.grants >= machine.MAX_GRANTS) return .{ .refused = refused(.limit, .out_of_range, "a principal holds at most 64 grants") };
+            if (held.role == role) return rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "grant already held"));
+        } else if (p.grants >= machine.MAX_GRANTS) return rests(Changed, shard, conn, req, refused(.limit, .out_of_range, "a principal holds at most 64 grants"));
         return change(shard, ae.GrantSet, .access_grant, .{ .principal_id = id, .role = role, .pattern = pattern });
     }
 
     fn runUngrant(shard: *Shard, conn: *Connection, req: Request, pattern: []const u8) Error!Outcome(Changed) {
         const read = try ready(shard);
-        const id = machine.principalByName(read, req.key) orelse return error.NoPrincipal;
-        if (machine.grant(read, id, pattern) == null) return again(shard, conn, req.header.request_id, true);
+        const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        if (machine.grant(read, id, pattern) == null) return rests(Changed, shard, conn, req, refused(.not_found, .not_found, machine.NO_GRANT));
         return change(shard, ae.Ungrant, .access_ungrant, .{ .principal_id = id, .pattern = pattern });
     }
 
@@ -313,22 +353,30 @@ pub const AccessHandler = struct {
 
     fn changed(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
         const self = &shard.access_handler;
-        self.hold(shard, conn, request_id, result.index, self.fence_moved_at == result.index, 0);
+        self.hold(shard, conn, request_id, result.index, if (self.fence_moved_at == result.index) .removal else .addition, .changed);
     }
 
-    /// A change refused as it applied. A removal another request made first
-    /// is answered as `again` does.
+    /// A change refused as it applied.
     fn changeRefused(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
         const r = result.refused().?;
-        const no_grant = std.mem.eql(u8, r.refusal.message, machine.NO_GRANT);
-        if (!no_grant and !std.mem.eql(u8, r.refusal.message, machine.REVOKED_ALREADY) and !std.mem.eql(u8, r.refusal.message, machine.DISABLED_ALREADY))
-            return shard.sendRefusal(conn, request_id, r.status, r.refusal);
-        shard.access_handler.holdReply(shard, conn, result.index, false, .{ .reply_to = conn.replyTo(), .request_id = request_id, .id = 0, .no_grant = no_grant });
+        refusedAtApply(shard, conn, request_id, result.index, .{ .status = r.status, .refusal = r.refusal });
+    }
+
+    /// As `again` and `rests` do before the log, for what the entry at
+    /// `index` found.
+    fn refusedAtApply(shard: *Shard, conn: *Connection, request_id: u64, index: u64, r: Refused) void {
+        for ([_][]const u8{ machine.REVOKED_ALREADY, machine.DISABLED_ALREADY }) |already| {
+            if (std.mem.eql(u8, r.refusal.message, already)) return shard.access_handler.hold(shard, conn, request_id, index, .addition, .{ .again = already });
+        }
+        // These judge the request alone.
+        const of_rows = r.refusal.reason != .malformed and r.refusal.reason != .reserved_key;
+        if (!of_rows or conn.replyTo() == .remote or shard.accessWatermark() >= index) return shard.sendRefusal(conn, request_id, r.status, r.refusal);
+        shard.access_handler.hold(shard, conn, request_id, index, .refusal, .{ .refused = .of(r) });
     }
 
     fn created(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
         var r = result.reader();
-        shard.access_handler.hold(shard, conn, request_id, result.index, false, r.int(u64).?);
+        shard.access_handler.hold(shard, conn, request_id, result.index, .addition, .{ .created = r.int(u64).? });
     }
 
     /// A key create refused as it applied. Two sent at once with one secret
@@ -336,27 +384,27 @@ pub const AccessHandler = struct {
     /// answered the first's key.
     fn createRefused(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
         const r = result.refused().?;
-        if (result.body().len == 0) return shard.sendRefusal(conn, request_id, r.status, r.refusal);
+        if (result.body().len == 0) return refusedAtApply(shard, conn, request_id, result.index, .{ .status = r.status, .refusal = r.refusal });
         var ids = result.reader();
         const id = ids.int(u64).?;
         switch (existing(rows(shard), id, ids.int(u64).?)) {
-            .live => |index| shard.access_handler.hold(shard, conn, request_id, index, false, id),
-            .refused => |why| shard.sendRefusal(conn, request_id, why.status, why.refusal),
+            .live => |index| shard.access_handler.hold(shard, conn, request_id, index, .addition, .{ .created = id }),
+            .refused => |why| refusedAtApply(shard, conn, request_id, result.index, why),
         }
     }
 
     /// Answers once every shard judges by the entry at `index`, applied
     /// here. A request another node forwarded is answered now: its client is
     /// that node's, whose own shards are the ones it will ask.
-    fn hold(self: *AccessHandler, shard: *Shard, conn: *Connection, request_id: u64, index: u64, removal: bool, id: u64) void {
-        self.holdReply(shard, conn, index, removal, .{ .reply_to = conn.replyTo(), .request_id = request_id, .id = id });
+    fn hold(self: *AccessHandler, shard: *Shard, conn: *Connection, request_id: u64, index: u64, kind: waits_mod.Kind, what: Reply.What) void {
+        self.holdReply(shard, conn, index, kind, .{ .reply_to = conn.replyTo(), .request_id = request_id, .what = what });
     }
 
-    fn holdReply(self: *AccessHandler, shard: *Shard, conn: *Connection, index: u64, removal: bool, reply: Reply) void {
+    fn holdReply(self: *AccessHandler, shard: *Shard, conn: *Connection, index: u64, kind: waits_mod.Kind, reply: Reply) void {
         conn.response_deferred = true;
         const hub = shard.access_hub.?;
         if (reply.reply_to == .remote) return deliver(shard, reply, .usable);
-        self.waits.add(shard.allocator, hub, index, removal, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .unsaved);
+        self.waits.add(shard.allocator, hub, index, kind, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .unsaved);
     }
 
     /// The leader's answer to a change this node forwarded for `reply_to`,
@@ -367,13 +415,13 @@ pub const AccessHandler = struct {
         const hub = shard.access_hub orelse return false;
         const resp = proto.Response.parse(bytes) catch return false;
         if (resp.header.status != @backingInt(proto.StatusCode.ok)) return false;
-        var reply: Reply = .{ .reply_to = reply_to, .request_id = request_id, .id = 0 };
+        var reply: Reply = .{ .reply_to = reply_to, .request_id = request_id, .what = .changed };
         // Only a create's answer carries an id.
         var diag: @import("../protocol/schema.zig").Diagnostic = .{};
-        if (Created.decodeAll(resp.data, &diag)) |c| reply.id = c.id else |_| {}
+        if (Created.decodeAll(resp.data, &diag)) |c| reply.what = .{ .created = c.id } else |_| {}
         // It is committed, so it can't be refused as past the cap: it is
         // answered without the wait.
-        if (self.waits.items.items.len >= MAX_WAITING) deliver(shard, reply, .unsaved) else self.waits.add(shard.allocator, hub, index, false, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .unsaved);
+        if (self.waits.items.items.len >= MAX_WAITING) deliver(shard, reply, .unsaved) else self.waits.add(shard.allocator, hub, index, .addition, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .unsaved);
         return true;
     }
 
@@ -383,10 +431,13 @@ pub const AccessHandler = struct {
         self.waits.finish(shard.access_hub.?, &shard.access_builder, shard.accessWatermark(), @intCast(Shard.nowMs()), Answer{ .shard = shard });
     }
 
-    /// The loop has stopped: each waiting client's change is committed and
-    /// applied, and it is told so.
+    /// The loop has stopped: each waiting client is told what its change or
+    /// refusal comes to. The log's last flush is after this and can fail, so
+    /// one is made here: only what is on disk is said to hold.
     pub fn stopping(self: *AccessHandler, shard: *Shard) void {
-        self.waits.takeAll(shard.access_hub orelse return, Answer{ .shard = shard });
+        if (self.waits.items.items.len == 0) return;
+        shard.flushSegmentToDisk() catch |err| log.warn("access: at stop, key and grant changes may not be on disk ({s})", .{@errorName(err)});
+        self.waits.takeAll(shard.access_hub.?, shard.accessWatermark(), Answer{ .shard = shard });
     }
 
     const Answer = struct {
@@ -396,8 +447,12 @@ pub const AccessHandler = struct {
             deliver(a.shard, reply, outcome);
         }
 
-        pub fn waitStopped(a: Answer, reply: Reply) void {
-            a.shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .unclassified, .ran = .yes, .message = STOPPING });
+        pub fn waitStopped(a: Answer, reply: Reply, saved: bool) void {
+            if (!saved) return deliver(a.shard, reply, .unsaved);
+            switch (reply.what) {
+                .refused => deliver(a.shard, reply, .usable),
+                .changed, .created, .again => unavailable(a.shard, reply, .unclassified, STOPPING),
+            }
         }
     };
 
@@ -405,26 +460,42 @@ pub const AccessHandler = struct {
 
     const NOT_BUILT = "unavailable: the change is committed, but this node hasn't built the key table that shows it yet, so it isn't in force here; it will be without resending";
 
-    const GRANT_STILL_SEEN = "unavailable: there is no such grant, but a shard may still judge by one that was just removed; it will catch up by itself";
+    pub const UNSAVED = "unavailable: the change is committed, but it isn't known to be on this node's disk, so a crash now could undo it, and some shards may still judge by what was there before";
 
-    const UNSAVED = "unavailable: the change is committed, but it isn't known to be on this node's disk, so a crash now could undo it, and some shards may still judge by what was there before";
+    pub const IN_FORCE_UNSAVED = "unavailable: the change is in force on every shard now, but it isn't known to be on disk: a crash now could undo it and bring the access back. Before relying on it, run it again, or after a restart check `flo auth list`";
 
-    pub const IN_FORCE_UNSAVED = "unavailable: the change is in force on every shard now, but it isn't saved to disk yet: a crash before it is could undo it and bring the access back. Before relying on it, run it again, or after a restart check `flo auth list`";
+    /// After what a request that changed nothing found.
+    pub const FOUND_UNSAVED = ", but that isn't known to be on disk: a crash now could undo it. This request changed nothing; run it again before relying on it";
+
+    fn unavailable(shard: *Shard, reply: Reply, reason: proto.Reason, message: []const u8) void {
+        const ran: proto.Ran = switch (reply.what) {
+            .changed, .created => .yes,
+            .again, .refused => .no,
+        };
+        shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = reason, .ran = ran, .message = message });
+    }
 
     fn deliver(shard: *Shard, reply: Reply, outcome: waits_mod.Outcome) void {
         const lagging: ?u16 = switch (outcome) {
             .usable => null,
             .lagging => |s| @intCast(s),
-            .not_built => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .committed_not_applied, .ran = .yes, .message = NOT_BUILT }),
-            .unsaved => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .committed_not_applied, .ran = .yes, .message = UNSAVED }),
-            .in_force_unsaved => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .in_force_unsaved, .ran = .yes, .message = IN_FORCE_UNSAVED }),
+            .not_built => return unavailable(shard, reply, .committed_not_applied, NOT_BUILT),
+            .in_force_unsaved => return unavailable(shard, reply, .unsaved, IN_FORCE_UNSAVED),
+            .unsaved => {
+                const found = switch (reply.what) {
+                    .changed, .created => return unavailable(shard, reply, .committed_not_applied, UNSAVED),
+                    .again => |already| already,
+                    .refused => |*h| h.message(),
+                };
+                var buf: ["unavailable: ".len + 128 + FOUND_UNSAVED.len]u8 = undefined;
+                return unavailable(shard, reply, .unsaved, std.fmt.bufPrint(&buf, "unavailable: {s}" ++ FOUND_UNSAVED, .{found}) catch unreachable);
+            },
         };
-        if (reply.no_grant) {
-            if (lagging != null) return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .committed_not_applied, .ran = .yes, .message = GRANT_STILL_SEEN });
-            return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .not_found, .{ .reason = .not_found, .ran = .no, .message = machine.NO_GRANT });
+        switch (reply.what) {
+            .changed, .again => send(shard, Changed, reply, .{ .lagging_shard = lagging }),
+            .created => |id| send(shard, Created, reply, .{ .id = id, .lagging_shard = lagging }),
+            .refused => |*h| shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, h.status, .{ .reason = h.reason, .ran = h.ran, .message = h.message() }),
         }
-        if (reply.id == 0) return send(shard, Changed, reply, .{ .lagging_shard = lagging });
-        send(shard, Created, reply, .{ .id = reply.id, .lagging_shard = lagging });
     }
 
     fn send(shard: *Shard, comptime Response: type, reply: Reply, v: Response.Value) void {

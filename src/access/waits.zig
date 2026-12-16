@@ -12,6 +12,9 @@
 //! - until every shard installed that build or a later one.
 //! - until the entry is on this node's disk. Without this a crash could
 //!   bring back a key whose revoke was answered.
+//!
+//! A refusal that rests on what applied ("no such key") waits for the disk
+//! alone: read as "it is gone", it must not come back either.
 
 const std = @import("std");
 const hub_mod = @import("hub.zig");
@@ -37,12 +40,22 @@ pub const Outcome = union(enum) {
     unsaved,
 };
 
+pub const Kind = enum {
+    /// Shows in a build once it is flushed.
+    addition,
+    /// Moved the fence, as `Builder.applied` answered: what the apply did,
+    /// not what the op was called.
+    removal,
+    /// A refusal, resting on what applied through its index.
+    refusal,
+};
+
 pub fn Waits(comptime T: type) type {
     return struct {
         const Self = @This();
 
         /// `seq` is the build that shows the entry, 0 until one does.
-        pub const Wait = struct { index: u64, removal: bool, deadline_ms: i64, seq: u64 = 0, what: T };
+        pub const Wait = struct { index: u64, kind: Kind, deadline_ms: i64, seq: u64 = 0, what: T };
 
         items: std.ArrayListUnmanaged(Wait) = .empty,
 
@@ -53,11 +66,10 @@ pub fn Waits(comptime T: type) type {
             self.items.deinit(gpa);
         }
 
-        /// The entry at `index` applied. `removal` is whether it moved the
-        /// fence, as `Builder.applied` answered: what the apply did, not
-        /// what the op was called. False is always safe, only slower.
-        pub fn add(self: *Self, gpa: std.mem.Allocator, hub: *Hub, index: u64, removal: bool, now_ms: i64, what: T) error{OutOfMemory}!void {
-            try self.items.append(gpa, .{ .index = index, .removal = removal, .deadline_ms = now_ms + WAIT_MS, .what = what });
+        /// The entry at `index` applied. For a change, `.addition` is always
+        /// safe, only slower.
+        pub fn add(self: *Self, gpa: std.mem.Allocator, hub: *Hub, index: u64, kind: Kind, now_ms: i64, what: T) error{OutOfMemory}!void {
+            try self.items.append(gpa, .{ .index = index, .kind = kind, .deadline_ms = now_ms + WAIT_MS, .what = what });
             // Before any look at what is installed: a shard installs, then
             // reads this, so one of the two sees the other.
             _ = hub.install_waiters.fetchAdd(1, .seq_cst);
@@ -66,21 +78,21 @@ pub fn Waits(comptime T: type) type {
         /// The lowest index some wait needs a build to reach the disk for,
         /// or 0. The builder tracks only the additions its rows hold, so a
         /// revoke of a key no copy ever showed leaves nothing there to ask
-        /// for another build. Removals are `removalUnsaved`'s: they need the
-        /// flush and no build after it.
+        /// for another build. The rest are `unsaved`'s: they need the flush
+        /// and no build after it.
         pub fn needsFlush(self: *const Self, b: *const Builder) u64 {
             var low: u64 = 0;
             for (self.items.items) |w| {
-                if (w.seq != 0 or w.removal or shows(b, w.index, false)) continue;
+                if (w.kind != .addition or w.seq != 0 or shows(b, w.index, false)) continue;
                 if (low == 0 or w.index < low) low = w.index;
             }
             return low;
         }
 
-        /// Whether some removal isn't on disk, with the log flushed through
-        /// `on_disk`.
-        pub fn removalUnsaved(self: *const Self, on_disk: u64) bool {
-            for (self.items.items) |w| if (w.removal and w.index > on_disk) return true;
+        /// Whether a removal or a refusal waits for the disk, with the log
+        /// flushed through `on_disk`.
+        pub fn unsaved(self: *const Self, on_disk: u64) bool {
+            for (self.items.items) |w| if (w.kind != .addition and w.index > on_disk) return true;
             return false;
         }
 
@@ -93,16 +105,16 @@ pub fn Waits(comptime T: type) type {
             var i: usize = 0;
             while (i < self.items.items.len) : (i += 1) {
                 const w = &self.items.items[i];
-                if (w.seq == 0 and shows(b, w.index, w.removal)) w.seq = b.seq;
+                if (w.kind != .refusal and w.seq == 0 and shows(b, w.index, w.kind == .removal)) w.seq = b.seq;
                 const saved = w.index <= on_disk;
                 const lagging: ?usize = if (w.seq == 0) null else hub.lagging(w.seq);
-                const in_force = w.seq != 0 and lagging == null;
+                const in_force = w.kind == .refusal or (w.seq != 0 and lagging == null);
                 const outcome: ?Outcome = if (in_force and saved)
                     .usable
                 else if (now_ms < w.deadline_ms)
                     null
                 else if (!saved)
-                    (if (in_force) .in_force_unsaved else .unsaved)
+                    (if (in_force and w.kind != .refusal) .in_force_unsaved else .unsaved)
                 else if (lagging) |shard|
                     .{ .lagging = shard }
                 else
@@ -120,11 +132,12 @@ pub fn Waits(comptime T: type) type {
         }
 
         /// Takes out every wait, over or not, each handed to
-        /// `to.waitStopped(what)`: the node is stopping.
-        pub fn takeAll(self: *Self, hub: *Hub, to: anytype) void {
+        /// `to.waitStopped(what, saved)`: the node is stopping, its log
+        /// flushed through `on_disk`.
+        pub fn takeAll(self: *Self, hub: *Hub, on_disk: u64, to: anytype) void {
             for (self.items.items) |w| {
                 _ = hub.install_waiters.fetchSub(1, .seq_cst);
-                to.waitStopped(w.what);
+                to.waitStopped(w.what, w.index <= on_disk);
             }
             self.items.clearRetainingCapacity();
         }
@@ -166,13 +179,13 @@ const Rig = struct {
     }
 
     fn deinit(t: *Rig) void {
-        t.w.takeAll(t.hub, Drop{});
+        t.w.takeAll(t.hub, t.disk, Drop{});
         t.w.deinit(testing.allocator);
         t.hub.destroy();
     }
 
     fn applied(t: *Rig, index: u64, removal: bool, now: i64, what: u32) !void {
-        try t.w.add(testing.allocator, t.hub, index, removal, now, what);
+        try t.w.add(testing.allocator, t.hub, index, if (removal) .removal else .addition, now, what);
     }
 
     /// A build from rows that had applied `at`, with `disk` flushed and the
@@ -214,7 +227,7 @@ const Over = struct {
 };
 
 const Drop = struct {
-    pub fn waitStopped(_: Drop, _: u32) void {}
+    pub fn waitStopped(_: Drop, _: u32, _: bool) void {}
 };
 
 test "access waits: an addition answers once a build holds it from disk and every shard installed that build" {
@@ -261,9 +274,9 @@ test "access waits: a removal every shard judges by is answered once it is on di
     try testing.expect(t.hub.allInstalled(t.b.seq));
     try testing.expect(t.next(1) == null);
     try testing.expectEqual(@as(u64, 0), t.w.needsFlush(&t.b));
-    try testing.expect(t.w.removalUnsaved(t.disk));
+    try testing.expect(t.w.unsaved(t.disk));
     t.disk = 5;
-    try testing.expect(!t.w.removalUnsaved(t.disk));
+    try testing.expect(!t.w.unsaved(t.disk));
     try testing.expectEqual(Outcome.usable, t.next(2).?.outcome);
     // On disk first: still not before every shard judges by it.
     t.disk = 6;
@@ -278,6 +291,21 @@ test "access waits: a removal every shard judges by is answered once it is on di
     try t.applied(7, true, 0, 70);
     t.build(7, 7, 7);
     try testing.expectEqual(Outcome{ .lagging = 1 }, t.next(WAIT_MS).?.outcome);
+}
+
+test "access waits: a refusal waits for the disk alone, asks for the flush but no build, and out of time isn't said to be in force" {
+    var t = try Rig.init();
+    defer t.deinit();
+    t.disk = 4;
+    try t.w.add(testing.allocator, t.hub, 5, .refusal, 0, 50);
+    try testing.expect(t.next(1) == null);
+    try testing.expectEqual(@as(u64, 0), t.w.needsFlush(&t.b));
+    try testing.expect(t.w.unsaved(t.disk));
+    try testing.expectEqual(Outcome.unsaved, t.next(WAIT_MS).?.outcome);
+    try t.w.add(testing.allocator, t.hub, 5, .refusal, 0, 51);
+    t.disk = 5;
+    // Nothing was built, and nothing need be.
+    try testing.expectEqual(Outcome.usable, t.next(1).?.outcome);
 }
 
 test "access waits: out of time and not on disk, a change is never answered as done, and one in force is told apart" {

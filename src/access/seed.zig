@@ -92,6 +92,12 @@ fn cause(rc: anytype) []const u8 {
     };
 }
 
+/// `path` as it may be printed. One with no `/` may be a secret set in the
+/// wrong variable.
+fn shown(path: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, path, '/') != null) path else "[hidden: it has no '/', so it may be a secret set by mistake]";
+}
+
 fn said(comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(&bad_buf, fmt, args) catch &bad_buf;
 }
@@ -114,9 +120,9 @@ pub fn take() std.process.Environ {
         bad = if (std.mem.indexOf(u8, path, key_text.PREFIX) != null)
             FILE_VAR ++ " holds a key, not the path of a file; set " ++ KEY_VAR ++ " instead"
         else if (readFile(path, &t.key)) |why|
-            said(FILE_VAR ++ " names a file that can't be read: {s} ({s})", .{ path, why })
+            said(FILE_VAR ++ " names a file that can't be read: {s} ({s})", .{ shown(path), why })
         else if (!t.key.set)
-            said(FILE_VAR ++ " names a file that does not hold a Flo key: {s}" ++ MAKE_ONE, .{path})
+            said(FILE_VAR ++ " names a file that does not hold a Flo key: {s}" ++ MAKE_ONE, .{shown(path)})
         else blk: {
             held = t.key;
             break :blk null;

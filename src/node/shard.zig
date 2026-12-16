@@ -720,6 +720,9 @@ pub const Shard = struct {
     flushed_index: u64 = 0,
     /// When a failing flush or a failed build for access was last logged.
     access_flush_warn_ms: i64 = 0,
+    /// After a failed flush for access, when to try the next: a busy shard
+    /// would try every tick.
+    access_flush_retry_at_ms: u64 = 0,
     access_build_warn_ms: i64 = 0,
     /// This shard's side of its channels, while it leads.
     channel: channel_driver.Driver,
@@ -7850,6 +7853,8 @@ pub const Shard = struct {
         return access_hub_mod.watermark(self.flushed_index, 0);
     }
 
+    const ACCESS_FLUSH_RETRY_MS: u64 = 100;
+
     /// Shard 0, once a tick: build and publish copies when a removal applied
     /// or a flushed addition is due, and flush what either waits on. A halted
     /// or suspended shard still does this, so the copy as of the halt keeps
@@ -7863,9 +7868,10 @@ pub const Shard = struct {
         if (b.removalPending(hub)) self.buildAccess(hub);
         b.holdFor(self.access_handler.waits.needsFlush(b));
         const on_disk = self.accessWatermark();
-        if ((b.oldest_unflushed != 0 and on_disk < b.oldest_unflushed) or self.access_handler.waits.removalUnsaved(on_disk)) {
+        if (((b.oldest_unflushed != 0 and on_disk < b.oldest_unflushed) or self.access_handler.waits.unsaved(on_disk)) and nowMs() >= self.access_flush_retry_at_ms) {
             self.flushSegmentToDisk() catch |err| {
                 const now: i64 = @intCast(nowMs());
+                self.access_flush_retry_at_ms = nowMs() + ACCESS_FLUSH_RETRY_MS;
                 if (now - self.access_flush_warn_ms >= 30_000) {
                     self.access_flush_warn_ms = now;
                     log.warn("access: key and grant changes are not on disk ({s}); new access waits until they are, and removals hold but a crash would undo them", .{@errorName(err)});
@@ -14864,7 +14870,6 @@ test "Shard: two key creates at once with one secret both answer the first's key
         }
         try std.testing.expectEqual(at + 2, s.raft_node.log.lastIndex());
         try ParkTest.ack(s);
-        try std.testing.expect(s.access_handler.waits.items.items.len >= 2);
         for (0..3) |_| {
             s.access_builder.last_build_ms -= 1000;
             s.settleAccess();
@@ -14877,10 +14882,13 @@ test "Shard: two key creates at once with one secret both answer the first's key
             try ParkTest.responses(s, c.conn, c.pair[1], &rb, &three);
             for (three) |x| try std.testing.expectEqual(proto.StatusCode.ok, x.getStatus());
         } else {
+            // This shard keeps nothing on disk, so the refusal waits for none
+            // and overtakes the first's answer.
             var two: [2]proto.Response = undefined;
             try ParkTest.responses(s, c.conn, c.pair[1], &rb, &two);
-            try std.testing.expectEqual(proto.StatusCode.ok, two[0].getStatus());
-            try std.testing.expectEqualStrings("no such grant", (try two[1].refused()).message);
+            try std.testing.expectEqualStrings("no such grant", (try two[0].refused()).message);
+            try std.testing.expectEqual(@as(u64, 14), two[0].header.request_id);
+            try std.testing.expectEqual(proto.StatusCode.ok, two[1].getStatus());
         }
     }
 
@@ -15473,7 +15481,11 @@ test "Shard: a key revoked or a grant taken holds on every shard before the disk
     for (0..2) |s| try std.testing.expectEqual(V.no_namespace, t.check(s, k.id, &sha, "orders", .reader));
     s0.access_handler.settle(s0);
     try std.testing.expect((try t.answer()) == null);
-    // It goes through: answered, with no shard behind.
+    // Not tried again at once, as a busy shard's next tick would. Then it
+    // goes through: answered, with no shard behind.
+    s0.settleAccess();
+    try std.testing.expect(s0.accessWatermark() < s0.raft_node.last_applied);
+    s0.access_flush_retry_at_ms = 0;
     s0.settleAccess();
     s0.access_handler.settle(s0);
     const done = (try t.answer()).?;
@@ -15515,24 +15527,154 @@ test "Shard: a key revoked or a grant taken holds on every shard before the disk
     try std.testing.expectEqual(proto.StatusCode.unavailable, late.getStatus());
     const why = try late.refused();
     try std.testing.expectEqual(proto.Ran.yes, why.ran);
-    try std.testing.expectEqual(proto.Reason.in_force_unsaved, why.reason);
+    try std.testing.expectEqual(proto.Reason.unsaved, why.reason);
     try std.testing.expectEqualStrings(AccessHandler.IN_FORCE_UNSAVED, why.message);
 
     // Asked again with the disk still failing: not ok either. Once it has
     // the first revoke: ok, with nothing more logged.
     const last = s0.raft_node.log.lastIndex();
-    dl.test_mark_error = error.InputOutput;
+    s0.access_flush_retry_at_ms = std.math.maxInt(u64);
     try t.ask("auth.key.revoke", "", .{ .id = k.id });
     s0.settleAccess();
     s0.access_handler.settle(s0);
     try std.testing.expect((try t.answer()) == null);
     s0.access_handler.waits.items.items[0].deadline_ms = 0;
     s0.access_handler.settle(s0);
-    const unsaved = (try t.answer()).?;
-    try std.testing.expectEqual(proto.Reason.committed_not_applied, (try unsaved.refused()).reason);
+    const unsaved = try (try t.answer()).?.refused();
+    try std.testing.expectEqual(proto.Reason.unsaved, unsaved.reason);
+    try std.testing.expectEqual(proto.Ran.no, unsaved.ran);
+    try std.testing.expectEqualStrings("unavailable: key already revoked" ++ AccessHandler.FOUND_UNSAVED, unsaved.message);
+    s0.access_flush_retry_at_ms = 0;
     _ = try t.ok("auth.key.revoke", "", .{ .id = k.id });
     try std.testing.expectEqual(last, s0.raft_node.log.lastIndex());
     try std.testing.expect(s0.accessWatermark() >= last);
+}
+
+test "Shard: a refusal resting on keys, principals or grants waits for the disk to have what it rests on; one that doesn't, or on a quiet node, is given at once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testDataDir(&tmp);
+    defer std.testing.allocator.free(dir);
+    var t: AccessTest = undefined;
+    try t.initAt(dir);
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    const w = &s0.access_handler.waits;
+    const sha: [32]u8 = @splat(7);
+    var gb: [64]u8 = undefined;
+    _ = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "orders" }}) });
+    const k = try t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+
+    // Quiet: all on disk, so no tick is needed.
+    try s0.flushSegmentToDisk();
+    try t.ask("auth.ungrant", "ci", .{ .pattern = "ledger" });
+    try std.testing.expectEqualStrings("no such grant", (try (try t.answer()).?.refused()).message);
+
+    // Each refusal here reads as the removal's: none comes before the disk.
+    try t.ask("auth.ungrant", "ci", .{ .pattern = "orders" });
+    s0.access_flush_retry_at_ms = std.math.maxInt(u64);
+    for (0..2) |_| s0.settleAccess();
+    t.two.shards[1].takeAccessCopy();
+    s0.access_handler.settle(s0);
+    try std.testing.expect((try t.answer()) == null);
+    try t.ask("auth.ungrant", "ci", .{ .pattern = "orders" });
+    try t.ask("auth.key.revoke", "", .{ .id = 99 });
+    try t.ask("auth.principal.disable", "gone", .{});
+    try t.ask("auth.key.delete", "", .{ .id = k.id });
+    try std.testing.expectEqual(@as(usize, 5), w.items.items.len);
+    s0.access_handler.settle(s0);
+    try std.testing.expect((try t.answer()) == null);
+    // What judges the request alone waits for nothing.
+    try t.ask("auth.key.create", "ci", .{ .sha256 = "short" });
+    try std.testing.expectEqualStrings("a key's hash is 32 bytes", (try (try t.answer()).?.refused()).message);
+
+    // Out of time: it says what it found and that a crash could undo it.
+    w.items.items[1].deadline_ms = 0;
+    s0.access_handler.settle(s0);
+    const late = try (try t.answer()).?.refused();
+    try std.testing.expectEqual(proto.Reason.unsaved, late.reason);
+    try std.testing.expectEqual(proto.Ran.no, late.ran);
+    try std.testing.expectEqualStrings("unavailable: no such grant" ++ AccessHandler.FOUND_UNSAVED, late.message);
+
+    // On disk: each is what it was.
+    s0.access_flush_retry_at_ms = 0;
+    s0.settleAccess();
+    s0.access_handler.settle(s0);
+    var four: [4]proto.Response = undefined;
+    try ParkTest.responses(s0, t.client.conn, t.client.pair[1], &t.out, &four);
+    try std.testing.expectEqual(proto.StatusCode.ok, four[0].getStatus());
+    for (four[1..], [_][]const u8{ "no such key", "no such principal", "only a revoked key is deleted; revoke it first" }) |r, want|
+        try std.testing.expectEqualStrings(want, (try r.refused()).message);
+}
+
+test "Shard: a change refused as it applies waits for the disk as one refused before the log" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testDataDir(&tmp);
+    defer std.testing.allocator.free(dir);
+    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1);
+    defer hub.destroy();
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer for (pipe_fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    var shards: [1]Shard = undefined;
+    shards[0] = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .bootstrap, .{}, .{ .access = hub });
+    const s = &shards[0];
+    defer s.deinit();
+    s.wireHandlerShardPtrs();
+    try installAccessAtBoot(&shards);
+    // A second voter: nothing commits until it acks, so both are proposed.
+    try ParkTest.joinPeer(s);
+    const c = try TestClient.open(s);
+    defer _ = std.c.close(c.pair[1]);
+    var gb: [64]u8 = undefined;
+    try askAuth(s, c, "auth.principal.create", 1, "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "orders" }}) });
+    try ParkTest.ack(s);
+    s.access_flush_retry_at_ms = std.math.maxInt(u64);
+    const before = s.raft_node.log.lastIndex();
+    for (2..4) |id| try askAuth(s, c, "auth.ungrant", id, "ci", .{ .pattern = "orders" });
+    try std.testing.expectEqual(before + 2, s.raft_node.log.lastIndex());
+    try ParkTest.ack(s);
+    s.settleAccess();
+    s.access_handler.settle(s);
+    var out: [1024]u8 = undefined;
+    try ParkTest.responses(s, c.conn, c.pair[1], &out, &.{});
+    s.access_flush_retry_at_ms = 0;
+    for (0..2) |_| {
+        s.access_builder.last_build_ms -= 1000;
+        s.settleAccess();
+        s.access_handler.settle(s);
+    }
+    var three: [3]proto.Response = undefined;
+    try ParkTest.responses(s, c.conn, c.pair[1], &out, &three);
+    for (three[0..2]) |r| try std.testing.expectEqual(proto.StatusCode.ok, r.getStatus());
+    try std.testing.expectEqualStrings("no such grant", (try three[2].refused()).message);
+}
+
+test "Shard: at stop, a waiting change is said to hold only once a flush has it on disk" {
+    for ([_]bool{ true, false }) |saved| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try testDataDir(&tmp);
+        defer std.testing.allocator.free(dir);
+        var t: AccessTest = undefined;
+        try t.initAt(dir);
+        defer t.deinit();
+        const s0 = &t.two.shards[0];
+        try t.ask("auth.principal.create", "ci", .{ .grants = NO_GRANTS });
+        try t.ask("auth.ungrant", "ci", .{ .pattern = "orders" });
+        if (!saved) s0.durable_log.?.test_mark_error = error.InputOutput;
+        s0.access_handler.stopping(s0);
+        var two: [2]proto.Response = undefined;
+        try ParkTest.responses(s0, t.client.conn, t.client.pair[1], &t.out, &two);
+        const made = try two[0].refused();
+        try std.testing.expectEqual(proto.Ran.yes, made.ran);
+        try std.testing.expectEqualStrings(if (saved) AccessHandler.STOPPING else AccessHandler.UNSAVED, made.message);
+        const none = try two[1].refused();
+        try std.testing.expectEqual(proto.Ran.no, none.ran);
+        try std.testing.expectEqualStrings(if (saved) "no such grant" else "unavailable: no such grant" ++ AccessHandler.FOUND_UNSAVED, none.message);
+    }
 }
 
 test "Shard: a removal asked for twice: a revoke and a disable are answered the same again, an ungrant finds no grant" {
