@@ -422,6 +422,7 @@ pub const Meta = struct {
 
     pub const IFMT: u32 = 0o170000;
     pub const IFSOCK: u32 = 0o140000;
+    pub const IFREG: u32 = 0o100000;
     pub const ISVTX: u32 = 0o1000;
 
     pub fn isSocket(self: Meta) bool {
@@ -459,6 +460,141 @@ fn metaAt(at: [*:0]const u8, nofollow: bool) error{Unexpected}!?Meta {
     }
     const ct = st.ctime();
     return .{ .dev = @intCast(st.dev), .ino = @intCast(st.ino), .mode = @intCast(st.mode), .uid = @intCast(st.uid), .ctime_ns = @as(i128, ct.sec) * std.time.ns_per_s + ct.nsec };
+}
+
+/// The Meta of the file open as `fd`: what a path names may change under a
+/// check, what is open doesn't.
+fn fdMeta(fd: std.posix.fd_t) error{Unexpected}!Meta {
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        var buf: linux.Statx = undefined;
+        if (std.c.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .CTIME = true }, &buf) != 0) return error.Unexpected;
+        return .{ .dev = (@as(u64, buf.dev_major) << 32) | buf.dev_minor, .ino = buf.ino, .mode = buf.mode, .uid = buf.uid, .ctime_ns = @as(i128, buf.ctime.sec) * std.time.ns_per_s + buf.ctime.nsec };
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.Unexpected;
+    const ct = st.ctime();
+    return .{ .dev = @intCast(st.dev), .ino = @intCast(st.ino), .mode = @intCast(st.mode), .uid = @intCast(st.uid), .ctime_ns = @as(i128, ct.sec) * std.time.ns_per_s + ct.nsec };
+}
+
+/// Why a file holding a secret can't be trusted, or null when it can: a
+/// regular file this user owns that nobody else may open.
+pub fn secretFileUnsafe(m: Meta, euid: u32) ?[]const u8 {
+    if (m.mode & Meta.IFMT != Meta.IFREG) return "is not a regular file";
+    if (m.uid != euid) return "is owned by another user";
+    if (m.mode & 0o077 != 0) return "can be opened by its group or by other users";
+    return null;
+}
+
+pub const OwnerRead = union(enum) {
+    /// The file's bytes, in the caller's buffer.
+    bytes: []const u8,
+    absent,
+    /// Not read, and why.
+    unsafe: []const u8,
+};
+
+/// Read the secret in `sub_path` into `buf`: only from a file that
+/// `secretFileUnsafe` passes, judged by the open file, and never through a
+/// link. A file that fills `buf` is longer than any secret it is sized for.
+pub fn readOwner(sub_path: []const u8, buf: []u8) error{ ReadFailed, NameTooLong }!OwnerRead {
+    const path_z = std.posix.toPosixPath(sub_path) catch return error.NameTooLong;
+    // Nonblocking, or opening a pipe would wait for a writer.
+    const fd = std.c.open(&path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true });
+    if (fd < 0) return switch (std.posix.errno(fd)) {
+        .NOENT => .absent,
+        .LOOP => .{ .unsafe = "is a link" },
+        else => error.ReadFailed,
+    };
+    defer _ = std.c.close(fd);
+    if (secretFileUnsafe(fdMeta(fd) catch return error.ReadFailed, std.c.geteuid())) |why| return .{ .unsafe = why };
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = std.c.read(fd, buf[n..].ptr, buf.len - n);
+        if (got < 0) {
+            if (std.posix.errno(got) == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (got == 0) break;
+        n += @intCast(got);
+    }
+    return .{ .bytes = buf[0..n] };
+}
+
+/// What `createOwnerNoReplace` writes before the file has its name.
+pub const TMP_SUFFIX = ".tmp";
+
+/// Create `sub_path` holding `bytes`, owner-only and on disk, or fail with
+/// `PathAlreadyExists` and change nothing: it appears whole or not at all,
+/// and never in place of a file already there. One caller at a time: a
+/// half-written file a crash left beside it is removed.
+pub fn createOwnerNoReplace(sub_path: []const u8, bytes: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp = std.fmt.bufPrint(&buf, "{s}" ++ TMP_SUFFIX, .{sub_path}) catch return error.NameTooLong;
+    deleteFile(tmp) catch |err| if (err != error.FileNotFound) return err;
+    // Exclusive: what the delete left clear, a link planted since doesn't fill.
+    const file = try createFile(tmp, .{ .exclusive = true });
+    defer deleteFile(tmp) catch {};
+    {
+        defer file.close(io());
+        try file.writePositionalAll(io(), bytes, 0);
+        try file.sync(io());
+    }
+    const tmp_z = std.posix.toPosixPath(tmp) catch return error.NameTooLong;
+    const to_z = std.posix.toPosixPath(sub_path) catch return error.NameTooLong;
+    // A link, not a rename: a rename would replace what is there.
+    const rc = std.c.link(&tmp_z, &to_z);
+    if (rc != 0) return switch (std.posix.errno(rc)) {
+        .EXIST => error.PathAlreadyExists,
+        .NOSPC => error.NoSpaceLeft,
+        .DQUOT => error.DiskQuota,
+        .ACCES, .PERM => error.AccessDenied,
+        .ROFS => error.ReadOnlyFileSystem,
+        else => error.LinkFailed,
+    };
+    try syncDir(path.dirname(sub_path) orelse ".");
+}
+
+test "createOwnerNoReplace makes an owner-only file once, and leaves one already there and nothing beside it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/secret", .{tmp.sub_path});
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const beside = try std.fmt.bufPrint(&tb, "{s}" ++ TMP_SUFFIX, .{p});
+    var rb: [64]u8 = undefined;
+
+    try std.testing.expectEqual(OwnerRead.absent, try readOwner(p, &rb));
+    // What a crash mid-write left.
+    (try createFile(beside, .{})).close(io());
+    const syncs = dir_syncs.load(.monotonic);
+    try createOwnerNoReplace(p, "one");
+    try std.testing.expectEqual(syncs + 1, dir_syncs.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0o600), try modeOf(p));
+    try std.testing.expectError(error.PathAlreadyExists, createOwnerNoReplace(p, "two"));
+    try std.testing.expectEqualStrings("one", (try readOwner(p, &rb)).bytes);
+    try std.testing.expectError(error.FileNotFound, access(beside, .{}));
+}
+
+test "readOwner reads only a regular file of this user's that nobody else can open, and no link" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/secret", .{tmp.sub_path});
+    var lb: [std.fs.max_path_bytes]u8 = undefined;
+    const l = try std.fmt.bufPrint(&lb, ".zig-cache/tmp/{s}/link", .{tmp.sub_path});
+    const p_z = try std.posix.toPosixPath(p);
+    const l_z = try std.posix.toPosixPath(l);
+    var rb: [64]u8 = undefined;
+    try createOwnerNoReplace(p, "one");
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("secret", &l_z));
+    try std.testing.expectEqualStrings("is a link", (try readOwner(l, &rb)).unsafe);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&p_z, 0o640));
+    try std.testing.expect((try readOwner(p, &rb)) == .unsafe);
+    const me: Meta = .{ .dev = 1, .ino = 1, .mode = Meta.IFREG | 0o600, .uid = 501, .ctime_ns = 0 };
+    try std.testing.expect(secretFileUnsafe(me, 501) == null);
+    try std.testing.expect(secretFileUnsafe(me, 502) != null);
+    try std.testing.expect((try readOwner(std.fs.path.dirname(p).?, &rb)) == .unsafe);
 }
 
 /// A path's permission bits.

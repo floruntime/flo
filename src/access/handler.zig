@@ -26,6 +26,7 @@ const ns_machine = @import("../namespace/machine.zig");
 const machine = @import("machine.zig");
 const hub_mod = @import("hub.zig");
 const waits_mod = @import("waits.zig");
+const mint_mod = @import("mint.zig");
 
 const Request = proto.Request;
 const Result = persistence.Result;
@@ -54,6 +55,8 @@ pub const AccessHandler = struct {
     waits: waits_mod.Waits(Reply) = .{},
     /// Changes proposed and not yet applied, whose answers may join `waits`.
     parked: u32 = 0,
+    /// The first admin key, on a node that may make one.
+    mint: mint_mod.Mint = .{},
     /// What a list page is built in, kept between lists.
     list_buf: ?*ListBuf = null,
 
@@ -106,6 +109,7 @@ pub const AccessHandler = struct {
     pub fn stoppedLeading(self: *AccessHandler) void {
         self.next_principal_id = 0;
         self.next_key_id = 0;
+        self.mint.stoppedLeading();
     }
 
     pub const Error = error{ OutOfMemory, NotReady, TooManyWaiting, NoPrincipal, NoKey, LeaderUnknown, WritesStopped, TooManyProposals, Internal };
@@ -158,6 +162,16 @@ pub const AccessHandler = struct {
             error.OutOfMemory => error.OutOfMemory,
             else => error.Internal,
         };
+    }
+
+    /// The first admin's entry, which no client asks for. Its principal's
+    /// id comes from the allocator every principal's does.
+    pub fn proposeInit(shard: *Shard, key_id: u64, sha256: []const u8) Error!persistence.ProposeResult {
+        const self = &shard.access_handler;
+        const id = @max(machine.meta(rows(shard)).next_principal_id, self.next_principal_id);
+        const p = try propose(shard, ae.AuthInit, .access_auth_init, .{ .principal_id = id, .key_id = key_id, .sha256 = sha256 });
+        self.next_principal_id = id + 1;
+        return p;
     }
 
     /// A proposed change, counted until its entry's answer runs or the

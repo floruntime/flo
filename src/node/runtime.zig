@@ -43,6 +43,7 @@ const manifest = @import("manifest.zig");
 const data_format = @import("data_format.zig");
 const ns_table = @import("../namespace/table.zig");
 const access_hub = @import("../access/hub.zig");
+const mint_mod = @import("../access/mint.zig");
 const DashboardServer = @import("dashboard/mod.zig").DashboardServer;
 const DashboardServerConfig = @import("dashboard/mod.zig").DashboardServerConfig;
 const DashboardContext = @import("dashboard/api.zig").DashboardContext;
@@ -912,6 +913,7 @@ pub const Runtime = struct {
         // thread has started: shard 0 reads the others' maps safely.
         try shard_mod.raiseNamespaceIdFloor(shards);
         try shard_mod.installAccessAtBoot(shards);
+        try mint_mod.startRefusal(&shards[0].access_handler.mint, .{ .store = &shards[0].defaultPartition().store });
 
         wireWalkContexts(shards);
         for (shards) |*s| {
@@ -1482,6 +1484,7 @@ const ShardBoot = struct {
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
                     .snapshots = rt.config.snapshots == .write,
                     .request_receive_timeout_ms = rt.config.request_receive_timeout_ms,
+                    .mint = .{ .allowed = i == 0 and self.shard0_role != .join, .node_id = self.cluster_node_id },
                 },
             )) |shard| {
                 self.shards[i] = shard;

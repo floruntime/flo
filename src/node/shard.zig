@@ -1091,6 +1091,9 @@ pub const Shard = struct {
         snapshots: bool = false,
         /// `[server] request_receive_timeout_ms`.
         request_receive_timeout_ms: u64 = DEFAULT_REQUEST_RECEIVE_TIMEOUT_MS,
+        /// Whether shard 0 may make the first admin key. Its directory is
+        /// the shard's to fill in: the node's, which holds the shard's.
+        mint: @import("../access/mint.zig").Mint = .{},
 
         fn cancelled(self: Boot) bool {
             const cancel = self.cancel orelse return false;
@@ -1587,6 +1590,11 @@ pub const Shard = struct {
             .ts_handler = ts_handler,
             .namespace_handler = namespace_handler,
             .access_hub = boot.access,
+            .access_handler = .{ .mint = mint: {
+                var m = boot.mint;
+                m.dir = if (shard_id != 0) null else if (shard_data_dir) |d| std.fs.path.dirname(d) else null;
+                break :mint m;
+            } },
             .actions_handler = actions_handler,
             .worker_handler = worker_handler,
             .workflow_handler = workflow_handler,
@@ -7315,6 +7323,7 @@ pub const Shard = struct {
         self.namespace_handler.afterApply(entry);
         if (self.id == 0) if (self.access_hub) |hub| {
             if (self.access_builder.applied(hub, self.access_local.copy, entry, result.refused() != null)) self.access_handler.fence_moved_at = entry.header.index;
+            if (access_hub_mod.isAccess(entry)) self.access_handler.mint.applied(entry, result, @intCast(nowMs()));
         };
         // The leader's workflow caches follow what applied; a follower,
         // and a replay at boot, keep none (`WorkflowHandler.leadCaches`).
@@ -8118,6 +8127,7 @@ pub const Shard = struct {
         // Every shard's leader logs the share it is held to.
         if (leads and self.halted == null) self.proposeBudgetBind();
         if (leads and self.halted == null) self.proposeQuotaBinds();
+        if (self.id == 0) self.access_handler.mint.tick(self, leads and self.halted == null, @intCast(nowMs()));
 
         // Every shard-0 node, leader or not, tells its linked peers its own
         // memory so whichever node leads can write its row.
@@ -14741,6 +14751,229 @@ test "Shard: a write parked without may_defer is never left unanswered by an ans
             try std.testing.expectEqual(proto.Reason.answer_lost, (try one[0].refused()).reason);
         }
     }
+}
+
+const key_text = @import("../access/key_text.zig");
+const access_machine = @import("../access/machine.zig");
+
+/// A node of two shards on a real data directory, whose shard 0 may make
+/// the first admin key.
+const MintTest = struct {
+    tmp: std.testing.TmpDir,
+    dir: []const u8,
+    path_buf: [std.fs.max_path_bytes]u8,
+    path: []const u8,
+    t: AccessTest,
+    now: i64,
+
+    fn init(m: *MintTest) !void {
+        m.tmp = std.testing.tmpDir(.{});
+        m.dir = try testDataDir(&m.tmp);
+        m.path = try std.fmt.bufPrint(&m.path_buf, "{s}/admin.key", .{m.dir});
+        try m.t.initAt(m.dir);
+        m.mint().allowed = true;
+        m.now = @intCast(Shard.nowMs());
+    }
+
+    fn deinit(m: *MintTest) void {
+        m.t.deinit();
+        std.testing.allocator.free(m.dir);
+        m.tmp.cleanup();
+    }
+
+    fn mint(m: *MintTest) *@import("../access/mint.zig").Mint {
+        return &m.t.two.shards[0].access_handler.mint;
+    }
+
+    /// One tick `ms` later, and what it proposed applied.
+    fn tick(m: *MintTest, ms: i64) void {
+        m.now += ms;
+        m.mint().tick(&m.t.two.shards[0], true, m.now);
+        _ = m.t.two.shards[0].applyCommitted();
+    }
+
+    fn rows(m: *MintTest) contract_view.ReadView {
+        return .{ .store = &m.t.two.shards[0].defaultPartition().store };
+    }
+
+    fn admin(m: *MintTest) u64 {
+        return access_machine.meta(m.rows()).admin_key_id;
+    }
+
+    fn logged(m: *MintTest) u64 {
+        return m.t.two.shards[0].raft_node.log.lastIndex();
+    }
+
+    /// The key in the file, or null when there is none.
+    fn inFile(m: *MintTest) !?key_text.Known {
+        var buf: [256]u8 = undefined;
+        return switch (try @import("stdx").fs.readOwner(m.path, &buf)) {
+            .absent => null,
+            .unsafe => error.Unsafe,
+            .bytes => |b| key_text.parseOffServer(key_text.trimmed(b)).?,
+        };
+    }
+
+    fn put(m: *MintTest, text: []const u8) !void {
+        try @import("stdx").fs.createOwnerNoReplace(m.path, text);
+    }
+
+    fn expectCommitted(m: *MintTest, k: key_text.Known) !void {
+        try std.testing.expectEqual(k.id, m.admin());
+        const row = access_machine.key(m.rows(), k.id).?;
+        try std.testing.expectEqualSlices(u8, &k.sha256, row.sha256);
+        try std.testing.expectEqual(row.principal_id, access_machine.principalByName(m.rows(), "admin").?);
+    }
+};
+
+test "Shard: the first admin key is made once, on disk before it is committed, and the file is kept while it is that key's" {
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    m.mint().tick(&m.t.two.shards[0], true, m.now);
+    // Proposed, not applied: the file is there already.
+    const k = (try m.inFile()).?;
+    try std.testing.expectEqual(@as(u64, 0), m.admin());
+    const at = m.logged();
+    m.mint().tick(&m.t.two.shards[0], true, m.now + 120_000);
+    try std.testing.expectEqual(at, m.logged());
+    _ = m.t.two.shards[0].applyCommitted();
+    try m.expectCommitted(k);
+    for (0..3) |_| m.tick(120_000);
+    try std.testing.expectEqual(at, m.logged());
+    try std.testing.expect((try m.inFile()).?.eql(k));
+}
+
+test "Shard: a node that may not make the first admin, or doesn't lead, makes nothing" {
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    const at = m.logged();
+    m.mint().tick(&m.t.two.shards[0], false, m.now);
+    m.mint().allowed = false;
+    m.tick(120_000);
+    try std.testing.expect(at == m.logged() and try m.inFile() == null);
+}
+
+test "Shard: a key left in the file by a start that stopped before committing it is the one committed, over the operator's" {
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    try m.put(&text);
+    var seed: key_text.Held = .{ .set = true };
+    try key_text.generate(&seed.text);
+    m.mint().seed = &seed;
+    m.tick(0);
+    try m.expectCommitted(key_text.parse(&text).?);
+}
+
+test "Shard: the operator's key becomes the first admin's" {
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    var seed: key_text.Held = .{ .set = true };
+    try key_text.generate(&seed.text);
+    m.mint().seed = &seed;
+    m.tick(0);
+    try m.expectCommitted(key_text.parse(&seed.text).?);
+    try std.testing.expect((try m.inFile()).?.eql(key_text.parse(&seed.text).?));
+}
+
+test "Shard: of two leaders' first admins one is committed, and the file of the one that lost is deleted, at a start too" {
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    const s0 = &m.t.two.shards[0];
+    var other: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&other);
+    const k = key_text.parse(&other).?;
+    _ = try AccessHandler.proposeInit(s0, k.id, &k.sha256);
+    // This node's own, proposed before the other's applied.
+    m.tick(0);
+    try m.expectCommitted(k);
+    try std.testing.expect(m.mint().in_flight == null);
+    const at = m.logged();
+    m.tick(120_000);
+    try std.testing.expect(try m.inFile() == null);
+    try std.testing.expectEqual(at, m.logged());
+    // Left by a crash between the apply and the delete: a start looks again,
+    // and takes the half-made file beside it.
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    try m.put(&text);
+    var bb: [std.fs.max_path_bytes]u8 = undefined;
+    const beside = try std.fmt.bufPrint(&bb, "{s}.tmp", .{m.path});
+    try @import("stdx").fs.createOwnerNoReplace(beside, &text);
+    m.mint().* = .{ .dir = m.mint().dir, .allowed = true };
+    m.mint().tick(s0, false, m.now);
+    try std.testing.expect(try m.inFile() == null);
+    try std.testing.expectError(error.FileNotFound, @import("stdx").fs.access(beside, .{}));
+}
+
+test "Shard: a refused first admin is tried again after a wait that doubles, not every tick, and sooner once keys change" {
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    try m.put(&text);
+    // Another key with the first admin's secret stands in the way. The
+    // calls run ticks of their own: nothing is made in them.
+    m.mint().allowed = false;
+    const sha = key_text.parse(&text).?.sha256;
+    _ = try m.t.ok("auth.principal.create", "ci", .{ .grants = NO_GRANTS });
+    _ = try m.t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+    m.now = @intCast(Shard.nowMs());
+    m.mint().allowed = true;
+    const at = m.logged();
+    for (0..100) |_| m.tick(0);
+    try std.testing.expectEqual(at + 1, m.logged());
+    try std.testing.expectEqual(@as(i64, 2_000), m.mint().retry_ms);
+    m.tick(1_500);
+    for (0..100) |_| m.tick(0);
+    try std.testing.expectEqual(at + 2, m.logged());
+    try std.testing.expectEqual(@as(i64, 4_000), m.mint().retry_ms);
+    for (0..8) |_| {
+        m.mint().retry_at_ms = m.now;
+        m.tick(0);
+    }
+    try std.testing.expectEqual(@as(i64, 60_000), m.mint().retry_ms);
+    // Any change to keys that applied: back to the first wait.
+    _ = try m.t.ok("auth.principal.create", "cd", .{ .grants = NO_GRANTS });
+    try std.testing.expectEqual(@as(i64, 1_000), m.mint().retry_ms);
+    try std.testing.expect(m.mint().retry_at_ms <= @as(i64, @intCast(Shard.nowMs())) + 1_000);
+    try std.testing.expectEqual(@as(u64, 0), m.admin());
+}
+
+test "Shard: a key file others can read, or that is a link, makes no admin and is left; one holding no key refuses the start" {
+    const startRefusal = @import("../access/mint.zig").startRefusal;
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    try m.put(&text);
+    const path_z = try std.posix.toPosixPath(m.path);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0o644));
+    const at = m.logged();
+    m.tick(0);
+    try std.testing.expectEqual(at, m.logged());
+    try startRefusal(m.mint(), m.rows());
+    // Put right, and the next try takes it.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0o600));
+    m.tick(1_000);
+    try m.expectCommitted(key_text.parse(&text).?);
+
+    var n: MintTest = undefined;
+    try n.init();
+    defer n.deinit();
+    try n.put("dev\n");
+    try std.testing.expectError(error.AdminKeyMalformed, startRefusal(n.mint(), n.rows()));
+    const before = n.logged();
+    n.tick(0);
+    try std.testing.expectEqual(before, n.logged());
 }
 
 const NO_GRANTS: AccessTest.auth_ops.Grants.Value = .{ .bytes = "", .count = 0 };
