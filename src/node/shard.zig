@@ -10039,6 +10039,12 @@ pub const Shard = struct {
         for (self.actions_handler.reruns.items) |r| if (r.reply_to.isSocket(me, fd, id)) {
             n += 1;
         };
+        // Asked for a request run on the proxy (a woken await): `startGather`
+        // counts one on its connection only when it has no `reply_to`.
+        if (self.gathers.inUse() > 0) for (self.gathers.entries) |*e| {
+            const rt = e.reply_to orelse continue;
+            if (e.active and rt.isSocket(me, fd, id)) n += 1;
+        };
         return n;
     }
 
@@ -26093,6 +26099,41 @@ test "actions: a forwarded await asking on from its worker's shard as its client
         try std.testing.expectEqual(@as(usize, 0), s.gathers.inUse());
         try std.testing.expectEqual(@as(usize, 0), s.reply_pool.taken());
     }
+}
+
+test "actions: an await that woke and is asking another shard as its client closes its side is owed its answer, gets it, and then closes" {
+    for ([_]bool{ true, false }) |ready| {
+        var t: TwoShardActions = undefined;
+        try t.init();
+        defer t.deinit();
+        const here = &t.two.shards[0];
+        const there = &t.two.shards[1];
+        try t.feedAwait(2, 30_000, null);
+        t.two.settle();
+        try std.testing.expectEqual(@as(u16, 1), here.waiter_pool.countByKind(.action_await));
+        if (ready) try t.invoke(1, "\x00job");
+        ActionsHandler.wakeFromPeer(here);
+        try std.testing.expectEqual(@as(usize, 1), here.gathers.inUse());
+        // Only its gather holds it, and counts it once.
+        try std.testing.expectEqual(@as(u64, 0), here.owedCounted(t.ca.conn));
+        try std.testing.expectEqual(@as(u64, 1), here.owedTo(t.ca.conn));
+        here.notePeerClosed(t.ca.conn.fd, t.ca.conn);
+        here.settlePeerClosed(Shard.nowMs());
+        here.settleConnections();
+        try std.testing.expect(here.getConnection(t.ca.conn.fd) != null);
+        t.two.settle();
+        pumpChannels(&t.two);
+        if (ready) try ClosedTakes.expectHandedBack(there);
+        try std.testing.expectEqual(@as(usize, 0), here.gathers.inUse());
+        try ClosedTakes.expectNoTask(here, t.ca, 2);
+        try ClosedTakes.expectClosesNow(here, t.ca);
+    }
+    // An await's first ask is counted on its connection, not twice.
+    var t: TwoShardActions = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.feedAwait(2, 30_000, null);
+    try std.testing.expectEqual(@as(u64, 1), t.two.shards[0].owedTo(t.ca.conn));
 }
 
 test "actions: a task an await was only told of again, as its client closes its side, stays with the worker that has it" {
