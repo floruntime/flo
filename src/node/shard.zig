@@ -26496,6 +26496,35 @@ test "Shard: alone with async_flush, a gap held open never lets channelDurable p
     try std.testing.expect(s.shard.channelDurable() >= gap_at);
 }
 
+test "Shard: alone with async_flush, a flush that only failed to write its mark counts once the mark is written, with no new write" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: GapAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    var buf: [1024]u8 = undefined;
+
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(1, "k0", &buf)).getStatus());
+    try s.settleEmpty();
+    const before = s.shard.channelDurable();
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(2, "k1", &buf)).getStatus());
+    const last = s.shard.raft_node.last_applied;
+    try std.testing.expect(last > before);
+
+    // The entries reach disk and leave the buffer; their mark doesn't.
+    const dl = s.shard.durable_log.?;
+    dl.test_mark_error = error.InputOutput;
+    try std.testing.expectError(error.MarkUnwritten, s.shard.flushSegmentToDisk());
+    try std.testing.expectEqual(@as(u32, 0), dl.writer.entry_count);
+    try std.testing.expectEqual(before, s.shard.channelDurable());
+
+    // The shard is idle: the next flush has only the mark to write. What
+    // waits for the entry, a channel message or an access change, must go.
+    try s.shard.flushSegmentToDisk();
+    try std.testing.expectEqual(last, s.shard.channelDurable());
+    try std.testing.expectEqual(last, s.shard.accessWatermark());
+}
+
 test "Shard: a trigger moved to another stream and back goes on from its logged place, live and after a restart alike" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
