@@ -105,10 +105,12 @@ const testing = std.testing;
 test "seed: the key is taken out of the environment's own bytes, every copy of it, and other variables are left" {
     var text: [key_text.LEN]u8 = undefined;
     try key_text.generate(&text);
+    var other: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&other);
     var b1: [256]u8 = undefined;
     var b2: [256]u8 = undefined;
     const one = try std.fmt.bufPrintSentinel(&b1, "FLO_ADMIN_KEY={s}", .{&text}, 0);
-    const two = try std.fmt.bufPrintSentinel(&b2, "FLO_ADMIN_KEY={s}", .{"another"}, 0);
+    const two = try std.fmt.bufPrintSentinel(&b2, "FLO_ADMIN_KEY={s}", .{&other}, 0);
     const t = scrub(&.{ "PATH=/bin", one.ptr, "FLO_ADMIN_KEYS=kept", "NOEQUALS", two.ptr });
     try testing.expect(t.key_set and t.key.set);
     try testing.expectEqualStrings(&text, &t.key.text);
