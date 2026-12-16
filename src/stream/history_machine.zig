@@ -53,6 +53,7 @@ const Result = persistence.Result;
 const ApplyError = persistence.ApplyError;
 const Int = schema.Int;
 const NamespaceId = router.NamespaceId;
+const run_share = @import("../budget/run_share.zig");
 
 /// One row's value, whichever kind its key's tag says: a live row's
 /// locator; a marker's nothing but its owner; a final row's end and lost
@@ -240,6 +241,9 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
     eb[1..9].* = ownerHash(h.owner);
     out.addRangeIn(fam, h.ns, &eb) catch unreachable;
     try out.addIn(UsageFam.ID, h.ns, "");
+    // Any of them may move what a lost fold or drop left: a chunk landing
+    // on an orphaned run adds a row it keeps.
+    try run_share.addKeys(out, h.ns);
 }
 
 fn familyId(f: he.Family) u16 {
@@ -278,10 +282,12 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     // and would key rows a move of that slot couldn't find.
     if (router.nsKeySlot(h.ns, h.owner) != msg.slot) return error.Halt;
     const before = usageBytes(view, h.ns);
+    const was = try leftOf(view, h);
     try switch (h.family) {
         .workflow => applyIn(Workflows, view, e, msg, h),
         .action => applyIn(Actions, view, e, msg, h),
     };
+    try moveLeft(view, h, was);
     easedBy(view, h.ns, before, e.payload.len);
 }
 
@@ -549,11 +555,137 @@ fn skipped(view: *View, e: *const Entry, _: []const u8) ApplyError!void {
     const msg = view.message orelse return;
     const h = headOfEntry(e) orelse return;
     const before = usageBytes(view, h.ns);
+    const was = try leftOf(view, h);
     try switch (h.family) {
         .workflow => skippedIn(Workflows, view, e, msg, h),
         .action => skippedIn(Actions, view, e, msg, h),
     };
+    try moveLeft(view, h, was);
     easedBy(view, h.ns, before, e.payload.len);
+}
+
+// ─── What lost folds and drops leave ─────────────────────────────────────
+//
+// A run's rows are charged to its namespace's runs (`run_share`) by its
+// runs machine: its ended row with its own, from its reserve. Two cases
+// leave rows that charge misses, and they are charged here, by the rows
+// as they stand, before and after each fold or drop:
+//
+// - a run whose last fold was lost three times ends at its live rows
+//   (mode `live`): those rows, until its drop;
+// - a deleted run whose drop was lost three times keeps every row it had
+//   (an orphan mark): all of them, the mark too, until a later drop.
+//
+// Neither is a client's doing. They are the one charge that raises a
+// namespace's runs without an admission, and the bound states them apart.
+
+/// What `h`'s incarnation's left rows charge, as `view` stages them.
+fn leftOf(view: *View, h: Head) ApplyError!u64 {
+    return switch (h.family) {
+        .workflow => leftIn(Workflows, view, h),
+        .action => leftIn(Actions, view, h),
+    };
+}
+
+fn moveLeft(view: *View, h: Head, was: u64) ApplyError!void {
+    const now = try leftOf(view, h);
+    if (now > was) try run_share.move(view, h.ns, now - was, 0);
+    if (now < was) try run_share.move(view, h.ns, 0, was - now);
+}
+
+fn leftIn(comptime F: type, view: *View, h: Head) ApplyError!u64 {
+    const a = view.arena;
+    const ok = try inNs(a, h.ns, try runKey(a, .orphan, h.owner, h.run, h.created_ns));
+    if (try view.get(F, ok)) |o| {
+        var total = run_share.recordCharge(ok.len, (try view.valueLen(F, ok)).?);
+        total +|= try liveCharge(F, view, h);
+        for ([_]Tag{ .marker, .final }) |tag| {
+            const k = try inNs(a, h.ns, try runKey(a, tag, h.owner, h.run, h.created_ns));
+            if (try view.valueLen(F, k)) |len| total +|= run_share.recordCharge(k.len, len);
+        }
+        const ek = try inNs(a, h.ns, try endedKey(a, h.owner, h.run, h.created_ns, o.v.completed_ms));
+        if (try view.valueLen(F, ek)) |len| total +|= run_share.recordCharge(ek.len, len);
+        return total;
+    }
+    if (h.completed_ms == 0) return 0;
+    const ek = try inNs(a, h.ns, try endedKey(a, h.owner, h.run, h.created_ns, h.completed_ms));
+    const ended = (try view.get(F, ek)) orelse return 0;
+    if (ended.v.mode != @backingInt(Mode.live)) return 0;
+    return liveCharge(F, view, h);
+}
+
+fn liveCharge(comptime F: type, view: *View, h: Head) ApplyError!u64 {
+    var total: u64 = 0;
+    var it = try view.range(F, try inNs(view.arena, h.ns, try runKey(view.arena, .live, h.owner, h.run, h.created_ns)));
+    while (try it.next()) |item| total +|= run_share.recordCharge(item.key.len, item.len);
+    return total;
+}
+
+/// What a run's ended row charges: its runs machine charges it with the
+/// run's own rows, from the run's reserve. A row of fixed fields and the
+/// owner's name, under a key of fixed parts and the run's id.
+pub fn endedRowCharge(owner: []const u8, run: []const u8) u64 {
+    const key_len = 4 + 1 + 8 + 8 + 2 + run.len + 8;
+    return run_share.recordCharge(key_len, rowFixed() + owner.len);
+}
+
+/// A row's encoded bytes besides its owner's name.
+fn rowFixed() usize {
+    var buf: [Row.max_size]u8 = undefined;
+    return (Row.encodeInto(&buf, row("")) catch unreachable).len;
+}
+
+/// What lost folds and drops left, per namespace, as `store` holds the
+/// rows: what `leftIn` charged them. For the VOPR's rule.
+pub fn leftSums(store: *const @import("../contract/store.zig").Store, a: std.mem.Allocator, sums: *run_share.Sums) error{OutOfMemory}!void {
+    inline for (.{ Workflows, Actions }) |F| try leftSumsIn(F, store, a, sums);
+}
+
+fn leftSumsIn(comptime F: type, store: *const @import("../contract/store.zig").Store, a: std.mem.Allocator, sums: *run_share.Sums) error{OutOfMemory}!void {
+    const read: ReadView = .{ .store = @constCast(store) };
+    // Only a charged namespace can have rows left, and only its orphan
+    // marks and ended rows lead to them: read those alone, not its chunks.
+    var charged = read.range(run_share.RunsFam, "");
+    while (charged.next() catch null) |held| for ([_]Tag{ .orphan, .ended }) |t| {
+        try leftSumsAt(F, store, a, sums, try std.mem.concat(a, u8, &.{ held.key, &.{@backingInt(t)} }));
+    };
+}
+
+fn leftSumsAt(comptime F: type, store: *const @import("../contract/store.zig").Store, a: std.mem.Allocator, sums: *run_share.Sums, prefix: []const u8) error{OutOfMemory}!void {
+    const read: ReadView = .{ .store = @constCast(store) };
+    var it = read.range(F, prefix);
+    while (it.next() catch null) |item| {
+        if (item.key.len < 4 + 1) continue;
+        const ns = std.mem.readInt(u32, item.key[0..4], .big);
+        const tag = item.key[4];
+        // An incarnation's bytes after its tag: hash, run id, stamp.
+        var inc: []const u8 = undefined;
+        var completed_ms: u64 = undefined;
+        if (tag == @backingInt(Tag.orphan)) {
+            inc = item.key[5..];
+            completed_ms = item.value.v.completed_ms;
+        } else if (tag == @backingInt(Tag.ended) and item.value.v.mode == @backingInt(Mode.live)) {
+            const k = item.key[5..];
+            const run_len = std.mem.readInt(u16, k[16..18], .big);
+            const mark = try std.mem.concat(a, u8, &.{ item.key[0..4], &.{@backingInt(Tag.orphan)}, k[0..8], k[16..][0 .. 2 + run_len + 8] });
+            // An orphaned run's rows count once, under its mark.
+            if (@constCast(store).get(F.ID, mark) != null) continue;
+            inc = mark[5..];
+            completed_ms = std.mem.readInt(u64, k[8..16], .big);
+        } else continue;
+        var total: u64 = 0;
+        const live = try std.mem.concat(a, u8, &.{ item.key[0..4], &.{@backingInt(Tag.live)}, inc });
+        var rows = read.range(F, live);
+        while (rows.next() catch null) |r| total +|= run_share.storedCharge(store, F.ID, r.key);
+        if (tag == @backingInt(Tag.orphan)) {
+            for ([_]Tag{ .marker, .final, .orphan }) |t| total +|= run_share.storedCharge(store, F.ID, try std.mem.concat(a, u8, &.{ item.key[0..4], &.{@backingInt(t)}, inc }));
+            const run_len = std.mem.readInt(u16, inc[8..10], .big);
+            var cb: [8]u8 = undefined;
+            std.mem.writeInt(u64, &cb, completed_ms, .big);
+            total +|= run_share.storedCharge(store, F.ID, try std.mem.concat(a, u8, &.{ item.key[0..4], &.{@backingInt(Tag.ended)}, inc[0..8], &cb, inc[8..][0 .. 2 + run_len + 8] }));
+        }
+        try run_share.addTo(sums, a, ns, total);
+    }
 }
 
 fn skippedIn(comptime F: type, view: *View, e: *const Entry, msg: view_mod.Message, h: Head) ApplyError!void {
@@ -980,7 +1112,7 @@ const store_mod = @import("../contract/store.zig");
 const channels = @import("../contract/channels.zig");
 const ce = @import("../protocol/channel_entries.zig");
 
-const Ch = channels.Channels(&.{machine});
+const Ch = channels.Channels(&.{ machine, run_share.families_only });
 
 /// One group of one, its history lane to itself: chunks sent as a run's
 /// apply sends them, and every message on the lane delivered back, one
@@ -1495,6 +1627,17 @@ test "history usage: an orphaned run's mark grows with the chunks and folds that
     const u = usageOf(t.read(), r.ns);
     try testing.expectEqual(u.bytes, u.orphan_bytes);
     try expectUsageRule(&t);
+    // Its runs are charged every row it keeps, those landed after the mark
+    // too; a later drop takes them all off, nothing past them.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var left: run_share.Sums = .empty;
+    try leftSums(&t.store, arena.allocator(), &left);
+    try testing.expectEqual(left.get(r.ns.int()).?, run_share.heldOf(t.read(), r.ns).own);
+    try t.dropOf(r, 0);
+    try t.pump();
+    try testing.expectEqual(@as(u64, 0), run_share.heldOf(t.read(), r.ns).own);
+    try testing.expectEqual(@as(u64, 0), t.store.share_drift);
 }
 
 test "history usage: an ended row put over one already there (a second final chunk) takes the first's bytes off, so none count twice" {

@@ -116,6 +116,13 @@ pub const Reason = enum(u16) {
     /// start again. The message names the namespace's id, the shard and the
     /// rate.
     start_rate = 41,
+    /// The namespace's runs on this shard, live and completed, are at its
+    /// limit here, or the shard's memory for runs is full: delete runs to
+    /// start more, or retry later. Only what makes a run is refused: a
+    /// start or an action's invoke; its data writes, signals and deletes
+    /// aren't. At its limit the message says what the namespace's runs
+    /// hold; when the shard is full, it names the shard.
+    memory_share = 42,
     /// The address this connection came from already holds as many
     /// connections as one address may: close some, or ask the operator to
     /// raise `max_connections_per_address` (a proxy in front of many

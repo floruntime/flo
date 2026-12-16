@@ -44,6 +44,7 @@ const action_ops = @import("../protocol/action_ops.zig");
 const limits = @import("../protocol/limits.zig");
 const view_mod = @import("../contract/view.zig");
 const hq = @import("../budget/history_quota.zig");
+const run_share = @import("../budget/run_share.zig");
 const store_mod_top = @import("../contract/store.zig");
 const history_reserve = @import("../budget/history_reserve.zig");
 const gate = @import("../budget/gate.zig");
@@ -133,6 +134,15 @@ pub const Run = Record(&.{
     // (`recordedDeliveries`): both said once, as it ends.
     .{ .name = "abandons", .T = Int(u32) },
     .{ .name = "deliveries_unrecorded", .T = Int(u32) },
+    // What its invoke charged its namespace's runs (`run_share`), trued
+    // down at its end to what its rows hold.
+    .{ .name = "share_reserve", .T = Int(u32) },
+    // Once it ended with a holder longer than `HOLDER_KEPT`, the whole
+    // holder's hash, the record keeping its first `HOLDER_KEPT` bytes: a
+    // resent report from it still answers as the first did. Zero otherwise.
+    // Like `result_hash`, a recognition aid, not a credential: the delivery
+    // token is what a report must hold.
+    .{ .name = "holder_hash", .T = Int(u64) },
 });
 
 /// How much of a run's result or error its row keeps.
@@ -310,8 +320,10 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
             var ab: RunAtBuf = undefined;
             try out.addIn(RunAt.ID, ns, runAtKey(&ab, p.action, msOf(stamp), p.run));
             try out.addIn(Counts.ID, ns, p.action);
-            // Its reserve, raised, and read by its verdict.
+            // Its reserve, raised, and read by its verdict; its runs' charge,
+            // judged and raised.
             try hq.addKeys(hq.ActionReserved, out, ns);
+            try run_share.addKeys(out, ns);
         },
         .action_deliver => {
             const p = ae.Deliver.decodeAll(e.payload, &diag) catch return;
@@ -333,6 +345,7 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
             try out.add(Deadlines.ID, "", deadlineKey(&b, p.expiry_ns, ns, p.run));
             if (p.request_key) |k| try out.addIn(Requests.ID, ns, requestKey(&rb, p.holder, k));
             try hq.addKeys(hq.ActionReserved, out, ns);
+            try run_share.addKeys(out, ns);
         },
         .action_release => {
             const p = ae.Release.decodeAll(e.payload, &diag) catch return;
@@ -344,6 +357,7 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
             try out.add(Deadlines.ID, "", deadlineKey(&b, p.expiry_ns, ns, p.run));
             if (p.request_key) |k| try out.addIn(Requests.ID, ns, requestKey(&rb, p.holder, k));
             try hq.addKeys(hq.ActionReserved, out, ns);
+            try run_share.addKeys(out, ns);
         },
         .action_extend => {
             const p = ae.Extend.decodeAll(e.payload, &diag) catch return;
@@ -364,11 +378,13 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
                 try out.addIn(Counts.ID, ns, item.action);
                 try addEndedKey(out, ns, item.action, stamp, item.run);
                 try hq.addKeys(hq.ActionReserved, out, ns);
+                try run_share.addKeys(out, ns);
             }
         },
         .action_run_delete => {
             const p = ae.RunDelete.decodeAll(e.payload, &diag) catch return;
             try out.addIn(Runs.ID, .of(p.ns), p.run);
+            try run_share.addKeys(out, .of(p.ns));
             var ab: RunAtBuf = undefined;
             try out.addIn(RunAt.ID, .of(p.ns), runAtKey(&ab, p.action, msOf(p.created_ns), p.run));
             try out.addIn(Counts.ID, .of(p.ns), p.action);
@@ -380,6 +396,7 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
             const ns: NamespaceId = .of(p.ns);
             if (p.owner.len > ae.MAX_ACTION_NAME) return;
             try out.addIn(Counts.ID, ns, p.owner);
+            try run_share.addKeys(out, ns);
             var ab: RunAtBuf = undefined;
             out.addRangeIn(EndedAt.ID, ns, endedAtPrefix(&ab, p.owner)) catch return error.OutOfMemory;
             var it = p.runs.iterator();
@@ -492,6 +509,8 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
                 .hist_pending = "",
                 .abandons = 0,
                 .deliveries_unrecorded = 0,
+                .share_reserve = 0,
+                .holder_hash = 0,
             };
             try record(view, .of(p.ns), p.run, &new, .{ .event = EV_INVOKED, .detail = p.input, .at_ms = msOf(stamp) }, .flush_on_size);
             try view.put(Runs, rk, .{ .v = new });
@@ -518,6 +537,21 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
                 var wb: [128]u8 = undefined;
                 return replyWhy(view, p, .over_quota, hq.why(&wb, .of(p.ns), if (view.store.place) |pl| pl.group else 0, o));
             };
+            // Its namespace's runs here at their limit, or the shard's run
+            // budget full: a direct invoke refused, a call's told over_quota
+            // and asking again later, as at the quota. Judged on its
+            // reserve; charged once admitted.
+            const r = try invokeReserveOf(view.arena, p);
+            if (try run_share.verdict(view, .of(p.ns), r)) |o| {
+                if (!call) return run_share.refuse(out, view, o);
+                try view.rollback(mark);
+                run_share.count(view.store, o);
+                var wb: [160]u8 = undefined;
+                return replyWhy(view, p, .over_quota, run_share.why(&wb, if (view.store.place) |pl| pl.group else 0, o));
+            }
+            new.share_reserve = @intCast(r);
+            try view.put(Runs, rk, .{ .v = new });
+            try run_share.move(view, .of(p.ns), r, 0);
             if (lane) |h| {
                 try view.rollback(mark);
                 var wb: [128]u8 = undefined;
@@ -558,6 +592,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             const p = ae.Settle.decodeAll(e.payload, &diag) catch return error.Halt;
             const rk = try idKey(view, .of(p.ns), p.run);
             var run = (try inScope(view, rk, p.action)) orelse return out.refuse(.not_found, .not_found, NO_RUN);
+            asHeld(&run.v, p.holder);
             if (!holds(run.v, p.holder, p.deliveries, p.token)) {
                 // A resend of the settle that applied answers as it did; a
                 // second with another result is told the run has one.
@@ -586,11 +621,13 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             try endRun(view, .of(p.ns), p.run, &run.v, .completed, stamp, p.result);
             try moveReserve(view, .of(p.ns), before, reserveOf(p.run, run.v));
             try view.put(Runs, rk, run);
+            try countEnded(view, .of(p.ns), rk, p.run, &run.v);
         },
         .action_release => {
             const p = ae.Release.decodeAll(e.payload, &diag) catch return error.Halt;
             const rk = try idKey(view, .of(p.ns), p.run);
             var run = (try inScope(view, rk, p.action)) orelse return out.refuse(.not_found, .not_found, NO_RUN);
+            asHeld(&run.v, p.holder);
             if (!holds(run.v, p.holder, p.deliveries, p.token)) {
                 const ended: Ended = if (p.abandoned) .abandoned else .released;
                 if (sameDelivery(run.v, p.holder, p.deliveries, p.token) and run.v.ended == ended) return;
@@ -628,11 +665,13 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             }
             try moveReserve(view, .of(p.ns), before, reserveOf(p.run, run.v));
             try view.put(Runs, rk, run);
+            if (run.v.completed_ns != 0) try countEnded(view, .of(p.ns), rk, p.run, &run.v);
         },
         .action_extend => {
             const p = ae.Extend.decodeAll(e.payload, &diag) catch return error.Halt;
             const rk = try idKey(view, .of(p.ns), p.run);
             var run = (try inScope(view, rk, p.action)) orelse return out.refuse(.not_found, .not_found, NO_RUN);
+            asHeld(&run.v, p.holder);
             if (!holds(run.v, p.holder, p.deliveries, p.token)) return stale(out, run.v, p.holder, p.deliveries, p.token);
             if (p.lease_ms != run.v.lease_ms or p.held_since_ns != run.v.delivered_ns) return out.refuse(.bad_request, .unclassified, NOT_ITS_LEASE);
             // More than half the lease left, or held to the ceiling: the
@@ -691,6 +730,7 @@ fn expireOne(view: *View, item: ae.ExpireItem.Value, stamp: u64) ApplyError!bool
     }
     try moveReserve(view, .of(item.ns), before, reserveOf(item.run, run.v));
     try view.put(Runs, rk, run);
+    if (ends) try countEnded(view, .of(item.ns), rk, item.run, &run.v);
     return true;
 }
 
@@ -722,6 +762,36 @@ pub fn reserveRule(store: *const store_mod_top.Store, a: std.mem.Allocator) erro
         e.value_ptr.* +|= r;
     }
     return hq.ruleAgainst(hq.ActionReserved, read, &sums);
+}
+
+/// Add each action run's charge in `store` to its namespace in `sums`: a
+/// live run's reserve, and an ended run's rows as the pool charges them,
+/// with its ended history row. For the VOPR's rule (`run_share.rowsRule`).
+pub fn heldSums(store: *const store_mod_top.Store, a: std.mem.Allocator, sums: *run_share.Sums) error{OutOfMemory}!?[]const u8 {
+    const read: view_mod.ReadView = .{ .store = @constCast(store) };
+    const charge = run_share.storedCharge;
+    var it = read.range(Runs, "");
+    while (it.next() catch return "a run could not be read") |item| {
+        const run = item.value.v;
+        if (item.key.len <= 4) return "a run's key names no run";
+        if (run.completed_ns == 0) {
+            try run_share.addTo(sums, a, std.mem.readInt(u32, item.key[0..4], .big), run.share_reserve);
+            continue;
+        }
+        const nsi = std.mem.readInt(u32, item.key[0..4], .big);
+        const id = item.key[4..];
+        var ab: RunAtBuf = undefined;
+        var total = charge(store, Runs.ID, item.key);
+        total += charge(store, RunAt.ID, try withNs(a, nsi, runAtKey(&ab, run.action, msOf(run.created_ns), id)));
+        total += charge(store, EndedAt.ID, try withNs(a, nsi, endedAtKey(&ab, run.action, msOf(run.completed_ns), id)));
+        try run_share.addTo(sums, a, nsi, total + hm.endedRowCharge(run.action, id));
+    }
+    return null;
+}
+
+fn withNs(a: std.mem.Allocator, ns: u32, tail: []const u8) error{OutOfMemory}![]const u8 {
+    const buf = try a.alloc(u8, 4 + tail.len);
+    return view_mod.idKey(buf, .of(ns), tail) catch unreachable;
 }
 
 /// Move `ns`'s action reserve from a run's `before` to `now`. It only
@@ -904,9 +974,102 @@ fn endRun(view: *View, ns: NamespaceId, id: []const u8, run: *Run.Value, status:
     try tellCaller(view, ns, id, run.*, result);
     if (!plant.is(.actions_end_keeps_input)) run.input = "";
     run.labels = null;
+    if (run.holder.len > HOLDER_KEPT) {
+        run.holder_hash = fnv1a64(run.holder);
+        run.holder = run.holder[0..HOLDER_KEPT];
+    }
     var h = histOf(run);
     try hp.flushKeeping(view, ownerOf(ns, id, run), &h, msOf(stamp), plant.is(.actions_hist_flushed_kept));
     setHist(run, h);
+}
+
+/// What ended run `id` holds of the pool as a completed run, as its
+/// namespace's share counts it (`run_share`): its row as its end wrote it,
+/// and its places in its action's list and ended index, keys alone. The
+/// same figure at its end and at its delete: an ended run's row doesn't
+/// change.
+fn completedBytes(view: *View, ns: NamespaceId, rk: []const u8, id: []const u8, run: *const Run.Value) ApplyError!u64 {
+    const charge = run_share.recordCharge;
+    var w: std.Io.Writer.Allocating = .init(view.arena);
+    (Stored(Run){ .v = run.* }).encode(&w.writer) catch return error.OutOfMemory;
+    var ab: RunAtBuf = undefined;
+    var total = charge(rk.len, w.written().len);
+    total += charge((try idKey(view, ns, runAtKey(&ab, run.action, msOf(run.created_ns), id))).len, 0);
+    total += charge((try idKey(view, ns, endedAtKey(&ab, run.action, msOf(run.completed_ns), id))).len, 0);
+    return total + hm.endedRowCharge(run.action, id);
+}
+
+/// Run `id` just ended, its row written: its charge trued down from its
+/// reserve to what its rows hold. After the row's put, never in `endRun`,
+/// which changes the row's fields before it is written.
+fn countEnded(view: *View, ns: NamespaceId, rk: []const u8, id: []const u8, run: *const Run.Value) ApplyError!void {
+    if (plant.is(.share_end_uncounted)) return;
+    try run_share.trueUp(view, ns, run.share_reserve, try completedBytes(view, ns, rk, id, run));
+}
+
+/// What an invoke charges its namespace's runs: the most its rows hold
+/// once it ends. Its end clears the input and labels; it keeps its holder
+/// cut to `HOLDER_KEPT`,
+/// what the invoke knows, a request key of `ae.MAX_REQUEST_KEY` at most,
+/// and previews of its outcome, result and error; its places in its
+/// action's lists; and its ended history row.
+pub fn invokeReserveOf(a: std.mem.Allocator, p: ae.Invoke.Value) error{OutOfMemory}!u64 {
+    const id = p.run;
+    // Every int is fixed width: only the bytes fields' lengths matter.
+    const most: Run.Value = .{
+        .action = p.action,
+        .status = .completed,
+        .input = "",
+        .labels = null,
+        .source = p.source,
+        .caller_run = p.caller_run,
+        .caller_workflow = p.caller_workflow,
+        .created_ns = 0,
+        .due_ns = 0,
+        .deliveries = 0,
+        .failures = 0,
+        .max_attempts = 0,
+        .holder = try a.alloc(u8, HOLDER_KEPT),
+        .request_key = try a.alloc(u8, ae.MAX_REQUEST_KEY),
+        .token = .{ .term = 0, .index = 0 },
+        .lease_ms = 0,
+        .delivered_ns = 0,
+        .expiry_ns = 0,
+        .ended = .none,
+        .started_ns = 0,
+        .completed_ns = 0,
+        .outcome = try a.alloc(u8, ae.MAX_OUTCOME),
+        .result = try a.alloc(u8, PREVIEW),
+        .result_truncated = false,
+        .result_hash = 0,
+        .@"error" = try a.alloc(u8, PREVIEW),
+        .error_truncated = false,
+        .hist_next = 0,
+        .hist_flushed = 0,
+        .hist_pending = "",
+        .abandons = 0,
+        .deliveries_unrecorded = 0,
+        .share_reserve = 0,
+        .holder_hash = 0,
+    };
+    var w: std.Io.Writer.Allocating = .init(a);
+    (Stored(Run){ .v = most }).encode(&w.writer) catch return error.OutOfMemory;
+    const charge = run_share.recordCharge;
+    const listed = 4 + 2 + p.action.len + 8 + id.len;
+    var total = charge(4 + id.len, w.written().len);
+    total += charge(listed, 0); // run_at
+    total += charge(listed, 0); // ended_at
+    return total + hm.endedRowCharge(p.action, id);
+}
+
+/// What an ended run keeps of its holder, its `worker`.
+pub const HOLDER_KEPT: usize = 128;
+
+/// An ended run's record as its holder saw it: a report from the holder
+/// its end cut compares as from its holder.
+fn asHeld(run: *Run.Value, holder: []const u8) void {
+    if (run.completed_ns == 0 or run.holder_hash == 0) return;
+    if (run.holder_hash == fnv1a64(holder) and std.mem.startsWith(u8, holder, run.holder)) run.holder = holder;
 }
 
 /// The run at `rk`, if it is `action`'s.
@@ -939,6 +1102,8 @@ fn applyRunDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
 /// its action's list and ended index, its count, and its history dropped.
 /// One send, the drop.
 fn deleteEnded(view: *View, ns: NamespaceId, rk: []const u8, id: []const u8, run: *const Run.Value) ApplyError!void {
+    // What its end counted, from the same record, before its rows go.
+    if (!plant.is(.share_delete_keeps)) try run_share.move(view, ns, 0, try completedBytes(view, ns, rk, id, run));
     try view.delete(Runs, rk);
     var ab: RunAtBuf = undefined;
     try view.delete(RunAt, try idKey(view, ns, runAtKey(&ab, run.action, msOf(run.created_ns), id)));
@@ -1746,6 +1911,10 @@ test "actions machine: past its shard's share a settle still lands, its large re
     var t = TestActions.init(testing.allocator);
     defer t.deinit();
     try register(&t, 3);
+    // Another run's large input: what fills the share is live payload,
+    // which the gate counts and the runs' budget doesn't, so it has room.
+    const input: [48 * 1024]u8 = @splat('i');
+    try testing.expect((try t.apply(.action_invoke, ae.Invoke.Value{ .ns = DEFAULT, .action = "send", .run = "f0", .input = &input, .labels = null, .source = .direct, .caller_run = null, .caller_workflow = null }, 10 * ms)).refused() == null);
     try invoke(&t, "r1", 10 * ms);
     try testing.expect((try deliver(&t, "r1", 10 * ms, 20 * ms)).refused() == null);
     // A share already full: nothing more fits.
@@ -2377,7 +2546,7 @@ fn applyCalls(t: *TestActions, bodies: []const ae.Invoke.Value, stamp: u64) !Res
     const e = entry_mod.buildEntry(.channel_inbound, entry_mod.Flags.NONE, t.term, t.index, stamp, inbound);
     var out: Result = .{};
     out.reset(&e);
-    try machine_mod.applyEntry(&channels.Channels(&.{machine}).machine, &t.store, &t.scratch, &e, &out);
+    try machine_mod.applyEntry(&TestChannels.machine, &t.store, &t.scratch, &e, &out);
     return out;
 }
 
@@ -2500,9 +2669,13 @@ fn applyCall(t: *TestActions, body: ae.Invoke.Value, stamp: u64) !Result {
     const e = entry_mod.buildEntry(.channel_inbound, entry_mod.Flags.NONE, t.term, t.index, stamp, inbound);
     var out: Result = .{};
     out.reset(&e);
-    try machine_mod.applyEntry(&channels.Channels(&.{machine}).machine, &t.store, &t.scratch, &e, &out);
+    try machine_mod.applyEntry(&TestChannels.machine, &t.store, &t.scratch, &e, &out);
     return out;
 }
+
+/// The channels a call reaches this machine by, knowing the runs-held
+/// families its invoke judges, which the workflow runs machine declares.
+const TestChannels = channels.Channels(&.{ machine, run_share.families_only });
 
 /// The answer the group last sent to a call's start.
 fn lastReply(t: *TestActions, a: std.mem.Allocator) !ae.Reply.Value {
@@ -2560,4 +2733,134 @@ test "actions machine: a call past its namespace's share of the history lane is 
     try testing.expect((try applyCall(&t, Call.of(quiet, "q1", &input), 10 * ms)).refused() == null);
     try testing.expectEqual(ae.Answer.started, (try lastReply(&t, a)).answer);
     try testing.expect(t.run(quiet, "q1") != null);
+}
+
+/// The bytes namespace `ns`'s runs hold in `t`'s store.
+fn completedOf(t: *TestActions, ns: NamespaceId) u64 {
+    return run_share.heldOf(.{ .store = &t.store }, ns).own;
+}
+
+/// Whether `t`'s runs-held rows are what its runs hold.
+fn completedRight(t: *TestActions) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var sums: run_share.Sums = .empty;
+    const left: run_share.Sums = .empty;
+    try testing.expect(try heldSums(&t.store, arena.allocator(), &sums) == null);
+    if (run_share.rowsRule(&t.store, &sums, &left)) |why| {
+        std.debug.print("{s}\n", .{why});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "actions machine: an invoke charges its reserve; a run completed, failed for good or expired for good trues it down to its rows, holder kept; its delete takes off what is charged" {
+    var t = TestActions.init(testing.allocator);
+    defer t.deinit();
+    try register(&t, 1);
+    for ([_][]const u8{ "r1", "r2", "r3" }) |id| try invoke(&t, id, 10 * ms);
+    var reserved: u64 = 0;
+    for ([_][]const u8{ "r1", "r2", "r3" }) |id| reserved += t.run(.default, id).?.share_reserve;
+    try testing.expect(reserved > 0);
+    try testing.expectEqual(reserved, completedOf(&t, .default));
+    try completedRight(&t);
+    var added: [3]u64 = undefined;
+    var was: u64 = reserved;
+    // Completed.
+    _ = try deliver(&t, "r1", 10 * ms, 20 * ms);
+    try testing.expect((try t.apply(.action_settle, settleOf(&t, "r1"), 21 * ms)).refused() == null);
+    try testing.expect(t.run(.default, "r1").?.holder.len > 0);
+    added[0] = completedOf(&t, .default) + t.run(.default, "r1").?.share_reserve - was;
+    was = completedOf(&t, .default);
+    try completedRight(&t);
+    // Failed, its one attempt spent.
+    _ = try deliver(&t, "r2", 10 * ms, 30 * ms);
+    try testing.expect((try t.apply(.action_release, releaseOf(&t, "r2", false), 31 * ms)).refused() == null);
+    try testing.expect(t.run(.default, "r2").?.completed_ns != 0);
+    added[1] = completedOf(&t, .default) + t.run(.default, "r2").?.share_reserve - was;
+    was = completedOf(&t, .default);
+    try completedRight(&t);
+    // Expired, its one attempt spent.
+    _ = try deliver(&t, "r3", 10 * ms, 40 * ms);
+    try t.duty(40 * ms + LEASE + 1);
+    try testing.expect(t.run(.default, "r3").?.completed_ns != 0);
+    added[2] = completedOf(&t, .default) + t.run(.default, "r3").?.share_reserve - was;
+    try completedRight(&t);
+    // Each end trued down: what it holds now, below its reserve.
+    for ([_][]const u8{ "r1", "r2", "r3" }, added) |id, n| try testing.expect(n > 0 and n <= t.run(.default, id).?.share_reserve);
+    for ([_][]const u8{ "r1", "r2", "r3" }, added) |id, n| {
+        const before = completedOf(&t, .default);
+        const r = t.run(.default, id).?;
+        try testing.expect((try t.apply(.action_run_delete, ae.RunDelete.Value{ .ns = DEFAULT, .action = "send", .run = id, .created_ns = r.created_ns }, 90 * ms)).refused() == null);
+        try testing.expectEqual(before - n, completedOf(&t, .default));
+        try completedRight(&t);
+    }
+    try testing.expectEqual(@as(usize, 0), t.count(run_share.RunsFam));
+    try testing.expectEqual(@as(u64, 0), t.store.share_drift);
+}
+
+test "actions machine: a settle resent by its holder after the end answers as the first did; another's is refused" {
+    // A long holder, cut at the end: its resend still matches.
+    {
+        var t = TestActions.init(testing.allocator);
+        defer t.deinit();
+        try register(&t, 1);
+        try invoke(&t, "r1", 10 * ms);
+        const long: [HOLDER_KEPT + 50]u8 = @splat('w');
+        _ = try t.apply(.action_deliver, ae.Deliver.Value{ .ns = DEFAULT, .action = "send", .run = "r1", .due_ns = 10 * ms, .holder = &long, .request_key = null, .lease_ms = LEASE_MS }, 20 * ms);
+        var settle = settleOf(&t, "r1");
+        settle.holder = &long;
+        try testing.expect((try t.apply(.action_settle, settle, 21 * ms)).refused() == null);
+        try testing.expectEqual(HOLDER_KEPT, t.run(.default, "r1").?.holder.len);
+        try testing.expect((try t.apply(.action_settle, settle, 22 * ms)).refused() == null);
+        var other = settle;
+        var ob: [HOLDER_KEPT + 50]u8 = long;
+        ob[ob.len - 1] = 'x';
+        other.holder = &ob;
+        try testing.expect((try t.apply(.action_settle, other, 23 * ms)).refused() != null);
+    }
+    var t = TestActions.init(testing.allocator);
+    defer t.deinit();
+    try register(&t, 1);
+    try invoke(&t, "r1", 10 * ms);
+    _ = try deliver(&t, "r1", 10 * ms, 20 * ms);
+    const settle = settleOf(&t, "r1");
+    try testing.expect((try t.apply(.action_settle, settle, 21 * ms)).refused() == null);
+    try testing.expect((try t.apply(.action_settle, settle, 22 * ms)).refused() == null);
+    var other = settle;
+    other.holder = "someone-else";
+    try testing.expect((try t.apply(.action_settle, other, 23 * ms)).refused() != null);
+}
+
+test "actions machine: past its namespace's limit a direct invoke is refused memory_share and a call's answered over_quota, writing nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var t = TestActions.init(testing.allocator);
+    defer t.deinit();
+    try register(&t, 1);
+    try settings.bindForTest(&t.store, std.math.maxInt(u64));
+    try invoke(&t, "r1", 10 * ms);
+    _ = try deliver(&t, "r1", 10 * ms, 20 * ms);
+    try testing.expect((try t.apply(.action_settle, settleOf(&t, "r1"), 21 * ms)).refused() == null);
+    // A budget a little short of what it holds and another reserve: its
+    // limit, the whole budget, has no room for one more until it deletes.
+    const own = completedOf(&t, .default);
+    const direct: ae.Invoke.Value = .{ .ns = DEFAULT, .action = "send", .run = "d0", .input = "", .labels = null, .source = .direct, .caller_run = null, .caller_workflow = null };
+    const r_direct = try invokeReserveOf(arena.allocator(), direct);
+    try settings.bindForTest(&t.store, (own + r_direct - 1) * 1000 / run_share.RUN_SHARE_PERMILLE);
+    const rf = (try t.apply(.action_invoke, direct, 30 * ms)).refused().?;
+    try testing.expectEqual(Reason.memory_share, rf.refusal.reason);
+    try testing.expect(t.run(.default, "d0") == null);
+    const call: ae.Invoke.Value = .{ .ns = DEFAULT, .action = "send", .run = "c0", .input = "", .labels = null, .source = .workflow, .caller_run = "wr", .caller_workflow = "wf" };
+    try testing.expect((try applyCall(&t, call, 31 * ms)).refused() == null);
+    const told = try lastReply(&t, arena.allocator());
+    try testing.expectEqual(ae.Answer.over_quota, told.answer);
+    try testing.expect(t.run(.default, "c0") == null);
+    try testing.expectEqual(@as(u64, 2), t.store.share_refusals_own);
+    try testing.expectEqual(own, completedOf(&t, .default));
+    // Deleted, it invokes again.
+    const r = t.run(.default, "r1").?;
+    try testing.expect((try t.apply(.action_run_delete, ae.RunDelete.Value{ .ns = DEFAULT, .action = "send", .run = "r1", .created_ns = r.created_ns }, 40 * ms)).refused() == null);
+    const again = try t.apply(.action_invoke, direct, 41 * ms);
+    if (again.refused()) |no| try testing.expect(no.refusal.reason != .memory_share);
+    try testing.expectEqual(@as(u64, 2), t.store.share_refusals_own);
 }

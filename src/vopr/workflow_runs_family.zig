@@ -385,8 +385,8 @@ pub const WorkflowRuns = struct {
     pub const RateL = struct { bytes: [rm.MAX_START_RATE]u8, len: u8 };
     pub const GoneL = struct { wf: usize, run: usize, idem: ?usize, created_ns: u64, completed_ms: i64, orphaned: bool };
 
-    pub const FAMILIES = [_]u16{ rm.RunFam.ID, hm.Workflows.ID, rm.OutFam.ID, rm.IdemFam.ID, rm.PerDefFam.ID, rm.Parents.ID, calls_mod.Calls.ID, rm.SigFam.ID, rm.RunAtFam.ID, rm.RunAllFam.ID, hm.UsageFam.ID, @import("../budget/history_quota.zig").WorkflowReserved.ID, rm.EndedAtFam.ID, rm.StartRateFam.ID };
-    pub const FAMILY_NAMES = [_][]const u8{ "workflow.run", "history.wf", "workflow.out", "workflow.idem", "workflow.per_def", "workflow.parents", "step.calls", "workflow.sig", "workflow.run_at", "workflow.run_all", "history.usage", "workflow.reserved", "workflow.ended_at", "workflow.start_rate" };
+    pub const FAMILIES = [_]u16{ rm.RunFam.ID, hm.Workflows.ID, rm.OutFam.ID, rm.IdemFam.ID, rm.PerDefFam.ID, rm.Parents.ID, calls_mod.Calls.ID, rm.SigFam.ID, rm.RunAtFam.ID, rm.RunAllFam.ID, hm.UsageFam.ID, @import("../budget/history_quota.zig").WorkflowReserved.ID, rm.EndedAtFam.ID, rm.StartRateFam.ID, @import("../budget/run_share.zig").RunsFam.ID, @import("../budget/run_share.zig").TotalFam.ID };
+    pub const FAMILY_NAMES = [_][]const u8{ "workflow.run", "history.wf", "workflow.out", "workflow.idem", "workflow.per_def", "workflow.parents", "step.calls", "workflow.sig", "workflow.run_at", "workflow.run_all", "history.usage", "workflow.reserved", "workflow.ended_at", "workflow.start_rate", "runs.held", "runs.total" };
 
     pub const Kind = enum { start, step, complete, child_start, child_refuse, reply, done, retry, clear, signal, delete, bulk_delete };
 
@@ -789,11 +789,23 @@ pub const WorkflowRuns = struct {
                             l.parents[r] = null;
                             return want;
                         }
+                        // Its namespace's runs at their limit, or the
+                        // shard's run budget full, judged after the quota:
+                        // the same, answered over_quota too. From the
+                        // figures, not the verdict, so a verdict that
+                        // admits past them is caught.
+                        if (@import("../budget/run_share.zig").wouldRefuse(.{ .store = store }, NS, rm.startReserve(NS, RUNS[r], s.workflow, s.version, s.idem orelse "")) != null) {
+                            if (ev != CHILD) return refuse(.start, "its namespace's runs at their limit, or the shard's run budget full");
+                            const f = l.parents[r].?;
+                            want.sends[0] = .{ .entry_type = .call_reply, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .answer = .over_quota };
+                            l.parents[r] = null;
+                            return want;
+                        }
                         // Past the share the shard committed to, what it
                         // writes but its sends: nothing of it lands, and a
                         // child's parent is answered over_budget.
                         if (settings.boundShare(.{ .store = store })) |b| {
-                            const add = memory_gate.wouldAddData(&rm.machine, store, e) orelse return null;
+                            const add = memory_gate.startAddData(&rm.machine, store, e) orelse return null;
                             if (!gate.fits(pool.useOf(store), add, b.share_bytes)) {
                                 if (ev != CHILD) return refuseAs(.start, "past its shard's share", .start_held);
                                 const f = l.parents[r].?;
@@ -1210,6 +1222,7 @@ pub const WorkflowRuns = struct {
         if (try hm.usageRule(rv, a)) |why| return why;
         if (try @import("../contract/channels.zig").historyTakenRule(rv, a)) |why| return why;
         if (try rm.reserveRule(store, a)) |why| return why;
+        if (try @import("simulator.zig").Simulator.shareBroke(store, a)) |why| return why;
         // On the store alone: counts, idempotency keys naming their run, and
         // a run's wait agreeing with its status.
         var active: [NAMES.len]u32 = @splat(0);

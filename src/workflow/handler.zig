@@ -33,6 +33,7 @@ const Allocator = std.mem.Allocator;
 const log = @import("stdx").log;
 const gate = @import("../budget/gate.zig");
 const hq = @import("../budget/history_quota.zig");
+const run_share = @import("../budget/run_share.zig");
 const raft_node_mod = @import("../raft/node.zig");
 const proto = @import("../protocol/proto.zig");
 const dispatcher_mod = @import("../node/dispatcher.zig");
@@ -296,6 +297,13 @@ pub const WorkflowHandler = struct {
     memory_held: u64 = 0,
     /// The same for the namespace's run-history quota.
     quota_held: u64 = 0,
+    /// The same for the namespace's run limit and the shard's run budget.
+    share_held: u64 = 0,
+    /// Namespaces whose completed runs applied entries lowered since the
+    /// schedule pass, and the trigger pass, last looked: each pass lets its
+    /// share-held sources in them ask at once, then clears its own.
+    share_eased_schedules: @import("../contract/store.zig").Eased = .{},
+    share_eased_triggers: @import("../contract/store.zig").Eased = .{},
     /// Holds said in the log, one per episode.
     holds_said: u64 = 0,
     /// The schedules, triggers and namespaces' children the start rate
@@ -603,6 +611,7 @@ pub const WorkflowHandler = struct {
         /// Kept with `proposed` and `resync_index`, as one.
         hold: MemoryHold = .{},
         quota_hold: QuotaHold = .{},
+        share_hold: ShareHold = .{},
         /// On `triggerNowMs`; NEVER_MS until it first polls, or to poll at
         /// once.
         last_poll_ms: i64,
@@ -670,8 +679,9 @@ pub const WorkflowHandler = struct {
     }
 
     /// What holds a schedule's or trigger's starts: its shard's memory
-    /// share, or its namespace's run-history quota on the shard.
-    pub const Bound = enum { memory, quota };
+    /// share, its namespace's run-history quota on the shard, or its
+    /// namespace's share of the shard's memory for completed runs.
+    pub const Bound = enum { memory, quota, share };
 
     /// A schedule's or trigger's starts held to one bound. At it, it
     /// proposes none. After a start refused there it waits before the next,
@@ -713,7 +723,7 @@ pub const WorkflowHandler = struct {
             /// Held at `share`; true when it is to be said.
             fn held(h: *Self, share: u64, now_ms: i64) bool {
                 h.share = share;
-                if (bound == .quota) {
+                if (bound != .memory) {
                     if (h.said) return false;
                     h.said = true;
                     return true;
@@ -730,7 +740,7 @@ pub const WorkflowHandler = struct {
                 h.refusals +|= 1;
                 const wait = switch (bound) {
                     .memory => callRetryMs(h.refusals),
-                    .quota => quotaRetryMs(h.refusals),
+                    .quota, .share => quotaRetryMs(h.refusals),
                 };
                 h.until_ms = now_ms +| @as(i64, @intCast(wait));
                 return first;
@@ -746,6 +756,7 @@ pub const WorkflowHandler = struct {
 
     pub const MemoryHold = StartHold(.memory);
     pub const QuotaHold = StartHold(.quota);
+    pub const ShareHold = StartHold(.share);
 
     pub const ScheduleState = struct {
         workflow_name_owned: []const u8,
@@ -772,6 +783,7 @@ pub const WorkflowHandler = struct {
         proposed_term: u64 = 0,
         hold: MemoryHold = .{},
         quota_hold: QuotaHold = .{},
+        share_hold: ShareHold = .{},
         /// Held by the start rate until then (`triggerNowMs`): the slot
         /// fires once, late, as one held at the share does.
         rate_until_ms: ?i64 = null,
@@ -1557,6 +1569,16 @@ pub const WorkflowHandler = struct {
         if (shard.historyWait(req.ns_id)) |w| {
             var wb: [256]u8 = undefined;
             shard.sendRefusal(conn, req.header.request_id, .overloaded, .{ .reason = .unclassified, .ran = .no, .message = Shard.sendWaitText(w, &wb) });
+            return null;
+        }
+        // Its namespace's runs here at their limit, or the shard's run
+        // budget full: refused now, as apply would, so it spends no start
+        // token and logs nothing.
+        if (run_share.preCheck(self.defsRead(), req.ns_id, runs_machine.startReserve(req.ns_id, run_id_str, workflow_name, version, idempotency_key orelse ""))) |o| {
+            // Counted with the refusals at apply, on this leader only.
+            run_share.count(&shard.defaultPartition().store, o);
+            var mb: [persistence_mod.Result.MESSAGE_MAX]u8 = undefined;
+            shard.sendRefusal(conn, req.header.request_id, .limit, .{ .reason = .memory_share, .ran = .no, .message = run_share.why(&mb, shard.id, o) });
             return null;
         }
         const proposed = self.proposeStart(shard, req.ns_id, run_id_str, workflow_name, version, input, idempotency_key, "workflow_started", null) catch |err| {
@@ -3477,13 +3499,16 @@ pub const WorkflowHandler = struct {
         // start would be refused at apply: the parent is told now, and asks
         // again. The quota first, as at apply.
         const quota = if (taken or !held) null else hq.preCheck(self.defsRead(), ns, runs_machine.reserveOf(p.workflow, run_id));
-        const answer: ?ae.Answer = if (taken) .conflict else if (!held) .no_action else if (quota != null) .over_quota else if (gate.atShare(&shard.defaultPartition().store) != null) .over_budget else null;
+        // Then the namespace's run limit and the shard's run budget, as at
+        // apply.
+        const share = if (taken or !held or quota != null) null else run_share.preCheck(self.defsRead(), ns, runs_machine.startReserve(ns, run_id, p.workflow, p.version, ""));
+        const answer: ?ae.Answer = if (taken) .conflict else if (!held) .no_action else if (quota != null or share != null) .over_quota else if (gate.atShare(&shard.defaultPartition().store) != null) .over_budget else null;
         if (answer) |a| {
             // A refusal is told to the parent: not past its outbox's room.
             if (shard.sendWait(shard.router.slotToShard(p.parent_slot), .main, ns) != null) return error.Overloaded;
             // The quota's figures, as an apply's refusal gives them.
-            var wb: [128]u8 = undefined;
-            const why: ?[]const u8 = if (quota) |o| hq.why(&wb, ns, shard.id, o) else null;
+            var wb: [160]u8 = undefined;
+            const why: ?[]const u8 = if (quota) |o| hq.why(&wb, ns, shard.id, o) else if (share) |o| run_share.why(&wb, shard.id, o) else null;
             var buf: [ae.ChildRefuse.max_size]u8 = undefined;
             const payload = try ae.ChildRefuse.encodeInto(&buf, .{ .ns = ns.int(), .run = run_id, .answer = a, .why = why });
             return shard.raft_node.propose(.child_refuse, entry_mod.Flags.NONE, payload);
@@ -4784,6 +4809,8 @@ pub const WorkflowHandler = struct {
         const term = shard.raft_node.current_term;
         defer self.countDutiesHeld(shard);
         const at_share = gate.atShare(&shard.defaultPartition().store);
+        const eased_share = self.share_eased_schedules;
+        self.share_eased_schedules = .{};
 
         var it = self.schedules.iterator();
         var rot: Rotation = .begin(self.schedule_cursor, self.schedules.capacity());
@@ -4793,6 +4820,9 @@ pub const WorkflowHandler = struct {
         };
         while (rot.next(&it, self.schedules.iterator())) |entry| {
             const schedule = entry.value_ptr;
+            // Its namespace's deletes cut its run-limit wait short, before
+            // anything else this pass passes it over: the cut stays.
+            if (eased_share.has(schedule.ns.int())) schedule.share_hold.until_ms = std.math.minInt(i64);
             // Held by the start rate: idle until its bucket refills.
             if (schedule.rate_until_ms) |u| {
                 if (mono_now < u) {
@@ -4809,6 +4839,7 @@ pub const WorkflowHandler = struct {
             if (self.isDisabled(entry.key_ptr.*)) {
                 schedule.hold.clear();
                 schedule.quota_hold.clear();
+                schedule.share_hold.clear();
                 continue;
             }
 
@@ -4828,6 +4859,17 @@ pub const WorkflowHandler = struct {
                 continue;
             }
             schedule.quota_hold.clear();
+            // Held at its namespace's run limit or the shard's run budget:
+            // the same, until runs are deleted here. Only its own deletes cut its wait
+            // short (above); another namespace's, or a share bound larger,
+            // leaves it to its backoff.
+            if (schedule.share_hold.waiting(term, now_ms)) continue;
+            if (run_share.preCheck(self.defsRead(), schedule.ns, sourceReserve(schedule.ns, schedule.workflow_name_owned))) |o| {
+                const at = self.shareBound(o);
+                if (schedule.share_hold.held(at, now_ms)) self.noteStartsHeld("schedule", .share, schedule.ns, schedule.workflow_name_owned, shard.id, at);
+                continue;
+            }
+            schedule.share_hold.clear();
 
             // Check max_concurrent
             if (schedule.max_concurrent > 0) {
@@ -4878,6 +4920,7 @@ pub const WorkflowHandler = struct {
         switch (bound) {
             .memory => log.warn("workflow {s} (namespace {d}): its {s} holds its starts while shard {d} is at its memory share ({d} bytes); they go on once memory frees", .{ workflow, ns.int(), what, shard_id, at }),
             .quota => log.warn("workflow {s} (namespace {d}): its {s} holds its starts while the namespace is at its run-history quota on shard {d} (a part of {d} bytes); they go on once runs are deleted or the quota is raised", .{ workflow, ns.int(), what, shard_id, at }),
+            .share => log.warn("workflow {s} (namespace {d}): its {s} holds its starts while the namespace's runs on shard {d} are at their limit or its run budget is full ({d} bytes, the bound it reached); they go on once runs are deleted", .{ workflow, ns.int(), what, shard_id, at }),
         }
     }
 
@@ -4898,12 +4941,16 @@ pub const WorkflowHandler = struct {
         while (sit.next()) |s| {
             s.hold.reset(0);
             s.quota_hold.reset(0);
+            s.share_hold.reset(0);
         }
         var tit = self.stream_triggers.valueIterator();
         while (tit.next()) |t| {
             t.hold.reset(0);
             t.quota_hold.reset(0);
+            t.share_hold.reset(0);
         }
+        self.share_eased_schedules = .{};
+        self.share_eased_triggers = .{};
         // Not leading, nothing waits on a bucket: a new term begins them
         // again.
         sit = self.schedules.valueIterator();
@@ -4928,15 +4975,18 @@ pub const WorkflowHandler = struct {
     fn countDutiesHeld(self: *WorkflowHandler, shard: *Shard) void {
         var n: u64 = 0;
         var q: u64 = 0;
+        var c: u64 = 0;
         var sit = self.schedules.valueIterator();
         while (sit.next()) |s| {
             n += @intFromBool(s.hold.share != null);
             q += @intFromBool(s.quota_hold.share != null);
+            c += @intFromBool(s.share_hold.share != null);
         }
         var tit = self.stream_triggers.valueIterator();
         while (tit.next()) |t| {
             n += @intFromBool(t.hold.share != null);
             q += @intFromBool(t.quota_hold.share != null);
+            c += @intFromBool(t.share_hold.share != null);
         }
         // Held means a wait still ahead: a trigger read again at once
         // (`rate_until_ms` now) isn't.
@@ -4960,11 +5010,13 @@ pub const WorkflowHandler = struct {
         }
         defer self.memory_held = n;
         defer self.quota_held = q;
+        defer self.share_held = c;
         defer self.rate_held = r;
         const m = shard.metrics_registry orelse return;
         if (r > self.rate_held) _ = m.workflow.starts_rate_held.fetchAdd(r - self.rate_held, .monotonic) else _ = m.workflow.starts_rate_held.fetchSub(self.rate_held - r, .monotonic);
         if (n > self.memory_held) _ = m.workflow.duties_memory_held.fetchAdd(n - self.memory_held, .monotonic) else _ = m.workflow.duties_memory_held.fetchSub(self.memory_held - n, .monotonic);
         if (q > self.quota_held) _ = m.workflow.duties_quota_held.fetchAdd(q - self.quota_held, .monotonic) else _ = m.workflow.duties_quota_held.fetchSub(self.quota_held - q, .monotonic);
+        if (c > self.share_held) _ = m.workflow.duties_share_held.fetchAdd(c - self.share_held, .monotonic) else _ = m.workflow.duties_share_held.fetchSub(self.share_held - c, .monotonic);
     }
 
     /// Start a workflow run for a schedule's slot. Its idempotency key
@@ -5006,6 +5058,8 @@ pub const WorkflowHandler = struct {
         const forced = self.triggers_dirty;
         self.triggers_dirty = false;
         const at_share = gate.atShare(&shard.defaultPartition().store);
+        const eased_share = self.share_eased_triggers;
+        self.share_eased_triggers = .{};
         // Each source the rate still holds says when again, below.
         if (self.rate_wake_ms) |w| if (now_ms >= w) {
             self.rate_wake_ms = null;
@@ -5019,6 +5073,9 @@ pub const WorkflowHandler = struct {
         };
         while (rot.next(&it, self.stream_triggers.iterator())) |entry| {
             const trigger = entry.value_ptr;
+            // As a schedule's: its namespace's deletes cut its run-limit
+            // wait short before anything else this pass passes it over.
+            if (eased_share.has(trigger.ns.int())) trigger.share_hold.until_ms = std.math.minInt(i64);
 
             // Held by the start rate: idle until its bucket refills, then
             // polled whatever its interval, so a push-wake taken while it
@@ -5043,6 +5100,7 @@ pub const WorkflowHandler = struct {
             if (self.isDisabled(entry.key_ptr.*)) {
                 trigger.hold.clear();
                 trigger.quota_hold.clear();
+                trigger.share_hold.clear();
                 continue;
             }
 
@@ -5059,6 +5117,13 @@ pub const WorkflowHandler = struct {
                 continue;
             }
             trigger.quota_hold.clear();
+            if (trigger.share_hold.waiting(shard.raft_node.current_term, wall_ms)) continue;
+            if (run_share.preCheck(self.defsRead(), trigger.ns, sourceReserve(trigger.ns, trigger.workflow_name_owned))) |o| {
+                const at = self.shareBound(o);
+                if (trigger.share_hold.held(at, wall_ms)) self.noteStartsHeld("trigger", .share, trigger.ns, trigger.workflow_name_owned, shard.id, at);
+                continue;
+            }
+            trigger.share_hold.clear();
 
             // As many events as this shard can start runs for now; with room
             // for none the trigger waits, its cursor where it is. Never none
@@ -5074,8 +5139,14 @@ pub const WorkflowHandler = struct {
                     continue;
                 },
             };
-            const limit = @min(room, rate_room);
-            const rate_cap: ?usize = if (rate_room < room) limit else null;
+            // No more starts than its namespace's runs have room for, each
+            // a batch at most: the rest would be refused at apply.
+            const share_room: usize = if (run_share.roomFor(self.defsRead(), trigger.ns, sourceReserve(trigger.ns, trigger.workflow_name_owned))) |n|
+                @intCast(@min(n, std.math.maxInt(u32)) *| @max(@as(usize, trigger.batch_size), 1))
+            else
+                std.math.maxInt(usize);
+            const limit = @min(room, rate_room, share_room);
+            const rate_cap: ?usize = if (rate_room < room) @min(room, rate_room) else null;
             // A namespace the trigger names that isn't known here yet
             // reads as empty.
             const stream_ns = if (trigger.stream_namespace_owned) |n| shard.namespaceId(n) else trigger.ns;
@@ -5826,24 +5897,27 @@ pub const WorkflowHandler = struct {
         defer self.allocator.free(key);
         const memory = if (out.refused()) |r| r.refusal.reason == .memory_budget else false;
         const quota = if (out.refused()) |r| r.refusal.reason == .history_quota else false;
+        const share = if (out.refused()) |r| r.refusal.reason == .memory_share else false;
         // A run made, not an answer from an earlier one.
         var r = out.reader();
         const made = out.refused() == null and (r.int(u8) orelse 0) == 1;
         const now_ms = self.wall_clock_ms();
         if (s.trigger != null) {
             const trigger = self.stream_triggers.getPtr(key) orelse return;
-            if (out.refused() != null) return self.triggerRefused(trigger, e, lead, memory, quota, now_ms);
+            if (out.refused() != null) return self.triggerRefused(trigger, e, lead, memory, quota, share, now_ms);
             if (made and e.header.index > trigger.resync_index) {
                 trigger.hold.reset(lead.term);
                 trigger.quota_hold.reset(lead.term);
+                trigger.share_hold.reset(lead.term);
             }
         } else if (std.mem.eql(u8, s.event, "schedule_started")) {
             const schedule = self.schedules.getPtr(key) orelse return;
             if (made) {
                 schedule.hold.reset(lead.term);
                 schedule.quota_hold.reset(lead.term);
+                schedule.share_hold.reset(lead.term);
             }
-            if (!memory and !quota) return;
+            if (!memory and !quota and !share) return;
             // Its slot may be proposed again, once its wait is out.
             const idem = s.idem orelse return;
             const colon = std.mem.lastIndexOfScalar(u8, idem, ':') orelse return;
@@ -5852,6 +5926,9 @@ pub const WorkflowHandler = struct {
             schedule.proposed_ms = std.math.minInt(i64);
             if (memory) {
                 if (schedule.hold.refused(lead.term, now_ms, self.boundShare())) self.noteStartsHeld("schedule", .memory, schedule.ns, schedule.workflow_name_owned, self.shardOf(), self.boundShare());
+            } else if (share) {
+                const at = self.shareHeldAt(schedule.ns, schedule.workflow_name_owned);
+                if (schedule.share_hold.refused(lead.term, now_ms, at)) self.noteStartsHeld("schedule", .share, schedule.ns, schedule.workflow_name_owned, self.shardOf(), at);
             } else {
                 const part = self.boundPart(schedule.ns);
                 if (schedule.quota_hold.refused(lead.term, now_ms, part)) self.noteStartsHeld("schedule", .quota, schedule.ns, schedule.workflow_name_owned, self.shardOf(), part);
@@ -5864,7 +5941,7 @@ pub const WorkflowHandler = struct {
     /// place logged, a new chain. Refusals of the chain it broke, at or
     /// below the log's last index now, are passed over: one refusal is one
     /// re-read, and, for memory, one wait before it.
-    fn triggerRefused(self: *WorkflowHandler, trigger: *StreamTriggerState, e: *const entry_mod.Entry, lead: Lead, memory: bool, quota: bool, now_ms: i64) void {
+    fn triggerRefused(self: *WorkflowHandler, trigger: *StreamTriggerState, e: *const entry_mod.Entry, lead: Lead, memory: bool, quota: bool, share: bool, now_ms: i64) void {
         if (e.header.index <= trigger.resync_index) return;
         trigger.proposed = null;
         trigger.resync_index = lead.last_index;
@@ -5873,6 +5950,47 @@ pub const WorkflowHandler = struct {
             const part = self.boundPart(trigger.ns);
             if (trigger.quota_hold.refused(lead.term, now_ms, part)) self.noteStartsHeld("trigger", .quota, trigger.ns, trigger.workflow_name_owned, self.shardOf(), part);
         }
+        if (share) {
+            const at = self.shareHeldAt(trigger.ns, trigger.workflow_name_owned);
+            if (trigger.share_hold.refused(lead.term, now_ms, at)) self.noteStartsHeld("trigger", .share, trigger.ns, trigger.workflow_name_owned, self.shardOf(), at);
+        }
+    }
+
+    /// The bound a source's start was held at, as committed: the
+    /// namespace's limit, or the shard's whole run budget when it is full;
+    /// 0 when there is no bound.
+    fn shareBound(self: *const WorkflowHandler, o: run_share.Over) u64 {
+        const l = run_share.limits(self.defsRead()) orelse return 0;
+        return switch (o.kind) {
+            .own => l.limit,
+            .full => l.budget,
+        };
+    }
+
+    /// The bound an applied refusal of a source's start was at: judged
+    /// again on what is committed now, its limit if it has eased since.
+    fn shareHeldAt(self: *const WorkflowHandler, ns: NamespaceId, workflow: []const u8) u64 {
+        const o = run_share.preCheck(self.defsRead(), ns, sourceReserve(ns, workflow)) orelse run_share.Over{ .kind = .own, .own = 0 };
+        return self.shareBound(o);
+    }
+
+    /// A schedule's or trigger's start's reserve, before its run id and
+    /// idempotency key are made: at the longest of either it makes, so the
+    /// check before proposing errs to holding. A source may so hold with
+    /// room left for one more real run; the next delete wakes it.
+    pub fn sourceReserve(ns: NamespaceId, workflow: []const u8) u64 {
+        const most: [96]u8 = @splat(0);
+        return runs_machine.startReserve(ns, most[0..64], workflow, "", &most);
+    }
+
+    /// The namespaces whose completed runs the entry just applied lowered:
+    /// their share-held schedules and triggers go again on the next tick,
+    /// rather than at the end of their wait.
+    /// Kept for the next passes, not walked here: an apply of a bulk
+    /// delete pays no walk of the shard's sources per entry.
+    pub fn noteShareEased(self: *WorkflowHandler, eased: @import("../contract/store.zig").Eased) void {
+        self.share_eased_schedules.merge(eased);
+        self.share_eased_triggers.merge(eased);
     }
 
     /// The part namespace `ns` is held to on this shard, the unbound part
@@ -5986,8 +6104,8 @@ pub const WorkflowHandler = struct {
         };
     }
 
-    /// Run `run_key`'s timer, popped while `hold` held its step, kept until
-    /// the hold clears (`releaseHeld`).
+    /// Run `run_key`, taken from its timer or its call's pass while `hold`
+    /// held its step, kept until the hold clears (`releaseHeld`).
     fn holdTimer(self: *WorkflowHandler, hold: Hold, run_key: []const u8) void {
         var key: []const u8 = undefined;
         if (self.held.getEntry(run_key)) |was| {
@@ -6113,7 +6231,9 @@ pub const WorkflowHandler = struct {
                 self.unlist(self.held.get(k).?);
                 const kv = self.held.fetchRemove(k).?;
                 // A quota hold took runs from every path: each goes back to
-                // what its wait as applied needs. A lane's took timers only.
+                // what its wait as applied needs. A lane's took timers and
+                // calls: each gets a timer due now, whose pass decides it
+                // from its wait as applied.
                 if (c.kind == .quota) {
                     self.reindexReleased(kv.key);
                     self.allocator.free(kv.key);
@@ -6990,6 +7110,8 @@ fn createTestShard(actions: *ActionsHandler) !Shard {
     shard.hold_sync_flush = false;
     shard.test_bar = 0;
     shard.snapshot_skips_leader_not_ready = 0;
+    shard.snapshot_backlog_through = 0;
+    shard.snapshot_cooling_until_ms = 0;
     shard.replica.diverged = false;
     shard.losses = .{};
     const raft_node = try std.testing.allocator.create(RaftNode);
@@ -12287,6 +12409,60 @@ test "workflow handler: a trigger polls on the monotonic clock, at once when new
     try testing.expectEqual(@as(i64, 1_600), t.last_poll_ms);
 }
 
+test "workflow handler: a trigger and a schedule held at their namespace's run limit have their waits cut by its deletes on a pass that doesn't reach them" {
+    const settings = @import("../settings/machine.zig");
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    const Clocks = struct {
+        var wall: i64 = 1_000_000_000_000;
+        fn wallNow() i64 {
+            return wall;
+        }
+        fn mono() u64 {
+            return 500;
+        }
+    };
+    handler.wall_clock_ms = Clocks.wallNow;
+    handler.mono_ms = Clocks.mono;
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    createTestDef(&handler, testKey(.default, "wf"), "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}");
+    const t = handler.stream_triggers.getPtr(testKey(.default, "wf")).?;
+    const store = &shard.defaultPartition().store;
+    try settings.bindForTest(store, 64 << 20);
+    const l = run_share.limits(.{ .store = store }).?;
+    const term = shard.raft_node.current_term;
+    // A start of it refused at its limit: it waits out the backoff.
+    _ = t.share_hold.refused(term, Clocks.wall, l.limit);
+    try testing.expect(t.share_hold.waiting(term, Clocks.wall));
+    // Its namespace's runs deleted, then a pass before its poll is due:
+    // the cut stays for the pass that reaches it.
+    var eased: @import("../contract/store.zig").Eased = .{};
+    eased.add(NamespaceId.default.int());
+    handler.noteShareEased(eased);
+    t.last_poll_ms = 500;
+    t.poll_interval_ms = 60_000;
+    handler.tickStreamTriggers(&shard);
+    try testing.expect(!t.share_hold.waiting(term, Clocks.wall));
+    // A schedule's the same, on a pass its slot isn't due.
+    const interval: i64 = 3_600_000;
+    const now = @import("stdx").time.milliTimestamp();
+    try handler.registerSchedule(.default, "wf", .{ .interval_ms = interval, .max_concurrent = 0 }, now - 10 * interval);
+    const sched = handler.schedules.getPtr(testKey(.default, "wf")).?;
+    _ = sched.share_hold.refused(term, now, l.limit);
+    try testing.expect(sched.share_hold.waiting(term, now));
+    sched.fired_ms = std.math.maxInt(i64);
+    handler.noteShareEased(eased);
+    handler.tickSchedules(&shard);
+    try testing.expect(!sched.share_hold.waiting(term, @import("stdx").time.milliTimestamp()));
+}
+
 test "workflow handler: at its shard's memory share a trigger reads nothing, its place where it is, and is counted held" {
     const settings = @import("../settings/machine.zig");
     const pool = @import("../budget/pool.zig");
@@ -12432,6 +12608,10 @@ test "a child its shard is at its memory share for is answered over_budget by it
     @memcpy(kid_id, run.pending_action_run_id_owned.?);
     const store = &shard.defaultPartition().store;
     try testing.expect(children_mod.parentOf(.{ .store = store }, .default, kid_id) != null);
+    // Data fills most of the share, so the runs' budget, a third of it,
+    // has room: memory is what holds the child, not its namespace's limit.
+    const filler: [64 * 1024]u8 = @splat('d');
+    store.link(@import("../kv/machine.zig").Values.ID, try store.allocRecord("\x00\x00\x00\x01filler"), try store.allocator.dupe(u8, &filler));
     // At the share: the leader answers the call itself.
     try settings.bindForTest(store, pool.useOf(store));
     startTestChildren(&handler, &shard);

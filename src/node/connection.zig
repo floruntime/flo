@@ -22,6 +22,7 @@
 //! reduces syscall overhead on high-throughput connections.
 
 const std = @import("std");
+const monotonicMs = @import("stdx").time.monotonicMs;
 const ReplyTo = @import("reply_to.zig").ReplyTo;
 const Ticket = @import("reply_pool.zig").ReplyPool.Ticket;
 
@@ -330,6 +331,17 @@ pub const Connection = struct {
     /// Closed because nothing was owed to it; anything found owed after is
     /// a bug the shard counts.
     drained_close: bool = false,
+    /// Time counted against the request at the head of the read buffer while
+    /// it is incomplete and reads are on, and since when it has counted (null
+    /// while it doesn't). `Shard.noteFrameClock` keeps them.
+    frame_spent_ms: u64 = 0,
+    frame_since_ms: ?u64 = null,
+    /// When the client last took some of its unsent answers, or when the
+    /// first of them was queued; 0 with nothing unsent.
+    write_progress_ms: u64 = 0,
+    /// The kernel's unsent and unacknowledged bytes for this socket at the
+    /// last deadline walk: a smaller count since means the client took some.
+    kernel_queued: u32 = 0,
 
     /// Requests this client sent that went to another shard and are not yet
     /// answered, and how many of those are reads that may block.
@@ -540,6 +552,7 @@ pub const Connection = struct {
                 return 0;
             };
         }
+        if (self.write_buf.readable() == 0) self.write_progress_ms = monotonicMs();
         const n = self.write_buf.write(data);
         self.bytes_queued += n;
         return n;
@@ -572,6 +585,7 @@ pub const Connection = struct {
     /// Queues the first `used` bytes `reserveWrite` gave.
     pub fn commitWrite(self: *Connection, used: usize) void {
         std.debug.assert(used <= self.reserved.?);
+        if (self.write_buf.readable() == 0 and used > 0) self.write_progress_ms = monotonicMs();
         self.write_buf.write_pos += used;
         self.bytes_queued += used;
         self.reserved = null;
@@ -610,6 +624,7 @@ pub const Connection = struct {
     /// Consume bytes from the write buffer after successful send.
     pub fn consumeWritten(self: *Connection, n: usize) void {
         self.write_buf.consume(n);
+        self.write_progress_ms = if (self.write_buf.readable() == 0) 0 else monotonicMs();
     }
 
     /// Transition to draining state.

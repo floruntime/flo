@@ -31,7 +31,7 @@ const machine_mod = @import("../contract/machine.zig");
 const entry_mod = @import("../storage/ual/entry.zig");
 const persistence = @import("../storage/persistence.zig");
 
-const Lane = channels.Channels(&.{hm.machine});
+const Lane = channels.Channels(&.{ hm.machine, @import("../budget/run_share.zig").families_only });
 
 /// An entry's inbounds take indexes of their own past its index: at most
 /// this many per entry.

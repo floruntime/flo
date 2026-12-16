@@ -64,6 +64,9 @@ pub const Skip = enum {
     too_large,
     /// The stores and the pieces' page cache wouldn't fit in memory.
     memory,
+    /// The last try was abandoned for time: only every `reprobe_bars`th
+    /// bar is tried until a snapshot completes, whatever the estimate says.
+    backing_off,
     out_of_memory,
 };
 
@@ -125,6 +128,17 @@ pub const Stats = struct {
     skipped_busy: u64 = 0,
     skipped_too_large: u64 = 0,
     skipped_memory: u64 = 0,
+    skipped_backing_off: u64 = 0,
+    /// Bars among the entries logged while the last snapshot held apply.
+    skipped_backlog: u64 = 0,
+    /// Bars sooner after the last snapshot's hold than that hold was long.
+    skipped_cooling: u64 = 0,
+    /// Bars that already had a snapshot with a root: after a restart, the
+    /// bars the log's tail reaches again.
+    already_written: u64 = 0,
+    /// Snapshots with a root above the last one written here, as that
+    /// write found them: left as they are.
+    above: u64 = 0,
 };
 
 /// The last bar passed for size: what an operator needs to act on it.
@@ -154,6 +168,8 @@ const Job = struct {
     cancel: std.atomic.Value(bool) = .init(false),
     err: ?files.Error = null,
     crc: u32 = 0,
+    /// A root's: the snapshots it found above its own.
+    above: u32 = 0,
 
     const Kind = union(enum) {
         begin: u64,
@@ -165,6 +181,10 @@ const Job = struct {
         /// Queued after its pieces' checks; frees `check`.
         root: struct { bytes: []u8, check: *files.Check },
         drop: struct { from: u64, through: u64 },
+        /// The directory of a snapshot that got no root, if it has none.
+        drop_own: u64,
+        /// Deletes what a killed snapshot left, when no snapshot begins.
+        sweep,
     };
 
     fn run(t: *bulk_io.Task) void {
@@ -177,8 +197,14 @@ const Job = struct {
                 break :write files.writePiece(job.dir, job.shard_id, p.s, p.number, p.buf[0..p.len]);
             },
             .check => |k| files.checkPiece(job.allocator, job.dir, k.check, k.number),
-            .root => |r| files.putRoot(job.allocator, job.dir, r.check, r.bytes, .never),
+            .root => |r| put: {
+                const put = files.putRoot(job.allocator, job.dir, r.check, r.bytes, .never);
+                job.above = r.check.above;
+                break :put put;
+            },
             .drop => |d| files.drop(job.allocator, job.dir, d.from, d.through),
+            .drop_own => |s| files.dropUnrooted(job.dir, s),
+            .sweep => files.sweep(job.allocator, job.dir),
         };
         done catch |err| {
             job.err = err;
@@ -193,7 +219,7 @@ const Job = struct {
                 r.check.destroy(job.allocator);
                 job.allocator.free(r.bytes);
             },
-            .begin, .check, .drop => {},
+            .begin, .check, .drop, .drop_own, .sweep => {},
         }
         job.allocator.destroy(job);
     }
@@ -272,6 +298,15 @@ pub const Writer = struct {
     skipped_in_a_row: u32 = 0,
     /// Bars passed over before one is tried anyway.
     reprobe_bars: u32 = REPROBE_BARS,
+    /// The last try was abandoned for time and none has completed since.
+    /// The rate it measured usually keeps the store over the ceiling, but
+    /// a window that encoded next to nothing measures none, and a store
+    /// can shrink: without this either is tried again at the very next
+    /// bar, the whole window of held writes each time.
+    after_abandon: bool = false,
+    /// What a killed snapshot left has been deleted, or a snapshot's begin
+    /// has done it.
+    swept: bool = false,
     /// Piece buffers not in use, and how many are: being filled or in a
     /// write. Together never more than `buffers()`.
     pool: std.ArrayListUnmanaged([]u8) = .empty,
@@ -327,17 +362,27 @@ pub const Writer = struct {
         }
         for (self.jobs.items) |job| switch (job.kind) {
             .piece, .check, .root => return self.skipped(.busy, cap.s, 0, cap.log_bytes),
-            .begin, .drop => {},
+            .begin, .drop, .drop_own, .sweep => {},
         };
+        // A deletion still owed would run after this snapshot's begin, and
+        // take its directory with it.
+        if (self.owed_cut != null or self.owed_one != null) return self.skipped(.busy, cap.s, 0, cap.log_bytes);
 
         const size = store.encodedBytes();
-        // Every `REPROBE_BARS`th skipped bar tries a store past the
-        // ceiling anyway: the rate behind the ceiling may be stale. Never
-        // one memory can't hold: trying that costs the node, not a window.
-        const probe = self.skipped_in_a_row + 1 >= self.reprobe_bars;
-        if (!probe and size > self.ceilingBytes()) return self.skipped(.too_large, cap.s, size, cap.log_bytes);
+        // Every `reprobe_bars`th skipped bar tries a store past the
+        // ceiling anyway: the rate behind the ceiling may be stale. So
+        // does any bar before this process has measured a rate: the
+        // floor is a guess, and a store over it would wait seven bars for
+        // a first try it may well manage. Never one memory can't hold:
+        // trying that costs the node, not a window.
+        const due = self.skipped_in_a_row + 1 >= self.reprobe_bars;
+        const probe = due or (self.rate == 0 and !self.after_abandon);
+        if (!probe) {
+            if (self.after_abandon) return self.skipped(.backing_off, cap.s, size, cap.log_bytes);
+            if (size > self.ceilingBytes()) return self.skipped(.too_large, cap.s, size, cap.log_bytes);
+        }
         if (limits.stores +| size +| MEMORY_MARGIN > limits.memory / 10 * 8) {
-            if (probe) self.skipped_in_a_row = 0;
+            if (due) self.skipped_in_a_row = 0;
             return self.skipped(.memory, cap.s, size, cap.log_bytes);
         }
         self.skipped_in_a_row = 0;
@@ -350,8 +395,24 @@ pub const Writer = struct {
         snap.outstanding += 1;
         self.cur = snap;
         self.high = @max(self.high, cap.s);
+        // Its begin deletes every directory left without a root.
+        self.swept = true;
         self.pump();
         return null;
+    }
+
+    /// A bar among the entries logged while the last snapshot held apply:
+    /// the shard passes it without asking for a snapshot.
+    pub fn passBacklog(self: *Writer) void {
+        self.bars_since_root += 1;
+        self.stats.skipped_backlog += 1;
+    }
+
+    /// A bar sooner after the last snapshot stopped holding apply than it
+    /// held it for: the shard passes it without asking for a snapshot.
+    pub fn passCooling(self: *Writer) void {
+        self.bars_since_root += 1;
+        self.stats.skipped_cooling += 1;
     }
 
     fn skipped(self: *Writer, why: Skip, bar: u64, size: u64, log_bytes: *const LogBytes) Skip {
@@ -359,10 +420,21 @@ pub const Writer = struct {
             .busy => self.stats.skipped_busy += 1,
             .too_large => self.stats.skipped_too_large += 1,
             .memory => self.stats.skipped_memory += 1,
+            .backing_off => self.stats.skipped_backing_off += 1,
             .out_of_memory => {},
         }
         if (why == .busy) return why;
         self.skipped_in_a_row += 1;
+        // No snapshot begins here to delete what a killed one left, and
+        // none may for many bars: once, for this process.
+        if (!self.swept) {
+            if (self.queue(0, .sweep)) |_| {
+                self.swept = true;
+                self.pump();
+            } else |_| {}
+        }
+        // `last_skip` is the last bar passed for the store's size.
+        if (why != .too_large and why != .memory) return why;
         var top: @import("../storage/log_bytes.zig").Top(1) = undefined;
         log_bytes.top(1, &top);
         self.last_skip = .{
@@ -615,11 +687,19 @@ pub const Writer = struct {
         if (job.err) |err| {
             if (snap.failed == null) {
                 snap.failed = err;
-                log.err("shard {d}: the snapshot at bar {d} could not be written ({s}): {s}; it is dropped, and the next bar tries again", .{ self.shard_id, snap.s, @tagName(job.kind), @errorName(err) });
+                if (err == error.AlreadyRooted) {
+                    // After a restart the log's tail reaches the bars it
+                    // reached before: the usual case, and nothing wrong.
+                    log.info("shard {d}: no snapshot is taken at bar {d}: one with a root is already there, written before this start; it is kept as it is", .{ self.shard_id, snap.s });
+                } else {
+                    log.err("shard {d}: the snapshot at bar {d} could not be written ({s}): {s}; it is dropped, and the next bar tries again", .{ self.shard_id, snap.s, @tagName(job.kind), @errorName(err) });
+                }
             }
+            // Its begin didn't delete what a killed snapshot left.
+            if (job.kind == .begin and err != error.NotOurs) self.swept = false;
         }
         switch (job.kind) {
-            .begin, .check, .drop => {},
+            .begin, .check, .drop, .drop_own, .sweep => {},
             .piece => |p| {
                 snap.in_flight -= p.len;
                 snap.pieces.items[p.number].crc = job.crc;
@@ -632,6 +712,8 @@ pub const Writer = struct {
                 self.bars_since_root = 0;
                 log.info("shard {d}: snapshot at bar {d} written: {d} bytes in {d} piece(s)", .{ self.shard_id, snap.s, snap.enc.bytes, snap.pieces.items.len });
                 self.reprobe_bars = REPROBE_BARS;
+                self.after_abandon = false;
+                self.stats.above = job.above;
                 self.close(snap);
             },
         }
@@ -640,7 +722,14 @@ pub const Writer = struct {
     /// A job of a snapshot that has ended, or of none.
     fn stray(self: *Writer, job: *Job) void {
         const err = job.err orelse return;
+        if (job.kind == .sweep) {
+            log.warn("shard {d}: could not delete what a snapshot that never finished left: {s}", .{ self.shard_id, @errorName(err) });
+            // What isn't a snapshot's stays until someone removes it: `clear`
+            // said so. Anything else, the next bar passed over tries again.
+            if (err != error.NotOurs) self.swept = false;
+        }
         if (job.kind == .drop) log.warn("shard {d}: could not delete snapshots {d}..{d}: {s}; the next snapshot deletes what is left", .{ self.shard_id, job.kind.drop.from, job.kind.drop.through, @errorName(err) });
+        if (job.kind == .drop_own) log.warn("shard {d}: could not delete what the snapshot at {d} left: {s}; the next snapshot deletes it", .{ self.shard_id, job.kind.drop_own, @errorName(err) });
     }
 
     pub const Want = enum { nothing, flush };
@@ -750,9 +839,14 @@ pub const Writer = struct {
                 self.stats.abandoned += 1;
                 self.measure(snap, now_ms);
                 self.reprobe_bars = @min(self.reprobe_bars *| 2, REPROBE_BARS_MOST);
+                self.after_abandon = true;
                 log.warn("shard {d}: abandoned the snapshot at bar {d}: {d} of {d} bytes encoded in the {d} ms a snapshot may hold writes; nothing is reclaimed until one completes", .{ self.shard_id, snap.s, snap.enc.bytes, snap.enc.store.encodedBytes(), self.window_ms });
             },
-            .failed => self.stats.failed += 1,
+            .failed => if (snap.failed != null and snap.failed.? == error.AlreadyRooted) {
+                self.stats.already_written += 1;
+            } else {
+                self.stats.failed += 1;
+            },
             .dropped, .cut => self.stats.dropped += 1,
             .superseded => self.stats.superseded += 1,
         }
@@ -761,7 +855,7 @@ pub const Writer = struct {
         }
         const s = snap.s;
         self.close(snap);
-        self.drop(s, s);
+        self.dropOwn(s);
         self.pump();
     }
 
@@ -784,6 +878,21 @@ pub const Writer = struct {
         };
     }
 
+    /// Queues the deletion of what the snapshot at `s`, which got no root,
+    /// left. Never a directory with a root: this snapshot's begin may not
+    /// have run, and the root there is then one written before; or its
+    /// own root is on disk though the write reported a failure after it.
+    fn dropOwn(self: *Writer, s: u64) void {
+        self.queue(0, .{ .drop_own = s }) catch {
+            // A second owed before the first is retried is left to the
+            // next snapshot's begin, which deletes every directory
+            // without a root.
+            self.owed_one = s;
+            if (self.owed_misses == 0) log.warn("shard {d}: out of memory deleting what the snapshot at {d} left; it is tried again each tick", .{ self.shard_id, s });
+            self.owed_misses +|= 1;
+        };
+    }
+
     fn retryOwed(self: *Writer) void {
         if (self.owed_cut) |from| {
             self.owed_cut = null;
@@ -791,7 +900,7 @@ pub const Writer = struct {
         }
         if (self.owed_one) |s| {
             self.owed_one = null;
-            self.drop(s, s);
+            self.dropOwn(s);
         }
         if (self.owed_misses > 0 and self.owed_cut == null and self.owed_one == null) {
             log.info("shard {d}: the snapshot deletion owed is queued, after {d} tries without memory", .{ self.shard_id, self.owed_misses });
@@ -1127,6 +1236,8 @@ test "snapshot writer: a store past what the window manages, or past the node's 
     try testing.expectEqual(t.w.ceilingBytes(), t.w.last_skip.ceiling_bytes);
     try testing.expectEqual(@as(u32, 5), t.w.last_skip.top_ns);
     try testing.expectEqual(@as(u64, 900), t.w.last_skip.top_ns_bytes);
+    // Nothing but the once-a-process delete of what a killed one left.
+    t.w.reap(t.now);
     try testing.expect(t.w.cur == null and !t.w.busy());
     // At the rate that just fits, it opens.
     t.w.rate = size * 1000 / LONE_NODE_WINDOW_MS + 1000;
@@ -1352,6 +1463,7 @@ test "snapshot writer: the bar that tries a store past the ceiling still passes 
     }
     try testing.expectEqual(@as(u64, REPROBE_BARS), t.w.stats.skipped_memory);
     try testing.expect(t.w.cur == null);
+    t.w.reap(t.now);
     try testing.expect(!t.w.busy());
     // The count started again at the bar that tried: the next try is a
     // full round away, not the very next bar.
@@ -1514,7 +1626,7 @@ test "snapshot writer: each snapshot abandoned for time doubles the bars before 
         t.w.reap(t.now);
         const skip = t.w.begin(t.now, &t.store, t.cap(bar, null), T.ROOMY);
         if (skip) |why| {
-            try testing.expectEqual(Skip.too_large, why);
+            try testing.expectEqual(Skip.backing_off, why);
             continue;
         }
         tried[tries] = bar;
@@ -1533,8 +1645,7 @@ test "snapshot writer: each snapshot abandoned for time doubles the bars before 
     // the usual count.
     while (bulk.runOne()) {}
     t.w.reap(t.now);
-    t.w.rate = 0;
-    t.w.skipped_in_a_row = 0;
+    t.w.skipped_in_a_row = t.w.reprobe_bars - 1;
     t.w.bulk = null;
     try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(bar + 1, null), T.ROOMY));
     try testing.expectEqual(Writer.Step.closed, t.encode());
@@ -1543,4 +1654,205 @@ test "snapshot writer: each snapshot abandoned for time doubles the bars before 
     t.w.reap(t.now);
     try testing.expectEqual(@as(u64, bar + 1), t.w.last_root);
     try testing.expectEqual(REPROBE_BARS, t.w.reprobe_bars);
+}
+
+test "snapshot writer: before this process has measured a rate a bar is tried whatever the ceiling says; abandoned having measured none, only every sixteenth is" {
+    var t: T = undefined;
+    try t.init(400, 1000);
+    defer t.deinit();
+    // No window at all: nothing fits under the ceiling.
+    t.w.window_ms = 0;
+    try testing.expectEqual(@as(u64, 0), t.w.ceilingBytes());
+    try testing.expectEqual(@as(u64, 0), t.w.rate);
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(1, null), T.ROOMY));
+    // Abandoned before a slice was encoded: no rate comes of it.
+    t.w.end(.too_slow, t.now);
+    t.w.reap(t.now);
+    try testing.expectEqual(@as(u64, 0), t.w.rate);
+    try testing.expectEqual(2 * REPROBE_BARS, t.w.reprobe_bars);
+
+    // With room for it now, and still no rate: not tried at the next bar.
+    t.w.window_ms = LONE_NODE_WINDOW_MS;
+    try testing.expect(t.store.encodedBytes() < t.w.ceilingBytes());
+    var bar: u64 = 2;
+    while (bar < 1 + 2 * REPROBE_BARS) : (bar += 1) {
+        try testing.expectEqual(@as(?Skip, .backing_off), t.w.begin(t.now, &t.store, t.cap(bar, null), T.ROOMY));
+        t.w.reap(t.now);
+    }
+    try testing.expectEqual(@as(u64, 2 * REPROBE_BARS - 1), t.w.stats.skipped_backing_off);
+    // Not the last bar passed for size: that is none.
+    try testing.expectEqual(@as(u64, 0), t.w.last_skip.bar);
+    // The sixteenth is tried, and its root ends the back-off.
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(bar, null), T.ROOMY));
+    t.now += 10;
+    try testing.expectEqual(Writer.Step.closed, t.encode());
+    t.w.reap(t.now);
+    _ = t.w.advance(t.now, .{ .index = bar, .flushes = null });
+    t.w.reap(t.now);
+    try testing.expectEqual(bar, t.w.last_root);
+    try testing.expect(!t.w.after_abandon);
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(bar + 1, null), T.ROOMY));
+}
+
+test "snapshot writer: a bar is passed as busy while a deletion is owed, and taken once it is queued" {
+    var t: T = undefined;
+    try t.init(40, 300);
+    defer t.deinit();
+    t.w.owed_one = 7;
+    try testing.expectEqual(@as(?Skip, .busy), t.w.begin(t.now, &t.store, t.cap(10, null), T.ROOMY));
+    t.w.owed_one = null;
+    t.w.owed_cut = 5;
+    try testing.expectEqual(@as(?Skip, .busy), t.w.begin(t.now, &t.store, t.cap(10, null), T.ROOMY));
+    try testing.expectEqual(@as(u64, 2), t.w.stats.skipped_busy);
+    // The retry queues it; its job runs ahead of the next snapshot's.
+    t.w.reap(t.now);
+    t.w.reap(t.now);
+    try testing.expect(t.w.owed_cut == null and !t.w.busy());
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(10, null), T.ROOMY));
+    try testing.expect(try t.exists("{d:0>20}", .{@as(u64, 10)}));
+}
+
+test "snapshot writer: the first bar passed over deletes what a killed snapshot left, once, and a root above the one written is counted and left" {
+    var t: T = undefined;
+    try t.init(40, 300);
+    defer t.deinit();
+    // A killed snapshot's directory: pieces, no root.
+    try files.begin(testing.allocator, t.path, 5);
+    try files.writePiece(t.path, 2, 5, 0, "left behind");
+    try testing.expect(try t.exists("{d:0>20}", .{@as(u64, 5)}));
+    const size = t.store.encodedBytes();
+    const tight: Limits = .{ .memory = (MEMORY_MARGIN + size) / 8 * 10, .stores = size };
+    try testing.expectEqual(@as(?Skip, .memory), t.w.begin(t.now, &t.store, t.cap(900, null), tight));
+    t.w.reap(t.now);
+    try testing.expect(!try t.exists("{d:0>20}", .{@as(u64, 5)}));
+    // Once: a second bar passed queues nothing.
+    try testing.expectEqual(@as(?Skip, .memory), t.w.begin(t.now, &t.store, t.cap(901, null), tight));
+    try testing.expect(!t.w.busy());
+
+    // A root at 900, then one at 40: the one above stays and is counted.
+    for ([_]u64{ 900, 40 }) |s| {
+        try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(s, null), T.ROOMY));
+        try testing.expectEqual(Writer.Step.closed, t.encode());
+        t.w.reap(t.now);
+        _ = t.w.advance(t.now, .{ .index = s, .flushes = null });
+        t.w.reap(t.now);
+        try testing.expectEqual(s, t.w.last_root);
+    }
+    try testing.expectEqual(@as(u64, 1), t.w.stats.above);
+    try testing.expect(try t.exists("{d:0>20}/root", .{@as(u64, 900)}));
+    try testing.expect(try t.exists("{d:0>20}/root", .{@as(u64, 40)}));
+}
+
+test "snapshot writer: a delete of what a killed snapshot left that fails is tried again at the next bar passed over" {
+    var t: T = undefined;
+    try t.init(40, 300);
+    defer t.deinit();
+    try files.begin(testing.allocator, t.path, 5);
+    try files.writePiece(t.path, 2, 5, 0, "left behind");
+    const size = t.store.encodedBytes();
+    const tight: Limits = .{ .memory = (MEMORY_MARGIN + size) / 8 * 10, .stores = size };
+
+    // No descriptors left when it lists the snapshots.
+    files.test_root_open = .MFILE;
+    defer files.test_root_open = null;
+    try testing.expectEqual(@as(?Skip, .memory), t.w.begin(t.now, &t.store, t.cap(900, null), tight));
+    t.w.reap(t.now);
+    try testing.expect(!t.w.busy());
+    try testing.expect(try t.exists("{d:0>20}", .{@as(u64, 5)}));
+    try testing.expect(!t.w.swept);
+
+    files.test_root_open = null;
+    try testing.expectEqual(@as(?Skip, .memory), t.w.begin(t.now, &t.store, t.cap(901, null), tight));
+    t.w.reap(t.now);
+    try testing.expect(!try t.exists("{d:0>20}", .{@as(u64, 5)}));
+    try testing.expect(t.w.swept);
+}
+
+test "snapshot writer: a bar that already has a snapshot with a root takes none, and leaves that one whole" {
+    var t: T = undefined;
+    try t.init(40, 300);
+    defer t.deinit();
+    // One this writer wrote; then, as after a restart, a writer that didn't.
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(40, null), T.ROOMY));
+    try testing.expectEqual(Writer.Step.closed, t.encode());
+    t.w.reap(t.now);
+    _ = t.w.advance(t.now, .{ .index = 40, .flushes = null });
+    t.w.reap(t.now);
+    try testing.expectEqual(@as(u64, 40), t.w.last_root);
+    t.w.last_root = 0;
+    t.w.high = 0;
+
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(40, null), T.ROOMY));
+    try testing.expectEqual(Writer.Step.ended, t.encode());
+    t.w.reap(t.now);
+    t.w.reap(t.now);
+    try testing.expect(t.w.cur == null and !t.w.busy());
+    try testing.expectEqual(@as(u64, 0), t.w.stats.failed);
+    try testing.expectEqual(@as(u64, 1), t.w.stats.already_written);
+    try testing.expectEqual(@as(u64, 1), t.w.stats.written);
+    try testing.expect(try t.exists("{d:0>20}/root", .{@as(u64, 40)}));
+    try testing.expect(try t.exists("{d:0>20}/0000000000.piece", .{@as(u64, 40)}));
+    // The next bar is taken as any other.
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(50, null), T.ROOMY));
+}
+
+test "snapshot writer: a snapshot whose begin never ran deletes no root at its index when it ends" {
+    var t: T = undefined;
+    try t.init(40, 300);
+    defer t.deinit();
+    // One written before this start.
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(40, null), T.ROOMY));
+    try testing.expectEqual(Writer.Step.closed, t.encode());
+    t.w.reap(t.now);
+    _ = t.w.advance(t.now, .{ .index = 40, .flushes = null });
+    t.w.reap(t.now);
+    try testing.expectEqual(@as(u64, 40), t.w.last_root);
+    t.w.last_root = 0;
+    t.w.high = 0;
+
+    // The same bar again, behind a task thread that hasn't started: the
+    // window is dropped before the begin runs, and its delete runs after.
+    {
+        var bulk = try bulk_io.BulkTasks.init();
+        defer bulk.deinit();
+        t.w.bulk = &bulk;
+        defer t.w.bulk = null;
+        try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(40, null), T.ROOMY));
+        t.w.end(.dropped, t.now);
+        while (t.w.busy()) {
+            while (bulk.runOne()) {}
+            t.w.reap(t.now);
+        }
+    }
+    try testing.expect(try t.exists("{d:0>20}/root", .{@as(u64, 40)}));
+    try testing.expect(try t.exists("{d:0>20}/0000000000.piece", .{@as(u64, 40)}));
+}
+
+test "snapshot writer: a root on disk whose write then reported a failure is not deleted; a snapshot that got none still is" {
+    var t: T = undefined;
+    try t.init(40, 300);
+    defer t.deinit();
+    // The root is written, then the listing after it fails.
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(50, null), T.ROOMY));
+    try testing.expectEqual(Writer.Step.closed, t.encode());
+    t.w.reap(t.now);
+    files.test_root_open = .MFILE;
+    defer files.test_root_open = null;
+    _ = t.w.advance(t.now, .{ .index = 50, .flushes = null });
+    t.w.reap(t.now);
+    files.test_root_open = null;
+    _ = t.w.advance(t.now, .{ .index = 50, .flushes = null });
+    while (t.w.busy()) t.w.reap(t.now);
+    try testing.expectEqual(@as(u64, 1), t.w.stats.failed);
+    try testing.expect(t.w.cur == null);
+    try testing.expect(try t.exists("{d:0>20}/root", .{@as(u64, 50)}));
+    try testing.expect(try t.exists("{d:0>20}/0000000000.piece", .{@as(u64, 50)}));
+
+    // One that got no root is still deleted.
+    try testing.expectEqual(@as(?Skip, null), t.w.begin(t.now, &t.store, t.cap(60, null), T.ROOMY));
+    t.w.reap(t.now);
+    try testing.expect(try t.exists("{d:0>20}", .{@as(u64, 60)}));
+    t.w.end(.dropped, t.now);
+    while (t.w.busy()) t.w.reap(t.now);
+    try testing.expect(!try t.exists("{d:0>20}", .{@as(u64, 60)}));
 }

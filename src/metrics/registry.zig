@@ -207,6 +207,8 @@ pub const WorkflowMetrics = struct {
     /// Schedules and triggers holding their starts at their namespace's
     /// run-history quota, or waiting after a start refused there.
     duties_quota_held: Atomic(u64) = Atomic(u64).init(0),
+    /// The same at their namespace's run limit or the shard's run budget.
+    duties_share_held: Atomic(u64) = Atomic(u64).init(0),
     /// Schedules, triggers, and namespaces' child starts, the start rate
     /// holds until their buckets refill. As of the leader's last pass.
     starts_rate_held: Atomic(u64) = Atomic(u64).init(0),
@@ -290,6 +292,7 @@ pub const WorkflowMetrics = struct {
         action_expires_held: u64,
         duties_memory_held: u64,
         duties_quota_held: u64,
+        duties_share_held: u64,
         starts_rate_held: u64,
     };
 
@@ -311,6 +314,7 @@ pub const WorkflowMetrics = struct {
             .action_expires_held = self.action_expires_held.load(.monotonic),
             .duties_memory_held = self.duties_memory_held.load(.monotonic),
             .duties_quota_held = self.duties_quota_held.load(.monotonic),
+            .duties_share_held = self.duties_share_held.load(.monotonic),
             .starts_rate_held = self.starts_rate_held.load(.monotonic),
         };
     }
@@ -586,6 +590,12 @@ pub const ServerMetrics = struct {
     /// raise the open-file limit or `max_connections`, or look at which clients
     /// have connections open.
     connections_rejected_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Connections closed because a request they began wasn't sent in full
+    /// within `request_receive_timeout_ms`.
+    receive_timeouts_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Connections closed because their client took none of its answers for
+    /// 30 s.
+    write_stalls_total: Atomic(u64) = Atomic(u64).init(0),
     /// Connections accepted and closed at once because their address already
     /// held `max_connections_per_address`. Rising means one source (or a
     /// proxy in front of many) opens more connections than the cap.
@@ -637,6 +647,14 @@ pub const ServerMetrics = struct {
         _ = self.client_version_refused.fetchAdd(1, .monotonic);
     }
 
+    pub fn recordReceiveTimeout(self: *ServerMetrics) void {
+        _ = self.receive_timeouts_total.fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordWriteStall(self: *ServerMetrics) void {
+        _ = self.write_stalls_total.fetchAdd(1, .monotonic);
+    }
+
     pub fn recordConnectionRejected(self: *ServerMetrics) void {
         _ = self.connections_rejected_total.fetchAdd(1, .monotonic);
     }
@@ -670,6 +688,8 @@ pub const ServerMetrics = struct {
         bytes_sent: u64,
         client_version_refused: u64,
         connections_rejected_total: u64,
+        receive_timeouts_total: u64,
+        write_stalls_total: u64,
         connections_rejected_per_address_total: u64,
         queue_cap_mismatch_total: u64,
         namespace_ids_unknown: u64,
@@ -687,6 +707,8 @@ pub const ServerMetrics = struct {
             .bytes_sent = self.bytes_sent.load(.monotonic),
             .client_version_refused = self.client_version_refused.load(.monotonic),
             .connections_rejected_total = self.connections_rejected_total.load(.monotonic),
+            .receive_timeouts_total = self.receive_timeouts_total.load(.monotonic),
+            .write_stalls_total = self.write_stalls_total.load(.monotonic),
             .connections_rejected_per_address_total = self.connections_rejected_per_address_total.load(.monotonic),
             .queue_cap_mismatch_total = self.queue_cap_mismatch_total.load(.monotonic),
             .namespace_ids_unknown = self.namespace_ids_unknown.load(.monotonic),
@@ -807,7 +829,7 @@ pub const Reclaim = struct {
 };
 
 /// Why a bar was passed with no snapshot started, as its metric labels it.
-pub const SNAPSHOT_SKIPS = [_][]const u8{ "busy", "too_large", "memory" };
+pub const SNAPSHOT_SKIPS = [_][]const u8{ "busy", "too_large", "memory", "backing_off", "backlog", "cooling" };
 /// How a snapshot that was started ended.
 pub const SNAPSHOT_ENDS = [_][]const u8{ "written", "abandoned", "failed", "dropped", "superseded" };
 
@@ -977,6 +999,18 @@ pub const ShardMetrics = struct {
     /// Starts, invokes and signals refused here at a namespace's run-history
     /// quota, since start.
     quota_refusals: Atomic(u64) = Atomic(u64).init(0),
+    /// Starts and invokes refused, and calls answered, at a namespace's run
+    /// limit and at the shard's full run budget, and runs-held moves past
+    /// zero or a reserve (a Flo bug), since start.
+    share_refusals_own: Atomic(u64) = Atomic(u64).init(0),
+    share_refusals_full: Atomic(u64) = Atomic(u64).init(0),
+    share_drift: Atomic(u64) = Atomic(u64).init(0),
+    /// The shard's run budget and a namespace's limit (0 while no share is
+    /// bound), the bytes its namespaces' runs hold, and how many hold any.
+    run_budget_bytes: Atomic(u64) = Atomic(u64).init(0),
+    run_limit_bytes: Atomic(u64) = Atomic(u64).init(0),
+    run_bytes: Atomic(u64) = Atomic(u64).init(0),
+    run_namespaces: Atomic(u64) = Atomic(u64).init(0),
     /// Workflow runs whose steps this shard's leader holds at their
     /// namespace's run-history quota, as of its last pass; 0 off a leader.
     quota_held_runs: Atomic(u64) = Atomic(u64).init(0),
@@ -1257,6 +1291,13 @@ pub const ShardMetrics = struct {
         history_usage_drift: u64,
         quota_reserve_drift: u64,
         quota_refusals: u64,
+        share_refusals_own: u64,
+        share_refusals_full: u64,
+        share_drift: u64,
+        run_budget_bytes: u64,
+        run_limit_bytes: u64,
+        run_bytes: u64,
+        run_namespaces: u64,
         quota_held_runs: u64,
         runs_unlisted: [2]u64,
         ts_late: [TS_LATE_EDGES.len]u64,
@@ -1351,6 +1392,13 @@ pub const ShardMetrics = struct {
             .history_usage_drift = self.history_usage_drift.load(.monotonic),
             .quota_reserve_drift = self.quota_reserve_drift.load(.monotonic),
             .quota_refusals = self.quota_refusals.load(.monotonic),
+            .share_refusals_own = self.share_refusals_own.load(.monotonic),
+            .share_refusals_full = self.share_refusals_full.load(.monotonic),
+            .share_drift = self.share_drift.load(.monotonic),
+            .run_budget_bytes = self.run_budget_bytes.load(.monotonic),
+            .run_limit_bytes = self.run_limit_bytes.load(.monotonic),
+            .run_bytes = self.run_bytes.load(.monotonic),
+            .run_namespaces = self.run_namespaces.load(.monotonic),
             .quota_held_runs = self.quota_held_runs.load(.monotonic),
             .runs_unlisted = .{ self.runs_unlisted[0].load(.monotonic), self.runs_unlisted[1].load(.monotonic) },
             .ts_late = blk: {
@@ -1802,6 +1850,8 @@ pub const MetricsRegistry = struct {
                 \\# HELP flo_shard_reclaim_pass_age_seconds Seconds since the last reclaim pass finished
                 \\# HELP flo_shard_reclaim_scan_skipped_total Skips over every reclaim pass: a stream key or first record a pass couldn't read, counted once per pass that met it, not distinct records
                 \\# HELP flo_shard_reclaim_full_pass_age_seconds Seconds since a reclaim pass last went over every stream; one abandoned short of the end doesn't count
+                \\# HELP flo_shard_quota_refusals_total Starts, invokes and signals refused at a namespace's run-history quota, since this node started; a child start the leader answered for a run limit counts here too, as its answer is the quota's
+                \\# HELP flo_shard_share_refusals_total Starts and invokes refused, and calls answered, at a namespace's run limit (bound="limit") or the shard's full run budget (bound="full"), since this node started; a client's start the leader refused before proposing counts on that leader only, and a child start the leader answered counts under the quota's
                 \\# HELP flo_shard_bulk_orphan_note_failures_total Orphans a bulk delete sent for drop but couldn't note as sent (out of memory): each may be sent again once, which takes nothing more
                 \\# TYPE flo_shard_reclaim_through gauge
                 \\# TYPE flo_shard_reclaim_binding gauge
@@ -1947,6 +1997,14 @@ fn writeServerMetrics(writer: anytype, snapshot: ServerMetrics.Snapshot) !void {
     try writer.print("# HELP flo_connections_rejected_total Connections accepted and closed at once because the node was at its connection cap\n", .{});
     try writer.print("# TYPE flo_connections_rejected_total counter\n", .{});
     try writer.print("flo_connections_rejected_total {d}\n", .{snapshot.connections_rejected_total});
+
+    try writer.print("# HELP flo_receive_timeouts_total Connections closed because a request they began was not sent in full in time\n", .{});
+    try writer.print("# TYPE flo_receive_timeouts_total counter\n", .{});
+    try writer.print("flo_receive_timeouts_total {d}\n", .{snapshot.receive_timeouts_total});
+
+    try writer.print("# HELP flo_write_stalls_total Connections closed because their client took none of its answers for 30 s\n", .{});
+    try writer.print("# TYPE flo_write_stalls_total counter\n", .{});
+    try writer.print("flo_write_stalls_total {d}\n", .{snapshot.write_stalls_total});
 
     try writer.print("# HELP flo_connections_rejected_per_address_total Connections accepted and closed at once because their address held the most one address may\n", .{});
     try writer.print("# TYPE flo_connections_rejected_per_address_total counter\n", .{});
@@ -2136,6 +2194,9 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_duties_quota_held Schedules and triggers holding their starts at their last attempt: their namespace at its run-history quota on the shard, or waiting after a start refused there\n", .{});
     try writer.print("# TYPE flo_workflow_duties_quota_held gauge\n", .{});
     try writer.print("flo_workflow_duties_quota_held {d}\n", .{snapshot.duties_quota_held});
+    try writer.print("# HELP flo_workflow_duties_share_held Schedules and triggers holding their starts at their last attempt: their namespace's completed runs at their share of the shard's memory, or waiting after a start refused there\n", .{});
+    try writer.print("# TYPE flo_workflow_duties_share_held gauge\n", .{});
+    try writer.print("flo_workflow_duties_share_held {d}\n", .{snapshot.duties_share_held});
     try writer.print("# HELP flo_workflow_starts_rate_held Schedules, triggers, and namespaces' child starts the start rate holds until their buckets refill\n", .{});
     try writer.print("# TYPE flo_workflow_starts_rate_held gauge\n", .{});
     try writer.print("flo_workflow_starts_rate_held {d}\n", .{snapshot.starts_rate_held});
@@ -2327,6 +2388,16 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_history_usage_drift_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.history_usage_drift });
     try writer.print("flo_shard_quota_reserve_drift_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.quota_reserve_drift });
     try writer.print("flo_shard_quota_refusals_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.quota_refusals });
+    try writer.print("flo_shard_share_refusals_total{{shard_id=\"{d}\",bound=\"limit\"}} {d}\n", .{ snap.shard_id, snap.share_refusals_own });
+    try writer.print("flo_shard_share_refusals_total{{shard_id=\"{d}\",bound=\"full\"}} {d}\n", .{ snap.shard_id, snap.share_refusals_full });
+    try writer.print("flo_shard_share_drift_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.share_drift });
+    try writer.print("flo_shard_run_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.run_bytes });
+    try writer.print("flo_shard_run_namespaces{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.run_namespaces });
+    // No lines while unbound, as the share's own.
+    if (snap.run_budget_bytes > 0) {
+        try writer.print("flo_shard_run_budget_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.run_budget_bytes });
+        try writer.print("flo_shard_run_limit_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.run_limit_bytes });
+    }
     try writer.print("flo_shard_workflow_quota_held_runs{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.quota_held_runs });
     for ([_][]const u8{ "workflow", "action" }, snap.runs_unlisted) |family, n| try writer.print("flo_shard_runs_unlisted_total{{shard_id=\"{d}\",family=\"{s}\"}} {d}\n", .{ snap.shard_id, family, n });
     for (TS_LATE_EDGES, snap.ts_late) |edge, n| try writer.print("flo_ts_late_points_total{{shard_id=\"{d}\",behind=\"{s}\"}} {d}\n", .{ snap.shard_id, edge, n });

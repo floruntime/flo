@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 89;
+pub const CURRENT: u32 = 90;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -348,10 +348,17 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // The access family: principals, keys and grants on shard 0 (entries
     // 0xB0-0xB7; families `access.*`).
     .{ .format = 88, .segment_version = 50, .entries = 0x1a42ada48d4b74a4 },
+    // What each namespace's runs hold is charged per shard in a new family
+    // (`runs.held`): a reserve at a start or invoke, trued down at the end.
+    // Both run records keep the reserve; an ended action run keeps 128 bytes
+    // of its holder and a longer one's hash. A start or invoke past the
+    // namespace's limit or the shard's run budget is refused: a log from
+    // before charges none, and applies differently.
+    .{ .format = 89, .segment_version = 50, .entries = 0x1a42ada48d4b74a4 },
     // The first admin (`access.auth_init`, 0xB8) and a key's hash kept
     // unique across keys (`access.hash`): a key delete names the hash it
     // frees, and meta records the first admin's key.
-    .{ .format = 89, .segment_version = 51, .entries = 0xa6ce79292319b200 },
+    .{ .format = 90, .segment_version = 51, .entries = 0xa6ce79292319b200 },
 };
 
 comptime {
@@ -363,6 +370,13 @@ comptime {
     std.debug.assert(@import("../budget/history_reserve.zig").PART_FLOOR == 214_905);
     // So is the part a namespace is held to before its first bind.
     std.debug.assert(@import("../settings/machine.zig").UNBOUND_PART == 53 << 20);
+    // So are the run budget, a namespace's limit, and what an ended run's
+    // record keeps of its step.
+    std.debug.assert(@import("../budget/run_share.zig").RUN_SHARE_PERMILLE == 333);
+    std.debug.assert(@import("../budget/run_share.zig").FLOOR == 4 << 20);
+    std.debug.assert(@import("../budget/run_share.zig").LIMIT_PARTS == 8);
+    std.debug.assert(@import("../workflow/runs_machine.zig").STEP_KEPT == 128);
+    std.debug.assert(@import("../actions/machine.zig").HOLDER_KEPT == 128);
 }
 
 comptime {

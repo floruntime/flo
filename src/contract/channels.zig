@@ -2496,7 +2496,7 @@ test "channels: a workflow's call of an action, in an inbound, takes no more for
     const ae = @import("../protocol/action_entries.zig");
     const pool = @import("../budget/pool.zig");
     const memory_budget = @import("../node/memory_budget.zig");
-    const A = Channels(&.{actions.machine});
+    const A = Channels(&.{ actions.machine, @import("../budget/run_share.zig").families_only });
     var st = store_mod.Store.init(testing.allocator);
     defer st.deinit();
     st.place = .{ .group = 0, .count = 1 };

@@ -79,3 +79,6 @@ workflow-runs-bulk-bound.json	runs_bulk_ignores_bound	--workflows --bulk-deletes
 actions-bulk-bound.json	runs_bulk_ignores_bound	--actions --bulk-deletes	-	action_rule	a bulk delete took a run its own delete wouldn.t
 channel-route-to-non-owner.json	route_to_non_owner	--groups=4	-	crash	refused as moved
 channel-stamp-high-epoch.json	stamp_high_epoch	--groups=4	-	crash	refused as moved
+workflow-share-end-uncounted.json	share_end_uncounted	--workflows	-	workflow_run_rule	runs-held row isn.t what its runs hold
+actions-share-delete-keeps.json	share_delete_keeps	--actions	-	action_rule	runs-held (row|total)
+workflow-share-admits-over.json	share_admits_over	--workflows	memory_share=24576	workflow_run_rule	applied a start the ledger refuses: its namespace.s runs at their limit

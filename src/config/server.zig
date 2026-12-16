@@ -65,6 +65,11 @@ pub const PARTITIONS_GONE = "partition_count is no longer a setting: every clust
 /// far past any healthy run — a larger setting is a typo, not an intent.
 pub const ASYNC_FLUSH_BOUND_SECONDS_MAX: i64 = 3600;
 pub const ASYNC_FLUSH_BOUND_MB_MAX: i64 = 65536;
+/// `[server] request_receive_timeout_ms`: the default and the range. 0 is not
+/// allowed: a node always closes a client that stops mid-request.
+pub const REQUEST_RECEIVE_TIMEOUT_MS_DEFAULT: u32 = 15_000;
+pub const REQUEST_RECEIVE_TIMEOUT_MS_MIN: i64 = 1_000;
+pub const REQUEST_RECEIVE_TIMEOUT_MS_MAX: i64 = 600_000;
 
 /// How long a worker may go without a heartbeat.
 pub const WorkersConfig = struct {
@@ -136,6 +141,10 @@ pub const ServerConfig = struct {
     trusted_network: bool = false,
     shards: u16 = 0, // 0 = auto-detect CPU count; defines data topology (permanent!)
     max_connections: u32 = 0, // 0 = auto from the open-file limit; client connections held at once
+    /// A client that has begun a request and doesn't send the rest within
+    /// this long, counted while its connection is read, is closed. Raising it
+    /// lets one connection hold its slot longer.
+    request_receive_timeout_ms: u32 = REQUEST_RECEIVE_TIMEOUT_MS_DEFAULT,
     max_connections_per_address: u32 = @import("../node/acceptor.zig").DEFAULT_CONNECTIONS_PER_ADDRESS, // 0 = no per-address cap
     // With async_flush, a write is acked before it reaches disk. If the disk
     // stops keeping up, refuse new writes rather than acknowledge more that
@@ -230,6 +239,7 @@ pub const ServerConfig = struct {
         return RuntimeConfig{
             .num_shards = self.shards,
             .max_connections = self.max_connections,
+            .request_receive_timeout_ms = self.request_receive_timeout_ms,
             .max_connections_per_address = self.max_connections_per_address,
             .async_flush_bound_seconds = self.async_flush_bound_seconds,
             .async_flush_bound_mb = self.async_flush_bound_mb,
@@ -300,6 +310,7 @@ const sections = [_]Section{
             // Range-checked by load, which names the automatic value.
             .{ .name = "shards", .kind = .integer, .min = std.math.minInt(i64) },
             .{ .name = "max_connections", .kind = .integer, .min = 0, .max = std.math.maxInt(u32) },
+            .{ .name = "request_receive_timeout_ms", .kind = .integer, .min = REQUEST_RECEIVE_TIMEOUT_MS_MIN, .max = REQUEST_RECEIVE_TIMEOUT_MS_MAX },
             .{ .name = "max_connections_per_address", .kind = .integer, .min = 0, .max = std.math.maxInt(u32) },
             .{ .name = "async_flush_bound_seconds", .kind = .integer, .min = 0, .max = ASYNC_FLUSH_BOUND_SECONDS_MAX },
             .{ .name = "async_flush_bound_mb", .kind = .integer, .min = 0, .max = ASYNC_FLUSH_BOUND_MB_MAX },
@@ -537,6 +548,13 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
                 return error.InvalidSetting;
             }
             config.max_connections = @intCast(mc);
+        }
+        if (server.getInt("request_receive_timeout_ms")) |t| {
+            if (t < REQUEST_RECEIVE_TIMEOUT_MS_MIN or t > REQUEST_RECEIVE_TIMEOUT_MS_MAX) {
+                log.err("[server] request_receive_timeout_ms = {d}: must be {d} to {d}", .{ t, REQUEST_RECEIVE_TIMEOUT_MS_MIN, REQUEST_RECEIVE_TIMEOUT_MS_MAX });
+                return error.InvalidSetting;
+            }
+            config.request_receive_timeout_ms = @intCast(t);
         }
         if (server.getInt("max_connections_per_address")) |mc| {
             if (mc < 0 or mc > std.math.maxInt(u32)) {
@@ -797,6 +815,17 @@ pub fn generateDefaultConfig() []const u8 {
     \\# Over this, a new connection is accepted and closed at once.
     \\# max_connections = 0
     \\
+    \\# How long a client may take to send the rest of a request it has begun
+    \\# (1000 to 600000 ms). A slower one is closed. A 256 KiB request needs
+    \\# about 17 KiB/s at the default; raising it lets one connection hold its
+    \\# slot longer.
+    \\# Separately, a connection whose client takes none of its answers for
+    \\# 30 s is closed (not configurable). A client that leaves more answer
+    \\# bytes unread than the kernel buffers hold (about 2.5 MB) and then
+    \\# reads slower than about 8 KiB/s can be closed this way: from the
+    \\# server, its kernel looks the same as one not reading.
+    \\# request_receive_timeout_ms = 15000
+    \\
     \\# Client connections one IP address may hold at once. Clients behind one
     \\# NAT or proxy share its address and so share this; raise it for them.
     \\# Over it, a new connection is told why and closed. 0 turns this
@@ -920,6 +949,15 @@ pub fn generateDefaultConfig() []const u8 {
     \\# How fast every namespace together may start runs on a shard.
     \\# shard_start_rate = 1024
     \\# shard_start_burst = 1024
+    \\# Runs, live and completed, are kept until deleted. On each shard they
+    \\# may hold a third of its memory share; one namespace an eighth of that
+    \\# (at least 4 MiB). A start past either is refused until runs are
+    \\# deleted. Every namespace is always let hold 1/4112 of that third:
+    \\# below about 24 MiB of share per shard that is less than one run, so
+    \\# a namespace holding none may be refused while the shard's run memory is full.
+    \\# Only run records are bounded so: one namespace's data (kv, streams,
+    \\# queues, a live run's input, signals and outputs) can still fill a
+    \\# shard's memory, and other namespaces' writes there are refused.
     \\
     \\[kv]
     \\# What one transaction may hold: ops, 1 to 256, and key and value bytes,
@@ -1414,5 +1452,41 @@ test "config: plaintext_clients declares a trusted network by its one exact valu
         } else {
             try std.testing.expectError(error.InvalidSetting, load(allocator, path));
         }
+    }
+}
+
+test "config: [server] request_receive_timeout_ms reaches the runtime config, defaults to 15 s, and refuses 0 and out-of-range" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+    const write = struct {
+        fn toml(p: []const u8, body: []const u8) !void {
+            const f = try @import("stdx").fs.createFileAbsolute(p, .{ .truncate = true });
+            try @import("stdx").fs.writeAll(f, body);
+            @import("stdx").fs.closeFile(f);
+        }
+    }.toml;
+
+    try write(path, "[server]\nrequest_receive_timeout_ms = 2500\n");
+    var set = try load(allocator, path);
+    defer set.deinit();
+    try std.testing.expectEqual(@as(u32, 2500), set.toRuntimeConfig().request_receive_timeout_ms);
+
+    var defaults = ServerConfig.init(allocator);
+    defer defaults.deinit();
+    try std.testing.expectEqual(@as(u32, 15_000), defaults.toRuntimeConfig().request_receive_timeout_ms);
+
+    for ([_][]const u8{ "0", "999", "600001" }) |bad| {
+        var buf: [64]u8 = undefined;
+        try write(path, try std.fmt.bufPrint(&buf, "[server]\nrequest_receive_timeout_ms = {s}\n", .{bad}));
+        if (load(allocator, path)) |c| {
+            var cfg = c;
+            cfg.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
     }
 }

@@ -137,7 +137,7 @@ pub const table = [_]ops.Op{
             .{ .name = "output", .T = Optional(Bytes(MAX_OUTPUT)), .doc = "What a completed run returned: its first 256 bytes" },
             // Why its last attempt failed.
             .{ .name = "error_message", .T = Optional(Bytes(MAX_ERROR)), .doc = "The error its last attempt failed with: its first 256 bytes" },
-            .{ .name = "worker_id", .T = Optional(Bytes(MAX_WORKER_ID)), .doc = "The worker that holds the run, or last held it" },
+            .{ .name = "worker_id", .T = Optional(Bytes(MAX_WORKER_ID)), .doc = "The worker that holds the run, or last held it: on an ended run, its first 128 bytes" },
             .{ .name = "outcome", .T = Optional(Bytes(MAX_OUTCOME)), .doc = "The outcome a completed run's worker named, which a workflow step follows; none for success" },
             .{ .name = "held", .T = Optional(Bytes(MAX_HELD_NOTE)), .doc = "Why its lease, past due, isn't ended: its end waits for room on the calling workflow's shard" },
             // At the end, so a decoder that stops before them still reads the rest.
