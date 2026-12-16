@@ -9,6 +9,16 @@ const std = @import("std");
 
 pub const Plant = enum {
     none,
+    /// A snapshot is on disk before the log is durable through it.
+    snapshot_before_durable,
+    /// A snapshot leaves out a family the store holds.
+    snapshot_drops_family,
+    /// A boot from a snapshot forgets the last stamp applied below it.
+    snapshot_stamp_unrestored,
+    /// Replay after a snapshot starts at the snapshot's own entry.
+    snapshot_tail_repeats_one,
+    /// Replay after a snapshot leaves out the first entry past it.
+    snapshot_tail_skips_one,
     /// A channel send goes to the group after its slot's owner.
     route_to_non_owner,
     /// A channel send is stamped one layout epoch past its group's.

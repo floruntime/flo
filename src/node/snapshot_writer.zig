@@ -133,8 +133,9 @@ pub const Stats = struct {
     skipped_backlog: u64 = 0,
     /// Bars sooner after the last snapshot's hold than that hold was long.
     skipped_cooling: u64 = 0,
-    /// Bars that already had a snapshot with a root: after a restart, the
-    /// bars the log's tail reaches again.
+    /// Bars that already had a snapshot with a root. Replay opens no window
+    /// at the bars it passes, so a restart reaches one only among the
+    /// entries past its commit watermark, which apply live again.
     already_written: u64 = 0,
     /// Snapshots with a root above the last one written here, as that
     /// write found them: left as they are.
@@ -688,11 +689,9 @@ pub const Writer = struct {
             if (snap.failed == null) {
                 snap.failed = err;
                 if (err == error.AlreadyRooted) {
-                    // After a restart the log's tail reaches the bars it
-                    // reached before: the usual case, and nothing wrong.
                     log.info("shard {d}: no snapshot is taken at bar {d}: one with a root is already there, written before this start; it is kept as it is", .{ self.shard_id, snap.s });
                 } else {
-                    log.err("shard {d}: the snapshot at bar {d} could not be written ({s}): {s}; it is dropped, and the next bar tries again", .{ self.shard_id, snap.s, @tagName(job.kind), @errorName(err) });
+                    log.err("shard {d}: the snapshot at bar {d}, in snapshots/{d:0>20}, could not be written ({s}): {s}; it is dropped, and the next bar tries again", .{ self.shard_id, snap.s, snap.s, @tagName(job.kind), @errorName(err) });
                 }
             }
             // Its begin didn't delete what a killed snapshot left.
@@ -859,21 +858,14 @@ pub const Writer = struct {
         self.pump();
     }
 
-    /// Queues the deletion of the snapshots in `from..=through`. Out of
+    /// Queues the deletion of the snapshots from `from` on. Out of
     /// memory, it is owed and `reap` tries again: a root above a cut must
     /// not stay because one allocation failed.
-    fn drop(self: *Writer, from: u64, through: u64) void {
-        self.queue(0, .{ .drop = .{ .from = from, .through = through } }) catch {
-            if (through == std.math.maxInt(u64)) {
-                // Cuts only ever go lower: the lowest covers the rest.
-                self.owed_cut = @min(self.owed_cut orelse from, from);
-            } else {
-                // One snapshot that got no root. A second owed before the
-                // first is retried is left to the next snapshot's begin,
-                // which deletes every directory without a root.
-                self.owed_one = from;
-            }
-            if (self.owed_misses == 0) log.warn("shard {d}: out of memory deleting snapshots {d}..{d}; it is tried again each tick", .{ self.shard_id, from, through });
+    fn dropFrom(self: *Writer, from: u64) void {
+        self.queue(0, .{ .drop = .{ .from = from, .through = std.math.maxInt(u64) } }) catch {
+            // Cuts only ever go lower: the lowest covers the rest.
+            self.owed_cut = @min(self.owed_cut orelse from, from);
+            if (self.owed_misses == 0) log.warn("shard {d}: out of memory deleting the snapshots from {d} on; it is tried again each tick", .{ self.shard_id, from });
             self.owed_misses +|= 1;
         };
     }
@@ -896,7 +888,7 @@ pub const Writer = struct {
     fn retryOwed(self: *Writer) void {
         if (self.owed_cut) |from| {
             self.owed_cut = null;
-            self.drop(from, std.math.maxInt(u64));
+            self.dropFrom(from);
         }
         if (self.owed_one) |s| {
             self.owed_one = null;
@@ -917,7 +909,7 @@ pub const Writer = struct {
         }
         if (self.last_root > applied) self.last_root = 0;
         self.high = applied;
-        self.drop(applied + 1, std.math.maxInt(u64));
+        self.dropFrom(applied + 1);
         self.pump();
     }
 };

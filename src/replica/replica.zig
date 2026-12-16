@@ -846,14 +846,16 @@ pub fn Replica(comptime Io: type) type {
                 if (!want_data and !want_heartbeat) continue;
                 const prev_index = next - 1;
                 const known_term: ?u64 = if (prev_index == 0) 0 else raft.log.entryTerm(prev_index);
-                // Below where this log starts, even index 0's known term places
-                // nothing: the entries after it are gone. A term recorded as 0
-                // past index 0 is a snapshot that didn't keep its term, which no
-                // follower can match.
-                p.below_log = known_term == null or (prev_index > 0 and known_term.? == 0) or next < raft.log.start();
+                // No append can reach this peer when:
+                //  - this log doesn't know the term at `prev_index`;
+                //  - it recorded that term as 0: a snapshot that didn't keep
+                //    its term, which no follower can match;
+                //  - the next entry is below where this log starts, and there
+                //    is no durable log to read it from.
+                p.below_log = known_term == null or (prev_index > 0 and known_term.? == 0) or (next < raft.log.start() and raft.log.catch_up == null);
                 if (p.below_log) {
-                    // No append can reach this peer. Heartbeats still go, with
-                    // no term (no entry has term 0), so it does not campaign.
+                    // Heartbeats still go, with no term (no entry has term 0),
+                    // so it does not campaign.
                     if (!want_heartbeat) continue;
                     if (now -| self.peer_batch_warn_ms[i] >= WARN_INTERVAL_MS) {
                         self.peer_batch_warn_ms[i] = now;

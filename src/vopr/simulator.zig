@@ -24,6 +24,8 @@ const raft_log_mod = @import("../raft/log.zig");
 const entry_mod = @import("../storage/ual/entry.zig");
 const repair = @import("../node/repair.zig");
 const replay = @import("../node/replay.zig");
+const snapshot_load = @import("../node/snapshot_load.zig");
+const snapshots_mod = @import("snapshots.zig");
 const silent_loss = @import("../node/silent_loss.zig");
 const plant = @import("../plant.zig");
 const pool_mod = @import("../budget/pool.zig");
@@ -76,6 +78,9 @@ const HASH_SEED: u64 = 0x5EED;
 // ═══════════════════════════════════════════════════════════════════════════════
 
 pub const Invariant = enum {
+    /// A snapshot on a node's disk that its boot refuses, or that loads
+    /// other state than replaying the log to its index builds.
+    snapshot_state,
     election_safety,
     state_machine_safety,
     leader_completeness,
@@ -204,6 +209,10 @@ const SimDisk = struct {
     /// The node's commit index, read at each flush.
     commit_index: *const u64 = &zero_commit,
     last_flush: u64 = 0,
+    /// The snapshots it holds, oldest first. A server writes a root only
+    /// once its log is durable through it, so a crash drops those past
+    /// what the log kept (`crash`).
+    snapshots: std.ArrayListUnmanaged(snapshots_mod.Snapshot) = .empty,
     /// Replication batches the log read from here, below its ring: a run
     /// that never does has not exercised catch-up. Applies read here too
     /// (a restarted node's log outgrows its ring) and are not counted.
@@ -240,6 +249,25 @@ const SimDisk = struct {
         self.segments.deinit(self.allocator);
         self.forgetWaits();
         self.waits.deinit(self.allocator);
+        self.dropSnapshotsPast(0);
+        self.snapshots.deinit(self.allocator);
+    }
+
+    /// Adds the snapshot just taken. Of those the log is durable through,
+    /// only it and the newest before it can matter to a restart.
+    fn addSnapshot(self: *SimDisk, snap: snapshots_mod.Snapshot) void {
+        while (self.snapshots.items.len > 1 and self.snapshots.items[1].s <= self.durable_len) {
+            var old = self.snapshots.orderedRemove(0);
+            old.deinit();
+        }
+        self.snapshots.append(self.allocator, snap) catch @panic("sim disk OOM");
+    }
+
+    fn dropSnapshotsPast(self: *SimDisk, index: u64) void {
+        while (self.snapshots.items.len > 0 and self.snapshots.items[self.snapshots.items.len - 1].s > index) {
+            var snap = self.snapshots.pop().?;
+            snap.deinit();
+        }
     }
 
     fn forgetWaits(self: *SimDisk) void {
@@ -250,6 +278,14 @@ const SimDisk = struct {
     fn freeWait(self: *SimDisk, w: Wait) void {
         for (w.entries) |e| self.allocator.free(e.payload);
         self.allocator.free(w.entries);
+    }
+
+    /// Entry `index`, its payload this disk's.
+    fn entryAt(self: *const SimDisk, index: u64) entry_mod.Entry {
+        const e = self.entries.items[@intCast(index - 1)];
+        var out = entry_mod.buildEntry(@fromBackingInt(@intCast(e.entry_type)), e.flags, e.term, index, e.timestamp_ns, e.payload);
+        out.header.crc32c = out.computeCrc();
+        return out;
     }
 
     /// The highest stamp any segment carries: what a restart applies
@@ -288,6 +324,7 @@ const SimDisk = struct {
         }
         self.entries.shrinkRetainingCapacity(@intCast(@min(after_index, self.entries.items.len)));
         self.durable_len = @min(self.durable_len, self.entries.items.len);
+        self.dropSnapshotsPast(after_index);
         // As production's truncation: the segments above the cut go with
         // their stamps, and the one it cuts through keeps min(stamp, cut).
         var keep: usize = 0;
@@ -394,6 +431,7 @@ const SimDisk = struct {
     fn wipe(self: *SimDisk) void {
         for (self.entries.items) |e| self.allocator.free(e.payload);
         self.entries.clearRetainingCapacity();
+        self.dropSnapshotsPast(0);
         self.durable_len = 0;
         self.segments.clearRetainingCapacity();
         self.last_flush = 0;
@@ -410,6 +448,7 @@ const SimDisk = struct {
             self.allocator.free(self.entries.items[i - 1].payload);
         }
         self.entries.shrinkRetainingCapacity(self.durable_len);
+        if (!plant.is(.snapshot_before_durable)) self.dropSnapshotsPast(self.durable_len);
     }
 };
 
@@ -671,14 +710,25 @@ const SAMPLE_EVERY = 16;
 /// least: a channel's inbound entry outgrows a workload payload.
 const APPLY_BUF_FLOOR = 64 * 1024;
 
+const FAMILY_NAMES = blk: {
+    const names = [_][]const u8{ "kv.value", "kv.history", "kv.ns_counts" } ++ families.Actions.NAMES ++ families.Queues.NAMES ++ group_family.NAMES ++ families.Jobs.NAMES ++ workflow_defs_family.WorkflowDefs.FAMILY_NAMES ++ workflow_runs_family.WorkflowRuns.FAMILY_NAMES ++ families.Access.NAMES ++ [_][]const u8{"namespaces"};
+    break :blk @as([SAMPLED][]const u8, names);
+};
+
 /// What a checksum mismatch names, by family.
 const MISMATCH = blk: {
-    const names = [_][]const u8{ "kv.value", "kv.history", "kv.ns_counts" } ++ families.Actions.NAMES ++ families.Queues.NAMES ++ group_family.NAMES ++ families.Jobs.NAMES ++ workflow_defs_family.WorkflowDefs.FAMILY_NAMES ++ workflow_runs_family.WorkflowRuns.FAMILY_NAMES ++ families.Access.NAMES ++ [_][]const u8{"namespaces"};
     var out: [SAMPLED][2][]const u8 = undefined;
-    for (names, &out) |name, *m| m.* = .{
+    for (FAMILY_NAMES, &out) |name, *m| m.* = .{
         "two replicas hold different " ++ name ++ " after the same history",
         "a replica rebuilt by replay holds other " ++ name ++ " than one that applied live",
     };
+    break :blk out;
+};
+
+/// The same, for what a snapshot loaded against the log replayed to it.
+const LOADED_OTHER = blk: {
+    var out: [SAMPLED][]const u8 = undefined;
+    for (FAMILY_NAMES, &out) |name, *m| m.* = "a snapshot loaded other " ++ name ++ " than replaying the log to it builds";
     break :blk out;
 };
 
@@ -1060,6 +1110,8 @@ pub const Extension = struct {
     owns: *const fn (entry_type: u8) bool,
     apply: *const fn (ctx: *anyopaque, node: NodeId, e: *const entry_mod.Entry) void,
     reset: *const fn (ctx: *anyopaque, node: NodeId) void,
+    /// What its entries apply to on `node`: snapshotted with the node's own.
+    store: *const fn (ctx: *anyopaque, node: NodeId) *store_mod.Store,
 };
 
 pub const Simulator = struct {
@@ -1161,6 +1213,14 @@ pub const Simulator = struct {
     /// Apply pauses draw from their own stream, so a scenario without them
     /// replays as it did before they existed.
     lag_prng: PRNG,
+    /// Which entries a node snapshots at, and which restarts start from one:
+    /// a stream of their own, as above.
+    snapshot_prng: PRNG,
+    snapshots_taken: u64 = 0,
+    /// Restarts that started from a snapshot, and of those, the ones whose
+    /// log ended there.
+    snapshot_boots: u64 = 0,
+    snapshot_boots_at_end: u64 = 0,
     config_written: bool = false,
     /// What was acked when convergence began: every member must apply it.
     /// The probes acked after are the leader's to commit; the final
@@ -1200,6 +1260,7 @@ pub const Simulator = struct {
             .action_buf = try allocator.alloc(u8, @as(usize, scenario.payload_max)),
             .runs_buf = try allocator.alloc(u8, 16 * 1024),
             .lag_prng = PRNG.init(scenario.seed ^ 0x1A6_1A6),
+            .snapshot_prng = PRNG.init(scenario.seed ^ 0x5_4A95_4077),
             .nodes = try allocator.alloc(SimNode, scenario.node_count),
             .net = SimNetwork.init(allocator),
             .workload = try Workload.init(allocator, &scenario),
@@ -1387,6 +1448,9 @@ pub const Simulator = struct {
     // ── Fault injection ────────────────────────────────────────────────
 
     fn crashNode(self: *Simulator, node: *SimNode) void {
+        // Some crashes come just after a snapshot: the next boot's log often
+        // ends where it does, as no draw per entry would leave it.
+        if (node.up and self.snapshotsOn(node) and self.snapshot_prng.random().uintLessThan(u8, 4) == 0) self.takeSnapshot(node);
         node.up = false;
         node.disk.crash();
         self.crashes += 1;
@@ -1530,6 +1594,147 @@ pub const Simulator = struct {
         }
     };
 
+    /// Whether `node` snapshots and may start from one. Not a member of a
+    /// group that flushes on an interval: it may lose what it applied, and
+    /// a leader then rewrites what a snapshot holds, so it applies only what
+    /// a leader commits, from the start. A group of one has no such leader.
+    fn snapshotsOn(self: *const Simulator, node: *const SimNode) bool {
+        return self.scenario.snapshot_permille > 0 and !node.families_stale and !node.replica.diverged and
+            (self.scenario.durability == .sync or self.scenario.node_count == 1);
+    }
+
+    const MAX_STORES = 8;
+
+    /// Every store the node's machines apply to, the extension's too.
+    fn allStores(self: *Simulator, node: *SimNode, buf: *[MAX_STORES]*store_mod.Store) []*store_mod.Store {
+        buf[0..7].* = poolStores(node) ++ [1]*store_mod.Store{&node.access.store};
+        const x = self.extension orelse return buf[0..7];
+        buf[7] = x.store(x.ctx, node.id);
+        return buf;
+    }
+
+    /// Every family a store can hold, named or not: its checksum.
+    const StoreSums = [store_mod.MAX_FAMILIES]u64;
+
+    fn storeSums(store: *store_mod.Store) StoreSums {
+        var out: StoreSums = undefined;
+        for (&out, 0..) |*sum, fam| sum.* = store_mod.checksum(store, @intCast(fam));
+        return out;
+    }
+
+    /// The node's state as it stands after its last applied entry, and what
+    /// its log says there.
+    fn takeSnapshot(self: *Simulator, node: *SimNode) void {
+        const raft = &node.raft;
+        const s = raft.last_applied;
+        if (s == 0 or s != node.families_index) return;
+        const held = node.disk.snapshots.items;
+        if (held.len > 0 and held[held.len - 1].s >= s) return;
+        const e = raft.log.getEntryCopy(s, self.apply_buf) orelse return;
+        var at: snapshots_mod.At = .{
+            .s = s,
+            .term = e.header.term,
+            .entry_crc = e.header.crc32c,
+            .applied_stamp = raft.applied_stamp,
+            .config_index = 0,
+            .config_term = 0,
+            .config = "",
+            .term_runs = raft.log.term_runs.items,
+        };
+        var cb: [membership.MAX_SIZE]u8 = undefined;
+        for (raft.config_records[0..raft.config_record_count]) |*rec| {
+            if (rec.index > s or rec.index <= at.config_index) continue;
+            at.config_index = rec.index;
+            at.config_term = rec.term;
+            at.config = membership.encode(&rec.config, &cb);
+        }
+        var sb: [MAX_STORES]*store_mod.Store = undefined;
+        node.disk.addSnapshot(snapshots_mod.Snapshot.take(self.allocator, node.id, at, self.allStores(node, &sb)) catch @panic("sim OOM"));
+        self.snapshots_taken += 1;
+    }
+
+    /// Starts `node`, just emptied, from the newest snapshot on its disk,
+    /// and says what its boot goes on from. Null for a boot by replay alone.
+    ///
+    /// The checker's own models (each family's ledger) have no encoding, so
+    /// they come from applying the log to the snapshot's index, as a boot by
+    /// replay does. That leaves the state such a boot would have there: the
+    /// twin what the snapshot loads is held to, before the stores take it.
+    fn bootFromSnapshot(self: *Simulator, node: *SimNode) ?snapshot_load.Seed {
+        if (!self.snapshotsOn(node)) return null;
+        const held = node.disk.snapshots.items;
+        if (held.len == 0 or self.snapshot_prng.random().uintLessThan(u8, 4) == 0) return null;
+        const snap = &held[held.len - 1];
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+
+        // Nothing here damages a disk, so a root on it that is refused was
+        // put there wrongly.
+        const last: u64 = node.disk.durable_len;
+        const at_s: ?entry_mod.Entry = if (snap.s <= last) node.disk.entryAt(snap.s) else null;
+        const roots = switch (snap.ready(arena.allocator(), node.id, .{
+            .last = last,
+            .entry = if (at_s) |e| .{ .term = e.header.term, .crc = e.header.crc32c } else null,
+        }) catch @panic("sim OOM")) {
+            .roots => |r| r,
+            .refused => |why| {
+                self.failSnapshot(node, snap.s, switch (why) {
+                    inline else => |r| "a boot refuses a snapshot on an undamaged disk: " ++ comptime r.text(),
+                });
+                return null;
+            },
+            .not_ours => {
+                self.failSnapshot(node, snap.s, "a node's own snapshot is taken for another's");
+                return null;
+            },
+        };
+
+        var stamp: u64 = 0;
+        for (1..snap.s + 1) |i| {
+            const e = node.disk.entryAt(i);
+            // Applied through `s`, so a halt at or below it was skipped.
+            const skipped = if (self.halt) |h| h.index == i else false;
+            self.applyFamilies(node, &e, i, !skipped and isOp(&e));
+            if (!skipped) stamp = @max(stamp, e.header.timestamp_ns);
+        }
+        const sums = sumsOf(node);
+        const pool = poolUseOf(node);
+        var sb: [MAX_STORES]*store_mod.Store = undefined;
+        const stores = self.allStores(node, &sb);
+        const twin = arena.allocator().alloc(StoreSums, stores.len) catch @panic("sim OOM");
+        for (stores, twin) |store, *t| t.* = storeSums(store);
+        snap.fill(roots, stores) catch @panic("a snapshot that passed its check would not load");
+        node.ns.handler.publishAll() catch @panic("sim OOM");
+        for (sums, sumsOf(node), LOADED_OTHER) |want, got, why| if (want != got) self.failSnapshot(node, snap.s, why);
+        // The named families' sums say which; these miss none.
+        for (stores, twin) |store, *t| if (!std.mem.eql(u64, t, &storeSums(store))) {
+            self.failSnapshot(node, snap.s, "a snapshot loaded a store other than replaying the log to it builds");
+        };
+        if (pool != poolUseOf(node)) self.failSnapshot(node, snap.s, "a snapshot loaded stores that count other memory than the replayed ones");
+
+        const from = snapshot_load.seed(&node.raft, &roots[0]) catch @panic("sim OOM");
+        if (from.outcome.last_stamp != stamp) self.failSnapshot(node, snap.s, "a snapshot's applied stamp isn't that of the last entry applied below it");
+        if (from.config) |c| {
+            node.applied_config = c.config;
+            node.raft.setMembership(&c.config, c.index);
+            node.raft.membership_term = c.term;
+        }
+        self.snapshot_boots += 1;
+        if (snap.s == last) self.snapshot_boots_at_end += 1;
+        return from;
+    }
+
+    fn failSnapshot(self: *Simulator, node: *const SimNode, s: u64, why: []const u8) void {
+        self.checker.fail(.{ .invariant = .snapshot_state, .node = node.id, .index = s, .tick = self.now, .detail = why });
+    }
+
+    /// Whether an entry is the workload's, not the group's own.
+    fn isOp(e: *const entry_mod.Entry) bool {
+        return e.header.entry_type != @backingInt(entry_mod.EntryType.raft_noop) and
+            e.header.entry_type != @backingInt(entry_mod.EntryType.raft_config) and
+            e.header.entry_type != @backingInt(entry_mod.EntryType.repair_skip);
+    }
+
     fn restartNode(self: *Simulator, node: *SimNode) !void {
         const prev_term = node.max_term_seen;
         node.raft.deinit();
@@ -1581,26 +1786,21 @@ pub const Simulator = struct {
         // decisions (restore, watermark gate, stamp halt) through replayOneEntry;
         // the sim's model is the applier below the mark. The skip set is empty
         // (the sim models repairs via self.halt), so the pass-over never runs.
+        const from = self.bootFromSnapshot(node);
+        const snapshot_at = if (from) |f| f.outcome.applied_through else 0;
         var sim_replay: SimReplay = .{ .sim = self, .node = node };
         const empty_skips: repair.Skips = .{};
         const ctx: replay.ReplayCtx = .{
             .raft_log = &node.raft.log,
+            .snapshot_at = snapshot_at,
             .watermark = if (cold) 0 else mark,
             .skips = &empty_skips,
             .shard_id = @intCast(node.id),
             .apply = sim_replay.applier(),
         };
-        var out: replay.ReplayOutcome = .{};
+        var out: replay.ReplayOutcome = if (from) |f| f.outcome else .{};
         for (node.disk.entries.items[0..node.disk.durable_len], 1..) |e, idx| {
-            var entry = entry_mod.buildEntry(
-                @fromBackingInt(@intCast(e.entry_type)),
-                e.flags,
-                e.term,
-                @intCast(idx),
-                e.timestamp_ns,
-                e.payload,
-            );
-            entry.header.crc32c = entry.computeCrc();
+            var entry = node.disk.entryAt(idx);
             replay.replayOneEntry(ctx, &entry, &out);
             // Damage is a restore failure over a hole; the sim writes its durable
             // log in index order, so it never leaves one — a gap is a sim bug.
@@ -1609,6 +1809,7 @@ pub const Simulator = struct {
             // the boot to retry). The sim restores from an in-memory log that never
             // runs short, so it is unreachable here.
             if (out.blocked != null) @panic("sim boot replay hit a resource block");
+            if (idx <= snapshot_at) continue;
             // The configs the log holds set the membership for routing, as
             // production's boot reads the latest config from the restored log.
             if (e.entry_type == @backingInt(entry_mod.EntryType.raft_config)) {
@@ -1644,7 +1845,7 @@ pub const Simulator = struct {
         // Volatile mode keeps the demonstrator of a node with no hard state
         // at all: it restarts at term 0.
         node.raft.current_term = if (self.options.volatile_hard_state) node.disk.term else @max(node.disk.term, node.raft.log.lastTerm());
-        node.raft.commit_index = if (cold) 0 else mark;
+        node.raft.commit_index = @max(node.raft.commit_index, if (cold) 0 else mark);
         if (node.raft.commit_index > 0) self.warm_restarts += 1;
         node.raft.voted_for = node.disk.voted_for;
         if (node.disk.lost_log) {
@@ -2699,6 +2900,7 @@ pub const Simulator = struct {
                 }
                 self.applyEntryModel(node, &e, idx, is_op);
                 node.raft.last_applied = idx;
+                if (self.snapshotsOn(node) and self.snapshot_prng.random().uintLessThan(u16, 1000) < self.scenario.snapshot_permille) self.takeSnapshot(node);
             }
         }
     }

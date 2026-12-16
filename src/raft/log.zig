@@ -87,7 +87,9 @@ pub const RaftLog = struct {
     /// entries only a segment still holds.
     term_runs: std.ArrayListUnmanaged(TermRun),
 
-    /// Snapshot state — after snapshot install, entries before this are gone.
+    /// The snapshot this log continues from, 0 for none: entries at or below
+    /// it are not in the ring and never will be. The durable log may still
+    /// hold them, and reads of them go there.
     snapshot_index: u64,
     snapshot_term: u64,
 
@@ -118,12 +120,10 @@ pub const RaftLog = struct {
 
     // ── Append ──────────────────────────────────────────────────────────
 
-    /// Append an entry to the log. The entry's index must equal `lastIndex() + 1`,
-    /// or `snapshot_index + 1` for the first entry after a snapshot.
-    /// Returns the assigned index.
+    /// Append an entry to the log. The entry's index must equal
+    /// `lastIndex() + 1`. Returns the assigned index.
     pub fn append(self: *RaftLog, e: *const Entry) !u64 {
-        const expected = if (self.last_idx == 0) self.snapshot_index + 1 else self.last_idx + 1;
-        if (e.header.index != expected) return error.IndexGap;
+        if (e.header.index != self.lastIndex() + 1) return error.IndexGap;
 
         // Extend the term index first: a failed run allocation must not leave
         // an entry in the ring that `entryTerm` cannot answer for.
@@ -154,14 +154,25 @@ pub const RaftLog = struct {
     }
 
     /// Get an entry with copy (handles wrap-around in ring buffer), falling
-    /// back to the catch-up source when the ring has evicted it.
+    /// back to the catch-up source when the ring has evicted it, or never
+    /// held it: an index a snapshot covers.
     pub fn getEntryCopy(self: *const RaftLog, index: u64, payload_buf: []u8) ?Entry {
-        if (index > self.last_idx or index < self.first_idx) return null;
-        if (self.ual.readCopy(index, payload_buf)) |e| return e;
+        const covered = self.belowSnapshot(index);
+        if (!covered) {
+            if (index > self.last_idx or index < self.first_idx) return null;
+            if (self.ual.readCopy(index, payload_buf)) |e| return e;
+        }
         const src = self.catch_up orelse return null;
         var one: [1]Entry = undefined;
         if (src.read_range(src.ctx, index, &one, payload_buf).count != 1) return null;
+        if (covered and (one[0].header.index != index or self.entryTerm(index) != one[0].header.term)) return null;
         return one[0];
+    }
+
+    /// Whether a snapshot covers `index`, so only the durable log can hold
+    /// its entry.
+    fn belowSnapshot(self: *const RaftLog, index: u64) bool {
+        return index > 0 and index <= self.snapshot_index;
     }
 
     /// Read one entry for the apply loop, telling a hole from a blocked read.
@@ -183,7 +194,7 @@ pub const RaftLog = struct {
     pub fn entryTerm(self: *const RaftLog, index: u64) ?u64 {
         if (index == 0) return @as(u64, 0);
         if (index == self.snapshot_index) return self.snapshot_term;
-        if (index > self.last_idx) return null;
+        if (index > self.lastIndex()) return null;
         return self.runTerm(index);
     }
 
@@ -214,11 +225,19 @@ pub const RaftLog = struct {
     /// peer's entries can fail for "not now" (a resource or IO failure reading
     /// below the ring), and the caller backs off instead of spinning.
     pub fn getRangeBlocking(self: *const RaftLog, start_index: u64, buf: []Entry, payload_arena: []u8) RangeRead {
-        if (start_index > self.last_idx or start_index < self.first_idx) return .{ .count = 0 };
+        if (start_index > self.lastIndex()) return .{ .count = 0 };
         // readRangeCopy uses an exclusive upper bound, so add 1
-        const end_exclusive = @min(start_index + buf.len, self.last_idx + 1);
-        const from_ring = self.ual.readRangeCopy(start_index, end_exclusive, buf, payload_arena);
-        if (from_ring > 0) return .{ .count = from_ring };
+        const end_exclusive = @min(start_index + buf.len, self.lastIndex() + 1);
+        const covered = self.belowSnapshot(start_index);
+        if (!covered) {
+            if (start_index < self.first_idx) return .{ .count = 0 };
+            const from_ring = self.ual.readRangeCopy(start_index, end_exclusive, buf, payload_arena);
+            if (from_ring > 0) return .{ .count = from_ring };
+        }
+        // Nothing drops the durable log below a snapshot, so a follower
+        // behind one is fed from disk. With no durable log to read there is
+        // none to send, as below the start of any log: never an assert, the
+        // index can be a peer's.
         const src = self.catch_up orelse return .{ .count = 0 };
         // A blocked source returns no entries, as a partial read does; the
         // leader sends what it has and the catch-up resumes after a back-off.
@@ -235,6 +254,9 @@ pub const RaftLog = struct {
             if (e.header.index != start_index + n or self.entryTerm(e.header.index) != e.header.term) break;
         }
         if (n == 0 and r.count > 0) return .{ .count = 0, .blocked = true, .stale = true };
+        // The durable log should hold it and doesn't: a fact about this
+        // disk, so the caller backs off and says so, and does not stop.
+        if (n == 0 and covered) return .{ .count = 0, .blocked = true };
         return .{ .count = n, .blocked = r.blocked };
     }
 
@@ -243,13 +265,21 @@ pub const RaftLog = struct {
     /// Truncate all entries after `after_index`. Used for log conflict resolution
     /// when a follower receives entries that conflict with its log.
     ///
-    /// After truncation, `lastIndex() == after_index`.
+    /// After truncation, `lastIndex() == after_index`. What a snapshot
+    /// covers is committed and applied: a cut into it is corruption, not
+    /// divergence, and going on would leave state no log accounts for.
     pub fn truncateAfter(self: *RaftLog, after_index: u64) void {
+        if (after_index < self.snapshot_index) std.debug.panic("raft log: a cut after index {d} reaches below the snapshot at {d} this log continues from", .{ after_index, self.snapshot_index });
         if (after_index >= self.last_idx) return;
 
         self.ual.truncateAfter(after_index);
         self.trimRunsAbove(after_index);
         self.last_idx = after_index;
+        // Back to the snapshot alone, as the reset left it.
+        if (after_index > 0 and after_index == self.snapshot_index) {
+            self.last_idx = 0;
+            self.first_idx = 0;
+        }
         if (self.last_config_index > after_index) self.last_config_index = 0;
         if (self.ual.readHeader(after_index)) |h| self.last_stamp = h.timestamp_ns;
         if (self.on_truncate) |cb| cb(self.on_truncate_ctx.?, after_index);
@@ -267,7 +297,7 @@ pub const RaftLog = struct {
     /// First index of the term run covering `index`, or null if none does.
     pub fn runStart(self: *const RaftLog, index: u64) ?u64 {
         const runs = self.term_runs.items;
-        if (runs.len == 0 or index < runs[0].first_index or index > self.last_idx) return null;
+        if (runs.len == 0 or index < runs[0].first_index or index > self.lastIndex()) return null;
         var lo: usize = 0;
         var hi: usize = runs.len;
         while (hi - lo > 1) {
@@ -293,14 +323,10 @@ pub const RaftLog = struct {
 
     // ── Queries ─────────────────────────────────────────────────────────
 
-    /// The highest log index (0 if empty).
+    /// The log's end: its last entry, or the snapshot it continues from
+    /// while it holds none above it. 0 for a log of neither. What a vote, a
+    /// next index or a commit compares against.
     pub fn lastIndex(self: *const RaftLog) u64 {
-        return self.last_idx;
-    }
-
-    /// The highest index this log answers for: its last entry, or the
-    /// snapshot it was reset to while it holds none above it.
-    pub fn tip(self: *const RaftLog) u64 {
         return @max(self.last_idx, self.snapshot_index);
     }
 
@@ -322,7 +348,8 @@ pub const RaftLog = struct {
         return self.last_idx - self.first_idx + 1;
     }
 
-    /// Whether the log is empty.
+    /// Whether the log holds no entry. One that continues from a snapshot
+    /// with nothing above it holds none, though its `lastIndex` isn't 0.
     pub fn isEmpty(self: *const RaftLog) bool {
         return self.last_idx == 0;
     }
@@ -347,12 +374,28 @@ pub const RaftLog = struct {
 
     /// Forget every entry and continue from `index` as if a snapshot covered
     /// it: the next append must be `index + 1`, and `entryTerm(index)` is
-    /// `term`. Used at boot when the durable history has a hole.
-    pub fn resetToSnapshot(self: *RaftLog, index: u64, term: u64) void {
+    /// `term`. `stamp` is the stamp of the entry at `index`: the next one
+    /// made here must exceed it, whatever the clock says.
+    ///
+    /// `runs` are the terms of the log the snapshot was taken from, so an
+    /// index below it still has its term; runs past `index` are left out.
+    /// They go where `append` extends them: a term spanning the snapshot
+    /// stays one run, as in a log that never had one. Empty when they
+    /// aren't known, and an index below then has no term. Nothing changes
+    /// on an error.
+    pub fn resetToSnapshot(self: *RaftLog, index: u64, term: u64, stamp: u64, runs: []const TermRun) error{ OutOfMemory, TermMismatch }!void {
+        var kept: usize = runs.len;
+        while (kept > 0 and runs[kept - 1].first_index > index) kept -= 1;
+        if (runs.len > 0 and (kept == 0 or runs[kept - 1].term != term)) return error.TermMismatch;
+        try self.term_runs.ensureTotalCapacity(self.allocator, kept);
+
         self.ual.truncateAfter(0);
         self.term_runs.clearRetainingCapacity();
+        self.term_runs.appendSliceAssumeCapacity(runs[0..kept]);
         self.last_idx = 0;
         self.first_idx = 0;
+        self.last_config_index = 0;
+        self.last_stamp = @max(self.last_stamp, stamp);
         self.recordSnapshot(index, term);
     }
 
@@ -768,7 +811,8 @@ test "raft log: resetToSnapshot forgets the log and continues past the hole" {
     var e7 = makeEntry(.kv_put, 7, 2, "b");
     try testing.expectError(error.IndexGap, log.append(&e7));
 
-    log.resetToSnapshot(6, log.lastTerm());
+    try log.resetToSnapshot(6, log.lastTerm(), 0, &.{});
+    try testing.expectEqual(@as(u64, 6), log.lastIndex());
     try testing.expect(log.isEmpty());
     try testing.expect(log.getEntry(2) == null);
     try testing.expectEqual(@as(u64, 0), log.ual.used());
@@ -944,4 +988,123 @@ test "raft log: a read made elsewhere is sent only as far as this log still hold
     const none = log.getRangeBlocking(2, &buf, &arena);
     try testing.expectEqual(@as(usize, 0), none.count);
     try testing.expect(none.blocked and none.stale and !none.pending);
+}
+
+test "raft log: continued from a snapshot, every index below it keeps its term and a term across it stays one run" {
+    const allocator = testing.allocator;
+    // Terms 1, 1, 3, 3, 3, 4, 4, 4.
+    const terms = [_]u64{ 1, 1, 3, 3, 3, 4, 4, 4 };
+    var whole = try RaftLog.init(allocator, 4096);
+    defer whole.deinit();
+    for (terms, 1..) |t, i| {
+        var e = makeEntry(.kv_put, i, t, "x");
+        _ = try whole.append(&e);
+    }
+    for (1..terms.len + 1) |s| {
+        var log = try RaftLog.init(allocator, 4096);
+        defer log.deinit();
+        try log.resetToSnapshot(s, terms[s - 1], 0, whole.term_runs.items);
+        try testing.expectEqual(@as(u64, s), log.lastIndex());
+        try testing.expectEqual(terms[s - 1], log.lastTerm());
+        try testing.expect(log.entryTerm(s + 1) == null);
+        for (1..s + 1) |i| {
+            try testing.expectEqual(whole.entryTerm(i), log.entryTerm(i));
+            try testing.expectEqual(whole.runStart(i), log.runStart(i));
+        }
+        for (s + 1..terms.len + 1) |i| {
+            var e = makeEntry(.kv_put, i, terms[i - 1], "x");
+            _ = try log.append(&e);
+        }
+        try testing.expectEqualSlices(TermRun, whole.term_runs.items, log.term_runs.items);
+    }
+}
+
+test "raft log: a snapshot whose term isn't its log's changes nothing" {
+    const allocator = testing.allocator;
+    var log = try RaftLog.init(allocator, 4096);
+    defer log.deinit();
+    var e = makeEntry(.kv_put, 1, 1, "x");
+    _ = try log.append(&e);
+    const runs = [_]TermRun{ .{ .first_index = 1, .term = 1 }, .{ .first_index = 6, .term = 2 } };
+    try testing.expectError(error.TermMismatch, log.resetToSnapshot(5, 2, 9, &runs));
+    // None of the runs reaches it.
+    try testing.expectError(error.TermMismatch, log.resetToSnapshot(5, 2, 9, runs[1..]));
+    try testing.expectEqual(@as(u64, 1), log.lastIndex());
+    try testing.expect(log.getEntry(1) != null);
+    try testing.expectEqual(@as(u64, 0), log.last_stamp);
+}
+
+test "raft log: what a snapshot covers is read from the durable log, term for term; one it doesn't hold is blocked, not skipped" {
+    const allocator = testing.allocator;
+    var source = TestSource{};
+    defer source.deinit(allocator);
+    for (1..7) |i| {
+        var e = makeEntry(.kv_put, i, 1, "payload");
+        try source.record(allocator, &e);
+    }
+    var log = try RaftLog.init(allocator, 4096);
+    defer log.deinit();
+    log.catch_up = .{ .ctx = @ptrCast(&source), .read_range = TestSource.readRange };
+    const runs = [_]TermRun{.{ .first_index = 1, .term = 1 }};
+    try log.resetToSnapshot(5, 1, 0, &runs);
+
+    var buf: [8]Entry = undefined;
+    var arena: [256]u8 = undefined;
+    // Through the snapshot and no further: the durable log's 6 isn't this
+    // log's yet.
+    try testing.expectEqual(@as(usize, 4), log.getRange(2, &buf, &arena));
+    try testing.expectEqual(@as(u64, 2), buf[0].header.index);
+    try testing.expectEqual(@as(u64, 5), buf[3].header.index);
+    try testing.expectEqual(@as(u64, 5), log.getEntryCopy(5, &arena).?.header.index);
+    var six = makeEntry(.kv_put, 6, 1, "payload");
+    _ = try log.append(&six);
+    try testing.expectEqual(@as(usize, 5), log.getRange(2, &buf, &arena));
+    try testing.expectEqual(@as(usize, 1), log.getRange(6, &buf, &arena));
+
+    // An entry of another term there is not this log's.
+    source.entries.items[2].header.term = 7;
+    try testing.expect(log.getRangeBlocking(3, &buf, &arena).stale);
+    try testing.expect(log.getEntryCopy(3, &arena) == null);
+    // Gone from disk: blocked, for the caller to back off.
+    source.entries.shrinkRetainingCapacity(1);
+    const gone = log.getRangeBlocking(3, &buf, &arena);
+    try testing.expect(gone.blocked and !gone.stale and gone.count == 0);
+}
+
+test "raft log: reset to a snapshot, a log with no durable log behind it reads nothing the snapshot covers and knows of no config entry" {
+    const allocator = testing.allocator;
+    var log = try RaftLog.init(allocator, 4096);
+    defer log.deinit();
+    var config = makeEntry(.raft_config, 1, 1, "x");
+    _ = try log.append(&config);
+    try testing.expectEqual(@as(u64, 1), log.last_config_index);
+    try log.resetToSnapshot(5, 2, 0, &.{.{ .first_index = 1, .term = 2 }});
+    try testing.expectEqual(@as(u64, 0), log.last_config_index);
+    var buf: [4]Entry = undefined;
+    var arena: [256]u8 = undefined;
+    const r = log.getRangeBlocking(3, &buf, &arena);
+    try testing.expectEqual(@as(usize, 0), r.count);
+    try testing.expect(!r.blocked and !r.pending);
+}
+
+test "raft log: cut back to its snapshot, a log is as the snapshot left it" {
+    const allocator = testing.allocator;
+    var log = try RaftLog.init(allocator, 4096);
+    defer log.deinit();
+    const runs = [_]TermRun{.{ .first_index = 1, .term = 2 }};
+    try log.resetToSnapshot(5, 2, 0, &runs);
+    for (6..9) |i| {
+        var e = makeEntry(.kv_put, i, 3, "x");
+        _ = try log.append(&e);
+    }
+    log.truncateAfter(5);
+    try testing.expectEqual(@as(u64, 5), log.lastIndex());
+    try testing.expectEqual(@as(u64, 2), log.lastTerm());
+    try testing.expectEqual(@as(u64, 0), log.len());
+    try testing.expect(log.isEmpty());
+    try testing.expectEqual(@as(u64, 6), log.start());
+    try testing.expectEqualSlices(TermRun, &runs, log.term_runs.items);
+    var e = makeEntry(.kv_put, 6, 4, "y");
+    _ = try log.append(&e);
+    try testing.expectEqual(@as(u64, 4), log.entryTerm(6).?);
 }

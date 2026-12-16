@@ -374,7 +374,7 @@ jobs:
         run: |
           mode=check
           if [ "${{ github.event_name }}" = pull_request ] && changed=$(git diff --name-only HEAD^1 HEAD) && [ -n "$changed" ]; then
-            if ! grep -qE '^(src/(vopr|raft|replica|storage/ual|stdx|kv|contract|actions|queue|stream|projection|namespace|protocol|workflow|budget)/|src/node/repair\.zig|src/node/replay\.zig|src/storage/persistence\.zig|src/plant\.zig|build\.zig|scripts/vopr-seed-undos\.sh)' <<< "$changed"; then
+            if ! grep -qE '^(src/(vopr|raft|replica|storage/ual|stdx|kv|contract|actions|queue|stream|projection|namespace|protocol|workflow|budget)/|src/node/repair\.zig|src/node/replay\.zig|src/node/snapshot_load\.zig|src/storage/snapshot\.zig|src/storage/persistence\.zig|src/plant\.zig|build\.zig|scripts/vopr-seed-undos\.sh)' <<< "$changed"; then
               mode=compile
             fi
           fi
@@ -446,6 +446,17 @@ jobs:
       - name: Swarm
         run: ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --seed-timeout=120 --out-dir=/tmp/vopr
         timeout-minutes: 20
+      - name: Swarm restarting from snapshots
+        # Most restarts start from the node's newest snapshot and replay the
+        # log after it, held to a replay of the whole log; fails if none did.
+        # On one node too, flushing on an interval, where a snapshot can be
+        # taken past what a crash keeps.
+        run: |
+          ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-snapshots
+          ./zig-out/bin/vopr --iterations=10 --seed=1 --jobs=4 --groups=4 --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-groups-snapshots
+          ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --workflows --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-workflows-snapshots
+          ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --consumer-groups --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-consumer-groups-snapshots
+        timeout-minutes: 30
       - name: Swarm of groups on one node
         # Four groups on one node, each its own log, through a mailbox that
         # drops, duplicates and reorders: every group follows the node's
@@ -597,8 +608,9 @@ jobs:
           seeds=(src/vopr/seeds/*.json)
           [ ${#seeds[@]} -gt 0 ] || { echo "::error::no regression seeds found"; exit 1; }
           for seed in "${seeds[@]}"; do
-            # A scenario doesn't record --groups: the seed's undos row brings it.
-            groups=$(awk -F'\t' -v f="$(basename "$seed")" '$1 == f && $3 ~ /^--groups=/ { print $3 }' src/vopr/seeds/undos.tsv)
+            # A scenario doesn't record --groups: the seed's undos row brings
+            # it, and only it. The row's other flags are in the scenario.
+            groups=$(awk -F'\t' -v f="$(basename "$seed")" '$1 == f { n = split($3, t, " "); for (i = 1; i <= n; i++) if (t[i] ~ /^--groups=/) print t[i] }' src/vopr/seeds/undos.tsv)
             timeout 300 ./zig-out/bin/vopr --scenario-in="$seed" $groups > /tmp/seed.log 2>&1 || {
               tail -40 /tmp/seed.log; echo "::error::$seed failed"; exit 1; }
           done

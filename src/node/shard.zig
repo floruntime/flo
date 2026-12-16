@@ -76,6 +76,7 @@ const KVHandler = @import("../kv/handler.zig").KVHandler;
 const kv_handler_mod = @import("../kv/handler.zig");
 const projection_router = @import("../projection/router.zig");
 const silent_loss = @import("silent_loss.zig");
+const snapshot_load = @import("snapshot_load.zig");
 const apply_marker = @import("apply_marker.zig");
 const offline_mod = @import("offline.zig");
 const qe_caps = @import("../protocol/queue_entries.zig");
@@ -1534,7 +1535,7 @@ pub const Shard = struct {
                 log.err("shard {d}: {s}. This node's copy can no longer be trusted and it takes no part in the group. Stop it, move its data directory aside, and start it again with --join <a live member>", .{ shard_id, damage.reason() });
             }
         } else {
-            try bringUpGroup(raft_node, cluster_role, apply_buf, shard_id, node_id, had_hard_state, config_mark);
+            try bringUpGroup(raft_node, cluster_role, apply_buf, shard_id, node_id, had_hard_state, config_mark, null);
         }
 
         var dispatcher = Dispatcher.init();
@@ -5973,7 +5974,7 @@ pub const Shard = struct {
                 log.warn("shard {d}: the repair at entry {d} was proposed at a halt of entry {d} an earlier repair already went past; it skips nothing, and the shard stays halted at message {d}", .{ self.id, idx, h.index, at_seq });
                 continue;
             }
-            self.skips.add(self.allocator, &skip) catch {
+            self.skips.add(self.allocator, &skip, idx) catch {
                 // Looked at again on the next call.
                 self.skip_scan_from = idx;
                 return false;
@@ -6011,6 +6012,11 @@ pub const Shard = struct {
     /// this log, an entry at or past itself, or another skip skips nothing,
     /// the same on every replica. A replica that applied the entry it names
     /// holds what no other does: false, and the shard is damaged.
+    ///
+    /// Below the log's start is right only while no log starts past 1. In
+    /// one that continues from a snapshot, the snapshot may hold what the
+    /// entry did, and the entry is in the durable log alone: a boot from one
+    /// must read it there before this passes it.
     fn checkSkip(self: *Shard, e: *const entry_mod.Entry) bool {
         const at = e.header.index;
         const skip = repair.Skip.decode(e) orelse {
@@ -6475,8 +6481,9 @@ pub const Shard = struct {
             if (self.snapshot_writer) |*w| {
                 const st = w.stats;
                 for (&sm.snapshot_skipped, [_]u64{ st.skipped_busy, st.skipped_too_large, st.skipped_memory, st.skipped_backing_off, st.skipped_backlog, st.skipped_cooling }) |*m, n| m.store(n, .monotonic);
-                for (&sm.snapshot_ended, [_]u64{ st.written, st.abandoned, st.failed, st.dropped, st.superseded }) |*m, n| m.store(n, .monotonic);
+                for (&sm.snapshot_ended, [_]u64{ st.written, st.abandoned, st.failed, st.dropped, st.superseded, st.already_written }) |*m, n| m.store(n, .monotonic);
                 sm.snapshot_bars_since_root.store(w.bars_since_root, .monotonic);
+                sm.snapshots_above_log.store(st.above, .monotonic);
                 sm.snapshot_root_age_ms.store(if (w.last_root == 0) 0 else nowMs() -| w.last_root_ms, .monotonic);
             }
             sm.ts_points.store(self.ts_handler.ts.pointCount(), .monotonic);
@@ -11143,10 +11150,15 @@ const JOIN_ASK_INTERVAL_MS: u64 = 1000;
 /// Membership at boot comes from the log's latest config entry; a single
 /// node and a first member with nothing in the log lead at once.
 /// `config_mark`: on a cold boot, the watermark its configs commit through.
-fn bringUpGroup(raft: *RaftNode, role: ClusterRole, buf: []u8, shard_id: u16, node_id: u32, had_hard_state: bool, config_mark: u64) !void {
+/// `snapshot_config`: the config of the snapshot the log continues from
+/// (`snapshot_load.Seed`), null for none. The log holds no entry for it, so
+/// without it a node that loaded one would come up as if it never had a group.
+fn bringUpGroup(raft: *RaftNode, role: ClusterRole, buf: []u8, shard_id: u16, node_id: u32, had_hard_state: bool, config_mark: u64, snapshot_config: ?raft_node_mod.ConfigRecord) !void {
     // Everything replay put in the log came from disk.
     raft.markDurable(raft.log.lastIndex());
-    const cfg_index = raft.log.last_config_index;
+    // One in the log is above the snapshot's.
+    const in_log = raft.log.last_config_index;
+    const cfg_index = if (in_log > 0) in_log else if (snapshot_config) |c| c.index else 0;
     // The log is evidence of the term too: a hard state that is missing,
     // or behind it, never lets the node act in a term it already left,
     // alone or in a group: a term it led minted run ids.
@@ -11159,13 +11171,15 @@ fn bringUpGroup(raft: *RaftNode, role: ClusterRole, buf: []u8, shard_id: u16, no
         // A data directory that belonged to a group must not lead alone:
         // it would take writes the group never sees.
         if (cfg_index > 0) {
-            const e = raft.log.getEntryCopy(cfg_index, buf) orelse {
-                log.err("shard {d}: the config entry at index {d} could not be read; refusing to guess whether this data directory belonged to a group", .{ shard_id, cfg_index });
-                return error.MembershipUnreadable;
-            };
-            const cfg = membership.decode(e.payload) orelse {
-                log.err("shard {d}: the config entry at index {d} is not a membership", .{ shard_id, cfg_index });
-                return error.MembershipUnreadable;
+            const cfg = if (in_log == 0) snapshot_config.?.config else cfg: {
+                const e = raft.log.getEntryCopy(cfg_index, buf) orelse {
+                    log.err("shard {d}: the config entry at index {d} could not be read; refusing to guess whether this data directory belonged to a group", .{ shard_id, cfg_index });
+                    return error.MembershipUnreadable;
+                };
+                break :cfg membership.decode(e.payload) orelse {
+                    log.err("shard {d}: the config entry at index {d} is not a membership", .{ shard_id, cfg_index });
+                    return error.MembershipUnreadable;
+                };
             };
             if (cfg.member_count > 1 or !cfg.names(node_id)) {
                 var ids: [membership.MAX_MEMBERS]u32 = undefined;
@@ -11180,18 +11194,22 @@ fn bringUpGroup(raft: *RaftNode, role: ClusterRole, buf: []u8, shard_id: u16, no
     }
     const empty = raft.log.lastIndex() == 0;
     if (cfg_index > 0) {
-        const e = raft.log.getEntryCopy(cfg_index, buf) orelse {
-            log.err("shard {d}: the config entry at index {d} could not be read; refusing to guess the membership", .{ shard_id, cfg_index });
-            return error.MembershipUnreadable;
+        const newest: raft_node_mod.ConfigRecord = if (in_log == 0) snapshot_config.? else newest: {
+            const e = raft.log.getEntryCopy(cfg_index, buf) orelse {
+                log.err("shard {d}: the config entry at index {d} could not be read; refusing to guess the membership", .{ shard_id, cfg_index });
+                return error.MembershipUnreadable;
+            };
+            const cfg = membership.decode(e.payload) orelse {
+                log.err("shard {d}: the config entry at index {d} is not a membership", .{ shard_id, cfg_index });
+                return error.MembershipUnreadable;
+            };
+            break :newest .{ .index = cfg_index, .term = e.header.term, .config = cfg };
         };
-        const cfg = membership.decode(e.payload) orelse {
-            log.err("shard {d}: the config entry at index {d} is not a membership", .{ shard_id, cfg_index });
-            return error.MembershipUnreadable;
-        };
+        const cfg = newest.config;
         raft.setMembership(&cfg, cfg_index);
-        raft.membership_term = e.header.term;
+        raft.membership_term = newest.term;
         try raft.recordConfigsAbove(raft.last_applied, buf);
-        raft.recordConfig(cfg_index, e.header.term, &cfg);
+        raft.recordConfig(cfg_index, newest.term, &cfg);
         if (cfg_index <= raft.last_applied) raft.commitMembership(&cfg, cfg_index);
         // A removed node that forgot its committed configs would answer
         // vouch asks with its founding one, and a member stuck on an old
@@ -11245,22 +11263,10 @@ fn bringUpGroup(raft: *RaftNode, role: ClusterRole, buf: []u8, shard_id: u16, no
     }
 }
 
-/// The config entry committed: what it names is the membership a
-/// truncation falls back to.
+/// The config entry committed.
 fn applyRaftConfig(raft: *RaftNode, entry: *const entry_mod.Entry) persistence_mod.ApplyError!void {
     const cfg = membership.decode(entry.payload) orelse return error.Halt;
-    raft.commitMembership(&cfg, entry.header.index);
-    // The membership as of this apply: `committed_config` can already be ahead
-    // (commit runs before apply), so a read that must match applied state reads
-    // this instead. Set on every replica and on replay, in index order.
-    if (entry.header.index >= raft.applied_config_index) {
-        raft.applied_config = cfg;
-        raft.applied_config_index = entry.header.index;
-    }
-    // At boot, replay applies the committed configs before the group comes
-    // up: a node that lost its hard state checks the committed set even
-    // when its latest config is not.
-    raft.recordConfig(entry.header.index, entry.header.term, &cfg);
+    raft.configApplied(entry.header.index, entry.header.term, &cfg);
     var ids: [membership.MAX_MEMBERS]u32 = undefined;
     var voters: [membership.MAX_MEMBERS]u32 = undefined;
     log.info("Raft: membership committed: {any}, voters {any} (config index {d})", .{ cfg.ids(&ids), cfg.voterIds(&voters), entry.header.index });
@@ -11617,9 +11623,9 @@ const REPLAY_PROGRESS_MS: u64 = 5_000;
 /// diverges (`Shard.checkSkip`): the one window, a repair and an upgrade
 /// at the same moment, widest for a lagging follower.
 ///
-/// A log that starts after a snapshot needs nothing more: a skip comes
-/// after its entry, so a snapshot past the skip covers both, and one
-/// between them leaves a skip for an entry the log no longer holds.
+/// A boot from a snapshot needs them before it loads one: a snapshot taken
+/// between an entry and the repair that skips it may hold what the entry
+/// did, so it is passed over (`snapshot_load.check`).
 fn collectSkips(allocator: std.mem.Allocator, files: []const durable_log_mod.SegmentFile, watermark: u64, skips: *repair.Skips, shard_id: u16) !?silent_loss.Damage {
     for (files) |sf| {
         if (!sf.holds_skip or sf.first_index > watermark) continue;
@@ -11639,7 +11645,7 @@ fn collectSkips(allocator: std.mem.Allocator, files: []const durable_log_mod.Seg
             if (e.header.index > watermark) break;
             const skip = repair.Skip.decode(&e) orelse continue;
             if (skip.index >= e.header.index) continue;
-            try skips.add(allocator, &skip);
+            try skips.add(allocator, &skip, e.header.index);
         }
     }
     return null;
@@ -11715,7 +11721,7 @@ fn replaySegments(
     for (files) |sf| last = @max(last, sf.last_index);
     if (boot.health) |slot| slot.replay_last.store(last, .monotonic);
     var prod: PartitionReplay = .{ .partition = partition, .raft = raft, .marker = marker, .losses = losses, .shard_id = shard_id };
-    const ctx: ReplayCtx = .{ .raft_log = raft_log, .watermark = watermark, .skips = skips, .shard_id = shard_id, .apply = prod.applier() };
+    const ctx: ReplayCtx = .{ .raft_log = raft_log, .snapshot_at = 0, .watermark = watermark, .skips = skips, .shard_id = shard_id, .apply = prod.applier() };
     for (files) |sf| {
         // Before reading and checksumming a whole segment it would not use.
         if (boot.cancelled()) {
@@ -24320,7 +24326,7 @@ test "a shard whose saved term or log runs past the term ceiling refuses to star
         e.header.crc32c = e.computeCrc();
         _ = try raft.log.append(&e);
         var buf: [1024]u8 = undefined;
-        try std.testing.expectError(error.TermSpaceExhausted, bringUpGroup(&raft, .join, &buf, 0, 1, true, 0));
+        try std.testing.expectError(error.TermSpaceExhausted, bringUpGroup(&raft, .join, &buf, 0, 1, true, 0, null));
     }
 }
 
@@ -24336,11 +24342,102 @@ test "a lone node whose hard state is gone leads past its log's last term, never
         _ = try raft.log.append(&e);
     }
     var buf: [1024]u8 = undefined;
-    try bringUpGroup(&raft, .single, &buf, 0, 1, false, 0);
+    try bringUpGroup(&raft, .single, &buf, 0, 1, false, 0, null);
     try std.testing.expect(raft.role == .leader);
     try std.testing.expectEqual(@as(u64, 10), raft.current_term);
     // Its noop follows the log, in the new term.
     try std.testing.expectEqual(@as(u64, 10), raft.log.entryTerm(3).?);
+}
+
+/// A node whose snapshot at 5, in term 2, names `voters` from a config at
+/// index 3, and what it boots on from.
+fn raftFromSnapshot(raft: *RaftNode, voters: []const u32) !snapshot_load.Seed {
+    raft.* = try RaftNode.init(std.testing.allocator, 1, 0, 8192, .{ .durable_commits = true });
+    errdefer raft.deinit();
+    var cb: [membership.MAX_SIZE]u8 = undefined;
+    const cfg = membership.Config.ofVoters(voters);
+    return snapshot_load.seed(raft, &.{
+        .format = 1,
+        .shard_id = 0,
+        .node_id = 1,
+        .s = 5,
+        .term = 2,
+        .entry_crc = 0,
+        .applied_stamp = 500,
+        .last_bar = 0,
+        .bar_bytes = 0,
+        .bar_counted_through = 5,
+        .bar_state_bytes = 0,
+        .config_index = 3,
+        .config_term = 1,
+        .config = membership.encode(&cfg, &cb),
+        .term_runs = &.{ .{ .first_index = 1, .term = 1 }, .{ .first_index = 4, .term = 2 } },
+        .log_total = 0,
+        .log_bytes = &.{},
+        .families = &.{},
+        .pieces = &.{},
+    });
+}
+
+fn appendConfig(raft: *RaftNode, index: u64, term: u64, voters: []const u32) !void {
+    var cb: [membership.MAX_SIZE]u8 = undefined;
+    const cfg = membership.Config.ofVoters(voters);
+    var e = entry_mod.buildEntry(.raft_config, entry_mod.Flags.NONE, term, index, index * 100, membership.encode(&cfg, &cb));
+    e.header.crc32c = e.computeCrc();
+    _ = try raft.log.append(&e);
+}
+
+test "brought up from a snapshot that names a group, with no config in the log after it, a node neither leads alone nor founds a second one" {
+    var buf: [4096]u8 = undefined;
+    {
+        var raft: RaftNode = undefined;
+        const from = try raftFromSnapshot(&raft, &.{ 1, 2 });
+        defer raft.deinit();
+        try std.testing.expectError(error.DataDirWasClustered, bringUpGroup(&raft, .single, &buf, 0, 1, true, 0, from.config));
+        try std.testing.expect(raft.role != .leader);
+    }
+    for ([_]ClusterRole{ .bootstrap, .join }) |role| {
+        var raft: RaftNode = undefined;
+        const from = try raftFromSnapshot(&raft, &.{ 1, 2 });
+        defer raft.deinit();
+        try bringUpGroup(&raft, role, &buf, 0, 1, true, 0, from.config);
+        try std.testing.expect(raft.role == .follower and raft.timer_enabled);
+        try std.testing.expectEqual(@as(u8, 2), raft.clusterSize());
+        try std.testing.expectEqual(@as(u64, 3), raft.membership_index);
+        try std.testing.expectEqual(@as(u64, 1), raft.membership_term);
+        try std.testing.expectEqual(@as(u64, 5), raft.log.lastIndex());
+        try std.testing.expectEqual(@as(u64, 5), raft.commit_index);
+    }
+}
+
+test "brought up alone from a snapshot that names a group, a node leads once the log after it returns to this node only" {
+    var buf: [4096]u8 = undefined;
+    var raft: RaftNode = undefined;
+    const from = try raftFromSnapshot(&raft, &.{ 1, 2 });
+    defer raft.deinit();
+    try appendConfig(&raft, 6, 2, &.{1});
+    try bringUpGroup(&raft, .single, &buf, 0, 1, true, 0, from.config);
+    try std.testing.expect(raft.role == .leader);
+}
+
+test "brought up from a snapshot, a config after it that never committed and is cut leaves the snapshot's" {
+    var buf: [4096]u8 = undefined;
+    var raft: RaftNode = undefined;
+    const from = try raftFromSnapshot(&raft, &.{ 1, 2 });
+    defer raft.deinit();
+    try appendConfig(&raft, 6, 2, &.{ 1, 2, 3 });
+    try bringUpGroup(&raft, .join, &buf, 0, 1, true, 0, from.config);
+    try std.testing.expectEqual(@as(u8, 3), raft.clusterSize());
+    try std.testing.expectEqual(@as(u64, 3), raft.committed_config_index);
+    try std.testing.expectEqual(@as(u8, 2), raft.applied_config.member_count);
+
+    var other = entry_mod.buildEntry(.raft_noop, entry_mod.Flags.NONE, 4, 6, 700, "");
+    other.header.crc32c = other.computeCrc();
+    const resp = try raft.handleAppendEntries(.{ .term = 4, .leader_id = 2, .prev_log_index = 5, .prev_log_term = 2, .entries = &.{other}, .leader_commit = 5 });
+    try std.testing.expect(resp.success);
+    try std.testing.expectEqual(@as(u8, 2), raft.clusterSize());
+    try std.testing.expectEqual(@as(u64, 3), raft.membership_index);
+    try std.testing.expectEqual(@as(u64, 1), raft.membership_term);
 }
 
 test "a shard brought up with configs above its applied index records each of them, in order" {
@@ -32651,16 +32748,20 @@ test "Shard: a second skip for the same entry changes nothing, live or after a r
     try t.init();
     defer t.deinit();
     var h: u64 = 0;
+    var at: u64 = 0;
     {
         var shard = try t.open();
         defer shard.deinit();
         h = try HaltCase.no_applier.propose(&shard);
         try std.testing.expect(!shard.applyCommitted());
         _ = try proposeSkip(&shard, h);
+        at = shard.raft_node.log.lastIndex();
         _ = try proposeSkip(&shard, h);
         try std.testing.expect(shard.applyCommitted());
         try std.testing.expect(shard.halted == null and shard.offline == null);
         try std.testing.expectEqual(@as(usize, 1), shard.skips.named.items.len);
+        // The first repair's own index, which a snapshot is judged by.
+        try std.testing.expectEqual(at, shard.skips.named.items[0].at);
         try shard.flushSegmentToDisk();
     }
     var shard = try t.open();
@@ -32668,6 +32769,7 @@ test "Shard: a second skip for the same entry changes nothing, live or after a r
     shard.applyDeferredTail();
     try std.testing.expect(shard.halted == null and shard.offline == null);
     try std.testing.expectEqual(@as(usize, 1), shard.skips.named.items.len);
+    try std.testing.expectEqual(at, shard.skips.named.items[0].at);
 }
 
 /// Propose a skip of message `seq` of inbound `h` (0: all of it), as a
@@ -33506,7 +33608,7 @@ test "Shard: a peer below everything the leader knows the term of gets heartbeat
     // Stranded inside the log, as below a snapshot: behind, yet it still
     // hears only a heartbeat per interval, not a frame per pump.
     const floor = raft.log.lastIndex() + 5;
-    raft.log.resetToSnapshot(floor, raft.current_term);
+    try raft.log.resetToSnapshot(floor, raft.current_term, 0, &.{});
     var above = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, raft.current_term, floor + 1, 0, "v");
     above.header.crc32c = above.computeCrc();
     _ = try raft.log.append(&above);
@@ -33523,7 +33625,7 @@ test "Shard: a peer below everything the leader knows the term of gets heartbeat
 
     // At the floor itself, reset with no term: no follower can match a
     // term of 0, so it is below the log too.
-    raft.log.resetToSnapshot(floor, 0);
+    try raft.log.resetToSnapshot(floor, 0, 0, &.{});
     p.next_index = floor + 1;
     p.heartbeat_at_ms = 0;
     clearOutbound(&rn);
@@ -33531,7 +33633,7 @@ test "Shard: a peer below everything the leader knows the term of gets heartbeat
     try std.testing.expect(p.below_log);
     try std.testing.expectEqual(@as(u32, 0), (try onlyAppend(&rn)).entry_count);
     clearOutbound(&rn);
-    raft.log.resetToSnapshot(floor, raft.current_term);
+    try raft.log.resetToSnapshot(floor, raft.current_term, 0, &.{});
     _ = try raft.log.append(&above);
 
     // At index 1, below where the log now starts: index 0's term is known,
