@@ -240,6 +240,16 @@ pub const DurableLog = struct {
         self.allocator.free(self.segs_path);
     }
 
+    /// The last index the next flush records as on disk, 0 for none: the
+    /// buffer's, or, where it is empty, that of the entries whose mark a
+    /// failed flush still owes. Never past a pending cut, which the flush
+    /// finishes first.
+    pub fn flushTip(self: *const DurableLog) u64 {
+        if (self.writer.entry_count > 0) return self.writer.last_index;
+        if (self.mark_owed) if (self.active) |*a| return @min(a.last_index, self.pending_cut orelse a.last_index);
+        return 0;
+    }
+
     /// Append the buffered entries to the active segment and sync them, then
     /// record them in its mark under the commit index they were flushed
     /// under: one fdatasync, no new file, unless this flush starts a
@@ -2808,6 +2818,26 @@ test "durable log: a seal that fails before its mark leaves the segment active, 
     const opened = try SegmentReader.initFromFile(testing.allocator, listed[0].path);
     testing.allocator.free(opened.buf);
     try testing.expectEqual(@as(u64, 3), opened.reader.header.last_index);
+}
+
+test "durable log: the entries an owed mark would record stop at a pending cut" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+    try testing.expectEqual(@as(u64, 0), dl.flushTip());
+    try flushRun(&dl, &writer, 1, 3, "first");
+    // Nothing buffered, nothing owed.
+    try testing.expectEqual(@as(u64, 0), dl.flushTip());
+    dl.test_mark_error = error.InputOutput;
+    try testing.expectError(error.MarkUnwritten, flushRun(&dl, &writer, 4, 6, "second"));
+    try testing.expectEqual(@as(u64, 6), dl.flushTip());
+    // A cut that failed too: what lies past it is discarded, not durable.
+    dl.pending_cut = 4;
+    defer dl.pending_cut = null;
+    try testing.expectEqual(@as(u64, 4), dl.flushTip());
 }
 
 test "durable log: a mark that fails to write fails its flush, and the next flush writes it before appending" {
