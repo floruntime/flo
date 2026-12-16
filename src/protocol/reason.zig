@@ -113,8 +113,8 @@ pub const Reason = enum(u16) {
     history_quota = 40,
     /// The namespace is starting runs on this shard faster than its start
     /// rate allows, or the shard's namespaces together are: back off and
-    /// start again. The message names the namespace's id, the shard and the
-    /// rate.
+    /// start again. The message names the namespace's id and the shard, and
+    /// says which: the namespace's own rate, or the shard busy.
     start_rate = 41,
     /// The namespace's runs on this shard, live and completed, are at its
     /// limit here, or the shard's memory for runs is full: delete runs to

@@ -18,11 +18,12 @@ const Answer = struct { status: proto.StatusCode, reason: ?reason.Reason = null,
 /// multi-shard server answers out of order.
 const Conn = struct {
     fd: std.c.fd_t,
+    ns: []const u8 = "",
     buf: [65536]u8 = undefined,
     got: usize = 0,
 
     fn send(self: *Conn, id: u64, op: proto.OpCode, key: []const u8, value: []const u8) !void {
-        const req: proto.Request = .{ .header = proto.RequestHeader.init(op, id), .namespace = "", .key = key, .value = value, .options = "" };
+        const req: proto.Request = .{ .header = proto.RequestHeader.init(op, id), .namespace = self.ns, .key = key, .value = value, .options = "" };
         var frame_buf: [2048]u8 = undefined;
         const frame = try req.serialize(&frame_buf);
         var off: usize = 0;
@@ -127,6 +128,82 @@ test "e2e/workflow_start_rate: on 12 shards a burst of client starts past the ra
     var again: [1]Answer = undefined;
     try conn.collect(&again);
     try testing.expectEqual(proto.StatusCode.ok, again[0].status);
+}
+
+/// `flo_workflow_starts_rate_refused_total` for `by`.
+fn refusedBy(body: []const u8, by: []const u8) !u64 {
+    var b: [96]u8 = undefined;
+    const name = try std.fmt.bufPrint(&b, "\nflo_workflow_starts_rate_refused_total{{by=\"{s}\"}} ", .{by});
+    const rest = body[(std.mem.indexOf(u8, body, name) orelse return error.NoSuchSeries) + name.len ..];
+    return std.fmt.parseInt(u64, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], 10);
+}
+
+test "e2e/workflow_start_rate: a start the shard's rate refuses is told the shard is busy, with no figure, and the metric says what held it" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{
+        .shards = 1,
+        .metrics_enabled = true,
+        .extra_config = "[workflows]\nshard_start_rate = 1\n",
+    } });
+    defer ctx.deinit();
+    var conn: Conn = .{ .fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 2000) };
+    defer _ = std.c.close(conn.fd);
+    try conn.send(1, .workflow_create, "flow", DEF);
+    var created: [1]Answer = undefined;
+    try conn.collect(&created);
+    try testing.expectEqual(proto.StatusCode.ok, created[0].status);
+
+    for (1..STARTS + 1) |id| try conn.send(id, .workflow_start, "flow", "");
+    var answers: [STARTS]Answer = undefined;
+    try conn.collect(&answers);
+    var refused: u64 = 0;
+    for (answers) |a| {
+        if (a.status == .ok) continue;
+        try testing.expectEqual(proto.StatusCode.limit, a.status);
+        try testing.expectEqual(reason.Reason.start_rate, a.reason.?);
+        try testing.expectEqualStrings("limit: shard 0 is busy starting runs: ns 1 may start again shortly", a.message[0..a.message_len]);
+        refused += 1;
+    }
+    try testing.expect(refused > 0);
+
+    var http = try ctx.createMetricsHttp();
+    defer http.deinit();
+    var resp = try http.get("/metrics");
+    defer resp.deinit();
+    try testing.expectEqual(refused, try refusedBy(resp.body, "shard") + try refusedBy(resp.body, "share"));
+    try testing.expectEqual(@as(u64, 0), try refusedBy(resp.body, "namespace"));
+}
+
+test "e2e/workflow_start_rate: at a shard rate of 3, a namespace starts runs while another sends many more just before each of its own" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{
+        .shards = 1,
+        .extra_config = "[workflows]\nshard_start_rate = 3\n",
+    } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "namespace", "create", "light" });
+    var conns: [2]Conn = undefined;
+    for (&conns, [_][]const u8{ "", "light" }) |*c, ns| {
+        c.* = .{ .fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 2000), .ns = ns };
+        try c.send(1, .workflow_create, "flow", DEF);
+        var created: [1]Answer = undefined;
+        try c.collect(&created);
+        try testing.expectEqual(proto.StatusCode.ok, created[0].status);
+    }
+    defer for (conns) |c| {
+        _ = std.c.close(c.fd);
+    };
+    // Six seconds: 18 starts in all, two namespaces, a share of one each.
+    var started: [2]usize = @splat(0);
+    const until = stdx.time.monotonicMs() + 6_000;
+    while (stdx.time.monotonicMs() < until) : (stdx.time.sleep(5 * std.time.ns_per_ms)) {
+        inline for (.{ 8, 1 }, 0..) |n, i| {
+            for (1..n + 1) |id| try conns[i].send(id, .workflow_start, "flow", "");
+            var answers: [n]Answer = undefined;
+            try conns[i].collect(&answers);
+            for (answers) |a| started[i] += @intFromBool(a.status == .ok);
+        }
+    }
+    try testing.expect(started[0] >= 3);
+    try testing.expect(started[1] >= 3);
 }
 
 const TRIGGERED =
