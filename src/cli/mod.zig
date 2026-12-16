@@ -80,6 +80,7 @@ fn buildRoot(allocator: std.mem.Allocator) !*commander.Command {
     const worker = try commands.createWorkerCommand(allocator);
     const repl = try commands.createReplCommand(allocator);
     const namespace = try commands.createNamespaceCommand(allocator);
+    const auth = try commands.createAuthCommand(allocator);
     const workflow = try commands.createWorkflowCommand(allocator);
     const processing = try commands.createProcessingCommand(allocator);
     const ts = try commands.createTsCommand(allocator);
@@ -147,6 +148,7 @@ fn buildRoot(allocator: std.mem.Allocator) !*commander.Command {
 
         // Admin Commands (pre-built)
         .addCommand(namespace)
+        .addCommand(auth)
 
         // Validation (offline)
         .addCommand(validate)

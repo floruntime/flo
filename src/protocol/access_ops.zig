@@ -65,7 +65,7 @@ pub const table = [_]ops.Op{
             .{ .name = "id", .T = Int(u64), .doc = "The principal's id" },
             lagging_shard,
         }),
-        .cli = .{ .expose = .hand, .key = principal_key, .examples = &.{ "flo auth principal create ci", "flo auth principal create ci --grant writer:team-a-*" } },
+        .cli = .{ .expose = .hand, .key = principal_key, .examples = &.{ "flo auth principal create ci", "flo auth principal create ci writer:team-a-* reader:*" } },
         .doc = "Create a principal, with grants and no key; on the admin socket only.",
     },
     .{

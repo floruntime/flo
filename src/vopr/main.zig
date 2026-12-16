@@ -388,7 +388,7 @@ fn runOne(allocator: std.mem.Allocator, args: Args, seed: u64) !bool {
     if (scenario.hasTxnLimits()) printTxnCounts(s.txn);
     if (scenario.pending_read_permille > 0) std.debug.print("[vopr] pending reads served: {d}\n", .{s.pending_reads});
     if (scenario.namespace_creates) std.debug.print("[vopr] namespace creates: proposed={d} catching_up={d} refused={d} stale_host={d}; applied created={d} past_next={d} stale_id={d} (from ready leaders {d}) refused={d}\n", .{ s.ns_submits.proposed, s.ns_submits.catching_up, s.ns_submits.refused, s.ns_submits.stale_host, s.ns.created, s.ns.past_next, s.ns.stale_ids, s.ns_stale_from_ready, s.ns.refusals });
-    if (scenario.access_percent > 0) std.debug.print("[vopr] access entries: applied={d} refused={d} revokes={d} principal_deletes={d}\n", .{ s.access.applied, s.access.refused, s.access.revokes, s.access.principal_deletes });
+    if (scenario.access_percent > 0) std.debug.print("[vopr] access entries: applied={d} refused={d} revokes={d} principal_deletes={d} inits={d} inits_refused={d}\n", .{ s.access.applied, s.access.refused, s.access.revokes, s.access.principal_deletes, s.access.inits, s.access.inits_refused });
     if (scenario.outsider_permille > 0) std.debug.print("[vopr] outsider sent {d} vote requests, {d} appends, {d} term checks\n", .{ sim.outsider_sent[0], sim.outsider_sent[1], sim.outsider_sent[2] });
     if (!s.ok) {
         var vbuf: [16384]u8 = undefined;

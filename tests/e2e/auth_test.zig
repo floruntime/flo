@@ -1,0 +1,275 @@
+//! Principals, keys and grants: managed over the node's admin socket alone,
+//! by its own user, and the first admin's key a node makes when it has none.
+
+const std = @import("std");
+const testing = std.testing;
+const stdx = @import("stdx");
+const src = @import("src");
+const access_ops = src.protocol.access_ops;
+const proto = src.protocol.proto;
+const TestContext = stdx.testing.TestContext;
+
+const KEY_LEN = "flo_key_".len + 16 + 64;
+
+/// Runs `args`, which must exit with `code`; what it printed.
+fn runs(ctx: *TestContext, code: u8, args: []const []const u8) !stdx.testing.CommandResult {
+    var r = try ctx.cli.run(args);
+    errdefer {
+        std.debug.print("flo {s} {s}: exit {d}\nstdout: {s}\nstderr: {s}\n", .{ args[0], args[1], r.exit_code, r.stdout, r.stderr });
+        r.deinit();
+    }
+    try testing.expectEqual(code, r.exit_code);
+    return r;
+}
+
+fn ok(ctx: *TestContext, args: []const []const u8) !void {
+    var r = try runs(ctx, 0, args);
+    r.deinit();
+}
+
+fn expectKey(text: []const u8) !void {
+    try testing.expectEqual(KEY_LEN, text.len);
+    try testing.expect(std.mem.startsWith(u8, text, "flo_key_"));
+}
+
+/// `auth list -o raw`.
+fn listed(ctx: *TestContext) !stdx.testing.CommandResult {
+    return runs(ctx, 0, &.{ "auth", "list", "-o", "raw" });
+}
+
+test "e2e/auth: a principal is made, given a key and grants, and taken apart again, over four shards and a restart" {
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    defer ctx.deinit();
+
+    var made = try runs(ctx, 0, &.{ "auth", "principal", "create", "ci", "writer:team-a-*", "reader:*", "-o", "raw" });
+    defer made.deinit();
+    const id = try std.fmt.parseInt(u64, made.stdoutTrimmed(), 10);
+
+    // The key alone on stdout; its id is the hex after the prefix.
+    var key = try runs(ctx, 0, &.{ "auth", "key", "create", "ci" });
+    defer key.deinit();
+    const text = key.stdoutTrimmed();
+    try expectKey(text);
+    const key_id = try std.fmt.parseInt(u64, text["flo_key_".len..][0..16], 16);
+    var idb: [24]u8 = undefined;
+    const key_arg = try std.fmt.bufPrint(&idb, "{d}", .{key_id});
+
+    var rows_buf: [256]u8 = undefined;
+    const rows = try std.fmt.bufPrint(&rows_buf, "principal\t{d}\tci\tenabled\t1\twriter:team-a-*,reader:*\n", .{id});
+    const key_row = try std.fmt.allocPrint(testing.allocator, "key\t{d}\tci\tlive\n", .{key_id});
+    defer testing.allocator.free(key_row);
+    for (0..2) |round| {
+        if (round == 1) try ctx.restartServer();
+        var l = try listed(ctx);
+        defer l.deinit();
+        errdefer std.debug.print("{s}\n", .{l.stdout});
+        // Grants list in their patterns' order.
+        try testing.expect(l.stdoutContains(rows) or l.stdoutContains("\tci\tenabled\t1\treader:*,writer:team-a-*\n"));
+        try testing.expect(l.stdoutContains(key_row));
+    }
+
+    try ok(ctx, &.{ "auth", "grant", "ci", "admin", "team-a-*" });
+    try ok(ctx, &.{ "auth", "ungrant", "ci", "*" });
+    try ok(ctx, &.{ "auth", "principal", "disable", "ci" });
+    {
+        var l = try listed(ctx);
+        defer l.deinit();
+        try testing.expect(l.stdoutContains("\tci\tdisabled\t1\tadmin:team-a-*\n"));
+    }
+    try ok(ctx, &.{ "auth", "principal", "enable", "ci" });
+
+    // A live key holds its principal, and only a revoked one is deleted.
+    var held = try runs(ctx, 3, &.{ "auth", "principal", "delete", "ci" });
+    held.deinit();
+    var live = try runs(ctx, 3, &.{ "auth", "key", "delete", key_arg });
+    live.deinit();
+    try ok(ctx, &.{ "auth", "key", "revoke", key_arg });
+    try ok(ctx, &.{ "auth", "key", "delete", key_arg });
+    try ok(ctx, &.{ "auth", "ungrant", "ci", "team-a-*" });
+    try ok(ctx, &.{ "auth", "principal", "delete", "ci" });
+    var l = try listed(ctx);
+    defer l.deinit();
+    try testing.expect(!l.stdoutContains("\tci\t"));
+    var gone = try runs(ctx, 1, &.{ "auth", "key", "create", "ci" });
+    defer gone.deinit();
+    try testing.expectEqualStrings("", gone.stdoutTrimmed());
+
+    // Nothing the server wrote down holds a key.
+    const logs = try ctx.readServerLogs();
+    defer testing.allocator.free(logs);
+    try testing.expect(std.mem.indexOf(u8, logs, "flo_key_") == null);
+}
+
+/// Sends every op on principals and keys on `conn`; each must be refused as
+/// the admin socket's alone.
+fn expectAllRefused(conn: *src.cli_client.Client) !void {
+    const sha: [32]u8 = @splat(7);
+    const none: access_ops.Grants.Value = .{ .bytes = "", .count = 0 };
+    inline for (access_ops.table) |op| {
+        errdefer std.debug.print("{s}\n", .{op.name});
+        const body: op.request.Value = if (comptime std.mem.eql(u8, op.name, "auth.principal.create"))
+            .{ .grants = none }
+        else if (comptime std.mem.eql(u8, op.name, "auth.key.create"))
+            .{ .sha256 = &sha }
+        else if (comptime std.mem.startsWith(u8, op.name, "auth.key."))
+            .{ .id = 1 }
+        else if (comptime std.mem.eql(u8, op.name, "auth.grant"))
+            .{ .role = .admin, .pattern = "*" }
+        else if (comptime std.mem.eql(u8, op.name, "auth.ungrant"))
+            .{ .pattern = "*" }
+        else if (comptime std.mem.eql(u8, op.name, "auth.list"))
+            .{ .limit = 10, .principal_cursor = null, .key_cursor = null }
+        else
+            .{};
+        var r = try conn.call(op, "", "ci", body);
+        defer r.deinit();
+        try testing.expectEqual(proto.StatusCode.unauthorized, r.status);
+        try testing.expectEqual(proto.Reason.admin_only, r.reason());
+        try testing.expectEqual(proto.Ran.no, r.refused().?.ran);
+    }
+}
+
+test "e2e/auth: a client port refuses every op on principals and keys, on every shard, and the command sends it none" {
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    defer ctx.deinit();
+    try ok(ctx, &.{ "auth", "principal", "create", "ci" });
+
+    // Enough connections that they don't all land on shard 0.
+    for (0..8) |_| {
+        var conn = src.cli_client.Client.init(testing.allocator, ctx.endpoint);
+        defer conn.deinit();
+        try conn.connect();
+        try expectAllRefused(&conn);
+    }
+    var port_buf: [8]u8 = undefined;
+    const port = try std.fmt.bufPrint(&port_buf, "{d}", .{ctx.getPort()});
+    for ([_][]const []const u8{ &.{ "auth", "list", "--port", port }, &.{ "auth", "key", "create", "ci", "--port", port }, &.{ "auth", "principal", "disable", "ci", "--port", port } }) |args| {
+        var r = try ctx.cli.runRaw(args);
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 3), r.exit_code);
+        try testing.expect(r.stderrContains("nothing was sent"));
+        try testing.expectEqualStrings("", r.stdoutTrimmed());
+    }
+    var l = try listed(ctx);
+    defer l.deinit();
+    try testing.expect(l.stdoutContains("\tci\tenabled\t0\t\n"));
+}
+
+test "e2e/auth: a node with no admin makes one, its key in admin.key for its owner alone, once" {
+    var ctx = try TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    const path = try std.fs.path.joinZ(testing.allocator, &.{ ctx.getDataDir(), "admin.key" });
+    defer testing.allocator.free(path);
+
+    var first: [KEY_LEN]u8 = undefined;
+    try readKey(path, &first);
+    const st = try stdx.fs.statFile(path, .{});
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(@backingInt(st.permissions))) & 0o777);
+    const id = try std.fmt.parseInt(u64, first["flo_key_".len..][0..16], 16);
+    const row = try std.fmt.allocPrint(testing.allocator, "key\t{d}\t", .{id});
+    defer testing.allocator.free(row);
+    {
+        var l = try listed(ctx);
+        defer l.deinit();
+        errdefer std.debug.print("{s}\n", .{l.stdout});
+        try testing.expect(l.stdoutContains(row));
+        try testing.expect(l.stdoutContains("\tadmin:*\n"));
+    }
+
+    // Taken away as the log says to, it isn't made again.
+    stdx.fs.deleteFileAbsolute(path) catch return error.TestUnexpectedResult;
+    try ctx.restartServer();
+    var l = try listed(ctx);
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 1), l.stdoutCount("key\t"));
+    try testing.expect(l.stdoutContains(row));
+    stdx.time.sleep(500 * std.time.ns_per_ms);
+    try testing.expectError(error.FileNotFound, stdx.fs.access(path, .{}));
+}
+
+/// The key in `path`, once the node has written it.
+fn readKey(path: [:0]const u8, out: *[KEY_LEN]u8) !void {
+    const until = stdx.time.monotonicMs() + 10_000;
+    while (stdx.time.monotonicMs() < until) : (stdx.time.sleep(20 * std.time.ns_per_ms)) {
+        const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
+        if (fd < 0) continue;
+        defer _ = std.c.close(fd);
+        if (std.c.read(fd, out, out.len) == out.len) return expectKey(out);
+    }
+    return error.TestNoAdminKey;
+}
+
+test "e2e/auth: a key the operator sets is the first admin's, and one that isn't a key stops the start without being shown" {
+    var generated = blk: {
+        var plain = try TestContext.init(testing.allocator);
+        defer plain.deinit();
+        break :blk try runs(plain, 0, &.{ "auth", "key", "generate" });
+    };
+    defer generated.deinit();
+    const key = generated.stdoutTrimmed();
+    try expectKey(key);
+
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .env = &.{.{ "FLO_ADMIN_KEY", key }} });
+    defer ctx.deinit();
+    const row = try std.fmt.allocPrint(testing.allocator, "key\t{d}\t", .{try std.fmt.parseInt(u64, key["flo_key_".len..][0..16], 16)});
+    defer testing.allocator.free(row);
+    const until = stdx.time.monotonicMs() + 10_000;
+    while (true) {
+        var l = try listed(ctx);
+        defer l.deinit();
+        if (l.stdoutContains(row)) break;
+        if (stdx.time.monotonicMs() > until) return error.TestNoAdmin;
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    }
+    const logs = try ctx.readServerLogs();
+    defer testing.allocator.free(logs);
+    try testing.expect(std.mem.indexOf(u8, logs, key["flo_key_".len..]) == null);
+
+    var env = try stdx.process.currentEnv(testing.allocator);
+    defer env.deinit();
+    try env.put("FLO_ADMIN_KEY", "not-a-key-at-all");
+    var bad = try ctx.cli.runRawIn(&.{ "server", "start", "--port", "0", "--data-dir", "/tmp/flo-e2e-bad-seed" }, &env, null);
+    defer bad.deinit();
+    try testing.expectEqual(@as(u8, 2), bad.exit_code);
+    try testing.expect(bad.stderrContains("FLO_ADMIN_KEY"));
+    try testing.expect(!bad.contains("not-a-key-at-all"));
+}
+
+extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "e2e/auth: another user who can reach the admin socket is closed without an answer" {
+    // Being another user takes root.
+    if (std.c.geteuid() != 0) return error.SkipZigTest;
+    var ctx = try TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    // As on a file system that keeps no modes.
+    const path = try testing.allocator.dupeZ(u8, ctx.server.admin_socket);
+    defer testing.allocator.free(path);
+    try testing.expectEqual(@as(c_int, 0), chmod(path, 0o666));
+
+    const Code = struct {
+        const closed = 10;
+        const answered = 11;
+        const not_reached = 12;
+    };
+    const ask = struct {
+        fn asUser(uid: std.c.uid_t, at: []const u8) !u8 {
+            const pid = std.c.fork();
+            if (pid < 0) return error.ForkFailed;
+            if (pid == 0) {
+                if (std.c.setuid(uid) != 0) std.c._exit(Code.not_reached);
+                const s = stdx.net.unixConnect(at) catch std.c._exit(Code.not_reached);
+                const h = proto.RequestHeader.init(.ping, 1);
+                _ = std.c.write(s.handle, std.mem.asBytes(&h), @sizeOf(proto.RequestHeader));
+                var b: [1]u8 = undefined;
+                std.c._exit(if (std.c.read(s.handle, &b, 1) == 1) Code.answered else Code.closed);
+            }
+            var status: c_int = 0;
+            while (std.c.waitpid(pid, &status, 0) != pid) {}
+            return @intCast((status >> 8) & 0xff);
+        }
+    };
+    try testing.expectEqual(@as(u8, Code.answered), try ask.asUser(0, path));
+    try testing.expectEqual(@as(u8, Code.closed), try ask.asUser(65534, path));
+    try testing.expect(try ctx.serverLogsContain("closed a connection from user 65534"));
+}

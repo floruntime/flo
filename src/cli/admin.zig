@@ -127,6 +127,28 @@ fn usable(ctx: *commander.Context, path: []const u8) commander.Error![]const u8 
     return path;
 }
 
+/// The flags naming the node a command here goes to.
+pub fn flags(b: *commander.Builder) *commander.Builder {
+    return b.stringFlag("config", 'c', "", CONFIG_FLAG_HELP).stringFlag("data-dir", 'd', "", DATA_DIR_FLAG_HELP);
+}
+
+/// `socketPath`, for an op about the node and no namespace: one named with
+/// -n is refused rather than left unread.
+pub fn onlySocketPath(ctx: *commander.Context, buf: []u8) commander.Error![]const u8 {
+    if (ctx.flagChanged("namespace")) return outcome.usage(ctx, "-n/--namespace isn't read here: this command is about the node, not a namespace", .{});
+    return socketPath(ctx, buf);
+}
+
+/// A client on the admin socket, which the caller deinits, for an op no
+/// other port serves. Its endpoint borrows `buf`.
+pub fn openSocket(ctx: *commander.Context, buf: []u8) commander.Error!Client {
+    const path = try onlySocketPath(ctx, buf);
+    var client = Client.init(ctx.allocator, path);
+    errdefer client.deinit();
+    try connectSocket(ctx, &client, path);
+    return client;
+}
+
 /// Connect `client` to the node's admin socket at `path`, saying why not
 /// when it can't. `path` comes only from `target` or `socketPath`, which
 /// have refused a client endpoint named for these commands.
