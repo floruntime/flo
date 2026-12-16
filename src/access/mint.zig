@@ -199,11 +199,15 @@ pub fn startRefusal(m: *const Mint, read: ReadView) error{ AdminKeyMalformed, Ad
 pub fn unusedSeed(m: *const Mint, read: ReadView) void {
     const s = m.seed orelse return;
     const admin = machine.meta(read).admin_key_id;
-    if (!s.set or (m.allowed and admin == 0)) return;
+    if (!s.set or (m.allowed and admin == 0 and m.dir != null)) return;
     defer s.wipe();
     const k = key_text.parse(&s.text).?;
     const row = machine.key(read, k.id);
     const known = if (row) |r| std.mem.eql(u8, r.sha256, &k.sha256) else false;
+    if (m.dir == null) {
+        log.warn("FLO_ADMIN_KEY ignored: this node keeps nothing on disk, so it makes no first admin", .{});
+        return;
+    }
     if (admin == 0) {
         log.warn("FLO_ADMIN_KEY ignored: this node joins a group, whose first member makes the first admin", .{});
         return;

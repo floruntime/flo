@@ -411,6 +411,8 @@ pub const Runtime = struct {
     /// What a test says the bound admin socket looks like, in place of the
     /// file system's answer: no test can make a file system drop a mode.
     test_data_dir: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
+    /// What a test says of `stdx.net.ownUidShared`, in place of the system.
+    test_uid_shared: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {},
     test_admin_file: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
 
     /// Write-ends of shard pipes (slice into pipes for acceptor).
@@ -694,6 +696,12 @@ pub const Runtime = struct {
     pub fn start(self: *Runtime) !void {
         // A runtime started again counts its shards' stop afresh.
         self.stopping = .{};
+        // A start that fails has no use for the first admin's key.
+        errdefer if (self.config.admin_seed) |s| s.wipe();
+        if (if (builtin.is_test) self.test_uid_shared orelse stdx.net.ownUidShared() else stdx.net.ownUidShared()) {
+            log.err("the server won't start as user {d}: in this user namespace every user from outside it shows as that one, so on the admin socket another user would pass for the server's own. Run it as a user the container maps (Docker: --user), or without user-namespace remapping", .{std.c.geteuid()});
+            return error.ServerUserAmbiguous;
+        }
         // Expand a leading `~` to $HOME at the single point where the configured
         // data dir first becomes real directories. Without this, a default or
         // CLI-bypassing `~/.flo/data` would have `makePath` create a literal `~`
@@ -2068,6 +2076,24 @@ test "Runtime: a data directory another user owns or may enter refuses the start
     // As a file system that ignored the chmod would leave it.
     runtime.test_data_dir = .{ .dev = 0, .ino = 0, .mode = 0o040755, .uid = std.c.geteuid(), .ctime_ns = 0 };
     try std.testing.expectError(error.DataDirUnsafe, runtime.start());
+}
+
+test "Runtime: a server whose user others could pass for refuses the start, makes nothing, and wipes the first admin's key" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(parent);
+    const dir = try std.fs.path.join(std.testing.allocator, &.{ parent, "data" });
+    defer std.testing.allocator.free(dir);
+    const key_text = @import("../access/key_text.zig");
+    var seed: key_text.Held = .{ .set = true };
+    try key_text.generate(&seed.text);
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .admin_seed = &seed });
+    defer runtime.deinit();
+    runtime.test_uid_shared = true;
+    try std.testing.expectError(error.ServerUserAmbiguous, runtime.start());
+    try std.testing.expectError(error.FileNotFound, stdx.fs.access(dir, .{}));
+    try std.testing.expect(!seed.set and std.mem.allEqual(u8, &seed.text, 0));
 }
 
 /// The sockets below 1024 this process has open, one bit each.

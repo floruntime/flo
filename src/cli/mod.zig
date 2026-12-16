@@ -64,7 +64,11 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         },
     };
     const code = outcome.exitCode(result);
-    if (code != 0) std.process.exit(code);
+    if (code != 0) {
+        // `main`'s own wipe doesn't run past an exit.
+        seed.held.wipe();
+        std.process.exit(code);
+    }
 }
 
 /// The whole command tree.

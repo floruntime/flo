@@ -21820,7 +21820,12 @@ test "Shard: a key op the leader refused is answered with its refusal though thi
     try std.testing.expectEqual(@as(u64, 0), s0.late_apply_warn_ms);
 }
 
-test "Shard: no op that only an admin socket may send waits for a namespace, so none is held or sent on by that wait" {
+test "Shard: every op that only an admin socket may send runs on the shard it came in on, never sent to another nor held for its namespace" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    // Where the acceptor hands every admin connection.
+    const s0 = &t.two.shards[0];
     var n: usize = 0;
     for (0..proto.MAX_OPCODES) |c| {
         const code: u16 = @intCast(c);
@@ -21834,6 +21839,12 @@ test "Shard: no op that only an admin socket may send waits for a namespace, so 
         // What `askShard0` and the edge's holds take, and `ensureThenRun`.
         try std.testing.expect(!Shard.namespaced(code));
         try std.testing.expect(!dispatcher_mod.opCreates(@fromBackingInt(code)));
+        // Sent to the other shard it would no longer count as an admin's.
+        try std.testing.expect(s0.dispatcher.walk_fn[code] == null);
+        for ([_][]const u8{ "", "orders", "ci", "a", "b", "c", "d", "e" }) |key| {
+            const req: proto.Request = .{ .header = proto.RequestHeader.init(@fromBackingInt(code), 1), .namespace = "", .key = key, .value = "" };
+            try std.testing.expect(s0.resolveTarget(code, req) == .local);
+        }
     }
     try std.testing.expect(n >= 20);
 }
