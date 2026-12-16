@@ -26525,6 +26525,46 @@ test "Shard: alone with async_flush, a flush that only failed to write its mark 
     try std.testing.expectEqual(last, s.shard.accessWatermark());
 }
 
+test "Shard: alone with async_flush, a flush that owes a mark counts what was written since, and across a seal and a new segment" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: GapAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(1, "k0", &buf)).getStatus());
+    try s.settleEmpty();
+    const dl = s.shard.durable_log.?;
+
+    // More is buffered while the mark is owed: the next flush records both.
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(2, "k1", &buf)).getStatus());
+    dl.test_mark_error = error.InputOutput;
+    try std.testing.expectError(error.MarkUnwritten, s.shard.flushSegmentToDisk());
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(3, "k2", &buf)).getStatus());
+    try s.shard.flushSegmentToDisk();
+    try std.testing.expectEqual(s.shard.raft_node.last_applied, s.shard.channelDurable());
+
+    // The same, and that flush seals the segment: none is active after it.
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(4, "k3", &buf)).getStatus());
+    dl.test_mark_error = error.InputOutput;
+    try std.testing.expectError(error.MarkUnwritten, s.shard.flushSegmentToDisk());
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(5, "k4", &buf)).getStatus());
+    dl.max_segment_bytes = 1;
+    try s.shard.flushSegmentToDisk();
+    try std.testing.expect(dl.active == null);
+    const sealed_through = s.shard.raft_node.last_applied;
+    try std.testing.expectEqual(sealed_through, s.shard.channelDurable());
+
+    // The next one starts a new segment, and it is that one's mark that fails.
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(6, "k5", &buf)).getStatus());
+    dl.test_mark_error = error.InputOutput;
+    try std.testing.expectError(error.MarkUnwritten, s.shard.flushSegmentToDisk());
+    try std.testing.expect(dl.active.?.first_index > sealed_through);
+    try std.testing.expectEqual(sealed_through, s.shard.channelDurable());
+    try s.shard.flushSegmentToDisk();
+    try std.testing.expectEqual(s.shard.raft_node.last_applied, s.shard.channelDurable());
+}
+
 test "Shard: a trigger moved to another stream and back goes on from its logged place, live and after a restart alike" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
