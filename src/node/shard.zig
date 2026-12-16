@@ -26074,6 +26074,115 @@ test "actions: a task on its way to a client that closes its side is handed back
     try ClosedTakes.expectClosesNow(client_on, t.cb);
 }
 
+test "actions: a forwarded await asking on from its worker's shard as its client resets, its end never seen first, ends there and doesn't wait again" {
+    var t: TwoShardActions = undefined;
+    try t.init();
+    defer t.deinit();
+    const worker_on = &t.two.shards[0];
+    const client_on = &t.two.shards[1];
+    try forwardedAwait(&t, 30_000);
+    _ = worker_on.drainInbox();
+    try std.testing.expectEqual(@as(usize, 1), worker_on.gathers.inUse());
+    client_on.closeConnection(t.cb.conn.fd);
+    // The word of the close comes before the action's shard answers none.
+    _ = worker_on.drainInbox();
+    t.two.settle();
+    pumpChannels(&t.two);
+    try std.testing.expectEqual(@as(u16, 0), worker_on.waiter_pool.countByKind(.action_await));
+    for (&t.two.shards) |*s| {
+        try std.testing.expectEqual(@as(usize, 0), s.gathers.inUse());
+        try std.testing.expectEqual(@as(usize, 0), s.reply_pool.taken());
+    }
+}
+
+test "actions: a task an await was only told of again, as its client closes its side, stays with the worker that has it" {
+    var t: TwoShardActions = undefined;
+    try t.init();
+    defer t.deinit();
+    const here = &t.two.shards[0];
+    const there = &t.two.shards[1];
+    try t.invoke(1, "\x00job");
+    try t.feedAwait(2, 0, "key-1");
+    t.two.settle();
+    pumpChannels(&t.two);
+    try std.testing.expect((try ActionsHandler.for_tests.task((try nextAnswer(t.ca, here, &t.out)).data)) != null);
+    const taken = ActionsHandler.for_tests.anyRun(there).?;
+    try std.testing.expectEqual(action_machine.Status.leased, taken.status);
+
+    // The same request again: its first pass looks only for what it took.
+    try t.feedAwait(3, 0, "key-1");
+    try std.testing.expectEqual(@as(usize, 1), here.gathers.inUse());
+    here.notePeerClosed(t.ca.conn.fd, t.ca.conn);
+    t.two.settle();
+    pumpChannels(&t.two);
+    const run = ActionsHandler.for_tests.anyRun(there).?;
+    try std.testing.expectEqual(action_machine.Status.leased, run.status);
+    try std.testing.expectEqual(taken.deliveries, run.deliveries);
+    try ClosedTakes.expectNoTask(here, t.ca, 3);
+    try ClosedTakes.expectClosesNow(here, t.ca);
+}
+
+test "Shard: a dequeue held for a leader is answered empty as its client closes its side; a held write, and a dequeue a leader has, are left" {
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var rn = try RaftNetwork.init(std.testing.allocator, 8, 0, 9000, .{ 127, 0, 0, 1 }, "s");
+    defer rn.deinit();
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 8, .join, .{}, .{});
+    defer shard.deinit();
+    shard.raft_network = &rn;
+    const c = try TestClient.open(&shard);
+    defer _ = std.c.close(c.pair[1]);
+    const take = try ClosedTakes.dequeueBody(60_000, true);
+    shard.runRequest(c.conn, testReq(.queue_dequeue, 1, "", "q", take, ""), .client);
+    shard.runRequest(c.conn, testReq(.queue_dequeue, 2, "", "q", take, ""), .client);
+    shard.runRequest(c.conn, testReq(.kv_put, 3, "", "k", "v", ""), .client);
+    try std.testing.expectEqual(@as(u32, 3), shard.forward_count);
+    for (shard.forwards) |*f| if (f.active and f.request_id == 2) {
+        f.sent_to = 2;
+    };
+
+    shard.notePeerClosed(c.conn.fd, c.conn);
+    try ClosedTakes.expectEmptyDequeue(&shard, c, 1);
+    try std.testing.expectEqual(@as(u32, 2), shard.forward_count);
+    for (shard.forwards) |*f| try std.testing.expect(!f.active or f.request_id != 1);
+    try std.testing.expectEqual(@as(u64, 2), shard.owedTo(c.conn));
+}
+
+test "Shard: a held group read run on the proxy after its client closed its side takes nothing; before, it takes" {
+    const group_consumer = "\x01\x00" ++ "g" ++ "\x01\x00" ++ "c";
+    for ([_]bool{ false, true }) |closed| {
+        var t: QueuesTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const s = &t.a.shard;
+        const c = t.a.c;
+        var buf: [4096]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        s.runRequest(c.conn, testReq(.stream_append, 49, proto.DEFAULT_NAMESPACE, "s", "\x01\x00\x00\x00" ++ "\x04\x00\x00\x00" ++ "work" ++ "\x00\x00", ""), .client);
+        _ = s.applyCommitted();
+        try ParkTest.responses(s, c.conn, c.pair[1], &buf, &one);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+
+        const frame = try Shard.serializeRequest(std.testing.allocator, testReq(.stream_group_read, 50, proto.DEFAULT_NAMESPACE, "s", group_consumer, ""));
+        defer std.testing.allocator.free(frame);
+        if (closed) c.conn.peer_closed = true;
+        s.runHeld(frame, c.conn.replyTo(), 50);
+        _ = s.applyCommitted();
+        c.conn.peer_closed = false;
+        try ParkTest.responses(s, c.conn, c.pair[1], &buf, &one);
+        try std.testing.expectEqual(@as(u64, 50), one[0].header.request_id);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+        try std.testing.expectEqual(!closed, std.mem.indexOf(u8, one[0].data, "work") != null);
+
+        // The next read gets the record only if that one didn't.
+        s.runRequest(c.conn, testReq(.stream_group_read, 51, proto.DEFAULT_NAMESPACE, "s", group_consumer, ""), .client);
+        _ = s.applyCommitted();
+        try ParkTest.responses(s, c.conn, c.pair[1], &buf, &one);
+        try std.testing.expectEqual(closed, std.mem.indexOf(u8, one[0].data, "work") != null);
+    }
+}
+
 test "queues: a message taken for a client closed at the end of its linger, while a snapshot still held its deliver's apply, is leased and not completed" {
     var t: QueuesTest = undefined;
     try t.init();
