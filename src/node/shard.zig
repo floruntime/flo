@@ -26992,7 +26992,7 @@ test "Shard: a held dequeue run on the proxy after its client closed its side ta
         const frame = try Shard.serializeRequest(std.testing.allocator, testReq(.queue_dequeue, 50, proto.DEFAULT_NAMESPACE, "q", try ClosedTakes.dequeueBody(0, true), ""));
         defer std.testing.allocator.free(frame);
         if (closed) t.a.c.conn.peer_closed = true;
-        s.runHeld(frame, t.a.c.conn.replyTo(), 50);
+        s.runHeld(frame, t.a.c.conn.replyTo(), 50, .held);
         _ = s.applyCommitted();
         t.a.c.conn.peer_closed = false;
         try std.testing.expectEqual(closed, t.msg(1) != null);
@@ -27283,7 +27283,7 @@ test "Shard: a held group read run on the proxy after its client closed its side
         const frame = try Shard.serializeRequest(std.testing.allocator, testReq(.stream_group_read, 50, proto.DEFAULT_NAMESPACE, "s", group_consumer, ""));
         defer std.testing.allocator.free(frame);
         if (closed) c.conn.peer_closed = true;
-        s.runHeld(frame, c.conn.replyTo(), 50);
+        s.runHeld(frame, c.conn.replyTo(), 50, .held);
         _ = s.applyCommitted();
         c.conn.peer_closed = false;
         try ParkTest.responses(s, c.conn, c.pair[1], &buf, &one);
