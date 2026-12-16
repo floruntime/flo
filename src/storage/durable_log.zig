@@ -240,6 +240,15 @@ pub const DurableLog = struct {
         self.allocator.free(self.segs_path);
     }
 
+    /// The last index the next flush records as on disk, 0 for none: the
+    /// buffer's, or, where it is empty, that of the entries whose mark a
+    /// failed flush still owes.
+    pub fn flushTip(self: *const DurableLog) u64 {
+        if (self.writer.entry_count > 0) return self.writer.last_index;
+        if (self.mark_owed) if (self.active) |*a| return a.last_index;
+        return 0;
+    }
+
     /// Append the buffered entries to the active segment and sync them, then
     /// record them in its mark under the commit index they were flushed
     /// under: one fdatasync, no new file, unless this flush starts a

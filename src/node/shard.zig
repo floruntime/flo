@@ -1707,7 +1707,7 @@ pub const Shard = struct {
         const started = nowMs();
         defer self.tick_flush_ms += nowMs() -| started;
         try self.rebufferGap(dl.writer);
-        const tip = dl.writer.last_index;
+        const tip = dl.flushTip();
         try dl.flush(self.raft_node.commit_index);
         // Flushes are reaching disk again: end the failing run.
         self.flushes_failing_since_ms = 0;
