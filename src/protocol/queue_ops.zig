@@ -188,7 +188,7 @@ pub const table = [_]ops.Op{
             .{ .name = "count", .T = Defaulted(schema.Range(u32, 1, MAX_BATCH), 1), .doc = "Most messages to take" },
             .{ .name = "lease_ms", .T = schema.Optional(qe.LeaseMs), .doc = "How long they're held without a touch; 30 s when none is named" },
             .{ .name = "block_ms", .T = Defaulted(schema.DurationMs(MAX_WAIT_MS), 0), .doc = "How long to wait for a message; 0 answers at once" },
-            .{ .name = "ack", .T = Defaulted(schema.Bool, false), .doc = "Complete them as they're taken, a one-shot consume; if the leader fails in between, they come back once their lease runs out" },
+            .{ .name = "ack", .T = Defaulted(schema.Bool, false), .doc = "Complete them as they're taken, before they're sent: if the client disconnects before reading the answer, they're lost. If the leader fails in between, they come back once their lease runs out" },
         }),
         .response = Record(&.{
             .{ .name = "messages", .T = Messages, .doc = "The messages taken, or none" },
@@ -197,7 +197,7 @@ pub const table = [_]ops.Op{
             .{ .name = "expires_at_ms", .T = Int(i64), .doc = "When the lease runs out without a touch, in Unix milliseconds; 0 when no message was taken, or with ack" },
         }),
         .cli = .{ .expose = .hand, .key = .{ .name = "queue", .doc = "The queue's name" } },
-        .doc = "Take a queue's next ready messages, leased until completed, failed or expired. With ack, answered once their complete applies.",
+        .doc = "Take a queue's next ready messages, leased until completed, failed or expired. If the client disconnects before reading them, that counts as a failed attempt when the lease runs out. With ack, answered once their complete applies.",
     },
     .{
         .name = "queue.complete",
