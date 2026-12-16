@@ -469,8 +469,6 @@ pub fn sweep(a: Allocator, shard_dir: []const u8) Error!void {
     if (any) try sync(o.snaps, .snapshots_dir_synced);
 }
 
-/// Deletes every snapshot whose index is in `from..=through`, with or
-/// without a root. No `snapshots/` is nothing to delete.
 /// Deletes the directory at `s` if it has no root: what a snapshot that
 /// got none leaves. One with a root is left, whoever asks. The caller
 /// can't know the root isn't another's: its own begin may never have run,
@@ -490,6 +488,8 @@ pub fn dropUnrooted(shard_dir: []const u8, s: u64) Error!void {
     try sync(o.snaps, .snapshots_dir_synced);
 }
 
+/// Deletes every snapshot whose index is in `from..=through`, with or
+/// without a root. No `snapshots/` is nothing to delete.
 pub fn drop(a: Allocator, shard_dir: []const u8, from: u64, through: u64) Error!void {
     const o = Open.init(shard_dir, false) catch |err| return if (err == error.NotFound) {} else err;
     defer o.deinit();

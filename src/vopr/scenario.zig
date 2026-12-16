@@ -209,6 +209,10 @@ pub const Scenario = struct {
     /// within `pending_read_max_ticks`, out of order across peers.
     pending_read_permille: u16 = 0,
     pending_read_max_ticks: u32 = 0,
+    /// Permille of the entries a node applies that it snapshots after; most
+    /// of its restarts then start from its newest one and replay the rest of
+    /// its log. 0, and nothing is drawn for it.
+    snapshot_permille: u16 = 0,
     /// Each node's own limit on a KV transaction's ops, indexed by id - 1: a
     /// model of `[kv] max_txn_ops`. A leader proposes only batches within its
     /// own, and every replica applies whatever committed. All 0, the workload
@@ -343,6 +347,17 @@ pub const Scenario = struct {
         s.wipe_permille = 0;
         s.max_lost_nodes = 1;
         s.outsider_permille = 0;
+    }
+
+    /// Beside any slice: nodes that snapshot, and crash often enough to start
+    /// from one. A group's log is durable before it commits, since a member
+    /// of one that flushes on an interval doesn't start from a snapshot
+    /// (`Simulator.snapshotsOn`); a lone node keeps the mode it drew.
+    pub fn addSnapshots(s: *Scenario) void {
+        s.snapshot_permille = 20;
+        if (s.node_count > 1) s.durability = .sync;
+        s.crash_permille = @max(s.crash_permille, 1);
+        s.restart_permille = @max(s.restart_permille, 20);
     }
 
     /// Draw each node a limit, with one node at the built-in most, and another
@@ -615,10 +630,11 @@ pub const Scenario = struct {
             \\  "apply_lag_max_ms": {d},
             \\  "pending_read_permille": {d},
             \\  "pending_read_max_ticks": {d},
+            \\  "snapshot_permille": {d},
             \\  "txn_limits": [{d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}]
             \\}}
             \\
-        , .{ self.repair_halt, self.action_percent, self.queue_percent, self.group_percent, self.processing_percent, self.workflow_percent, self.kv_reap_percent, self.bulk_delete_percent, self.quota_percent, self.access_percent, self.memory_share, self.stream_config_percent, self.namespace_creates, self.apply_lag_permille, self.apply_lag_max_ms, self.pending_read_permille, self.pending_read_max_ticks, self.txn_limits[0], self.txn_limits[1], self.txn_limits[2], self.txn_limits[3], self.txn_limits[4], self.txn_limits[5], self.txn_limits[6], self.txn_limits[7] });
+        , .{ self.repair_halt, self.action_percent, self.queue_percent, self.group_percent, self.processing_percent, self.workflow_percent, self.kv_reap_percent, self.bulk_delete_percent, self.quota_percent, self.access_percent, self.memory_share, self.stream_config_percent, self.namespace_creates, self.apply_lag_permille, self.apply_lag_max_ms, self.pending_read_permille, self.pending_read_max_ticks, self.snapshot_permille, self.txn_limits[0], self.txn_limits[1], self.txn_limits[2], self.txn_limits[3], self.txn_limits[4], self.txn_limits[5], self.txn_limits[6], self.txn_limits[7] });
     }
 
     /// Parse a scenario back from `writeJson` output — the pin format.
@@ -690,6 +706,7 @@ pub const Scenario = struct {
             .apply_lag_max_ms = if (obj.get("apply_lag_max_ms") == null) 0 else try jsonInt(u32, obj, "apply_lag_max_ms"),
             .pending_read_permille = if (obj.get("pending_read_permille") == null) 0 else try jsonInt(u16, obj, "pending_read_permille"),
             .pending_read_max_ticks = if (obj.get("pending_read_max_ticks") == null) 0 else try jsonInt(u32, obj, "pending_read_max_ticks"),
+            .snapshot_permille = if (obj.get("snapshot_permille") == null) 0 else try jsonInt(u16, obj, "snapshot_permille"),
             .txn_limits = try jsonTxnLimits(obj),
         };
         if (!scenario.validTxnLimits()) return error.InvalidField;
@@ -923,7 +940,8 @@ test "vopr scenario: json emit parses and fields pair correctly" {
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
-    try testing.expectEqual(@as(usize, 50), obj.count());
+    try testing.expectEqual(@as(usize, 51), obj.count());
+    try testing.expectEqual(@as(i64, s.snapshot_permille), obj.get("snapshot_permille").?.integer);
     try testing.expectEqual(@as(usize, MAX_NODES), obj.get("txn_limits").?.array.items.len);
     try testing.expectEqual(s.repair_halt, obj.get("repair_halt").?.bool);
     try testing.expectEqual(@as(i64, s.action_percent), obj.get("action_percent").?.integer);
@@ -985,4 +1003,22 @@ test "vopr scenario: the catching-up slice creates namespaces and lags, and roun
     try testing.expectEqual(s, try Scenario.fromJsonSlice(testing.allocator, w.buffered()));
     const plain = Scenario.fromSeed(9);
     try testing.expect(!plain.namespace_creates and plain.apply_lag_permille == 0);
+}
+
+test "vopr scenario: snapshots beside a slice round-trip, and put a group on durable commits" {
+    var s = Scenario.queues(9);
+    s.durability = .async_flush;
+    s.addSnapshots();
+    try testing.expect(s.snapshot_permille > 0 and s.durability == .sync);
+    var one = Scenario.queues(9);
+    one.durability = .async_flush;
+    one.makeOneNode();
+    one.addSnapshots();
+    try testing.expect(one.durability == .async_flush);
+
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try s.writeJson(&w);
+    const back = try Scenario.fromJsonSlice(testing.allocator, w.buffered());
+    try testing.expectEqual(s.snapshot_permille, back.snapshot_permille);
 }

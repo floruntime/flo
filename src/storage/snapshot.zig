@@ -18,6 +18,7 @@
 const std = @import("std");
 const store_mod = @import("../contract/store.zig");
 const checksum_mod = @import("../util/checksum.zig");
+const plant = @import("../plant.zig");
 const Allocator = std.mem.Allocator;
 const Store = store_mod.Store;
 
@@ -196,6 +197,17 @@ const Reader = struct {
     }
 };
 
+/// The layout version of a root whose checksum holds, whichever it is; null
+/// for bytes that aren't a whole root. Says why a root `decodeRoot` refuses
+/// isn't damaged.
+pub fn rootVersion(bytes: []const u8) ?u16 {
+    if (bytes.len < ROOT_MAGIC.len + 2 + 4) return null;
+    const body = bytes[0 .. bytes.len - 4];
+    if (!std.mem.eql(u8, body[0..ROOT_MAGIC.len], ROOT_MAGIC)) return null;
+    if (std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little) != checksum_mod.checksum(body)) return null;
+    return std.mem.readInt(u16, body[ROOT_MAGIC.len..][0..2], .little);
+}
+
 /// A root read back. Its lists live in `arena`; `config` points into
 /// `bytes`. Corrupt unless the checksum, the layout and the digest all hold.
 pub fn decodeRoot(arena: Allocator, bytes: []const u8) Error!Root {
@@ -325,7 +337,8 @@ pub const Encoder = struct {
         const start = out.items.len;
         while (self.fam < store_mod.MAX_FAMILIES) {
             const f = self.store.family(self.fam);
-            if (f.count == 0) {
+            // The KV machine's values, which every workload writes.
+            if (f.count == 0 or (plant.is(.snapshot_drops_family) and self.fam == 10)) {
                 self.fam += 1;
                 continue;
             }

@@ -415,7 +415,7 @@ const MemberSet = struct {
 
 /// A config entry the log holds: what the term check reads, so it does not
 /// depend on the owner having applied the entry yet.
-const ConfigRecord = struct {
+pub const ConfigRecord = struct {
     index: u64,
     term: u64,
     config: membership.Config,
@@ -541,7 +541,7 @@ pub const RaftNode = struct {
     committed_config_index: u64 = 0,
     /// The config as of `last_applied`. `committed_config` moves at commit,
     /// which runs ahead of apply on a lagging replica; this moves only when a
-    /// config entry applies (set in the shard's `applyRaftConfig`), so a read
+    /// config entry applies (`configApplied`), so a read
     /// that must match the applied store — the memory budget — joins against a
     /// membership that is exactly as of the applied index, the same on every
     /// replica and on replay.
@@ -762,6 +762,24 @@ pub const RaftNode = struct {
         if (index < self.committed_config_index) return;
         self.committed_config = cfg.*;
         self.committed_config_index = index;
+    }
+
+    /// The owner applied the config entry at `index`, or loaded a snapshot
+    /// whose newest one it is: what it names is the membership a truncation
+    /// falls back to.
+    pub fn configApplied(self: *RaftNode, index: u64, term: u64, cfg: *const membership.Config) void {
+        self.commitMembership(cfg, index);
+        // The membership as of this apply: `committed_config` can already be ahead
+        // (commit runs before apply), so a read that must match applied state reads
+        // this instead. Set on every replica and on replay, in index order.
+        if (index >= self.applied_config_index) {
+            self.applied_config = cfg.*;
+            self.applied_config_index = index;
+        }
+        // At boot, replay applies the committed configs before the group comes
+        // up: a node that lost its hard state checks the committed set even
+        // when its latest config is not.
+        self.recordConfig(index, term, cfg);
     }
 
     /// Commit reaches `idx`. The committed config is the newest config in
@@ -1426,7 +1444,7 @@ pub const RaftNode = struct {
                     self.conflict_index = req.prev_log_index;
                     return error.CommittedConflict;
                 }
-                const tip = self.log.tip();
+                const tip = self.log.lastIndex();
                 const run_start = if (req.prev_log_index > tip) tip else (self.log.runStart(req.prev_log_index) orelse req.prev_log_index) -| 1;
                 // Never below commit: a committed prefix and a conflicting
                 // tail can share one term run, and a hint at its start would
@@ -1466,8 +1484,9 @@ pub const RaftNode = struct {
                         self.conflict_index = e.header.index;
                         // Committed history is never truncated when commits
                         // are durable; otherwise the log follows the leader
-                        // and commit and apply rewind to the cut.
-                        if (self.config.durable_commits) return error.CommittedConflict;
+                        // and commit and apply rewind to the cut. Not into
+                        // what a snapshot covers: no log is left to rewind.
+                        if (self.config.durable_commits or e.header.index <= self.log.snapshot_index) return error.CommittedConflict;
                         const cut = e.header.index - 1;
                         log.err("Raft: leader {d} (term {d}) conflicts with committed index {d}; committed history was lost by a quorum, rewinding commit from {d} to {d}", .{ req.leader_id, req.term, e.header.index, self.commit_index, cut });
                         self.committed_conflicts += 1;
@@ -3906,7 +3925,7 @@ test "raft node: a follower reset to a snapshot that kept no term refuses the le
     for ([_]bool{ true, false }) |durable| {
         var follower = try RaftNode.init(testing.allocator, 2, 1, 16384, .{ .durable_commits = durable });
         defer follower.deinit();
-        follower.log.resetToSnapshot(10, 0);
+        try follower.log.resetToSnapshot(10, 0, 0, &.{});
         follower.commit_index = 10;
         follower.current_term = 2;
         // The leader holds index 10 in term 1: refused with a hint at 10,
@@ -3920,10 +3939,10 @@ test "raft node: a follower reset to a snapshot that kept no term refuses the le
 test "raft node: a follower reset to a snapshot hints the snapshot, not 0" {
     var follower = try RaftNode.init(testing.allocator, 2, 1, 16384, .{});
     defer follower.deinit();
-    follower.log.resetToSnapshot(10, 1);
+    try follower.log.resetToSnapshot(10, 1, 0, &.{});
     follower.commit_index = 10;
     follower.current_term = 2;
-    try testing.expectEqual(@as(u64, 0), follower.log.lastIndex());
+    try testing.expectEqual(@as(u64, 10), follower.log.lastIndex());
     const past = try follower.handleAppendEntries(.{ .term = 2, .leader_id = 1, .prev_log_index = 15, .prev_log_term = 2, .entries = &.{}, .leader_commit = 10 });
     try testing.expect(!past.success);
     try testing.expectEqual(@as(u64, 10), past.hint_index);
@@ -5506,4 +5525,118 @@ test "raft node: a node with no log takes a leader's term past the window; one w
     const refused = try node.handleAppendEntries(.{ .term = before + far, .leader_id = 2, .prev_log_index = 0, .prev_log_term = 0, .entries = &.{}, .leader_commit = 0 });
     try testing.expect(!refused.success);
     try testing.expectEqual(before, node.current_term);
+}
+
+/// A node as a restart from a snapshot at 10, term 2, leaves it with no
+/// entry above: the log ends there, all of it committed and applied.
+fn fromSnapshot(id: NodeId, clock: *TestClock) !RaftNode {
+    var node = try RaftNode.init(testing.allocator, id, 1, 16384, .{});
+    errdefer node.deinit();
+    node.wall_clock = clock.wall();
+    const runs = [_]raft_log.TermRun{ .{ .first_index = 1, .term = 1 }, .{ .first_index = 4, .term = 2 } };
+    try node.log.resetToSnapshot(10, 2, 5_000, &runs);
+    node.commit_index = 10;
+    node.last_applied = 10;
+    node.current_term = 2;
+    node.markDurable(node.log.lastIndex());
+    return node;
+}
+
+test "raft node: alone, restarted from a snapshot with nothing above it, its first entry is the one after, stamped past the snapshot's though the clock is behind" {
+    var clock: TestClock = .{ .ns = 100 };
+    var node = try fromSnapshot(1, &clock);
+    defer node.deinit();
+    try testing.expectEqual(@as(u64, 10), node.durable_index);
+    try node.bootstrap();
+    try testing.expectEqual(@as(u64, 10), node.ready_index);
+    try testing.expectEqual(@as(u64, 11), node.log.lastIndex());
+    try testing.expectEqual(@as(u64, 3), node.log.lastTerm());
+    try testing.expect(node.log.last_stamp > 5_000);
+    const r = try node.propose(.kv_put, 0, "v");
+    try testing.expectEqual(@as(u64, 12), r.index);
+}
+
+test "raft node: restarted from a snapshot with nothing above it, a leader's room for proposals counts from the snapshot" {
+    var clock: TestClock = .{ .ns = 100 };
+    var node = try fromSnapshot(1, &clock);
+    defer node.deinit();
+    // Before any entry of its own is in the log.
+    node.role = .leader;
+    const r = try node.propose(.kv_put, 0, "v");
+    try testing.expectEqual(@as(u64, 11), r.index);
+}
+
+test "raft node: restarted from a snapshot with nothing above it, a node votes only for a log that reaches it, and campaigns with its index" {
+    var clock: TestClock = .{ .ns = 100 };
+    for ([_]struct { last: u64, term: u64, grant: bool }{
+        .{ .last = 9, .term = 2, .grant = false },
+        .{ .last = 50, .term = 1, .grant = false },
+        .{ .last = 10, .term = 2, .grant = true },
+    }) |c| {
+        var voter = try fromSnapshot(2, &clock);
+        defer voter.deinit();
+        voter.addPeer(1);
+        const resp = voter.handleVoteRequest(.{ .term = 3, .candidate_id = 1, .last_log_index = c.last, .last_log_term = c.term });
+        try testing.expectEqual(c.grant, resp.vote_granted);
+    }
+    var candidate = try fromSnapshot(1, &clock);
+    defer candidate.deinit();
+    candidate.addPeer(2);
+    candidate.addPeer(3);
+    const req = candidacy(&candidate).?;
+    try testing.expectEqual(@as(u64, 10), req.last_log_index);
+    try testing.expectEqual(@as(u64, 2), req.last_log_term);
+
+    // Elected, its no-op is the entry after the snapshot, and commits.
+    try testing.expect(candidate.handleVoteResponse(.{ .term = candidate.current_term, .vote_granted = true, .from = 2 }) == .won);
+    try testing.expectEqual(@as(u64, 11), candidate.log.lastIndex());
+    candidate.markDurable(11);
+    ackAll(&candidate, 2);
+    try testing.expectEqual(@as(u64, 11), candidate.commit_index);
+}
+
+test "raft node: a leader that disagrees with what a snapshot covers is refused and nothing moves, whether commits are durable or not" {
+    for ([_]bool{ true, false }) |durable| {
+        var clock: TestClock = .{ .ns = 100 };
+        var node = try fromSnapshot(2, &clock);
+        defer node.deinit();
+        node.config.durable_commits = durable;
+        node.addPeer(1);
+        var above = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 2, 11, 6_000, "v");
+        above.header.crc32c = above.computeCrc();
+        _ = try node.log.append(&above);
+
+        // It agrees on the entry before the snapshot's, not on that one.
+        const before = node.log.entryTerm(9).?;
+        var other = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 3, 10, 5_500, "w");
+        other.header.crc32c = other.computeCrc();
+        try testing.expectError(error.CommittedConflict, node.handleAppendEntries(.{ .term = 3, .leader_id = 1, .prev_log_index = 9, .prev_log_term = before, .entries = &.{other}, .leader_commit = 10 }));
+        try testing.expectEqual(@as(u64, 10), node.conflict_index);
+        try testing.expectEqual(@as(u64, 11), node.log.lastIndex());
+        try testing.expectEqual(@as(u64, 2), node.log.entryTerm(10).?);
+        try testing.expectEqual(@as(u64, 10), node.commit_index);
+        try testing.expectEqual(@as(u64, 10), node.last_applied);
+        try testing.expectEqual(@as(u64, 0), node.committed_conflicts);
+    }
+}
+
+test "raft node: restarted from a snapshot with nothing above it, a follower takes the entry after it and says where it stands" {
+    var clock: TestClock = .{ .ns = 100 };
+    var node = try fromSnapshot(2, &clock);
+    defer node.deinit();
+    node.addPeer(1);
+    // A leader further on is told to retry from the snapshot, not from 0.
+    const ahead = try node.handleAppendEntries(.{ .term = 3, .leader_id = 1, .prev_log_index = 15, .prev_log_term = 3, .entries = &.{}, .leader_commit = 10 });
+    try testing.expect(!ahead.success);
+    try testing.expectEqual(@as(u64, 10), ahead.match_index);
+    try testing.expectEqual(@as(u64, 10), ahead.hint_index);
+    // One that resends what the snapshot covers is matched by its term.
+    var e = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 3, 11, 6_000, "v");
+    e.header.crc32c = e.computeCrc();
+    var old = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 2, 10, 5_000, "v");
+    old.header.crc32c = old.computeCrc();
+    const took = try node.handleAppendEntries(.{ .term = 3, .leader_id = 1, .prev_log_index = 9, .prev_log_term = 2, .entries = &.{ old, e }, .leader_commit = 11 });
+    try testing.expect(took.success);
+    try testing.expectEqual(@as(u64, 11), node.log.lastIndex());
+    try testing.expectEqual(@as(u64, 11), node.commit_index);
 }
