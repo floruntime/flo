@@ -216,6 +216,15 @@ pub fn adminSocketUnsafe(file: stdx.fs.Meta, uid: u32) ?[]const u8 {
     return null;
 }
 
+/// Why the data directory can't be this node's, or null when it can. The
+/// admin socket and the first admin's key live in it, and on some systems a
+/// socket's own mode doesn't keep others out: nobody else may reach them.
+pub fn dataDirUnsafe(dir: stdx.fs.Meta, uid: u32) ?[]const u8 {
+    if (dir.uid != uid) return "is owned by another user";
+    if (dir.mode & 0o077 != 0) return "can be entered or read by its group or by other users";
+    return null;
+}
+
 /// Make `dir` owner-only, saying so when group or other could get in, and
 /// louder when it may still be open. Only the directory itself.
 pub fn tightenDataDir(dir: []const u8) stdx.fs.Tightened {
@@ -398,6 +407,7 @@ pub const Runtime = struct {
     admin_file: ?stdx.fs.Meta = null,
     /// What a test says the bound admin socket looks like, in place of the
     /// file system's answer: no test can make a file system drop a mode.
+    test_data_dir: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
     test_admin_file: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
 
     /// Write-ends of shard pipes (slice into pipes for acceptor).
@@ -721,6 +731,17 @@ pub const Runtime = struct {
         // read was made by an older build, or by hand. Said, and counted in
         // /status, not refused.
         self.data_dir_tightened.add(tightenDataDir(data_dir));
+        // Read again, whatever that reported, and through a link: a data
+        // directory that is one is judged by what it names.
+        {
+            const dir_z = std.posix.toPosixPath(data_dir) catch return error.NameTooLong;
+            const on_disk = (try stdx.fs.statMeta(&dir_z)) orelse return error.FileNotFound;
+            const seen = if (builtin.is_test) self.test_data_dir orelse on_disk else on_disk;
+            if (dataDirUnsafe(seen, std.c.geteuid())) |why| {
+                log.err("{s} {s}, so the server won't start: anyone who can reach its admin socket can run admin commands on this node. Run the server as the directory's owner, on a file system that keeps owners and modes, with mode 0700 (for Docker on a Mac, a named volume, not a bind mount)", .{ data_dir, why });
+                return error.DataDirUnsafe;
+            }
+        }
         try manifest.ensureTopology(
             self.allocator,
             data_dir,
@@ -1683,6 +1704,39 @@ test "Runtime: boot 2 shards and shutdown" {
     try std.testing.expect(!runtime.started);
 }
 
+test "Runtime: a first start leaves the first admin's key in the data directory, and a file there that holds no key refuses one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(data_dir);
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "{s}/{s}", .{ data_dir, mint_mod.FILENAME });
+    const config: RuntimeConfig = .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .metrics_enabled = false, .dashboard_enabled = false };
+
+    try writeFormatFile(data_dir);
+    try stdx.fs.createOwnerNoReplace(path, "dev\n");
+    {
+        var refused = try Runtime.init(std.testing.allocator, config);
+        defer refused.deinit();
+        try std.testing.expectError(error.AdminKeyMalformed, refused.start());
+    }
+    try stdx.fs.deleteFileAbsolute(path);
+
+    var runtime = try Runtime.init(std.testing.allocator, config);
+    defer runtime.deinit();
+    try runtime.start();
+    defer runtime.stop();
+    var buf: [256]u8 = undefined;
+    const text = for (0..500) |_| {
+        switch (try stdx.fs.readOwner(path, &buf)) {
+            .bytes => |b| break b,
+            else => stdx.time.sleep(10 * std.time.ns_per_ms),
+        }
+    } else return error.NoKeyMade;
+    const key_text = @import("../access/key_text.zig");
+    try std.testing.expect(key_text.parseOffServer(key_text.trimmed(text)) != null);
+}
+
 /// A FORMAT in `data_dir`, as a server that ran there wrote it: what a
 /// test that builds a data directory by hand needs before a start reads it.
 fn writeFormatFile(data_dir: []const u8) !void {
@@ -1989,6 +2043,27 @@ test "Runtime: an admin socket is unsafe unless it is a socket this user owns th
     file.mode = 0o100000 | 0o600;
     try std.testing.expectEqualStrings("is not a socket", adminSocketUnsafe(file, uid).?);
     try std.testing.expectEqualStrings("is owned by another user", adminSocketUnsafe(ok, uid + 1).?);
+}
+
+test "Runtime: a data directory another user owns or may enter refuses the start, whatever making it owner-only reported" {
+    const mine: stdx.fs.Meta = .{ .dev = 1, .ino = 2, .mode = 0o040700, .uid = 501, .ctime_ns = 0 };
+    try std.testing.expect(dataDirUnsafe(mine, 501) == null);
+    try std.testing.expectEqualStrings("is owned by another user", dataDirUnsafe(mine, 0).?);
+    for ([_]u32{ 0o010, 0o001, 0o040, 0o004, 0o020, 0o002 }) |bits| {
+        var open = mine;
+        open.mode |= bits;
+        try std.testing.expect(dataDirUnsafe(open, 501) != null);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false });
+    defer runtime.deinit();
+    // As a file system that ignored the chmod would leave it.
+    runtime.test_data_dir = .{ .dev = 0, .ino = 0, .mode = 0o040755, .uid = std.c.geteuid(), .ctime_ns = 0 };
+    try std.testing.expectError(error.DataDirUnsafe, runtime.start());
 }
 
 /// The sockets below 1024 this process has open, one bit each.

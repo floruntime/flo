@@ -154,7 +154,7 @@ fn keyInFile(path: []const u8) !?key_text.Known {
             return error.Unsafe;
         },
         .bytes => |b| return key_text.parseOffServer(key_text.trimmed(b)) orelse {
-            log.err("{s} does not hold a key made with `flo auth key generate`: delete it, or put one there", .{path});
+            log.err("{s} does not hold a key made with `flo auth key generate`: delete it, and the next start makes a key", .{path});
             return error.Malformed;
         },
     }

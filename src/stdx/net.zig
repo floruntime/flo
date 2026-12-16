@@ -5,6 +5,7 @@
 //! `std.posix.system.*` syscalls in the reactor.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const net_io = std.Io.net;
 
@@ -240,6 +241,38 @@ pub fn unixUnlink(path: []const u8, l: @import("fs.zig").Meta) void {
     if (now.same(l)) _ = std.c.unlink(path_z);
 }
 
+/// The user at the other end of the connected Unix socket `fd`, as the
+/// kernel recorded it when they connected, or null when it can't say. On
+/// Linux a user this one's namespace doesn't map reads as 65534.
+pub fn unixPeerUid(fd: posix.fd_t) ?u32 {
+    if (builtin.os.tag == .linux) {
+        var cred: extern struct { pid: i32, uid: u32, gid: u32 } = undefined;
+        var len: std.c.socklen_t = @sizeOf(@TypeOf(cred));
+        if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.PEERCRED, @ptrCast(&cred), &len) != 0) return null;
+        return if (len == @sizeOf(@TypeOf(cred)) and cred.pid != 0) cred.uid else null;
+    }
+    const c = struct {
+        extern "c" fn getpeereid(fd: c_int, uid: *std.c.uid_t, gid: *std.c.gid_t) c_int;
+    };
+    var uid: std.c.uid_t = undefined;
+    var gid: std.c.gid_t = undefined;
+    return if (c.getpeereid(fd, &uid, &gid) == 0) uid else null;
+}
+
+test "unixPeerUid: a Unix socket's other end is this user, and what isn't one has none" {
+    var pair: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    try std.testing.expectEqual(@as(?u32, std.c.geteuid()), unixPeerUid(pair[0]));
+    const pipe = try @import("io.zig").pipe();
+    defer for (pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    try std.testing.expectEqual(@as(?u32, null), unixPeerUid(pipe[0]));
+}
+
 /// Connect to the Unix stream socket at `path` if this user owns it: one
 /// another user put there could answer as the server would.
 pub fn unixConnectOwned(path: []const u8) (ConnectError || error{ NameTooLong, NotOurs })!Stream {
@@ -449,7 +482,6 @@ pub const SocketError = error{ SocketCreateFailed, BindFailed, ListenFailed, Acc
 pub fn sysSocket(family: u32, sock_type: u32, protocol: u32) SocketError!posix.socket_t {
     // macOS rejects SOCK.NONBLOCK / SOCK.CLOEXEC in the socket() type field
     // (returns EPROTONOSUPPORT). Strip them and apply via fcntl after creation.
-    const builtin = @import("builtin");
     const strip_mask: u32 = if (builtin.target.os.tag == .macos)
         posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC
     else
