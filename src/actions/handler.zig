@@ -1349,7 +1349,7 @@ pub const ActionsHandler = struct {
         defer self.allocator.free(reruns);
         for (reruns) |r| {
             defer self.allocator.free(r.bytes);
-            shard.runHeld(r.bytes, r.reply_to, r.request_id);
+            shard.runHeld(r.bytes, r.reply_to, r.request_id, .held);
         }
     }
 

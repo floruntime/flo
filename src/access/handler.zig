@@ -335,6 +335,24 @@ pub const AccessHandler = struct {
         self.waits.add(shard.allocator, hub, index, removal, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .not_built);
     }
 
+    /// The leader's answer to a change this node forwarded for `reply_to`,
+    /// applied here by `index`: waits as `hold` does. Which kind of change
+    /// it was isn't known here, and waiting as for an addition is never too
+    /// early. False for a refusal, which says nothing of this node's shards.
+    pub fn holdForwarded(self: *AccessHandler, shard: *Shard, reply_to: ReplyTo, request_id: u64, index: u64, bytes: []const u8) bool {
+        const hub = shard.access_hub orelse return false;
+        const resp = proto.Response.parse(bytes) catch return false;
+        if (resp.header.status != @backingInt(proto.StatusCode.ok)) return false;
+        var reply: Reply = .{ .reply_to = reply_to, .request_id = request_id, .id = 0 };
+        // Only a create's answer carries an id.
+        var diag: @import("../protocol/schema.zig").Diagnostic = .{};
+        if (Created.decodeAll(resp.data, &diag)) |c| reply.id = c.id else |_| {}
+        // It is committed, so it can't be refused as past the cap: it is
+        // answered without the wait.
+        if (self.waits.items.items.len >= MAX_WAITING) deliver(shard, reply, .not_built) else self.waits.add(shard.allocator, hub, index, false, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .not_built);
+        return true;
+    }
+
     /// Shard 0, once a tick, after it built and installed what was due.
     pub fn settle(self: *AccessHandler, shard: *Shard) void {
         if (self.waits.items.items.len == 0) return;

@@ -22,10 +22,35 @@ pub const Origin = enum {
     admin,
     /// Another shard of this node, which routed it.
     shard,
-    /// Another node, which forwarded it to its leader here.
+    /// Another node, which forwarded its client's request to its leader
+    /// here.
     peer,
-    /// A write this node held until it led.
+    /// The same, for a request that came in on that node's admin socket.
+    peer_admin,
+    /// A request this node held, and took from its own client or another
+    /// shard.
     held,
+    /// The same, from an admin socket.
+    held_admin,
+
+    /// Whether it first came in on an admin socket. Kept through every
+    /// forward and hold, so where a request has been never adds to what it
+    /// may do.
+    pub fn isAdmin(o: Origin) bool {
+        return switch (o) {
+            .admin, .peer_admin, .held_admin => true,
+            .client, .shard, .peer, .held => false,
+        };
+    }
+
+    pub fn fromPeer(o: Origin) bool {
+        return o == .peer or o == .peer_admin;
+    }
+
+    /// What a request from here is once this node has held it.
+    pub fn whenHeld(o: Origin) Origin {
+        return if (o.isAdmin()) .held_admin else .held;
+    }
 };
 
 /// Proof that `op` was authorized for `principal`. Only `authorize` makes
@@ -45,11 +70,11 @@ pub const Refused = struct {
 };
 
 /// Whether `principal` may run `req`, by its op's capability. The
-/// namespace catalog and the node's own state and membership run only
-/// from the admin socket, or as a request already authorized at an edge:
-/// one a peer forwarded over its authenticated link, or one held here for
-/// a leader. Everyone may run every other op, until clients authenticate;
-/// then this is the one function that changes.
+/// namespace catalog, the node's own state and membership, and who may use
+/// the node run only for a request that first came in on an admin socket,
+/// this node's or the one that forwarded it here. Everyone may run every
+/// other op, until clients authenticate; then this is the one function that
+/// changes.
 pub fn authorize(principal: Principal, origin: Origin, req: proto.Request) union(enum) { ok: Authorized, refused: Refused } {
     // A code with no class has no handler either (a test over the shard's
     // registrations holds that), so it is answered as an unknown op, which
@@ -59,14 +84,8 @@ pub fn authorize(principal: Principal, origin: Origin, req: proto.Request) union
         // An internal op from a client is answered as unknown, by
         // `internalFromClient`, wherever that would be answered.
         .open, .internal => {},
-        .operator, .node_admin, .access => switch (origin) {
-            .admin => {},
-            // Until clients authenticate, a peer's forward or a request
-            // held here was authorized at its edge. Once principals are
-            // carried, this asks for an admin principal instead.
-            .peer, .held => {},
-            .client, .shard => return .{ .refused = .{ .status = .unauthorized, .refusal = .{ .reason = .admin_only, .ran = .no, .message = ADMIN_ONLY_MESSAGE } } },
-        },
+        .operator, .node_admin, .access => if (!origin.isAdmin())
+            return .{ .refused = .{ .status = .unauthorized, .refusal = .{ .reason = .admin_only, .ran = .no, .message = ADMIN_ONLY_MESSAGE } } },
     };
     return .{ .ok = .{ .op = req.header.op_code, .principal = principal, .origin = origin, .seal = .{} } };
 }
@@ -244,12 +263,12 @@ test "run: no file but this one makes an Authorized, and none but the dispatcher
     try std.testing.expect(files > 100);
 }
 
-test "run: the namespace catalog and the node's state run only from the admin socket or as a request already authorized at an edge" {
+test "run: the namespace catalog and the node's state run only for a request that came in on an admin socket, wherever it went since" {
     for ([_]proto.OpCode{ .namespace_create, .namespace_delete, .namespace_list, .namespace_info, .namespace_alter, .cluster_status, .cluster_members, .cluster_promote, .cluster_remove, .cluster_repair_skip }) |op| {
         errdefer std.debug.print("op {s}\n", .{@tagName(op)});
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "orders", .value = "" };
-        inline for (.{ Origin.admin, Origin.peer, Origin.held }) |o| try std.testing.expect(authorize(.anonymous, o, req) == .ok);
-        inline for (.{ Origin.client, Origin.shard }) |o| {
+        inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o| try std.testing.expect(authorize(.anonymous, o, req) == .ok);
+        inline for (.{ Origin.client, Origin.shard, Origin.peer, Origin.held }) |o| {
             const r = authorize(.anonymous, o, req).refused;
             try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
             try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
@@ -271,7 +290,7 @@ const every_principal = blk: {
     break :blk [_]Principal{.anonymous};
 };
 
-test "run: who may use the node is managed only from the admin socket or as a request already authorized at an edge, whatever the principal" {
+test "run: who may use the node is managed only by a request that came in on an admin socket, whatever the principal and wherever it went since" {
     const access_ops = [_]proto.OpCode{ .auth_principal_create, .auth_principal_disable, .auth_principal_enable, .auth_principal_delete, .auth_key_create, .auth_key_revoke, .auth_key_delete, .auth_grant, .auth_ungrant, .auth_list };
     var n: usize = 0;
     for (0..proto.MAX_OPCODES) |c| if (op_class.of(@intCast(c))) |info| if (info.capability == .access) {
@@ -283,11 +302,11 @@ test "run: who may use the node is managed only from the admin socket or as a re
         try std.testing.expectEqual(op_class.Capability.access, op_class.of(@backingInt(op)).?.capability.?);
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "ci", .value = "" };
         for (every_principal) |p| {
-            inline for (.{ Origin.admin, Origin.peer, Origin.held }) |o| try std.testing.expect(authorize(p, o, req) == .ok);
+            inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o| try std.testing.expect(authorize(p, o, req) == .ok);
             // A grant is authority over namespaces' data: no principal, an
             // admin of every namespace included, holds this on a client's
-            // socket or by way of another shard.
-            inline for (.{ Origin.client, Origin.shard }) |o| {
+            // socket, or by way of another shard, another node or a hold.
+            inline for (.{ Origin.client, Origin.shard, Origin.peer, Origin.held }) |o| {
                 const r = authorize(p, o, req).refused;
                 try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
                 try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
@@ -307,11 +326,11 @@ test "run: across the whole cluster page, nothing is open to a client" {
         const req: proto.Request = .{ .header = h, .namespace = "", .key = "", .value = "" };
         if (op_class.of(op) != null) {
             // The cluster's state, membership or the repair: refused from a
-            // client, carried from the admin socket or a peer.
+            // client, carried from an admin socket.
             try std.testing.expectEqual(op_class.Capability.node_admin, op_class.of(op).?.capability.?);
             const r = authorize(.anonymous, .client, req).refused;
             try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
-            inline for (.{ Origin.admin, Origin.peer, Origin.held }) |o|
+            inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o|
                 try std.testing.expect(authorize(.anonymous, o, req) == .ok);
         } else {
             // No class, so it must be an *unused* code: OpCode is

@@ -50,6 +50,7 @@ const mget_mod = @import("../kv/mget.zig");
 const InboxMessage = @import("inbox.zig").Message;
 const dispatcher_mod = @import("dispatcher.zig");
 const run_mod = @import("run.zig");
+const op_class = @import("../protocol/op_class.zig");
 const table_run = @import("table_run.zig");
 const ops = @import("../protocol/ops.zig");
 const table = @import("../protocol/table.zig");
@@ -2655,9 +2656,9 @@ pub const Shard = struct {
 
         switch (origin) {
             .client, .admin => self.route(conn, req, auth),
-            .shard, .held => self.dispatchLocal(conn, req, auth),
+            .shard, .held, .held_admin => self.dispatchLocal(conn, req, auth),
             // A node forwards only writes to its leader.
-            .peer => if (!self.dispatcher.serves(req.header.op_code))
+            .peer, .peer_admin => if (!self.dispatcher.serves(req.header.op_code))
                 answerUnknownOp(@ptrCast(self), @ptrCast(conn), req.header.request_id, req.header.op_code)
             else if (missForwarded(req) and self.leaderApplying())
                 // A read a follower found nothing for: a leader still
@@ -3240,7 +3241,7 @@ pub const Shard = struct {
         // whichever shard or node it came. Status and membership read Raft
         // and config, not projections.
         const exempt = status_op or req.header.op_code == @backingInt(proto.OpCode.ping);
-        if (!writes and !at_leader and !exempt and !internal_from_client and auth.origin != .peer and self.refusedRead(conn, req)) return;
+        if (!writes and !at_leader and !exempt and !internal_from_client and !auth.origin.fromPeer() and self.refusedRead(conn, req)) return;
         const was_stale = proto.answering_stale;
         // A read is stale when this node can't apply what the group committed:
         // halted, diverged, blocked reading a committed entry, or holding apply
@@ -3271,7 +3272,7 @@ pub const Shard = struct {
                 self.sendRefusal(conn, req.header.request_id, .unavailable, .{ .reason = .leader_unknown, .ran = .no, .message = "unavailable: electing a leader — retry" });
                 return;
             }
-            self.forwardToLeader(conn, req);
+            self.forwardToLeader(conn, req, auth.origin);
             return;
         }
         // A read the leader answers from its memory, or one inside a
@@ -3386,7 +3387,7 @@ pub const Shard = struct {
             if (known == .invalid or known.int() != ensured.id) {
                 return shard.sendRefusal(conn, request_id, .unavailable, proto.notRun("unavailable: the namespace was created but this node doesn't show it yet; the write was not run — retry"));
             }
-            const origin: run_mod.Origin = if (self.origin == .client or self.origin == .admin) self.origin else .held;
+            const origin: run_mod.Origin = if (self.origin == .client or self.origin == .admin) self.origin else self.origin.whenHeld();
             const prev = shard.reentry;
             shard.reentry = Reentry.of(conn, req.header.request_id, shard.merging_since_ms orelse nowMs(), origin, .rerun);
             defer shard.reentry = prev;
@@ -4837,7 +4838,7 @@ pub const Shard = struct {
         if (self.isReplica()) return false;
         if (conn.replyTo() == .remote) return false;
         if (self.forward_count >= FORWARD_SLOTS - FORWARD_WRITE_RESERVE) return false;
-        self.forwardToLeader(conn, req);
+        self.forwardToLeader(conn, req, .client);
         self.noteReadMiss(req.header.op_code, .leader);
         return true;
     }
@@ -4876,7 +4877,7 @@ pub const Shard = struct {
         return self.raft_network != null and self.raft_node.role != .leader;
     }
 
-    fn forwardToLeader(self: *Shard, conn: *Connection, req: proto.Request) void {
+    fn forwardToLeader(self: *Shard, conn: *Connection, req: proto.Request, origin: run_mod.Origin) void {
         const wait_ms = blockingWait(req) orelse 0;
         if (wait_ms > 0 and self.blocking_forwards >= FORWARD_SLOTS - FORWARD_WRITE_RESERVE) {
             self.sendRefusal(conn, req.header.request_id, .overloaded, .{ .reason = .too_many_waiters, .ran = .no, .message = "overloaded: too many reads waiting for the leader — retry" });
@@ -4891,7 +4892,7 @@ pub const Shard = struct {
             self.sendErrorResponse(conn, req.header.request_id, .internal_error, "could not hold the request for the leader");
             return;
         };
-        slot.* = .{ .active = true, .id = self.next_forward_id, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .bytes = bytes, .wait_ms = wait_ms, .deadline_ms = nowMs() + FORWARD_TIMEOUT_MS, .read = !requestWrites(req) };
+        slot.* = .{ .active = true, .id = self.next_forward_id, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .bytes = bytes, .wait_ms = wait_ms, .deadline_ms = nowMs() + FORWARD_TIMEOUT_MS, .read = !requestWrites(req), .op = req.header.op_code, .admin = origin.isAdmin() };
         self.next_forward_id +%= 1;
         if (self.next_forward_id == 0) self.next_forward_id = FORWARD_ID_FIRST;
         self.forward_count += 1;
@@ -4923,13 +4924,15 @@ pub const Shard = struct {
         std.mem.writeInt(u32, buf[0..4], f.id, .little);
         // Fields carried beside the client's bytes, never inside them: the
         // namespace's id as this node resolved it (0 if it doesn't know it
-        // yet, and the leader resolves it), and its table's published index.
+        // yet, and the leader resolves it), its table's published index, and
+        // whether the request came in on its admin socket.
         std.mem.writeInt(u16, buf[4..6], FORWARD_FIELDS, .little);
         const req_ns = if (proto.Request.parse(f.bytes)) |r| r.namespace else |_| "";
         // An ask names no namespace of its own.
         const ns_id: ns_table.Id = if (f.ask != null) .invalid else self.forwardedNamespaceId(req_ns);
         std.mem.writeInt(u32, buf[FORWARD_PREFIX..][0..4], ns_id.int(), .little);
         std.mem.writeInt(u64, buf[FORWARD_PREFIX + 4 ..][0..8], self.namespace_handler.table.publishedIndex(), .little);
+        buf[FORWARD_PREFIX + FORWARD_ADMIN_AT] = @intFromBool(f.admin);
         @memcpy(buf[body_at..][0..f.bytes.len], f.bytes);
         switch (rn.sendForward(leader, .forward_write, self.id, buf[0 .. body_at + f.bytes.len], session)) {
             .queued => {},
@@ -4962,7 +4965,12 @@ pub const Shard = struct {
                     self.late_apply_warn_ms = now;
                     log.warn("shard {d}: answering a write the leader committed at index {d} before this node applied it (applied {d}); this node is behind", .{ self.id, f.applied_by, self.raft_node.last_applied });
                 }
-                self.deliverDeferred(f.reply_to, reply);
+                if (f.changesAccess())
+                    // What the answer promises is about this node's shards,
+                    // and they don't have the change.
+                    self.deliverDeferredRefusal(f.reply_to, f.request_id, .unavailable, COMMITTED_NOT_HERE)
+                else
+                    self.deliverDeferred(f.reply_to, reply);
                 self.dropForward(f);
                 continue;
             }
@@ -5009,20 +5017,21 @@ pub const Shard = struct {
         f.bytes = &.{};
         const reply_to = f.reply_to;
         const request_id = f.request_id;
+        const origin: run_mod.Origin = if (f.admin) .held_admin else .held;
         self.dropForward(f);
         defer self.allocator.free(bytes);
-        self.runHeld(bytes, reply_to, request_id);
+        self.runHeld(bytes, reply_to, request_id, origin);
     }
 
     /// A held request, run here as the client's own.
-    pub fn runHeld(self: *Shard, bytes: []const u8, reply_to: ReplyTo, request_id: u64) void {
+    pub fn runHeld(self: *Shard, bytes: []const u8, reply_to: ReplyTo, request_id: u64, origin: run_mod.Origin) void {
         const req = proto.Request.parse(bytes) catch {
             self.deliverDeferredRefusal(reply_to, request_id, .internal_error, proto.notRun("internal error: the held request did not parse and was not run — retry"));
             return;
         };
         const proxy = self.respond_proxy;
         loadProxy(proxy, reply_to);
-        const answered_deferred = self.dispatchNoted(proxy, req, .held);
+        const answered_deferred = self.dispatchNoted(proxy, req, origin);
         var err_buf: [256]u8 = undefined;
         if (self.takeProxyAnswer(proxy, request_id, &err_buf)) |answer| {
             defer answer.free(self.allocator);
@@ -5390,7 +5399,7 @@ pub const Shard = struct {
         const fields_len = std.mem.readInt(u16, frame.payload[4..6], .little);
         // Fields this node does not know how to honour: running the request
         // without them would ignore what the forwarder meant.
-        if (fields_len != FORWARD_FIELDS or frame.payload.len < FORWARD_PREFIX + FORWARD_FIELDS) {
+        if (fields_len != FORWARD_FIELDS or frame.payload.len < FORWARD_PREFIX + FORWARD_FIELDS or frame.payload[FORWARD_PREFIX + FORWARD_ADMIN_AT] > 1) {
             self.replica.badFrame(frame);
             const body = frame.payload[@min(frame.payload.len, FORWARD_PREFIX + @as(usize, fields_len))..];
             const request_id: u64 = if (body.len >= 16) std.mem.readInt(u64, body[8..16], .little) else 0;
@@ -5438,7 +5447,7 @@ pub const Shard = struct {
         loadProxy(proxy, .{ .remote = .{ .node = frame.source_node, .forward_id = id } });
         proxy.protocol = .binary;
         proxy.recordRequest();
-        const answered_deferred = self.dispatchNoted(proxy, req, .peer);
+        const answered_deferred = self.dispatchNoted(proxy, req, if (frame.payload[FORWARD_PREFIX + FORWARD_ADMIN_AT] == 1) .peer_admin else .peer);
         var err_buf: [256]u8 = undefined;
         if (self.takeProxyAnswer(proxy, req.header.request_id, &err_buf)) |answer| {
             defer answer.free(self.allocator);
@@ -5583,7 +5592,7 @@ pub const Shard = struct {
         // A write's answer waits for this node to apply what it committed,
         // so its client reads its own write here; a read changed nothing.
         if (f.read or self.raft_node.last_applied >= committed) {
-            self.deliverDeferred(f.reply_to, bytes);
+            self.releaseReply(f, bytes, committed);
             self.dropForward(f);
             return;
         }
@@ -5600,10 +5609,20 @@ pub const Shard = struct {
         const applied = self.raft_node.last_applied;
         for (self.forwards) |*f| {
             if (!f.active or f.reply == null or f.applied_by > applied) continue;
-            self.deliverDeferred(f.reply_to, f.reply.?);
+            self.releaseReply(f, f.reply.?, f.applied_by);
             self.dropForward(f);
         }
     }
+
+    /// Hand the leader's answer to the client, this node having applied what
+    /// it answers for. A change to keys or grants is answered, as on the
+    /// leader, once this node's shards judge by it.
+    fn releaseReply(self: *Shard, f: *const Forward, bytes: []const u8, applied_by: u64) void {
+        if (f.changesAccess() and self.access_handler.holdForwarded(self, f.reply_to, f.request_id, applied_by, bytes)) return;
+        self.deliverDeferred(f.reply_to, bytes);
+    }
+
+    pub const COMMITTED_NOT_HERE: proto.Refusal = .{ .reason = .committed_not_applied, .ran = .yes, .message = "the change is committed, and this node has not applied it yet: its shards may still judge by what was there before. Do not resend" };
 
     // ─── Raft on the shard thread ────────────────────────────────────────
 
@@ -10990,6 +11009,16 @@ const Forward = struct {
     /// A read the leader answers: lost on the way, it ran nowhere, and is
     /// never answered from this node's memory.
     read: bool = false,
+    op: u16 = 0,
+    /// It came in on this node's admin socket.
+    admin: bool = false,
+
+    /// A change to keys or grants.
+    fn changesAccess(f: *const Forward) bool {
+        if (f.read) return false;
+        const info = op_class.of(f.op) orelse return false;
+        return info.capability == .access;
+    }
 };
 const FORWARD_SLOTS: usize = 1024;
 /// Forward slots blocking reads may not take.
@@ -11059,8 +11088,10 @@ pub const SENT_FORWARD_BACKSTOP_MS: u64 = 60_000;
 const FORWARD_PREFIX: usize = 4 + 2;
 /// The fields every forward carries after its prefix: the namespace's id
 /// (u32, 0 when the forwarder didn't know it) and the forwarder's table's
-/// published index (u64).
-const FORWARD_FIELDS: u16 = 4 + 8;
+/// published index (u64), then whether the request came in on the
+/// forwarder's admin socket (1) or not (0).
+const FORWARD_FIELDS: u16 = 4 + 8 + 1;
+const FORWARD_ADMIN_AT: usize = 4 + 8;
 /// Forward ids stand in for an fd on the leader's proxy connection: ids
 /// from here up are negative as an fd, so a client closing on the leader
 /// can never match one in the waiter pool.
@@ -13148,6 +13179,7 @@ fn forwardWritePayload(allocator: std.mem.Allocator, forward_id: u32, req: proto
     std.mem.writeInt(u16, buf[4..6], FORWARD_FIELDS, .little);
     std.mem.writeInt(u32, buf[FORWARD_PREFIX..][0..4], 0, .little); // namespace id (unresolved)
     std.mem.writeInt(u64, buf[FORWARD_PREFIX + 4 ..][0..8], 0, .little); // published index
+    buf[FORWARD_PREFIX + FORWARD_ADMIN_AT] = 0;
     @memcpy(buf[FORWARD_PREFIX + FORWARD_FIELDS ..], body);
     return buf;
 }
@@ -21231,6 +21263,7 @@ test "Shard: a forwarded write's namespace is admitted only as this node's table
     const frame = try std.testing.allocator.alloc(u8, FORWARD_PREFIX + FORWARD_FIELDS + wire.len);
     defer std.testing.allocator.free(frame);
     std.mem.writeInt(u16, frame[4..6], FORWARD_FIELDS, .little);
+    frame[FORWARD_PREFIX + FORWARD_ADMIN_AT] = 0;
     @memcpy(frame[FORWARD_PREFIX + FORWARD_FIELDS ..], wire);
     const Case = struct { id: u32, published: u64, status: proto.StatusCode, says: []const u8 };
     for ([_]Case{
@@ -21306,6 +21339,7 @@ const HeldForwardTest = struct {
         std.mem.writeInt(u16, frame[4..6], FORWARD_FIELDS, .little);
         std.mem.writeInt(u32, frame[FORWARD_PREFIX..][0..4], id.int(), .little);
         std.mem.writeInt(u64, frame[FORWARD_PREFIX + 4 ..][0..8], published, .little);
+        frame[FORWARD_PREFIX + FORWARD_ADMIN_AT] = 0;
         @memcpy(frame[FORWARD_PREFIX + FORWARD_FIELDS ..], wire);
         t.shard.runForwardedWrite(.{ .source_node = 2, .group_id = 0, .msg_type = .forward_write, .payload = frame });
     }
@@ -21438,6 +21472,139 @@ test "Shard: forwarded writes held until this node's table catches up run in the
     }
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, &order);
+}
+
+test "Shard: the leader runs a forwarded admin op only when its node says it came in on an admin socket, held for the table or not" {
+    var t: HeldForwardTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const raft_log = &t.shard.raft_node.log;
+    const payload = try forwardWritePayload(std.testing.allocator, 1, testReq(.namespace_create, 901, "", "orders", "", ""));
+    defer std.testing.allocator.free(payload);
+    const frame: RaftFrame = .{ .source_node = 2, .group_id = 0, .msg_type = .forward_write, .payload = payload };
+    const before = raft_log.lastIndex();
+    t.shard.runForwardedWrite(frame);
+    const why = try (try forwardReplyFor(&t.rn, 1)).?.refused();
+    try std.testing.expectEqual(proto.Reason.admin_only, why.reason);
+    try std.testing.expectEqual(proto.Ran.no, why.ran);
+    // Neither yes nor no: another version's meaning, not run as either.
+    std.mem.writeInt(u32, payload[0..4], 2, .little);
+    payload[FORWARD_PREFIX + FORWARD_ADMIN_AT] = 2;
+    t.shard.runForwardedWrite(frame);
+    try expectAnswer((try forwardReplyFor(&t.rn, 2)).?, .internal_error, "cannot read this forwarded request");
+    try std.testing.expectEqual(before, raft_log.lastIndex());
+
+    std.mem.writeInt(u32, payload[0..4], 3, .little);
+    payload[FORWARD_PREFIX + FORWARD_ADMIN_AT] = 1;
+    t.shard.runForwardedWrite(frame);
+    try std.testing.expectEqual(before + 1, raft_log.lastIndex());
+}
+
+test "Shard: a node forwards whether a request came in on its admin socket, and keeps it while it holds one for a leader" {
+    var t: FollowerTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const create = testReq(.namespace_create, 1, "", "orders", "", "");
+    // From a client's socket it is refused here, and goes nowhere.
+    sh.runRequest(t.conn, create, .client);
+    try std.testing.expectEqual(@as(u32, 0), sh.forward_count);
+    sh.runRequest(t.conn, testReq(.kv_put, 2, "", "k", "v", ""), .client);
+    sh.runRequest(t.conn, create, .admin);
+    try std.testing.expectEqual(@as(u32, 2), sh.forward_count);
+
+    // On the wire, each in its own frame.
+    defer drainOutbound(&t.rn);
+    sh.raft_node.leader_id = 2;
+    t.rn.linked_ids[0].store(2, .release);
+    t.rn.linked_sessions[0].store(5, .release);
+    for (sh.forwards[0..2]) |*f| sh.sendForward(f);
+    var seen: [2]u8 = undefined;
+    var n: usize = 0;
+    for (t.rn.outbound.items) |o| if (o.forward) {
+        const body = o.frame[transport.HEADER_SIZE..];
+        seen[n] = body[FORWARD_PREFIX + FORWARD_ADMIN_AT];
+        n += 1;
+    };
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, seen[0..n]);
+
+    // Run here after all: still an admin's. (This node leads no one, so it
+    // is held again, where a client's would be refused.)
+    const admin = &sh.forwards[1];
+    try std.testing.expect(admin.admin);
+    sh.runHeldLocally(admin);
+    try std.testing.expectEqual(@as(u32, 2), sh.forward_count);
+    try std.testing.expect(sh.forwards[1].admin);
+}
+
+const access_entries = @import("../protocol/access_entries.zig");
+
+/// The slot of a key op this node forwarded for `t`'s client, and the
+/// leader's answer to it.
+const ForwardedKeyOp = struct {
+    f: Forward,
+    buf: [@sizeOf(proto.ResponseHeader) + AccessTest.Created.max_size]u8 = undefined,
+
+    fn init(t: *AccessTest, op: proto.OpCode, request_id: u64) ForwardedKeyOp {
+        return .{ .f = .{ .active = true, .id = 1, .reply_to = t.client.conn.replyTo(), .request_id = request_id, .op = @backingInt(op), .admin = true, .sent_to = 2 } };
+    }
+
+    fn created(k: *ForwardedKeyOp, id: u64) ![]const u8 {
+        return table_run.encodeAnswer(AccessTest.Created, &k.buf, k.f.request_id, .{ .id = id, .lagging_shard = null }).?;
+    }
+};
+
+test "Shard: a key op another node's leader ran is answered here once this node's shards judge by it; a refusal at once" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    var k = ForwardedKeyOp.init(&t, .auth_key_create, 7);
+    const answer = try k.created(5);
+    // An entry on keys this node applied and hasn't built a table from.
+    var buf: [128]u8 = undefined;
+    const p = try s0.raft_node.propose(.access_principal_create, entry_mod.Flags.NONE, try access_entries.PrincipalCreate.encodeInto(&buf, .{ .principal_id = 1, .name = "ci", .grants = .{ .bytes = "", .count = 0 } }));
+    _ = s0.applyCommitted();
+    s0.releaseReply(&k.f, answer, p.index);
+    try std.testing.expect((try t.answer()) == null);
+    try t.build();
+    try std.testing.expect((try t.answer()) == null);
+    try t.install();
+    const r = (try t.answer()).?;
+    try std.testing.expectEqual(@as(u64, 7), r.header.request_id);
+    var diag: schema.Diagnostic = .{};
+    try std.testing.expectEqual(@as(u64, 5), (try AccessTest.Created.decodeAll(r.data, &diag)).id);
+
+    var eb: [256]u8 = undefined;
+    s0.releaseReply(&k.f, proto.Response.serializeRefusal(.conflict, 7, proto.notRun("a principal with this name exists"), &eb), 0);
+    try std.testing.expectEqualStrings("a principal with this name exists", (try (try t.answer()).?.refused()).message);
+}
+
+test "Shard: a key op's answer this node couldn't apply in time says committed, not applied here; another write's answer is handed over" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    const now = Shard.nowMs();
+    for ([_]proto.OpCode{ .auth_key_revoke, .kv_put }) |op| {
+        var k = ForwardedKeyOp.init(&t, op, 8);
+        k.f.applied_by = s0.raft_node.last_applied + 1;
+        k.f.deadline_ms = now;
+        k.f.reply = try s0.allocator.dupe(u8, try k.created(5));
+        s0.forwards[0] = k.f;
+        s0.forward_count += 1;
+        s0.replies_held += 1;
+        s0.sweepForwards(now);
+        try std.testing.expectEqual(@as(u32, 0), s0.forward_count);
+        const r = (try t.answer()).?;
+        if (op == .kv_put) {
+            try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), r.header.status);
+            continue;
+        }
+        const why = try r.refused();
+        try std.testing.expectEqual(proto.Reason.committed_not_applied, why.reason);
+        try std.testing.expectEqual(proto.Ran.yes, why.ran);
+    }
 }
 
 test "Shard: a forward carries a namespace's id only once this node's table has published it" {
@@ -34273,7 +34440,7 @@ test "Shard: a repair skip runs only from the admin socket, on a leader halted a
     try std.testing.expectEqual(h, raft.log.lastIndex());
 
     // With yes, from a peer that forwarded it: proposed, answered at commit.
-    try std.testing.expect((try t.repairSkip(.peer, h, true, &buf)) == null);
+    try std.testing.expect((try t.repairSkip(.peer_admin, h, true, &buf)) == null);
     const s = raft.log.lastIndex();
     var ebuf: [512]u8 = undefined;
     const skip_entry = raft.log.getEntryCopy(s, &ebuf).?;
@@ -34319,7 +34486,7 @@ test "Shard: a repair skip of one message needs the leader to know the message i
     try expectAnswer((try t.repairSkipAsk(.admin, .{ .index = h, .seq = 5, .yes = true, .reason = "test" }, &buf)).?, .bad_request, "--whole-entry");
     try std.testing.expectEqual(h, raft.log.lastIndex());
     // The whole entry is skipped.
-    try std.testing.expect((try t.repairSkipAsk(.peer, .{ .index = h, .whole = true, .yes = true, .reason = "test" }, &buf)) == null);
+    try std.testing.expect((try t.repairSkipAsk(.peer_admin, .{ .index = h, .whole = true, .yes = true, .reason = "test" }, &buf)) == null);
 }
 
 test "Shard: a repair skip proposed at a halt an earlier one already passed answers stale, applied or still halted" {
@@ -34344,9 +34511,9 @@ test "Shard: a repair skip proposed at a halt an earlier one already passed answ
         const halt = raft.halt_at.?;
         raft.handleAppendResponse(.{ .term = raft.current_term, .success = true, .match_index = h, .from = 2, .halt = halt });
         // Both repairs of the halt at message 1, proposed before either commits.
-        try std.testing.expect((try t.repairSkipAsk(.peer, .{ .index = h, .seq = 1, .yes = true, .reason = "test" }, &buf)) == null);
+        try std.testing.expect((try t.repairSkipAsk(.peer_admin, .{ .index = h, .seq = 1, .yes = true, .reason = "test" }, &buf)) == null);
         t.conn.response_deferred = false;
-        try std.testing.expect((try t.repairSkipAsk(.peer, .{ .index = h, .whole = true, .yes = true, .reason = "test" }, &buf)) == null);
+        try std.testing.expect((try t.repairSkipAsk(.peer_admin, .{ .index = h, .whole = true, .yes = true, .reason = "test" }, &buf)) == null);
         const s = raft.log.lastIndex();
         raft.peers[0].sent_up_to = s;
         raft.handleAppendResponse(.{ .term = raft.current_term, .success = true, .match_index = s, .from = 2, .halt = halt });
@@ -34387,7 +34554,7 @@ test "Shard: a halted sync leader flushes its own repair skip, which commits onl
     raft.handleAppendResponse(.{ .term = raft.current_term, .success = true, .match_index = h, .from = 2, .halt = halt });
     // Its skip, acked by the peer: one of two voters until this leader's
     // copy is on disk, which only its apply pass flushes, halted or not.
-    try std.testing.expect((try t.repairSkip(.peer, h, true, &buf)) == null);
+    try std.testing.expect((try t.repairSkip(.peer_admin, h, true, &buf)) == null);
     const s = raft.log.lastIndex();
     raft.peers[0].sent_up_to = s;
     raft.handleAppendResponse(.{ .term = raft.current_term, .success = true, .match_index = s, .from = 2, .halt = halt });
@@ -41516,7 +41683,6 @@ test "Shard: a workflow's bulk delete for an owner longer than any workflow's st
 test "Shard: every op a handler is registered for has a class" {
     // Authorization reads the class, so a handler reachable by a code with
     // none would be served on a default.
-    const op_class = @import("../protocol/op_class.zig");
     var d = Dispatcher.init();
     Shard.registerHandlers(&d);
     var served: usize = 0;
