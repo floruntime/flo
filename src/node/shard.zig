@@ -21474,7 +21474,7 @@ test "Shard: forwarded writes held until this node's table catches up run in the
     try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, &order);
 }
 
-test "Shard: the leader runs a forwarded admin op only when its node says it came in on an admin socket, held for the table or not" {
+test "Shard: the leader runs a forwarded admin op only when its node says it came in on an admin socket, and not when it says neither" {
     var t: HeldForwardTest = undefined;
     try t.init();
     defer t.deinit();
