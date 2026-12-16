@@ -14879,6 +14879,34 @@ test "Shard: the operator's key becomes the first admin's" {
     m.tick(0);
     try m.expectCommitted(key_text.parse(&seed.text).?);
     try std.testing.expect((try m.inFile()).?.eql(key_text.parse(&seed.text).?));
+    // Held while the admin isn't committed, then wiped.
+    try std.testing.expect(seed.set);
+    m.tick(0);
+    try std.testing.expect(!seed.set and std.mem.allEqual(u8, &seed.text, 0));
+}
+
+test "Shard: a key the operator set is wiped at the start of a node whose first admin exists or is another's to make, and held where it is to be used" {
+    const unusedSeed = @import("../access/mint.zig").unusedSeed;
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    var seed: key_text.Held = .{ .set = true };
+    try key_text.generate(&seed.text);
+    m.mint().seed = &seed;
+    unusedSeed(m.mint(), m.rows());
+    try std.testing.expect(seed.set);
+    m.mint().allowed = false;
+    unusedSeed(m.mint(), m.rows());
+    try std.testing.expect(!seed.set);
+
+    m.mint().allowed = true;
+    m.mint().seed = null;
+    m.tick(0);
+    try key_text.generate(&seed.text);
+    seed.set = true;
+    m.mint().seed = &seed;
+    unusedSeed(m.mint(), m.rows());
+    try std.testing.expect(!seed.set and std.mem.allEqual(u8, &seed.text, 0));
 }
 
 test "Shard: of two leaders' first admins one is committed, and the file of the one that lost is deleted, at a start too" {

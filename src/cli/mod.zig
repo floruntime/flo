@@ -43,6 +43,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     @import("client/base.zig").stale_warning_fd = std.posix.STDERR_FILENO;
     // Pass through the args slice provided by main (Juicy Main).
     const result = root.executeSlice(args);
+    // Only a server makes the first admin: to anything else this is a slip
+    // in the environment it shares, not a reason to fail.
+    const seed = @import("../access/seed.zig");
+    if (seed.bad) |why| if (!seed.refused) {
+        var buf: [256]u8 = undefined;
+        _ = @import("stdx").io.writeFd(std.posix.STDERR_FILENO, std.fmt.bufPrint(&buf, "warning: {s}\n", .{why}) catch "");
+    };
     result catch |err| switch (err) {
         // Each of these already said why.
         error.HelpRequested, error.VersionRequested => {},

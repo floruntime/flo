@@ -11,6 +11,7 @@
 //!   flo help            Show help
 
 const std = @import("std");
+const seed = @import("access/seed.zig");
 const build_info = @import("build_info.zig");
 const cli = @import("cli/mod.zig");
 const apply_marker = @import("node/apply_marker.zig");
@@ -57,6 +58,10 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     // admin socket, made in the data directory by default, is the owner's
     // too.
     _ = std.c.umask(0o077);
+    // Before anything reads the environment: the first admin's key is in it
+    // only until here.
+    const environ = seed.take();
+    defer seed.held.wipe();
     // One root for every allocation, std's `Io` included: left to std, the
     // `Io` would take a `SafeAllocator` whatever `main` chose, and the two
     // would share buffers.
@@ -68,7 +73,7 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
 
     var threaded: std.Io.Threaded = .init(gpa, .{
         .argv0 = .init(minimal.args),
-        .environ = minimal.environ,
+        .environ = environ,
     });
     defer threaded.deinit();
 

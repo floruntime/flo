@@ -120,6 +120,9 @@ pub const RuntimeConfig = struct {
     cluster_failover_timeout_ms: u32 = 1500,
     /// Where the admin socket listens; null for admin.sock in the data dir.
     admin_socket: ?[]const u8 = null,
+    /// The key the operator set for the first admin. Not this node's to
+    /// keep: wiped once the first admin exists, or can't be made here.
+    admin_seed: ?*@import("../access/key_text.zig").Held = null,
     /// A worker silent this long is unhealthy; this long, removed.
     worker_heartbeat_timeout_ms: u64 = 90_000,
     max_txn_ops: u16 = @import("../protocol/limits.zig").DEFAULT_MAX_OPS_PER_TXN,
@@ -935,6 +938,7 @@ pub const Runtime = struct {
         try shard_mod.raiseNamespaceIdFloor(shards);
         try shard_mod.installAccessAtBoot(shards);
         try mint_mod.startRefusal(&shards[0].access_handler.mint, .{ .store = &shards[0].defaultPartition().store });
+        mint_mod.unusedSeed(&shards[0].access_handler.mint, .{ .store = &shards[0].defaultPartition().store });
 
         wireWalkContexts(shards);
         for (shards) |*s| {
@@ -1505,7 +1509,7 @@ const ShardBoot = struct {
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
                     .snapshots = rt.config.snapshots == .write,
                     .request_receive_timeout_ms = rt.config.request_receive_timeout_ms,
-                    .mint = .{ .allowed = i == 0 and self.shard0_role != .join, .node_id = self.cluster_node_id },
+                    .mint = .{ .allowed = i == 0 and self.shard0_role != .join, .node_id = self.cluster_node_id, .seed = if (i == 0) rt.config.admin_seed else null },
                 },
             )) |shard| {
                 self.shards[i] = shard;

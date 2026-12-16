@@ -81,6 +81,7 @@ pub const Mint = struct {
         if (admin != 0) {
             m.in_flight = null;
             m.allowed = false;
+            if (m.seed) |s| if (s.set) s.wipe();
             if (m.look) m.compare(dir, read, admin);
             m.look = false;
             return;
@@ -99,7 +100,9 @@ pub const Mint = struct {
     fn make(m: *Mint, shard: *Shard, dir: []const u8) !void {
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "{s}/" ++ FILENAME, .{dir}) catch return error.NameTooLong;
-        const key = try keyInFile(path) orelse made: {
+        const found = try keyInFile(path);
+        if (found) |k| m.saySeedDiffers(path, k);
+        const key = found orelse made: {
             var text: [key_text.LEN + 1]u8 = undefined;
             defer std.crypto.secureZero(u8, &text);
             text[key_text.LEN] = '\n';
@@ -111,6 +114,12 @@ pub const Mint = struct {
         };
         const p = try handler.AccessHandler.proposeInit(shard, key.id, &key.sha256);
         m.in_flight = .{ .term = p.term, .index = p.index };
+    }
+
+    fn saySeedDiffers(m: *const Mint, path: []const u8, in_file: key_text.Known) void {
+        const s = m.seed orelse return;
+        if (!s.set or key_text.parse(&s.text).?.eql(in_file)) return;
+        log.warn("{s} holds another key than FLO_ADMIN_KEY; the file's is the first admin's", .{path});
     }
 
     /// The admin key is committed: this node's file is either that key's or
@@ -169,4 +178,26 @@ pub fn startRefusal(m: *const Mint, read: ReadView) error{AdminKeyMalformed}!voi
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrint(&pb, "{s}/" ++ FILENAME, .{dir}) catch return;
     _ = keyInFile(path) catch |err| if (err == error.Malformed) return error.AdminKeyMalformed;
+}
+
+/// At start, beside `startRefusal`: a key the operator set is used for a
+/// first admin only. Where there is one, or this node can't make it, say
+/// that it wasn't used and whether it is one the node knows, and wipe it.
+pub fn unusedSeed(m: *const Mint, read: ReadView) void {
+    const s = m.seed orelse return;
+    const admin = machine.meta(read).admin_key_id;
+    if (!s.set or (m.allowed and admin == 0)) return;
+    defer s.wipe();
+    const k = key_text.parse(&s.text).?;
+    const row = machine.key(read, k.id);
+    const known = if (row) |r| std.mem.eql(u8, r.sha256, &k.sha256) else false;
+    if (admin == 0) {
+        log.warn("FLO_ADMIN_KEY ignored: this node joins a group, whose first member makes the first admin", .{});
+        return;
+    }
+    const as = if (!known) "unknown" else if (row.?.revoked) "known, and revoked" else "known";
+    log.info("FLO_ADMIN_KEY ignored: keys are already initialized; that key is {s}", .{as});
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "{s}/" ++ FILENAME, .{m.dir orelse return}) catch return;
+    if (keyInFile(path) catch null) |in_file| m.saySeedDiffers(path, in_file);
 }

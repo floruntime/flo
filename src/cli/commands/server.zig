@@ -9,6 +9,7 @@
 //!   flo server wipe --data-dir ./data [--keep-as NAME] [--yes]
 
 const std = @import("std");
+const admin_seed = @import("../../access/seed.zig");
 const stdx = @import("stdx");
 const Allocator = std.mem.Allocator;
 const commander = @import("../commander/mod.zig");
@@ -485,6 +486,10 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
     const allocator = ctx.allocator;
     // The global -e names a server to talk to; this one listens.
     if (ctx.flagChanged("endpoint")) return outcome.usage(ctx, "-e/--endpoint names a server to talk to; server start listens on --port", .{});
+    if (admin_seed.bad) |why| {
+        admin_seed.refused = true;
+        return outcome.usage(ctx, "{s}. Make one with `flo auth key generate`", .{why});
+    }
 
     // Get flag values (convert to appropriate types)
     const config_path = ctx.getString("config");
@@ -741,6 +746,7 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
         std.log.info("raised the open-file soft limit from {d} to {d}", .{ fds.was, fds.now });
     }
 
+    if (admin_seed.held.set) runtime_config.admin_seed = &admin_seed.held;
     var runtime = Runtime.init(allocator, runtime_config) catch |err| {
         return outcome.localRefusal(ctx, "cannot initialize runtime: {}", .{err});
     };
