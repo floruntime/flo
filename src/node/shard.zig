@@ -987,7 +987,7 @@ pub const Shard = struct {
     waiting_fds: std.ArrayListUnmanaged(WaitEntry) = .empty,
     /// Cancels of closed clients' blocking reads still to be sent
     /// (`releaseForwardsFor`).
-    pending_cancels: std.ArrayListUnmanaged(struct { target: u16, seq: u64 }) = .empty,
+    pending_cancels: std.ArrayListUnmanaged(Cancel) = .empty,
     /// The last `WaitEntry.seq` given out; never 0.
     wait_seq: u32 = 0,
     /// Connections waiting for each target's room, by class
@@ -2530,7 +2530,10 @@ pub const Shard = struct {
             self.drained_closed[self.drained_closed_next] = .{ .fd = fd, .conn_id = conn.id };
             self.drained_closed_next = @intCast((@as(usize, self.drained_closed_next) + 1) % self.drained_closed.len);
         };
-        if (self.connections.get(fd)) |conn| self.waiter_pool.removeByConnection(@intCast(self.id), fd, conn.id, null, @ptrCast(self));
+        if (self.connections.get(fd)) |conn| {
+            self.markTakesClosed(@intCast(self.id), fd, conn.id);
+            self.waiter_pool.removeByConnection(@intCast(self.id), fd, conn.id, null, @ptrCast(self));
+        }
         if (self.forward_count > 0) {
             if (self.connections.get(fd)) |conn| self.dropForwardsFor(fd, conn.id);
         }
@@ -2567,24 +2570,94 @@ pub const Shard = struct {
     /// never count for less than what is parked.
     fn releaseForwardsFor(self: *Shard, conn: *Connection) void {
         var told = std.bit_set.Static(@import("../config/server.zig").MAX_SHARDS).empty;
-        const seq: u64 = (@as(u64, conn.id) << 32) | @as(u32, @bitCast(conn.fd));
         for (conn.blocking_slots[0..conn.blocking_in_flight]) |t| {
             const target = self.reply_pool.orphan(t) orelse continue;
             if (told.isSet(target)) continue;
             told.set(target);
-            if (self.sendCancel(target, seq)) continue;
-            // At most one ask per slot that is still to be answered; past
-            // that, or without memory, the reads end at their block time.
-            if (self.pending_cancels.items.len < self.reply_pool.classes[@backingInt(reply_pool_mod.Class.blocking)].free.len) {
-                self.pending_cancels.append(self.allocator, .{ .target = target, .seq = seq }) catch {};
-            }
+            self.cancelOn(target, .cancel_reads, conn);
         }
         conn.blocking_in_flight = 0;
     }
 
-    fn sendCancel(self: *Shard, target: u16, seq: u64) bool {
+    /// An ask of another shard about a closed client's requests there:
+    /// `cancel_reads` or `end_takes`.
+    const Cancel = struct { target: u16, seq: u64, tag: @import("inbox.zig").Tag };
+
+    fn cancelOn(self: *Shard, target: u16, tag: @import("inbox.zig").Tag, conn: *const Connection) void {
+        const c: Cancel = .{ .target = target, .seq = (@as(u64, conn.id) << 32) | @as(u32, @bitCast(conn.fd)), .tag = tag };
+        if (self.sendCancel(c)) return;
+        // At most one ask of each kind per slot that is still to be
+        // answered; past that, or without memory, the reads end at their
+        // block time.
+        if (self.pending_cancels.items.len < 2 * self.reply_pool.classes[@backingInt(reply_pool_mod.Class.blocking)].free.len) {
+            self.pending_cancels.append(self.allocator, c) catch {};
+        }
+    }
+
+    fn sendCancel(self: *Shard, c: Cancel) bool {
         const mailboxes = self.peer_mailboxes orelse return true;
-        return mailboxes[target].sendOnShare(.{ .tag = .cancel_reads, .src_shard = @intCast(self.id), .sequence = seq });
+        return mailboxes[c.target].sendOnShare(.{ .tag = c.tag, .src_shard = @intCast(self.id), .sequence = c.seq });
+    }
+
+    // ─── A closed client's takes ─────────────────────────────────────────
+
+    /// Whether the client `reply_to` names has closed, its side or the whole
+    /// connection: nothing more is taken for it. Another shard's or node's
+    /// client is that one's to tell.
+    pub fn clientClosed(self: *Shard, reply_to: ReplyTo) bool {
+        return switch (reply_to) {
+            .socket => |s| s.shard == self.id and if (self.localConnection(reply_to)) |conn| conn.peer_closed else true,
+            .remote => false,
+        };
+    }
+
+    /// The body of `op`'s answer when it took nothing; null for an op that
+    /// takes nothing.
+    fn tookNothing(op: u16, buf: *[64]u8) ?[]const u8 {
+        return switch (op) {
+            @backingInt(proto.OpCode.queue_dequeue) => QueueHandler.emptyBody(buf),
+            @backingInt(proto.OpCode.stream_group_read) => &group_handler.EMPTY,
+            // `{task: none}`, the optional's absent byte.
+            @backingInt(proto.OpCode.action_await), @backingInt(proto.OpCode.action_deliver) => &.{0},
+            else => null,
+        };
+    }
+
+    /// `conn`'s client closed its side, and may be gone: its waits that would
+    /// take something end now, here and on other shards, each answered as at
+    /// its timeout. Its other reads are still answered.
+    fn endTakes(self: *Shard, conn: *Connection) void {
+        var told = std.bit_set.Static(@import("../config/server.zig").MAX_SHARDS).empty;
+        for (conn.blocking_slots[0..conn.blocking_in_flight]) |t| {
+            const slot = self.reply_pool.held(t) orelse continue;
+            var buf: [64]u8 = undefined;
+            if (tookNothing(slot.op, &buf) == null or told.isSet(slot.target)) continue;
+            told.set(slot.target);
+            self.cancelOn(slot.target, .end_takes, conn);
+        }
+        self.endTakesOf(@intCast(self.id), conn.fd, conn.id);
+    }
+
+    /// End the takes waiting here for `owner`'s client that closed: those
+    /// parked, and those held until this shard has a leader. One a leader on
+    /// another node has is left to it.
+    fn endTakesOf(self: *Shard, owner: u16, fd: i32, conn_id: u32) void {
+        self.markTakesClosed(owner, fd, conn_id);
+        self.waiter_pool.endTakes(owner, fd, conn_id, handleWaiterTimeout, @ptrCast(self));
+        if (self.forward_count > 0) for (self.forwards) |*f| {
+            if (!f.active or f.sent_to != 0 or f.ask != null or !f.reply_to.isSocket(owner, fd, conn_id)) continue;
+            const req = proto.Request.parse(f.bytes) catch continue;
+            var buf: [64]u8 = undefined;
+            const body = tookNothing(req.header.op_code, &buf) orelse continue;
+            self.deliverDeferredOk(f.reply_to, f.request_id, body);
+            self.dropForward(f);
+        };
+    }
+
+    /// Takes already under way here for `owner`'s client that closed.
+    fn markTakesClosed(self: *Shard, owner: u16, fd: i32, conn_id: u32) void {
+        self.queue_handler.clientClosed(owner, fd, conn_id);
+        ActionsHandler.clientClosed(self, owner, fd, conn_id);
     }
 
     /// Send the cancels that found no room in their target's inbox, now
@@ -2592,7 +2665,7 @@ pub const Shard = struct {
     fn sendPendingCancels(self: *Shard) void {
         var kept: usize = 0;
         for (self.pending_cancels.items) |c| {
-            if (self.sendCancel(c.target, c.seq)) continue;
+            if (self.sendCancel(c)) continue;
             self.pending_cancels.items[kept] = c;
             kept += 1;
         }
@@ -2634,6 +2707,13 @@ pub const Shard = struct {
                 return;
             }
         }
+        // Held until now (for its namespace, a leader, or room elsewhere), a
+        // take may run after its client closed: it takes nothing.
+        var nothing: [64]u8 = undefined;
+        if (tookNothing(req.header.op_code, &nothing)) |body| {
+            if (self.clientClosed(conn.replyTo())) return self.sendOkResponse(conn, req.header.request_id, body);
+        }
+
         // A read of a namespace no one created finds none; a client's read
         // is resolved here, once, before it goes anywhere.
         if ((origin == .client or origin == .admin) and self.edgeMiss(conn, &req, origin)) return;
@@ -3924,7 +4004,10 @@ pub const Shard = struct {
     /// gather and goes to the client as it came; the last answer merges.
     fn gatherPartAnswered(self: *Shard, slot: ReplyPool.Slot, part: ReplyPool.GatherPart, bytes: []const u8) void {
         // Ended: an answer that took something is handed back.
-        const e = self.gathers.get(.{ .index = part.index, .gen = part.gen }) orelse return ActionsHandler.orphanedAnswer(self, slot.op, bytes);
+        const e = self.gathers.get(.{ .index = part.index, .gen = part.gen }) orelse {
+            _ = ActionsHandler.orphanedAnswer(self, slot.op, bytes);
+            return;
+        };
         if (bytes.len == 0) {
             var buf: [128]u8 = undefined;
             const message = std.fmt.bufPrint(&buf, "internal error: shard {d} lost its answer — retry", .{slot.target}) catch "internal error: an answer was lost — retry";
@@ -4165,10 +4248,12 @@ pub const Shard = struct {
             .cancel_reads => {
                 const fd: i32 = @bitCast(@as(u32, @truncate(msg.sequence)));
                 const conn_id: u32 = @truncate(msg.sequence >> 32);
+                self.endTakesOf(msg.src_shard, fd, conn_id);
                 // Each dropped read is answered, empty: the asker holds its
                 // slot until an answer comes.
                 self.waiter_pool.removeByConnection(msg.src_shard, fd, conn_id, answerCancelled, @ptrCast(self));
             },
+            .end_takes => self.endTakesOf(msg.src_shard, @bitCast(@as(u32, @truncate(msg.sequence))), @truncate(msg.sequence >> 32)),
         }
     }
 
@@ -4460,9 +4545,20 @@ pub const Shard = struct {
         if (self.shard_metrics) |sm| sm.setCrossShardInFlight(self.reply_pool.taken());
         // Its client was told at the deadline, or is gone: an answer that
         // took something is handed back.
-        if (slot.answered) return ActionsHandler.orphanedAnswer(self, slot.op, bytes);
+        if (slot.answered) {
+            _ = ActionsHandler.orphanedAnswer(self, slot.op, bytes);
+            return;
+        }
         if (slot.gather) |part| return self.gatherPartAnswered(slot, part, bytes);
-        const conn = self.forwardAnswered(slot) orelse return ActionsHandler.orphanedAnswer(self, slot.op, bytes);
+        const conn = self.forwardAnswered(slot) orelse {
+            _ = ActionsHandler.orphanedAnswer(self, slot.op, bytes);
+            return;
+        };
+        // Its client may be gone: a task goes back, and it is told of none.
+        if (conn.peer_closed and ActionsHandler.orphanedAnswer(self, slot.op, bytes)) {
+            self.sendOkResponse(conn, slot.request_id, &.{0});
+            return self.flushToClient(slot.fd);
+        }
         if (bytes.len == 0) {
             var buf: [128]u8 = undefined;
             const message = std.fmt.bufPrint(&buf, "internal error: shard {d} lost its answer — the request may still apply", .{msg.src_shard}) catch "internal error: the answer was lost — the request may still apply";
@@ -8466,7 +8562,7 @@ pub const Shard = struct {
                     const bytes = inboxPayload(msg);
                     if (bytes.len > 0) self.allocator.free(bytes);
                 },
-                .shutdown, .cancel_reads => {},
+                .shutdown, .cancel_reads, .end_takes => {},
             };
         }
     }
@@ -9838,6 +9934,8 @@ pub const Shard = struct {
         }
         conn.read_buf.consume(conn.read_buf.readable());
         conn.shrinkReadBuffer();
+        self.endTakes(conn);
+        if (conn.closing) return; // a write of those answers failed
         // Most clients that close have been answered: walked once here,
         // outside the per-pass budget, such a connection closes this tick.
         // Only one still owed something waits in the list; one its own
@@ -25615,6 +25713,359 @@ test "Shard: a client waiting for room that closes its side still has every requ
     try std.testing.expectEqual(@as(usize, 3), got);
     try std.testing.expectEqualSlices(u64, &.{ 700, 701, 702 }, &ids);
     try std.testing.expectEqual(@as(u64, 0), a.peer_closed_owed);
+}
+
+/// A client whose side closed while something could still be taken for it.
+const ClosedTakes = struct {
+    var body: [QueuesTest.Dequeue.request.max_size]u8 = undefined;
+
+    fn dequeueBody(block_ms: u64, ack: bool) ![]const u8 {
+        return QueuesTest.Dequeue.request.encodeInto(&body, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = block_ms, .ack = ack });
+    }
+
+    /// The one answer `c` has, which took nothing, and nothing after it.
+    fn expectEmptyDequeue(shard: *Shard, c: TestClient, id: u64) !void {
+        var buf: [1024]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        try ParkTest.responses(shard, c.conn, c.pair[1], &buf, &one);
+        try std.testing.expectEqual(id, one[0].header.request_id);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+        try std.testing.expectEqual(@as(u32, 0), (try QueuesTest.gotOf(one[0].data)).count);
+    }
+
+    fn expectNoTask(shard: *Shard, c: TestClient, id: u64) !void {
+        var buf: [1024]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        try ParkTest.responses(shard, c.conn, c.pair[1], &buf, &one);
+        try std.testing.expectEqual(id, one[0].header.request_id);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+        try std.testing.expect((try ActionsHandler.for_tests.task(one[0].data)) == null);
+    }
+
+    /// Owed nothing, it closes now, not at its linger.
+    fn expectClosesNow(shard: *Shard, c: TestClient) !void {
+        const fd = c.conn.fd;
+        try std.testing.expectEqual(@as(u64, 0), shard.owedTo(c.conn));
+        try std.testing.expectEqual(@as(usize, 0), shard.reply_pool.taken());
+        shard.settlePeerClosed(Shard.nowMs());
+        shard.settleConnections();
+        try std.testing.expect(shard.getConnection(fd) == null);
+        try std.testing.expectEqual(@as(u64, 0), shard.peer_closed_owed);
+    }
+
+    fn expectHandedBack(shard: *Shard) !void {
+        const run = ActionsHandler.for_tests.anyRun(shard).?;
+        try std.testing.expectEqual(action_machine.Status.ready, run.status);
+        try std.testing.expectEqual(action_machine.Ended.abandoned, run.ended);
+        try std.testing.expectEqual(@as(u32, 0), run.failures);
+    }
+};
+
+test "Shard: a client that closes its side has its waiting dequeue on another shard ended there, and its waiting get kept and answered" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var kbuf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &kbuf);
+    var opt_buf: [16]u8 = undefined;
+    var ob = proto.OptionsBuilder.init(&opt_buf);
+    try ob.addU32(.block_ms, 60_000);
+    const get = try testRequestWith(.kv_get, 1, key, "", ob.getOptions());
+    defer std.testing.allocator.free(get);
+    const take = try testRequest(.queue_dequeue, 2, key, try ClosedTakes.dequeueBody(60_000, true));
+    defer std.testing.allocator.free(take);
+    for ([_][]u8{ get, take }) |f| try std.testing.expectEqual(f.len, feedClient(c.pair[1], a, c.conn.fd, f));
+    two.settle();
+    try std.testing.expectEqual(@as(u16, 1), b.waiter_pool.countByKind(.kv_get));
+    try std.testing.expectEqual(@as(u16, 1), b.waiter_pool.countByKind(.queue_dequeue));
+
+    a.notePeerClosed(c.conn.fd, c.conn);
+    two.settle();
+    try std.testing.expectEqual(@as(u16, 1), b.waiter_pool.countByKind(.kv_get));
+    try std.testing.expectEqual(@as(u16, 0), b.waiter_pool.countByKind(.queue_dequeue));
+    try ClosedTakes.expectEmptyDequeue(a, c, 2);
+    try std.testing.expectEqual(@as(u16, 1), c.conn.blocking_in_flight);
+
+    const w = try TestClient.open(b);
+    defer _ = std.c.close(w.pair[1]);
+    const put = try testRequest(.kv_put, 3, key, "v");
+    defer std.testing.allocator.free(put);
+    _ = feedClient(w.pair[1], b, w.conn.fd, put);
+    two.settle();
+    var out: [512]u8 = undefined;
+    const got = try nextAnswer(c, a, &out);
+    try std.testing.expectEqual(@as(u64, 1), got.header.request_id);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), got.header.status);
+    try ClosedTakes.expectClosesNow(a, c);
+}
+
+test "Shard: a closing client's two asks of a shard whose inbox is full both go once there is room, and nothing of its stays there" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var kbuf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &kbuf);
+    const take = try testRequest(.queue_dequeue, 2, key, try ClosedTakes.dequeueBody(60_000, false));
+    defer std.testing.allocator.free(take);
+    _ = feedClient(c.pair[1], a, c.conn.fd, take);
+    two.settle();
+    try std.testing.expectEqual(@as(u16, 1), b.waiter_pool.countByKind(.queue_dequeue));
+    spendShare(b, 0);
+    a.notePeerClosed(c.conn.fd, c.conn);
+    a.closeConnection(c.conn.fd);
+    try std.testing.expectEqual(@as(usize, 2), a.pending_cancels.items.len);
+    while (b.drainInbox() > 0) {}
+    a.settleConnections();
+    try std.testing.expectEqual(@as(usize, 0), a.pending_cancels.items.len);
+    two.settle();
+    try std.testing.expectEqual(@as(u16, 0), b.waiter_pool.countByKind(.queue_dequeue));
+    try std.testing.expectEqual(@as(usize, 0), a.reply_pool.taken());
+    try std.testing.expectEqual(@as(u64, 0), a.replies_dropped + b.replies_dropped);
+}
+
+/// A dequeue on shard 1 of a queue on shard 0, in a namespace shard 1 asks
+/// shard 0 about: shard 0 has answered, and shard 1 hasn't read it.
+fn dequeueAsksForNamespace(two: *TwoShards, maker: TestClient, c: TestClient, kbuf: []u8) !void {
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    const key = try keyOn(b, nextNamespaceId(a), 0, kbuf);
+    a.runRequest(maker.conn, try ParkTest.request(.namespace_create, 1, "", "xs", "", ""), .admin);
+    b.runRequest(c.conn, try ParkTest.request(.queue_dequeue, 7, "xs", key, try ClosedTakes.dequeueBody(60_000, true), ""), .client);
+    try std.testing.expect(b.gathers.inUse() == 1);
+    shard0Answers(two, b);
+}
+
+test "Shard: a dequeue asking shard 0 for its namespace as its client closes goes to no shard, and is answered empty" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    const maker = try TestClient.open(a);
+    defer _ = std.c.close(maker.pair[1]);
+    const c = try TestClient.open(b);
+    defer _ = std.c.close(c.pair[1]);
+    var kbuf: [16]u8 = undefined;
+    try dequeueAsksForNamespace(&two, maker, c, &kbuf);
+    b.notePeerClosed(c.conn.fd, c.conn);
+    two.settle();
+    try std.testing.expectEqual(@as(u16, 0), a.waiter_pool.countByKind(.queue_dequeue));
+    try ClosedTakes.expectEmptyDequeue(b, c, 7);
+    try ClosedTakes.expectClosesNow(b, c);
+}
+
+test "Shard: a dequeue held for room on its queue's shard as its client closes is answered empty when its turn comes" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    const maker = try TestClient.open(a);
+    defer _ = std.c.close(maker.pair[1]);
+    const c = try TestClient.open(b);
+    defer _ = std.c.close(c.pair[1]);
+    var kbuf: [16]u8 = undefined;
+    try dequeueAsksForNamespace(&two, maker, c, &kbuf);
+    spendShare(a, 1);
+    _ = b.drainInbox();
+    try std.testing.expectEqual(@as(u32, 1), b.reentries.count);
+    const fd = c.conn.fd;
+    b.notePeerClosed(fd, c.conn);
+    while (a.drainInbox() > 0) {}
+    // Run again, answered and, owed nothing more, closed.
+    b.settleConnections();
+    b.settleConnections();
+    two.settle();
+    try std.testing.expectEqual(@as(u32, 0), b.reentries.count);
+    try std.testing.expectEqual(@as(u16, 0), a.waiter_pool.countByKind(.queue_dequeue));
+    try std.testing.expect(b.getConnection(fd) == null);
+    try std.testing.expectEqual(@as(u64, 0), b.peer_closed_owed);
+    var out: [512]u8 = undefined;
+    const got = std.c.recv(c.pair[1], &out, out.len, std.c.MSG.DONTWAIT);
+    const resp = try proto.Response.parse(out[0..@intCast(got)]);
+    try std.testing.expectEqual(@as(u64, 7), resp.header.request_id);
+    try std.testing.expectEqual(@as(u32, 0), (try QueuesTest.gotOf(resp.data)).count);
+}
+
+test "Shard: a held dequeue run on the proxy after its client closed its side takes nothing; before, it takes" {
+    for ([_]bool{ false, true }) |closed| {
+        var t: QueuesTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const s = &t.a.shard;
+        try t.enqueue("a");
+        const frame = try Shard.serializeRequest(std.testing.allocator, testReq(.queue_dequeue, 50, proto.DEFAULT_NAMESPACE, "q", try ClosedTakes.dequeueBody(0, true), ""));
+        defer std.testing.allocator.free(frame);
+        if (closed) t.a.c.conn.peer_closed = true;
+        s.runHeld(frame, t.a.c.conn.replyTo(), 50);
+        _ = s.applyCommitted();
+        t.a.c.conn.peer_closed = false;
+        try std.testing.expectEqual(closed, t.msg(1) != null);
+        if (closed) try ClosedTakes.expectEmptyDequeue(s, t.a.c, 50);
+    }
+}
+
+test "queues: a message a wake is taking with ack as its client closes is leased, not completed, by a half-close or a whole one" {
+    for ([_]bool{ false, true }) |whole| {
+        var t: QueuesTest = undefined;
+        try t.initAs(.bootstrap);
+        defer t.deinit();
+        try t.withPeer();
+        const s = &t.a.shard;
+        const c = t.a.c;
+        const id = try t.send(.queue_dequeue, try ClosedTakes.dequeueBody(60_000, true));
+        _ = try t.send(.queue_enqueue, "work");
+        // The enqueue applies and wakes it: its deliver is proposed.
+        try ParkTest.ack(s);
+        try std.testing.expectEqual(@as(usize, 1), s.queue_handler.pending.items.len);
+        if (whole) s.closeConnection(c.conn.fd) else s.notePeerClosed(c.conn.fd, c.conn);
+        try ParkTest.ack(s);
+        try ParkTest.ack(s);
+        const m = t.msg(1) orelse return error.MessageLost;
+        try std.testing.expectEqual(queue_machine.Status.leased, m.status);
+        if (whole) continue;
+        // Told as leased, so it can tell.
+        var buf: [1024]u8 = undefined;
+        var rs: [2]proto.Response = undefined;
+        try ParkTest.responses(s, c.conn, c.pair[1], &buf, &rs);
+        var diag: schema.Diagnostic = .{};
+        const got = for (rs) |r| {
+            if (r.header.request_id == id) break try QueuesTest.Dequeue.response.decodeAll(r.data, &diag);
+        } else return error.NoAnswer;
+        try std.testing.expectEqual(@as(u32, 1), got.messages.count);
+        try std.testing.expect(got.expires_at_ms != 0);
+    }
+}
+
+test "queues: a dequeue with ack that took as it ran is completed though its client closed its side since, and comes once" {
+    var t: QueuesTest = undefined;
+    try t.initAs(.bootstrap);
+    defer t.deinit();
+    try t.withPeer();
+    const s = &t.a.shard;
+    _ = try t.send(.queue_enqueue, "work");
+    try ParkTest.ack(s);
+    _ = try t.send(.queue_dequeue, try ClosedTakes.dequeueBody(0, true));
+    s.notePeerClosed(t.a.c.conn.fd, t.a.c.conn);
+    try ParkTest.ack(s);
+    try ParkTest.ack(s);
+    try std.testing.expect(t.msg(1) == null);
+    var buf: [1024]u8 = undefined;
+    var rs: [2]proto.Response = undefined;
+    try ParkTest.responses(s, t.a.c.conn, t.a.c.pair[1], &buf, &rs);
+    var diag: schema.Diagnostic = .{};
+    const got = try QueuesTest.Dequeue.response.decodeAll(rs[1].data, &diag);
+    try std.testing.expectEqual(@as(u32, 1), got.messages.count);
+    try std.testing.expectEqual(@as(i64, 0), got.expires_at_ms);
+}
+
+test "actions: a task whose client closed its side before its deliver applied is handed back, and the client told of none" {
+    var t: ClusterActionsTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.setUp(&.{"r1"}, 0);
+    var b: [128]u8 = undefined;
+    try ParkTest.send(&t.shard, t.c.conn, .action_await, 1, "w1", try awaitOn(&b, &.{"act"}, 0));
+    t.shard.notePeerClosed(t.c.conn.fd, t.c.conn);
+    try ParkTest.ack(&t.shard);
+    try ClosedTakes.expectNoTask(&t.shard, t.c, 1);
+    try ParkTest.ack(&t.shard);
+    try ClosedTakes.expectHandedBack(&t.shard);
+}
+
+test "actions: a task another shard is giving an await as its client closes its side is handed back, and the client told of none" {
+    var t: TwoShardActions = undefined;
+    try t.init();
+    defer t.deinit();
+    const here = &t.two.shards[0];
+    const there = &t.two.shards[1];
+    try t.invoke(1, "\x00job");
+    try t.feedAwait(2, 30_000, null);
+    try std.testing.expectEqual(@as(usize, 1), here.gathers.inUse());
+    here.notePeerClosed(t.ca.conn.fd, t.ca.conn);
+    t.two.settle();
+    pumpChannels(&t.two);
+    try ClosedTakes.expectHandedBack(there);
+    try ClosedTakes.expectNoTask(here, t.ca, 2);
+    try ClosedTakes.expectClosesNow(here, t.ca);
+}
+
+test "actions: an await asking another shard as its client closes its side doesn't wait again once told there is none" {
+    var t: TwoShardActions = undefined;
+    try t.init();
+    defer t.deinit();
+    const here = &t.two.shards[0];
+    try t.feedAwait(2, 30_000, null);
+    here.notePeerClosed(t.ca.conn.fd, t.ca.conn);
+    t.two.settle();
+    try std.testing.expectEqual(@as(u16, 0), here.waiter_pool.countByKind(.action_await));
+    try ClosedTakes.expectNoTask(here, t.ca, 2);
+    try ClosedTakes.expectClosesNow(here, t.ca);
+}
+
+/// The client on shard 1, its worker on shard 0 and the action on shard 1:
+/// the await is forwarded, and asks on from there.
+fn forwardedAwait(t: *TwoShardActions, block_ms: u64) !void {
+    var b: [256]u8 = undefined;
+    const frame = try testRequest(.action_await, 9, t.worker, try ActionsHandler.for_tests.awaitBody(&b, &.{t.name}, block_ms, null));
+    defer std.testing.allocator.free(frame);
+    _ = feedClient(t.cb.pair[1], &t.two.shards[1], t.cb.conn.fd, frame);
+}
+
+test "actions: a forwarded await asking on from its worker's shard as its client closes its side ends there, and its task goes back" {
+    for ([_]bool{ false, true }) |ready| {
+        var t: TwoShardActions = undefined;
+        try t.init();
+        defer t.deinit();
+        const worker_on = &t.two.shards[0];
+        const client_on = &t.two.shards[1];
+        if (ready) try t.invoke(1, "\x00job");
+        try forwardedAwait(&t, 30_000);
+        _ = worker_on.drainInbox();
+        try std.testing.expectEqual(@as(usize, 1), worker_on.gathers.inUse());
+        client_on.notePeerClosed(t.cb.conn.fd, t.cb.conn);
+        // The word of the close comes before the action's shard answers.
+        _ = worker_on.drainInbox();
+        t.two.settle();
+        pumpChannels(&t.two);
+        try std.testing.expectEqual(@as(u16, 0), worker_on.waiter_pool.countByKind(.action_await));
+        if (ready) try ClosedTakes.expectHandedBack(client_on);
+        try ClosedTakes.expectNoTask(client_on, t.cb, 9);
+        try ClosedTakes.expectClosesNow(client_on, t.cb);
+    }
+}
+
+test "actions: a task on its way to a client that closes its side is handed back by the client's shard, and the client told of none" {
+    var t: TwoShardActions = undefined;
+    try t.init();
+    defer t.deinit();
+    const worker_on = &t.two.shards[0];
+    const client_on = &t.two.shards[1];
+    try t.invoke(1, "\x00job");
+    try forwardedAwait(&t, 0);
+    // Everything but the client's shard reading its answer.
+    for (0..8) |_| {
+        _ = worker_on.drainInbox();
+        _ = worker_on.applyCommitted();
+        if (client_on.mailbox.replies.pending() > 0) break;
+        _ = client_on.drainInbox();
+        _ = client_on.applyCommitted();
+    }
+    try std.testing.expectEqual(action_machine.Status.leased, ActionsHandler.for_tests.anyRun(client_on).?.status);
+    client_on.notePeerClosed(t.cb.conn.fd, t.cb.conn);
+    t.two.settle();
+    pumpChannels(&t.two);
+    try ClosedTakes.expectHandedBack(client_on);
+    try ClosedTakes.expectNoTask(client_on, t.cb, 9);
+    try ClosedTakes.expectClosesNow(client_on, t.cb);
 }
 
 const DeadlineTest = struct {

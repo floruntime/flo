@@ -417,6 +417,28 @@ pub const WaiterPool = struct {
         }
     }
 
+    /// The kinds a wake gives something to: a message, a record, a task.
+    /// The others only read.
+    pub const TAKES = [_]WaiterKind{ .queue_dequeue, .stream_group_read, .action_await };
+
+    /// End one connection's waits that would take something, each handed to
+    /// `on_ended` first; its other waits stay.
+    pub fn endTakes(self: *WaiterPool, owner_shard: u16, fd: i32, conn_id: u32, on_ended: TimeoutFn, ctx: *anyopaque) void {
+        for (TAKES) |k| {
+            if (self.of_kind[@backingInt(k)] > 0) break;
+        } else return;
+        var i: u16 = 0;
+        while (i < self.count) {
+            const w = &self.waiters[i];
+            if (std.mem.indexOfScalar(WaiterKind, &TAKES, w.kind) != null and w.reply_to.isSocket(owner_shard, fd, conn_id)) {
+                on_ended(w, ctx);
+                self.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+    }
+
     // ── Query ───────────────────────────────────────────────────────────
 
     /// Waiters for one connection, named as in `removeByConnection`.
