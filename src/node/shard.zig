@@ -39902,6 +39902,89 @@ const TriggerPair = struct {
     }
 };
 
+/// A trigger of `batch` events a run on shard 0's own stream, the start rate
+/// on, at 1 s on its clock; its shard holding `tokens` starts and its
+/// namespace `taken` in the window.
+const RatedTrigger = struct {
+    const start_rate = @import("../workflow/start_rate.zig");
+    var ms: u64 = 1_000;
+    fn now() u64 {
+        return ms;
+    }
+
+    two: TwoShards = undefined,
+    c: TestClient = undefined,
+    key: []const u8 = "",
+
+    fn init(t: *RatedTrigger, batch: u32, events: usize, tokens: u32, taken: u32) !void {
+        try t.two.init();
+        for (&t.two.shards) |*s| s.wireHandlerShardPtrs();
+        const a = &t.two.shards[0];
+        t.c = try TestClient.open(a);
+        var wb: [16]u8 = undefined;
+        var sb: [16]u8 = undefined;
+        const wf = try workflowOn(&t.two, 0, "wf", &wb);
+        const stream = try workflowOn(&t.two, 0, "ev", &sb);
+        var yb: [512]u8 = undefined;
+        try createWorkflow(&t.two, a, t.c, 1, try std.fmt.bufPrint(&yb, "{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"trigger\":{{\"stream\":\"{s}\",\"batch_size\":{d}}},\"start\":{{\"wait_for_signal\":{{\"type\":\"never\"}},\"transitions\":{{\"success\":\"flo.Completed\"}}}}}}", .{ wf, stream, batch }), wf);
+        for (0..events) |_| _ = try a.stream_handler.appendPayloadToStream(stream, "default", "{}");
+        t.two.settle();
+        const h = a.workflow_handler;
+        t.key = h.nsKey(.default, wf).?;
+        ms = 1_000;
+        h.mono_ms = now;
+        h.test_start_rate_off = false;
+        h.start_limits = .{};
+        h.rate_term = a.raft_node.current_term;
+        h.rate_shard = .init(1_000);
+        h.rate_shard.bucket.tokens_milli = tokens * start_rate.START;
+        try h.rate_ns.put(std.testing.allocator, ns_table.DEFAULT.int(), .{ .bucket = .{ .tokens_milli = 256 * start_rate.START, .since_ms = 1_000 }, .window_ms = 1_000, .taken = taken });
+    }
+
+    fn deinit(t: *RatedTrigger) void {
+        std.testing.allocator.free(t.key);
+        _ = std.c.close(t.c.pair[1]);
+        t.two.deinit();
+    }
+
+    /// One pass over the triggers, forced; the runs there are after it.
+    fn pass(t: *RatedTrigger) usize {
+        const a = &t.two.shards[0];
+        a.workflow_handler.triggers_dirty = true;
+        a.workflow_handler.tickStreamTriggers(a);
+        t.two.settle();
+        return a.workflow_handler.runCount();
+    }
+
+    fn heldUntil(t: *RatedTrigger) ?i64 {
+        return t.two.shards[0].workflow_handler.stream_triggers.getPtr(t.key).?.rate_until_ms;
+    }
+};
+
+test "Shard: start rate: a trigger of two events a run reads both events of each start the shard has room for, and no more" {
+    var t: RatedTrigger = .{};
+    try t.init(2, 30, 99, 0);
+    defer t.deinit();
+    // 99 starts in the bucket admit three. Reading six events exactly, it
+    // was held by none of its starts: it reads on at once.
+    try std.testing.expectEqual(@as(usize, 3), t.pass());
+    try std.testing.expectEqual(@as(?i64, 1_000), t.heldUntil());
+}
+
+test "Shard: start rate: a trigger past its eighth start waits for the shard's slice, and starts again with the next window's first token" {
+    var t: RatedTrigger = .{};
+    try t.init(1, 30, 100, RatedTrigger.start_rate.LIGHT);
+    defer t.deinit();
+    try std.testing.expectEqual(@as(usize, 0), t.pass());
+    // 157 more at 1024 a second.
+    try std.testing.expectEqual(@as(?i64, 1_154), t.heldUntil());
+    // Others kept the bucket down meanwhile: one token as the window turns.
+    const h = t.two.shards[0].workflow_handler;
+    RatedTrigger.ms = 2_000;
+    h.rate_shard.bucket = .{ .tokens_milli = RatedTrigger.start_rate.START, .since_ms = 2_000 };
+    try std.testing.expectEqual(@as(usize, 1), t.pass());
+}
+
 test "Shard: a trigger over a stream another shard owns asks that shard, and starts a run per event from its page" {
     var t: TriggerPair = .{};
     try t.init();

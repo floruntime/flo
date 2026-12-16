@@ -650,9 +650,11 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
         if (w.getInt("max_lap_rate")) |r| config.workflows.max_lap_rate = @intCast(r);
         const l = &config.workflows.start_limits;
         if (w.getInt("start_rate")) |r| l.rate = @intCast(r);
-        if (w.getInt("start_burst")) |r| l.burst = @intCast(r);
         if (w.getInt("shard_start_rate")) |r| l.shard_rate = @intCast(r);
-        if (w.getInt("shard_start_burst")) |r| l.shard_burst = @intCast(r);
+        // A burst left unset follows its rate: a raised rate with the old
+        // burst would not be reached by a client that backs off.
+        l.burst = if (w.getInt("start_burst")) |r| @intCast(r) else l.rate;
+        l.shard_burst = if (w.getInt("shard_start_burst")) |r| @intCast(r) else start_rate.shardBurst(l.shard_rate);
     }
 
     if (table.getTable("admin")) |a| {
@@ -943,12 +945,17 @@ pub fn generateDefaultConfig() []const u8 {
     \\# How fast one namespace may start runs on a shard: starts a second, and
     \\# how many at once. A client start over it is refused (start_rate); a
     \\# trigger, schedule or child start waits for room. No namespace runs
-    \\# above the shard's rate below. Set them the same on every node.
+    \\# above the shard's rate below. Set them the same on every node. A
+    \\# burst left unset is its rate.
     \\# start_rate = 256
     \\# start_burst = 256
-    \\# How fast every namespace together may start runs on a shard.
+    \\# How fast every namespace together may start runs on a shard. A quarter
+    \\# of it (or of the burst, if lower) is kept for namespaces that started
+    \\# little in the last second; a rate or burst under 4 keeps none. A burst
+    \\# left unset is the rate and a quarter; set lower, starts that come all
+    \\# at once get less than the rate.
     \\# shard_start_rate = 1024
-    \\# shard_start_burst = 1024
+    \\# shard_start_burst = 1280
     \\# Runs, live and completed, are kept until deleted. On each shard they
     \\# may hold a third of its memory share; one namespace an eighth of that
     \\# (at least 4 MiB). A start past either is refused until runs are
@@ -1242,6 +1249,29 @@ test "config: [workflows] the four start-rate settings reach the runtime config,
     var defaults = ServerConfig.init(allocator);
     defer defaults.deinit();
     try std.testing.expectEqual(start_rate.Limits{}, defaults.toRuntimeConfig().start_limits);
+}
+
+test "config: [workflows] a start burst left unset follows its rate; one set stays as set" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+    for ([_]struct { []const u8, start_rate.Limits }{
+        .{ "[workflows]\nmax_lap_rate = 100\n", .{} },
+        .{ "[workflows]\nstart_rate = 1000\n", .{ .rate = 1000, .burst = 1000 } },
+        .{ "[workflows]\nshard_start_rate = 2000\n", .{ .shard_rate = 2000, .shard_burst = 2500 } },
+        .{ "[workflows]\nstart_rate = 1000\nstart_burst = 7\nshard_start_rate = 2000\nshard_start_burst = 9\n", .{ .rate = 1000, .burst = 7, .shard_rate = 2000, .shard_burst = 9 } },
+    }) |c| {
+        const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+        try @import("stdx").fs.writeAll(f, c[0]);
+        @import("stdx").fs.closeFile(f);
+        var set = try load(allocator, path);
+        defer set.deinit();
+        try std.testing.expectEqual(c[1], set.toRuntimeConfig().start_limits);
+    }
 }
 
 test "config: [workflows] a start-rate setting of 0 or past 1000000 is refused" {
