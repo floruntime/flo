@@ -315,6 +315,13 @@ test "run: who may use the node is managed only by a request that came in on an 
     }
 }
 
+test "run: holding a request keeps whether it came in on an admin socket, and never adds it" {
+    inline for (@typeInfo(Origin).@"enum".field_names) |name| {
+        const o = @field(Origin, name);
+        try std.testing.expectEqual(o.isAdmin(), o.whenHeld().isAdmin());
+    }
+}
+
 test "run: across the whole cluster page, nothing is open to a client" {
     // The cluster ops (0x030–0x04F) are hand-coded, classed in op_class;
     // a new one without a capability doesn't compile. Walk the page so one

@@ -21610,6 +21610,32 @@ test "Shard: the leader runs a forwarded admin op only when its node says it cam
     try std.testing.expectEqual(before + 1, raft_log.lastIndex());
 }
 
+test "Shard: a forward held until the leader's namespaces catch up runs as what it came in as: an admin's, or not" {
+    for ([_]u8{ 0, 1 }) |admin| {
+        var t: HeldForwardTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const raft_log = &t.shard.raft_node.log;
+        const id = t.shard.namespace_handler.nextId();
+        const payload = try forwardWritePayload(std.testing.allocator, 4, testReq(.namespace_create, 904, "orders", "later", "", ""));
+        defer std.testing.allocator.free(payload);
+        std.mem.writeInt(u32, payload[FORWARD_PREFIX..][0..4], id, .little);
+        std.mem.writeInt(u64, payload[FORWARD_PREFIX + 4 ..][0..8], raft_log.lastIndex() + 1, .little);
+        payload[FORWARD_PREFIX + FORWARD_ADMIN_AT] = admin;
+        t.shard.runForwardedWrite(.{ .source_node = 2, .group_id = 0, .msg_type = .forward_write, .payload = payload });
+        try std.testing.expectEqual(@as(u32, 1), t.shard.edge.held_count);
+        // What is held is its own copy.
+        payload[FORWARD_PREFIX + FORWARD_ADMIN_AT] = 1 - admin;
+
+        try t.create("orders");
+        const before = raft_log.lastIndex();
+        t.shard.sweepHeldForwards(Shard.nowMs());
+        try std.testing.expectEqual(@as(u32, 0), t.shard.edge.held_count);
+        try std.testing.expectEqual(before + admin, raft_log.lastIndex());
+        if (admin == 0) try std.testing.expectEqual(proto.Reason.admin_only, (try (try forwardReplyFor(&t.rn, 4)).?.refused()).reason);
+    }
+}
+
 test "Shard: a node forwards whether a request came in on its admin socket, and keeps it while it holds one for a leader" {
     var t: FollowerTest = undefined;
     try t.init();
