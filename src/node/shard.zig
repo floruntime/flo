@@ -21189,6 +21189,68 @@ test "Shard: a run whose leader stepped down before its first step takes it when
     try std.testing.expect(!shard.workflow_handler.to_step.contains(key));
 }
 
+test "Shard: a new leader asks no held call again before it has applied an earlier leader's cancel of its run" {
+    // `ready` says it has applied them when it hasn't: what its readiness holds back.
+    for ([_]bool{ false, true }) |ready| {
+        var t: ClusterActionsTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const shard = &t.shard;
+        shard.actions_handler.missing_action_wait_ms = 600_000;
+        var one: [1]proto.Response = undefined;
+        const def =
+            \\{"kind":"Workflow","name":"flow","version":"1.0.0",
+            \\"start":{"run":"@actions/none","transitions":{"success":"flo.Completed","failure":"flo.Failed"}}}
+        ;
+        try ParkTest.send(shard, t.c.conn, .workflow_create, 20, "flow", def);
+        try ParkTest.ack(shard);
+        try ParkTest.responses(shard, t.c.conn, t.c.pair[1], &t.buf, &one);
+        try ParkTest.send(shard, t.c.conn, .workflow_start, 21, "flow", "");
+        try ParkTest.ack(shard);
+        try ParkTest.responses(shard, t.c.conn, t.c.pair[1], &t.buf, &one);
+        var id_buf: [32]u8 = undefined;
+        const run_id = id_buf[0..one[0].data.len];
+        @memcpy(run_id, one[0].data);
+        // Its call, answered that no such action is registered.
+        shard.workflow_handler.advanceStartedRuns(shard);
+        try ParkTest.ack(shard);
+        try ParkTest.deliverOwn(shard);
+        var kb: [64]u8 = undefined;
+        const key = try view_mod.idKey(&kb, .default, run_id);
+        const rid = shard.workflow_handler.appliedRun(key).?.wait_on;
+        try std.testing.expectEqual(calls_machine.State.no_action, callIn(shard, "flow", rid).?.state);
+
+        // Cancelled: logged, not applied, and the call's clear not logged.
+        const raft = shard.raft_node;
+        const before = raft.log.lastIndex();
+        try ParkTest.send(shard, t.c.conn, .workflow_cancel, 22, run_id, "");
+        try std.testing.expectEqual(before + 2, raft.log.lastIndex());
+        raft.log.truncateAfter(before + 1);
+
+        // Another node leads with that log: none of the old leader's memory.
+        var fresh = WorkflowHandler.init(std.testing.allocator);
+        defer fresh.deinit();
+        fresh.store = &shard.defaultPartition().store;
+        fresh.namespaces = shard.workflow_handler.namespaces;
+        fresh.history = shard.workflow_handler.history;
+        // The retry is due.
+        fresh.test_now_ms = @import("stdx").time.milliTimestamp() + 60_000;
+        const old = shard.workflow_handler;
+        shard.workflow_handler = &fresh;
+        defer shard.workflow_handler = old;
+        raft.current_term += 1;
+        raft.ready_index = if (ready) raft.last_applied else raft.log.lastIndex();
+        for (0..3) |_| _ = try shard.tick(0);
+        var retries: usize = 0;
+        var i = before + 1;
+        while (i <= raft.log.lastIndex()) : (i += 1) {
+            const e = raft.log.getEntry(i) orelse continue;
+            if (e.header.entry_type == @backingInt(entry_mod.EntryType.step_call_retry)) retries += 1;
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(ready)), retries);
+    }
+}
+
 test "Shard: a workflow create whose trigger names its own namespace says so in its entry, and one naming another doesn't" {
     const pipe_fds = try @import("stdx").io.pipe();
     defer _ = std.c.close(pipe_fds[0]);

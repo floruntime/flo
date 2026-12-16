@@ -2831,11 +2831,6 @@ pub const WorkflowHandler = struct {
                     self.addHistoryEvent(run, "step_completed", step_label, now_ms);
                     if (shard.metrics_registry) |m| m.workflow.recordStepExecuted();
 
-                    // Reset retry + poll counters on step transition
-                    run.retry_count = 0;
-                    run.poll_attempt = 0;
-                    run.poll_next_at_ms = 0;
-
                     // Follow transition
                     const transition = run_step.resolveTransition(outcome) orelse {
                         // No matching transition — fail
@@ -4588,7 +4583,9 @@ pub const WorkflowHandler = struct {
         run.current_step_name_owned = self.allocator.dupe(u8, step_name) catch null;
         // Reset plan state on step transition
         resetPlanPass(run);
-        // Reset poll state — a new step starts its own poll budget
+        // A new step starts its own retries and poll budget, and so does one
+        // that transitions to itself.
+        run.retry_count = 0;
         run.poll_attempt = 0;
         run.poll_next_at_ms = 0;
     }
@@ -9145,6 +9142,35 @@ test "workflow cancel: in flight, a finished action and a first step both wait f
     try testing.expectEqual(@as(u32, 0), handler.stepping.count());
 }
 
+test "workflow cancel: in flight, a held call due isn't asked again, though its clear wasn't logged, nor once the cancel applies" {
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |cancelled| {
+        var handler = WorkflowHandler.init(allocator);
+        defer handler.deinit();
+        var actions = ActionsHandler.init(allocator);
+        defer actions.deinit();
+        var shard = try createTestShard(&actions);
+        defer destroyTestShard(&shard);
+        const key = testKey(.default, "run-c");
+        retryDueRun(&handler, &shard, &actions, key, "run-c");
+        const due = @import("stdx").time.milliTimestamp() + 60_000;
+        const before = shard.raft_node.log.lastIndex();
+        if (cancelled) {
+            const rec = handler.appliedRun(key).?;
+            var vb: [256]u8 = undefined;
+            const value = (runs_machine.Complete{ .status = .cancelled, .output = null, .event = WorkflowHandler.terminalEventType(.cancelled), .detail = "", .workflow = rec.workflow, .created_ns = rec.created_ns, .end = .{} }).encode(&vb).?;
+            handler.noteEnding(key, try handler.propose(&shard, key, value));
+        }
+        for (0..3) |_| handler.checkPendingActionsAt(&shard, due);
+        try testing.expectEqual(@as(usize, @intFromBool(!cancelled)), retriesSince(&shard, before));
+        if (!cancelled) continue;
+        settleTest(&shard);
+        try testing.expectEqual(WorkflowHandler.RunStatus.cancelled, handler.inspect(key).?.status);
+        for (0..3) |_| handler.checkPendingActionsAt(&shard, due + 60_000);
+        try testing.expectEqual(@as(usize, 0), retriesSince(&shard, before));
+    }
+}
+
 test "workflow_enabled entries disable and enable a workflow on every replica, and refuse one gone" {
     const allocator = testing.allocator;
     var handler = WorkflowHandler.init(allocator);
@@ -9244,6 +9270,73 @@ test "step executor: an action completed naming no outcome takes the success tra
         settleTest(&shard);
     }
     try testing.expectEqual(WorkflowHandler.RunStatus.completed, handler.inspect(testKey(.default, "run-e")).?.*.status);
+}
+
+test "step executor: a step starts with all its retries, however the run reached it" {
+    const allocator = testing.allocator;
+    const B =
+        \\"b":{"run":"@actions/b","retry":{"max_attempts":2},"transitions":{"success":"b","failure":"flo.Failed"}}}}
+    ;
+    const A =
+        \\{"kind":"Workflow","name":"rc-wf","version":"1.0.0","start":{"run":"@actions/a","retry":{"max_attempts":2},
+    ;
+    const Via = enum { action, signal, timeout, no_wait };
+    const defs = std.EnumArray(Via, []const u8).init(.{
+        .action = A ++
+            \\"transitions":{"success":"b"}},"steps":{
+        ++ B,
+        .signal = A ++
+            \\"transitions":{"success":"w"}},"steps":{"w":{"wait_for_signal":{"type":"a"},"transitions":{"success":"b"}},
+        ++ B,
+        .timeout = A ++
+            \\"transitions":{"success":"w"}},"steps":{"w":{"wait_for_signal":{"type":"go","timeout_ms":1000,"on_timeout":"b"},"transitions":{"success":"b"}},
+        ++ B,
+        // No workflow's name is this long: it fails before any call is made.
+        .no_wait = "{\"kind\":\"Workflow\",\"name\":\"rc-wf\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@workflow/" ++ @as([WorkflowHandler.MAX_WORKFLOW_NAME_LEN + 1]u8, @splat('x')) ++
+            \\","retry":{"max_attempts":2},"transitions":{"success":"b","failure":"b"}},"steps":{
+        ++ B,
+    });
+    // `a` uses both its retries and succeeds, or fails in one pass with no call. `b` does too, and goes back to
+    // itself; then it fails until the run ends.
+    const outcomes = [_][]const u8{ "failure", "failure", "success", "failure", "failure", "success", "failure", "failure", "failure" };
+    for (std.enums.values(Via)) |via| {
+        errdefer std.debug.print("b reached by: {s}\n", .{@tagName(via)});
+        var handler = WorkflowHandler.init(allocator);
+        defer handler.deinit();
+        var actions = ActionsHandler.init(allocator);
+        defer actions.deinit();
+        var shard = try createTestShard(&actions);
+        defer destroyTestShard(&shard);
+        handler.store = &shard.defaultPartition().store;
+        handler.history = shard.stream_handler;
+        shard.workflow_handler = &handler;
+        registerTestAction(&shard, "a");
+        registerTestAction(&shard, "b");
+        const key = testKey(.default, "run-rc");
+        createTestDef(&handler, testKey(.default, "rc-wf"), "rc-wf", defs.get(via));
+        createTestRun(&handler, key, "run-rc", "rc-wf");
+        handler.advanceWorkflow(&shard, key);
+        settleTest(&shard);
+        for (outcomes, 0..) |outcome, i| {
+            if (via == .no_wait and i < 3) continue;
+            if (i == 3 and (via == .signal or via == .timeout)) {
+                try testing.expectEqual(WorkflowHandler.RunStatus.waiting, handler.inspect(key).?.status);
+                if (via == .signal) {
+                    signalTestRun(&handler, key, 1, 1); // type "a"
+                    handler.advanceWorkflow(&shard, key);
+                } else handler.checkPendingActionsAt(&shard, handler.nowMs() + 2_000);
+                settleTest(&shard);
+            }
+            const r = handler.inspect(key).?;
+            // Every retry still allowed: the run hasn't ended early.
+            try testing.expect(!r.status.isTerminal());
+            completeTestActionWith(&shard, r.pending_action_run_id_owned.?, outcome);
+            handler.checkPendingActions(&shard);
+            settleTest(&shard);
+        }
+        // And none past them.
+        try testing.expectEqual(WorkflowHandler.RunStatus.failed, handler.inspect(key).?.status);
+    }
 }
 
 test "step executor: retry on failure" {
