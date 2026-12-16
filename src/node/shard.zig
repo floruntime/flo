@@ -1414,7 +1414,7 @@ pub const Shard = struct {
             // by `applyDeferredTail` (see `SegmentHeader.commit_index_at_seal`).
             // A cold boot replays the log and applies none of it.
             //
-            // A `.flseg.tmp` is a rewrite a crash cut short, never part of
+            // A `.flseg.tmp` is a write a crash cut short, never part of
             // the log; the active segment's torn tail is a flush cut short,
             // cut back to its last whole entry. A `.flseg` that will not read
             // is damage, and replay stops there, unless the read failed for
@@ -1451,10 +1451,14 @@ pub const Shard = struct {
                     replayed_stamp = replayed.last_stamp;
                 } else |err| {
                     if (log_files.badHeaderSegment().len == 0) return err;
-                    boot_damage = if (DurableLog.isPermission(err))
+                    const denied = DurableLog.isPermission(err);
+                    boot_damage = if (denied)
                         silent_loss.Damage.init(.segment_header_unreadable, "segment {s}: permission denied; fix the file's permissions and restart", .{log_files.badHeaderSegment()})
                     else
                         silent_loss.Damage.init(.segment_header_unreadable, "segment {s} has a header that will not read ({s})", .{ log_files.badHeaderSegment(), @errorName(err) });
+                    var name_buf: [32]u8 = undefined;
+                    const segment_1 = @import("../storage/ual/segment.zig").segmentFilename(&name_buf, 1).?;
+                    if (!denied and std.mem.eql(u8, log_files.badHeaderSegment(), segment_1)) boot_damage.?.unsalvageable = true;
                 }
             }
             // Replay clears a crash on an entry it found replaced; one past
@@ -1530,7 +1534,7 @@ pub const Shard = struct {
         if (boot_damage) |*damage| {
             losses.note(damage.path, nowMs(), shard_id, "{s}", .{damage.reason()});
             if (cluster_role == .single) {
-                log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. A restart may help if the cause was memory; otherwise the data directory needs repair", .{ shard_id, damage.reason() });
+                log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. A restart may help if the cause was memory; otherwise {s}", .{ shard_id, damage.reason(), if (damage.unsalvageable) damage.remedy() else "the data directory needs repair" });
             } else {
                 log.err("shard {d}: {s}. This node's copy can no longer be trusted and it takes no part in the group. Stop it, move its data directory aside, and start it again with --join <a live member>", .{ shard_id, damage.reason() });
             }
@@ -6641,8 +6645,7 @@ pub const Shard = struct {
     /// What an offline shard answers every request with.
     fn offlineMessage(self: *const Shard, buf: []u8) []const u8 {
         const damage = &(self.offline orelse return "unavailable: shard is offline on this node");
-        const what = if (damage.out_of_memory) "its log is intact: restart the node once memory is free" else "the data directory needs repair";
-        return std.fmt.bufPrint(buf, "unavailable: shard {d} is offline on this node: {s}; {s}", .{ self.id, damage.reason(), what }) catch "unavailable: shard is offline on this node";
+        return std.fmt.bufPrint(buf, "unavailable: shard {d} is offline on this node: {s}; {s}", .{ self.id, damage.reason(), damage.remedy() }) catch "unavailable: shard is offline on this node";
     }
 
     /// Lead nothing, and answer what was in flight with `message`.
@@ -31640,6 +31643,49 @@ test "a missing middle segment takes its shard offline instead of being taken fo
     var buf: [512]u8 = undefined;
     try @import("stdx").fs.deleteFile(try t.segment(1, &buf));
     try t.expectOffline(.index_hole, 1);
+}
+
+test "a stop while a segment is being created, at a first start or a later one, leaves a shard that starts with all it had" {
+    const header = @import("../storage/ual/segment.zig").HEADER_SIZE;
+    for ([_]bool{ true, false }) |first| for ([_]DurableLog.CreateStop{ .{ .header = 0 }, .{ .header = 1 }, .{ .header = header - 1 }, .header_synced, .renamed, .full, .dir_sync }) |stop| {
+        var t: DamageTest = undefined;
+        try t.init();
+        defer t.deinit();
+        if (first) {
+            try @import("stdx").fs.deleteTree(t.segs);
+            try @import("stdx").fs.makePath(t.segs);
+        }
+        var had: u64 = 0;
+        {
+            var shard = try t.open();
+            defer shard.deinit();
+            if (!first) try shard.flushSegmentToDisk();
+            had = try shard.durable_log.?.lastSealedIndex();
+            shard.durable_log.?.test_create_stop = stop;
+            _ = queue_handler_mod.proposeEnqueue(&shard, "q", "new") catch {};
+            if (shard.flushSegmentToDisk()) |_| return error.DidNotStop else |_| {}
+        }
+        var shard = try t.open();
+        defer shard.deinit();
+        try std.testing.expect(shard.offline == null);
+        try std.testing.expect(shard.raft_node.log.lastIndex() >= had);
+    };
+}
+
+test "a segment shorter than its header takes its shard offline, the newest too, and for the first one the message says no salvage can help" {
+    var t: DamageTest = undefined;
+    for ([_]usize{ 0, 1, 3 }) |n| {
+        try t.init();
+        defer t.deinit();
+        var buf: [512]u8 = undefined;
+        try DamageTest.writeFile(try t.segment(n, &buf), "");
+        var shard = try t.open();
+        defer shard.deinit();
+        try std.testing.expectEqual(silent_loss.Path.segment_header_unreadable, shard.offline.?.path);
+        var msg: [320]u8 = undefined;
+        const want = if (n == 0) "no salvage can repair it: copy out" else "the data directory needs repair";
+        try std.testing.expect(std.mem.indexOf(u8, shard.offlineMessage(&msg), want) != null);
+    }
 }
 
 test "a segment whose header will not read takes its shard offline, not the node" {
