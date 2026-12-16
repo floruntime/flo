@@ -243,7 +243,7 @@ test "e2e/auth: another user who can reach the admin socket is closed without an
     var ctx = try TestContext.init(testing.allocator);
     defer ctx.deinit();
     // As on a file system that keeps no modes.
-    const path = try testing.allocator.dupeZ(u8, ctx.server.admin_socket);
+    const path = try testing.allocator.dupeSentinel(u8, ctx.server.admin_socket, 0);
     defer testing.allocator.free(path);
     try testing.expectEqual(@as(c_int, 0), chmod(path, 0o666));
 
