@@ -31,6 +31,8 @@ pub const Diagnostic = struct {
     field: []const u8 = "",
     /// The bound a field broke, where one applies (a length or a range).
     bound: u64 = 0,
+    /// The bound is the field's least value, which it fell short of.
+    below: bool = false,
 };
 
 pub const DecodeError = error{Refused};
@@ -126,7 +128,11 @@ pub fn Range(comptime T: type, comptime min: T, comptime max: T) type {
 
         pub fn decode(r: *Reader, field: []const u8) DecodeError!Value {
             const v = try r.int(T, field);
-            if (v < min) return r.refuse(.out_of_range, field, boundOf(min));
+            if (v < min) {
+                const refused = r.refuse(.out_of_range, field, boundOf(min));
+                r.diag.below = true;
+                return refused;
+            }
             if (v > max) return r.refuse(.out_of_range, field, boundOf(max));
             return v;
         }
@@ -879,6 +885,11 @@ test "schema: a range refuses below its min and a tail past its max" {
     try testing.expectError(error.Refused, R.decodeAll(&b, &diag));
     try testing.expectEqual(Reason.out_of_range, diag.reason);
     try testing.expectEqual(@as(u64, 0), diag.bound);
+    try testing.expect(diag.below);
+    std.mem.writeInt(i64, &b, 6, .little);
+    try testing.expectError(error.Refused, R.decodeAll(&b, &diag));
+    try testing.expectEqual(@as(u64, 5), diag.bound);
+    try testing.expect(!diag.below);
     std.mem.writeInt(i64, &b, -5, .little);
     try testing.expectEqual(@as(i64, -5), (try R.decodeAll(&b, &diag)).n);
     const T = Record(&.{.{ .name = "rest", .T = Tail(3) }});
