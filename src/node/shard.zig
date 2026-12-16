@@ -14230,71 +14230,77 @@ test "Shard: a connection marked closing runs no more of its requests and is clo
 }
 
 /// Two shards of one node, wired to each other as the runtime wires them.
-const TwoShards = struct {
-    pipes: [2][2]std.posix.fd_t,
-    shards: [2]Shard,
-    mailboxes: [2]*Mailbox,
-    peers: [2]*Shard,
-    /// The node's namespace table, as the runtime shares it.
-    namespaces: *@import("../namespace/table.zig").Table,
+const TwoShards = NodeShards(2);
 
-    fn init(self: *TwoShards) !void {
-        return self.initAt(null);
-    }
+/// `count` shards of one node, wired likewise.
+fn NodeShards(comptime count: u16) type {
+    return struct {
+        const Self = @This();
+        pipes: [count][2]std.posix.fd_t,
+        shards: [count]Shard,
+        mailboxes: [count]*Mailbox,
+        peers: [count]*Shard,
+        /// The node's namespace table, as the runtime shares it.
+        namespaces: *@import("../namespace/table.zig").Table,
 
-    /// Two shards keeping their logs under `data_dir`: a second `initAt`
-    /// on the same directory is a restart.
-    fn initAt(self: *TwoShards, data_dir: ?[]const u8) !void {
-        return self.initWith(data_dir, null);
-    }
-
-    /// With the node's access hub, as the runtime boots its shards.
-    fn initWith(self: *TwoShards, data_dir: ?[]const u8, access: ?*access_hub_mod.Hub) !void {
-        self.namespaces = try @import("../namespace/table.zig").Table.create(std.testing.allocator);
-        for (&self.pipes, 0..) |*p, i| {
-            p.* = try @import("stdx").io.pipe();
-            self.shards[i] = try Shard.init(std.testing.allocator, @intCast(i), 2, p[0], data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{ .namespaces = self.namespaces, .access = access });
+        fn init(self: *Self) !void {
+            return self.initAt(null);
         }
-        for (0..2) |i| {
-            self.mailboxes[i] = self.shards[i].mailbox;
-            self.peers[i] = &self.shards[i];
-        }
-        for (&self.shards) |*s| {
-            s.peer_mailboxes = &self.mailboxes;
-            s.peer_shards = &self.peers;
-        }
-    }
 
-    /// Each shard takes what the other sent it, until neither has more:
-    /// requests run, and their answers come back. What committed applies,
-    /// and shard 0 publishes its namespaces, as each tick does.
-    fn settle(self: *TwoShards) void {
-        while (true) {
-            var n: usize = 0;
-            // Replies count too: a gather completes on one.
-            for (&self.shards) |*s| n += s.mailbox.replies.pending() + s.drainInbox();
-            for (&self.shards) |*s| {
-                const before = s.raft_node.last_applied;
-                _ = s.applyCommitted();
-                n += @intCast(s.raft_node.last_applied - before);
+        /// Shards keeping their logs under `data_dir`: a second `initAt`
+        /// on the same directory is a restart.
+        fn initAt(self: *Self, data_dir: ?[]const u8) !void {
+            return self.initWith(data_dir, null);
+        }
+
+        /// With the node's access hub, as the runtime boots its shards.
+        fn initWith(self: *Self, data_dir: ?[]const u8, access: ?*access_hub_mod.Hub) !void {
+            self.namespaces = try @import("../namespace/table.zig").Table.create(std.testing.allocator);
+            for (&self.pipes, 0..) |*p, i| {
+                p.* = try @import("stdx").io.pipe();
+                self.shards[i] = try Shard.init(std.testing.allocator, @intCast(i), count, p[0], data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{ .namespaces = self.namespaces, .access = access });
             }
-            const nh = self.shards[0].namespace_handler;
-            const waiting = nh.waiters.items.len + nh.unpublished.items.len;
-            nh.settle(&self.shards[0]);
-            n += waiting - (nh.waiters.items.len + nh.unpublished.items.len);
-            if (n == 0) return;
+            for (0..count) |i| {
+                self.mailboxes[i] = self.shards[i].mailbox;
+                self.peers[i] = &self.shards[i];
+            }
+            for (&self.shards) |*s| {
+                s.peer_mailboxes = &self.mailboxes;
+                s.peer_shards = &self.peers;
+            }
         }
-    }
 
-    fn deinit(self: *TwoShards) void {
-        for (&self.shards) |*s| s.deinit();
-        self.namespaces.destroy();
-        for (self.pipes) |p| {
-            _ = std.c.close(p[0]);
-            _ = std.c.close(p[1]);
+        /// Each shard takes what the other sent it, until neither has more:
+        /// requests run, and their answers come back. What committed applies,
+        /// and shard 0 publishes its namespaces, as each tick does.
+        fn settle(self: *Self) void {
+            while (true) {
+                var n: usize = 0;
+                // Replies count too: a gather completes on one.
+                for (&self.shards) |*s| n += s.mailbox.replies.pending() + s.drainInbox();
+                for (&self.shards) |*s| {
+                    const before = s.raft_node.last_applied;
+                    _ = s.applyCommitted();
+                    n += @intCast(s.raft_node.last_applied - before);
+                }
+                const nh = self.shards[0].namespace_handler;
+                const waiting = nh.waiters.items.len + nh.unpublished.items.len;
+                nh.settle(&self.shards[0]);
+                n += waiting - (nh.waiters.items.len + nh.unpublished.items.len);
+                if (n == 0) return;
+            }
         }
-    }
-};
+
+        fn deinit(self: *Self) void {
+            for (&self.shards) |*s| s.deinit();
+            self.namespaces.destroy();
+            for (self.pipes) |p| {
+                _ = std.c.close(p[0]);
+                _ = std.c.close(p[1]);
+            }
+        }
+    };
+}
 
 /// Proposes access entry `P` on shard 0 and applies what committed: the
 /// applier and its hook, as a tick runs them.
@@ -26068,6 +26074,122 @@ test "actions: a task on its way to a client that closes its side is handed back
     try ClosedTakes.expectClosesNow(client_on, t.cb);
 }
 
+test "queues: a message taken for a client closed at the end of its linger, while a snapshot still held its deliver's apply, is leased and not completed" {
+    var t: QueuesTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s = &t.a.shard;
+    const c = t.a.c;
+    const fd = c.conn.fd;
+    _ = try t.send(.queue_dequeue, try ClosedTakes.dequeueBody(60_000, true));
+    const enqueued = s.raft_node.log.lastIndex() + 1;
+    s.test_bar = enqueued;
+    _ = try t.send(.queue_enqueue, "work");
+    _ = s.applyCommitted();
+    // The enqueue applied, woke the dequeue, and its snapshot holds the rest.
+    const window = &(s.snapshot_window orelse return error.NoWindow);
+    window.hold_until_ms = std.math.maxInt(u64);
+    window.slices_left = 0;
+    try std.testing.expectEqual(@as(usize, 1), s.queue_handler.pending.items.len);
+    try std.testing.expectEqual(enqueued, s.raft_node.last_applied);
+
+    s.notePeerClosed(fd, c.conn);
+    s.settlePeerClosed(Shard.nowMs());
+    try std.testing.expect(s.getConnection(fd) != null and !c.conn.closing);
+    s.settlePeerClosed(Shard.nowMs() + PEER_CLOSED_LINGER_MS);
+    s.settleConnections();
+    try std.testing.expect(s.getConnection(fd) == null);
+    s.stepSnapshotWindow();
+    try std.testing.expectEqual(enqueued, s.raft_node.last_applied);
+
+    s.snapshot_window.?.hold_until_ms = 0;
+    s.stepSnapshotWindow();
+    _ = s.applyCommitted();
+    try std.testing.expect(s.raft_node.last_applied > enqueued);
+    const m = t.msg(1) orelse return error.MessageLost;
+    try std.testing.expectEqual(queue_machine.Status.leased, m.status);
+    try std.testing.expectEqual(@as(usize, 0), s.queue_handler.pending.items.len);
+    try std.testing.expectEqual(@as(u64, 0), s.peer_closed_owed);
+}
+
+test "actions: with its client, worker and action on three shards, an await whose client closes its side at any step leaves the run told to it or ready" {
+    var told: usize = 0;
+    var back: usize = 0;
+    for ([_]bool{ true, false }) |ready| for (0..16) |steps| {
+        var three: NodeShards(3) = undefined;
+        try three.init();
+        defer three.deinit();
+        for (&three.shards) |*s| {
+            s.wireHandlerShardPtrs();
+            try std.testing.expect(s.applyCommitted());
+        }
+        const client_on = &three.shards[0];
+        const action_on = &three.shards[2];
+        var wb: [16]u8 = undefined;
+        var ab: [16]u8 = undefined;
+        const worker = try keyOn(client_on, .default, 1, &wb);
+        const action = try keyOn(client_on, .default, 2, &ab);
+        _ = try applyActionEntry(action_on, .action_register, testRegister(action), 1, 1);
+        const c = try TestClient.open(client_on);
+        defer _ = std.c.close(c.pair[1]);
+        const fd = c.conn.fd;
+        if (ready) {
+            _ = try proposeAction(action_on, .action_invoke, testInvoke(action, "run"));
+            _ = action_on.applyCommitted();
+        }
+        var body: [256]u8 = undefined;
+        const frame = try testRequest(.action_await, 9, worker, try ActionsHandler.for_tests.awaitBody(&body, &.{action}, 30_000, null));
+        defer std.testing.allocator.free(frame);
+        _ = feedClient(c.pair[1], client_on, fd, frame);
+        // One shard at a time, the farthest last.
+        for (0..steps) |i| {
+            const s = &three.shards[(i + 1) % 3];
+            _ = s.drainInbox();
+            _ = s.applyCommitted();
+        }
+        const answered = client_on.reply_pool.taken() == 0;
+        client_on.notePeerClosed(fd, c.conn);
+        three.settle();
+        pumpChannels(&three);
+        // Nothing of the await is left anywhere, before a run could end it.
+        for (&three.shards) |*s| {
+            try std.testing.expectEqual(@as(u16, 0), s.waiter_pool.countByKind(.action_await));
+            try std.testing.expectEqual(@as(usize, 0), s.gathers.inUse());
+            try std.testing.expectEqual(@as(usize, 0), s.reply_pool.taken());
+        }
+        if (!ready) {
+            _ = try proposeAction(action_on, .action_invoke, testInvoke(action, "run"));
+            three.settle();
+            pumpChannels(&three);
+        }
+        if (client_on.getConnection(fd) != null) client_on.flushToClient(fd);
+        var out: [1024]u8 = undefined;
+        const n = std.c.recv(c.pair[1], &out, out.len, std.c.MSG.DONTWAIT);
+        try std.testing.expect(n > 0);
+        const resp = try proto.Response.parse(out[0..@intCast(n)]);
+        // Once, and nothing after it.
+        try std.testing.expectEqual(@as(usize, @intCast(n)), @sizeOf(proto.ResponseHeader) + resp.data.len);
+        try std.testing.expectEqual(@as(u64, 9), resp.header.request_id);
+        const run = ActionsHandler.for_tests.anyRun(action_on).?;
+        try std.testing.expectEqual(@as(u32, 0), run.failures);
+        // Told of a task only if it was before the close.
+        const task = try ActionsHandler.for_tests.task(resp.data);
+        try std.testing.expectEqual(answered, task != null);
+        if (answered) {
+            told += 1;
+            try std.testing.expectEqual(action_machine.Status.leased, run.status);
+        } else {
+            back += 1;
+            try std.testing.expectEqual(action_machine.Status.ready, run.status);
+        }
+        client_on.settlePeerClosed(Shard.nowMs());
+        client_on.settleConnections();
+        try std.testing.expect(client_on.getConnection(fd) == null);
+    };
+    // Closed before its answer and after it.
+    try std.testing.expect(told > 0 and back > 16);
+}
+
 const DeadlineTest = struct {
     /// The deadline walk as if `ms` from now: each call walks.
     fn walkAt(t: *ReadTest, ms: u64) void {
@@ -37377,7 +37499,7 @@ fn purgeQueue(s: *Shard, queue: []const u8) !void {
 }
 
 /// Channels and unparks run, as the shards' ticks run them, until settled.
-fn pumpChannels(two: *TwoShards) void {
+fn pumpChannels(two: anytype) void {
     for (0..8) |_| {
         for (&two.shards) |*s| {
             s.unpark_ms = 0;

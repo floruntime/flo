@@ -217,3 +217,63 @@ test "e2e/closed-takes: a half-closed client's waiting await holds no run" {
     try closedTakesNothing(.action, 1, .half);
     try closedTakesNothing(.action, 12, .half);
 }
+
+test "e2e/closed-takes: with sync durability, a dequeue with ack from a client that half-closes at once comes to it, once" {
+    for ([_]u8{ 1, 12 }) |shards| {
+        var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .durability = .sync } });
+        defer ctx.deinit();
+        var keys: [CLIENTS][24]u8 = undefined;
+        for (&keys, 0..) |*kb, i| try ctx.exec(&.{ "queue", "enqueue", try std.fmt.bufPrint(kb, "acked-takes-{d:0>2}", .{i}), "work" });
+        const len = "acked-takes-00".len;
+        var buf: [8192]u8 = undefined;
+        var diag: schema.Diagnostic = .{};
+        for (&keys) |*kb| {
+            const fd = try connect(ctx.getPort());
+            defer _ = c.close(fd);
+            try sendDequeue(fd, kb[0..len], "gone", 0, true);
+            try testing.expectEqual(@as(c_int, 0), c.shutdown(fd, c.SHUT.WR));
+            const r = (try answer(fd, &buf, 5_000)) orelse return error.NoAnswer;
+            try testing.expectEqual(@backingInt(proto.StatusCode.ok), r.header.status);
+            const v = try queue_ops.op("queue.dequeue").response.decodeAll(r.data, &diag);
+            try testing.expectEqual(@as(u32, 1), v.messages.count);
+        }
+        // Past the 5 s lease it would have come back from.
+        stdx.time.sleep(7 * std.time.ns_per_s);
+        const next = try connect(ctx.getPort());
+        defer _ = c.close(next);
+        for (&keys) |*kb| try testing.expectEqual(Found.not_ready, try find(ctx, next, .queue, kb[0..len]));
+    }
+}
+
+test "e2e/closed-takes: a half-closed client's waiting stream read is kept, and gets the record" {
+    for ([_]u8{ 1, 12 }) |shards| {
+        var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards } });
+        defer ctx.deinit();
+        var keys: [CLIENTS][24]u8 = undefined;
+        var fds: [CLIENTS]c.fd_t = undefined;
+        const len = "kept-reads-00".len;
+        for (&keys, &fds, 0..) |*kb, *fd, i| {
+            const key = try std.fmt.bufPrint(kb, "kept-reads-{d:0>2}", .{i});
+            try ctx.exec(&.{ "stream", "create", key });
+            fd.* = try connect(ctx.getPort());
+            var opts: [64]u8 = undefined;
+            var b = proto.OptionsBuilder.init(&opts);
+            try b.addU32(.block_ms, 60_000);
+            try send(fd.*, .stream_read, key, "", b.getOptions());
+        }
+        defer for (fds) |fd| {
+            _ = c.close(fd);
+        };
+        stdx.time.sleep(500 * std.time.ns_per_ms);
+        var buf: [8192]u8 = undefined;
+        for (fds) |fd| try testing.expectEqual(@as(?proto.Response, null), try answer(fd, &buf, 0));
+        for (fds) |fd| try testing.expectEqual(@as(c_int, 0), c.shutdown(fd, c.SHUT.WR));
+        stdx.time.sleep(300 * std.time.ns_per_ms);
+        for (&keys) |*kb| try ctx.exec(&.{ "stream", "append", kb[0..len], "kept-4c1e" });
+        for (fds) |fd| {
+            const r = (try answer(fd, &buf, 5_000)) orelse return error.NoAnswer;
+            try testing.expectEqual(@backingInt(proto.StatusCode.ok), r.header.status);
+            try testing.expect(std.mem.indexOf(u8, r.data, "kept-4c1e") != null);
+        }
+    }
+}
