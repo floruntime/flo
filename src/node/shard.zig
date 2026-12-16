@@ -14824,11 +14824,16 @@ test "Shard: an auth change that applied before its node stopped leading is stil
     s0.stoppedLeading("test");
     try std.testing.expect((try t.answer()) == null);
     try t.build();
-    // Nothing left to build: the deadline alone ends the sleep.
-    try std.testing.expect(!s0.access_builder.dirty);
+    // Nothing else wakes it for a while, so the deadline alone ends the sleep.
+    s0.access_handler.waits.items.items[0].deadline_ms = @intCast(Shard.nowMs() + 60_000);
+    for (0..50) |_| {
+        if (s0.loopTimeoutMs(false) > 20) break;
+        _ = try s0.tick(0);
+    }
+    try std.testing.expect(s0.loopTimeoutMs(false) > 20);
     s0.access_handler.waits.items.items[0].deadline_ms = @intCast(Shard.nowMs() + 5);
     try std.testing.expect(s0.loopTimeoutMs(false) <= 5);
-    s0.access_handler.waits.items.items[0].deadline_ms = std.math.maxInt(i64);
+    s0.access_handler.waits.items.items[0].deadline_ms = @intCast(Shard.nowMs() + 60_000);
     try t.install();
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), (try t.answer()).?.header.status);
 }
