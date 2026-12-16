@@ -15094,6 +15094,76 @@ test "Shard: of two leaders' first admins one is committed, and the file of the 
     try std.testing.expectError(error.FileNotFound, @import("stdx").fs.access(beside, .{}));
 }
 
+test "Shard: a start isn't refused for the key file while the first admin's entry is in the log and not applied, alone or in a group; the admin is kept, and no key made" {
+    const mint_mod = @import("../access/mint.zig");
+    const ae = @import("../protocol/access_entries.zig");
+    const Case = struct { ClusterRole, bool };
+    // A member's log may lack the entry altogether: another has it.
+    for ([_]Case{ .{ .single, true }, .{ .bootstrap, true }, .{ .bootstrap, false } }) |case| {
+        const role, const logged = case;
+        errdefer std.debug.print("role {s}, logged {}\n", .{ @tagName(role), logged });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const data_dir = try testDataDir(&tmp);
+        defer std.testing.allocator.free(data_dir);
+        const segs = try std.fmt.allocPrint(std.testing.allocator, "{s}/00000/segs", .{data_dir});
+        defer std.testing.allocator.free(segs);
+        try @import("stdx").fs.makePath(segs);
+        // The admin's entry, sealed before its commit was recorded.
+        var text: [key_text.LEN]u8 = undefined;
+        try key_text.generate(&text);
+        const key = key_text.parse(&text).?;
+        var w = SegmentWriter.init(std.testing.allocator, 0);
+        defer w.deinit();
+        var cfg_buf: [membership.MAX_SIZE]u8 = undefined;
+        var first = if (role == .single)
+            entry_mod.buildEntry(.raft_noop, entry_mod.Flags.NONE, 1, 1, 0, "")
+        else
+            entry_mod.buildEntry(.raft_config, entry_mod.Flags.NONE, 1, 1, 0, membership.encode(&membership.Config.ofVoters(&.{ 1, 2 }), &cfg_buf));
+        first.header.crc32c = first.computeCrc();
+        try w.addEntry(&first);
+        var ib: [128]u8 = undefined;
+        var made = entry_mod.buildEntry(.access_auth_init, entry_mod.Flags.NONE, 1, 2, 0, try ae.AuthInit.encodeInto(&ib, .{ .principal_id = 1, .key_id = key.id, .sha256 = &key.sha256 }));
+        made.header.crc32c = made.computeCrc();
+        if (logged) try w.addEntry(&made);
+        w.commit_index_at_seal = 1;
+        try w.writeToFile(segs);
+        // Its key, where others can read it, and another the operator set.
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&pb, "{s}/admin.key", .{data_dir});
+        try @import("stdx").fs.createOwnerNoReplace(path, &text);
+        const path_z = try std.posix.toPosixPath(path);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0o640));
+        var seed: key_text.Held = .{ .set = true };
+        try key_text.generate(&seed.text);
+
+        const pipe_fds = try @import("stdx").io.pipe();
+        defer _ = std.c.close(pipe_fds[0]);
+        defer _ = std.c.close(pipe_fds[1]);
+        var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, role, .{}, .{ .mint = .{ .allowed = true, .seed = &seed } });
+        defer shard.deinit();
+        shard.wireHandlerShardPtrs();
+        const rows: contract_view.ReadView = .{ .store = &shard.defaultPartition().store };
+        const mint = &shard.access_handler.mint;
+        try std.testing.expectEqual(@as(u64, 0), access_machine.meta(rows).admin_key_id);
+        try mint_mod.startRefusal(&shard);
+        mint_mod.unusedSeed(mint, rows);
+        try std.testing.expect(seed.set);
+
+        shard.applyDeferredTail();
+        const last = shard.raft_node.log.lastIndex();
+        const leads = shard.raft_node.leaderReady();
+        try std.testing.expectEqual(role == .single, leads);
+        mint.tick(&shard, leads, 0);
+        try std.testing.expectEqual(last, shard.raft_node.log.lastIndex());
+        try @import("stdx").fs.access(path, .{});
+        // A follower waits for a leader to say what is committed.
+        try std.testing.expectEqual(if (leads) key.id else 0, access_machine.meta(rows).admin_key_id);
+        // Once the admin shows, the key that wasn't used is wiped.
+        try std.testing.expectEqual(!leads, seed.set);
+    }
+}
+
 test "Shard: a refused first admin is tried again after a wait that doubles, not every tick, and sooner once keys change" {
     var m: MintTest = undefined;
     try m.init();
@@ -15142,35 +15212,35 @@ test "Shard: a key file others can read, a link, or one that can't be opened or 
     const at = m.logged();
     m.tick(0);
     try std.testing.expectEqual(at, m.logged());
-    try std.testing.expectError(error.AdminKeyUnusable, startRefusal(m.mint(), m.rows()));
+    try std.testing.expectError(error.AdminKeyUnusable, startRefusal(&m.t.two.shards[0]));
     // Another user's file, owner-only, can't be opened at all; nor can this.
     if (std.c.geteuid() != 0) {
         try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0));
-        try std.testing.expectError(error.AdminKeyUnusable, startRefusal(m.mint(), m.rows()));
+        try std.testing.expectError(error.AdminKeyUnusable, startRefusal(&m.t.two.shards[0]));
     }
     // Put right, and the next try takes it, its name on disk first.
     try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0o600));
-    try startRefusal(m.mint(), m.rows());
+    try startRefusal(&m.t.two.shards[0]);
     const syncs = @import("stdx").fs.dir_syncs.load(.monotonic);
     m.tick(1_000);
     try std.testing.expectEqual(syncs + 1, @import("stdx").fs.dir_syncs.load(.monotonic));
     try m.expectCommitted(key_text.parse(&text).?);
     // Its admin made, the file refuses no start.
     try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0o644));
-    try startRefusal(m.mint(), m.rows());
+    try startRefusal(&m.t.two.shards[0]);
 
     var l: MintTest = undefined;
     try l.init();
     defer l.deinit();
     const link_z = try std.posix.toPosixPath(l.path);
     try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("elsewhere", &link_z));
-    try std.testing.expectError(error.AdminKeyUnusable, startRefusal(l.mint(), l.rows()));
+    try std.testing.expectError(error.AdminKeyUnusable, startRefusal(&l.t.two.shards[0]));
 
     var n: MintTest = undefined;
     try n.init();
     defer n.deinit();
     try n.put("dev\n");
-    try std.testing.expectError(error.AdminKeyMalformed, startRefusal(n.mint(), n.rows()));
+    try std.testing.expectError(error.AdminKeyMalformed, startRefusal(&n.t.two.shards[0]));
     const before = n.logged();
     n.tick(0);
     try std.testing.expectEqual(before, n.logged());
@@ -21841,6 +21911,8 @@ test "Shard: every op that only an admin socket may send runs on the shard it ca
         try std.testing.expect(!dispatcher_mod.opCreates(@fromBackingInt(code)));
         // Sent to the other shard it would no longer count as an admin's.
         try std.testing.expect(s0.dispatcher.walk_fn[code] == null);
+        // Nothing in a request chooses its shard; a pin is to shard 0.
+        try std.testing.expect(s0.dispatcher.pre_route[code] == null);
         for ([_][]const u8{ "", "orders", "ci", "a", "b", "c", "d", "e" }) |key| {
             const req: proto.Request = .{ .header = proto.RequestHeader.init(@fromBackingInt(code), 1), .namespace = "", .key = key, .value = "" };
             try std.testing.expect(s0.resolveTarget(code, req) == .local);

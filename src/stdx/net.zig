@@ -268,24 +268,30 @@ pub fn unixPeerUid(fd: posix.fd_t) ?u32 {
 /// user; a server running as that user can't tell them from itself, unless
 /// the namespace maps every user and so there are none. `overflow` and `map`
 /// are the texts of /proc/sys/kernel/overflowuid and /proc/self/uid_map, or
-/// null when they couldn't be read: the usual 65534, and not every user.
+/// null when they couldn't be read: the usual 65534, and not every user,
+/// which is `unknown` rather than `shared`.
 ///
 /// A namespace that maps every user of a parent which itself maps only some
 /// passes; the data directory being its owner's alone is what holds there.
-pub fn sharesUidWithUnmapped(euid: u32, overflow: ?[]const u8, map: ?[]const u8) bool {
+pub fn sharesUidWithUnmapped(euid: u32, overflow: ?[]const u8, map: ?[]const u8) UidShared {
     const usual = 65534;
     const unmapped = if (overflow) |t| std.fmt.parseInt(u32, std.mem.trim(u8, t, " \t\n"), 10) catch usual else usual;
-    if (euid != unmapped) return false;
-    var fields = std.mem.tokenizeAny(u8, map orelse return true, " \t\n");
+    if (euid != unmapped) return .no;
+    const shared: UidShared = if (overflow == null) .unknown else .shared;
+    var fields = std.mem.tokenizeAny(u8, map orelse return .unknown, " \t\n");
     for ([_][]const u8{ "0", "0", "4294967295" }) |want| {
-        if (!std.mem.eql(u8, fields.next() orelse return true, want)) return true;
+        if (!std.mem.eql(u8, fields.next() orelse return shared, want)) return shared;
     }
-    return fields.next() != null;
+    return if (fields.next() == null) .no else shared;
 }
 
+/// Whether another user can pass for this process's own: `unknown` where
+/// what would say couldn't be read, and it may be so.
+pub const UidShared = enum { no, shared, unknown };
+
 /// `sharesUidWithUnmapped` for this process. Never off Linux.
-pub fn ownUidShared() bool {
-    if (builtin.os.tag != .linux) return false;
+pub fn ownUidShared() UidShared {
+    if (builtin.os.tag != .linux) return .no;
     const fs = @import("fs.zig");
     var ob: [32]u8 = undefined;
     // Longer than any map that is one line for every user.
@@ -301,20 +307,30 @@ test "sharesUidWithUnmapped: only for the overflow user, where the namespace isn
     const full = "         0          0 4294967295\n";
     const part = "         0     100000      65536\n";
     const usual = "65534\n";
-    const shares = sharesUidWithUnmapped;
-    try std.testing.expect(!shares(65534, usual, full));
-    try std.testing.expect(shares(65534, usual, part));
-    try std.testing.expect(!shares(1000, usual, part));
+    const is = struct {
+        fn is(want: UidShared, euid: u32, overflow: ?[]const u8, map: ?[]const u8) !void {
+            try std.testing.expectEqual(want, sharesUidWithUnmapped(euid, overflow, map));
+        }
+    }.is;
+    try is(.no, 65534, usual, full);
+    try is(.shared, 65534, usual, part);
+    try is(.no, 1000, usual, part);
     // An overflow user the system's owner changed.
-    try std.testing.expect(shares(1000, "1000\n", part));
-    try std.testing.expect(!shares(65534, "1000\n", part));
+    try is(.shared, 1000, "1000\n", part);
+    try is(.no, 65534, "1000\n", part);
     // Neither file being unreadable refuses anyone but the overflow user.
-    try std.testing.expect(shares(65534, null, part) and shares(65534, usual, null) and shares(65534, null, null));
-    try std.testing.expect(!shares(65534, null, full));
-    try std.testing.expect(!shares(1000, null, part) and !shares(1000, usual, null) and !shares(1000, null, null));
+    try is(.unknown, 65534, null, part);
+    try is(.unknown, 65534, usual, null);
+    try is(.unknown, 65534, null, null);
+    try is(.no, 65534, null, full);
+    try is(.no, 1000, null, part);
+    try is(.no, 1000, usual, null);
+    try is(.no, 1000, null, null);
     // Every user, but not each as itself, or in more than the one line.
-    try std.testing.expect(shares(65534, usual, "0 1 4294967295\n") and shares(65534, usual, "0 0 65535\n"));
-    try std.testing.expect(shares(65534, usual, "0 0 4294967295\n1 1 1\n") and shares(65534, usual, ""));
+    try is(.shared, 65534, usual, "0 1 4294967295\n");
+    try is(.shared, 65534, usual, "0 0 65535\n");
+    try is(.shared, 65534, usual, "0 0 4294967295\n1 1 1\n");
+    try is(.shared, 65534, usual, "");
 }
 
 test "unixPeerUid: a Unix socket's other end is this user, and what isn't one has none" {

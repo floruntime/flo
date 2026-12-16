@@ -412,7 +412,7 @@ pub const Runtime = struct {
     /// file system's answer: no test can make a file system drop a mode.
     test_data_dir: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
     /// What a test says of `stdx.net.ownUidShared`, in place of the system.
-    test_uid_shared: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {},
+    test_uid_shared: if (builtin.is_test) ?stdx.net.UidShared else void = if (builtin.is_test) null else {},
     test_admin_file: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
 
     /// Write-ends of shard pipes (slice into pipes for acceptor).
@@ -698,8 +698,13 @@ pub const Runtime = struct {
         self.stopping = .{};
         // A start that fails has no use for the first admin's key.
         errdefer if (self.config.admin_seed) |s| s.wipe();
-        if (if (builtin.is_test) self.test_uid_shared orelse stdx.net.ownUidShared() else stdx.net.ownUidShared()) {
-            log.err("the server won't start as user {d}: in this user namespace every user from outside it shows as that one, so on the admin socket another user would pass for the server's own. Run it as a user the container maps (Docker: --user), or without user-namespace remapping", .{std.c.geteuid()});
+        const uid_shared = if (builtin.is_test) self.test_uid_shared orelse stdx.net.ownUidShared() else stdx.net.ownUidShared();
+        if (uid_shared != .no) {
+            const uid = std.c.geteuid();
+            if (uid_shared == .shared)
+                log.err("the server won't start as user {d}: in this user namespace every user from outside it shows as that one, so on the admin socket another user would pass for the server's own. Run it as a user the container maps (Docker: --user), or without user-namespace remapping", .{uid})
+            else
+                log.err("the server won't start as user {d}: Linux can show other users as that one, and /proc/self/uid_map or /proc/sys/kernel/overflowuid couldn't be read to tell whether it does here. Run the server as another user (Docker: --user), or make both files readable to it", .{uid});
             return error.ServerUserAmbiguous;
         }
         // Expand a leading `~` to $HOME at the single point where the configured
@@ -749,7 +754,7 @@ pub const Runtime = struct {
             const on_disk = (try stdx.fs.statMeta(&dir_z)) orelse return error.FileNotFound;
             const seen = if (builtin.is_test) self.test_data_dir orelse on_disk else on_disk;
             if (dataDirUnsafe(seen, std.c.geteuid())) |why| {
-                log.err("{s} {s}, so the server won't start: anyone who can reach its admin socket can run admin commands on this node. Run the server as the directory's owner, on a file system that keeps owners and modes, with mode 0700 (for Docker on a Mac, a named volume, not a bind mount)", .{ data_dir, why });
+                log.err("{s} {s}, so the server won't start: anyone who can reach its admin socket can run admin commands on this node. Run `chmod 700` on it, or `chown` it to the user the server runs as. Where the file system ignores both, as a Docker bind mount on a Mac can, use a named Docker volume", .{ data_dir, why });
                 return error.DataDirUnsafe;
             }
         }
@@ -945,7 +950,7 @@ pub const Runtime = struct {
         // thread has started: shard 0 reads the others' maps safely.
         try shard_mod.raiseNamespaceIdFloor(shards);
         try shard_mod.installAccessAtBoot(shards);
-        try mint_mod.startRefusal(&shards[0].access_handler.mint, .{ .store = &shards[0].defaultPartition().store });
+        try mint_mod.startRefusal(&shards[0]);
         mint_mod.unusedSeed(&shards[0].access_handler.mint, .{ .store = &shards[0].defaultPartition().store });
 
         wireWalkContexts(shards);
@@ -2090,8 +2095,10 @@ test "Runtime: a server whose user others could pass for refuses the start, make
     try key_text.generate(&seed.text);
     var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .admin_seed = &seed });
     defer runtime.deinit();
-    runtime.test_uid_shared = true;
-    try std.testing.expectError(error.ServerUserAmbiguous, runtime.start());
+    for ([_]stdx.net.UidShared{ .unknown, .shared }) |shared| {
+        runtime.test_uid_shared = shared;
+        try std.testing.expectError(error.ServerUserAmbiguous, runtime.start());
+    }
     try std.testing.expectError(error.FileNotFound, stdx.fs.access(dir, .{}));
     try std.testing.expect(!seed.set and std.mem.allEqual(u8, &seed.text, 0));
 }
