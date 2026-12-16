@@ -933,6 +933,9 @@ pub const ActionsHandler = struct {
         /// waits only what is left.
         deadline_ms: u64,
         asked: usize,
+        /// Its client closed its side: it takes nothing more, and a task
+        /// that comes goes back.
+        closed: bool = false,
 
         fn create(allocator: Allocator, req: Request, want: Want, remote: Names, again_only: bool, any_local: bool, h: *const ActionsHandler) !*Ask {
             const a = try allocator.create(Ask);
@@ -1010,6 +1013,10 @@ pub const ActionsHandler = struct {
             const a: *Ask = @ptrCast(@alignCast(state));
             var diag: schema.Diagnostic = .{};
             const got = try DeliverResponse.decodeAll(bodies[0], &diag);
+            if (a.closed) {
+                if (got.task) |task| a.giveBack(shard, task);
+                return table_run.answer(AwaitResponse, shard, conn, request_id, .{ .task = null });
+            }
             if (got.task) |task| return table_run.answer(AwaitResponse, shard, conn, request_id, .{ .task = task });
             const req = try Request.parse(a.req_bytes);
             if (a.nextName()) |name| {
@@ -1050,8 +1057,13 @@ pub const ActionsHandler = struct {
             const a: *Ask = @ptrCast(@alignCast(state));
             var diag: schema.Diagnostic = .{};
             const got = DeliverResponse.decodeAll(bodies[0], &diag) catch return;
-            const task = got.task orelse return;
-            shard.actions_handler.handBack(shard, a.ns, a.worker, task);
+            if (got.task) |task| a.giveBack(shard, task);
+        }
+
+        /// A task no one took goes back, but not one its worker already
+        /// holds and was only told of again: it may be running it.
+        fn giveBack(a: *const Ask, shard: *Shard, task: Task) void {
+            if (!a.again_only) shard.actions_handler.handBack(shard, a.ns, a.worker, task);
         }
 
         fn clone(a: *const Ask, allocator: Allocator) !*Ask {
@@ -1073,10 +1085,24 @@ pub const ActionsHandler = struct {
                 .any_local = a.any_local,
                 .deadline_ms = a.deadline_ms,
                 .asked = a.asked,
+                .closed = a.closed,
             };
             return c;
         }
     };
+
+    /// A client closed its side: its awaits asking other shards end at
+    /// their next answer.
+    pub fn clientClosed(shard: *Shard, owner: u16, fd: i32, conn_id: u32) void {
+        if (shard.gathers.inUse() == 0) return;
+        for (shard.gathers.entries) |*e| {
+            if (!e.active or e.context.op != &Ask.op) continue;
+            const reply_to = e.reply_to orelse ReplyTo.socketOf(@intCast(shard.id), e.fd, e.conn_id);
+            if (!reply_to.isSocket(owner, fd, conn_id)) continue;
+            const a: *Ask = @ptrCast(@alignCast(e.context.state));
+            a.closed = true;
+        }
+    }
 
     /// Ask the owner of `name` for a task of it. `a` is the gather's from
     /// here, freed however it ends.
@@ -1220,18 +1246,13 @@ pub const ActionsHandler = struct {
         } else return;
         const pd = self.pending.swapRemove(at);
         const task: ?Task = if (result.refused() != null) null else if (getRun(shard, ns, p.run)) |run| taskOf(shard, ns, p.run, run) else null;
-        if (task) |t| if (gone(shard, pd.reply_to)) return self.abandon(shard, ns, p.holder, t);
-        deliverAnswer(shard, pd.reply_to, pd.request_id, task);
-    }
-
-    /// Whether an answer for `reply_to` has nowhere to go: a client of this
-    /// shard's that closed. Another shard's or node's client is that one's
-    /// to tell.
-    fn gone(shard: *Shard, reply_to: ReplyTo) bool {
-        return switch (reply_to) {
-            .socket => |s| s.shard == shard.id and shard.localConnection(reply_to) == null,
-            .remote => false,
+        if (task) |t| if (shard.clientClosed(pd.reply_to)) {
+            self.abandon(shard, ns, p.holder, t);
+            // One that only closed its side is still answered.
+            if (shard.localConnection(pd.reply_to) != null) deliverAnswer(shard, pd.reply_to, pd.request_id, null);
+            return;
         };
+        deliverAnswer(shard, pd.reply_to, pd.request_id, task);
     }
 
     /// Hand a task back that no await took: released as abandoned, which
@@ -1287,19 +1308,19 @@ pub const ActionsHandler = struct {
 
     /// An await's (or an ask's) answer that found no one to take it: its
     /// client went away, was told at its deadline, or its gather ended. A
-    /// task in it goes back to its run's shard.
-    pub fn orphanedAnswer(shard: *Shard, op: u16, bytes: []const u8) void {
-        if (op != @backingInt(OpCode.action_await) and op != @backingInt(OpCode.action_deliver)) return;
-        const resp = proto.Response.parse(bytes) catch return;
-        if (resp.header.status != @backingInt(proto.StatusCode.ok)) return;
+    /// task in it goes back to its run's shard. False when it has none.
+    pub fn orphanedAnswer(shard: *Shard, op: u16, bytes: []const u8) bool {
+        if (op != @backingInt(OpCode.action_await) and op != @backingInt(OpCode.action_deliver)) return false;
+        const resp = proto.Response.parse(bytes) catch return false;
+        if (resp.header.status != @backingInt(proto.StatusCode.ok)) return false;
         var diag: schema.Diagnostic = .{};
-        const got = AwaitResponse.decodeAll(resp.data, &diag) catch return;
-        const task = got.task orelse return;
+        const got = AwaitResponse.decodeAll(resp.data, &diag) catch return false;
+        const task = got.task orelse return false;
         // The task names its namespace as the client does. One sent with
         // no name had none the node could name: it isn't "default", so it
         // is held until its lease runs out instead.
-        if (task.namespace.len == 0) return;
-        shard.actions_handler.handBack(shard, shard.namespaceId(task.namespace), "", task);
+        if (task.namespace.len > 0) shard.actions_handler.handBack(shard, shard.namespaceId(task.namespace), "", task);
+        return true;
     }
 
     /// An await or ask answered with its task, or none.

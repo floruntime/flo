@@ -266,6 +266,13 @@ pub const ReplyPool = struct {
         return slot.target;
     }
 
+    /// The slot a ticket names, while it is current.
+    pub fn held(self: *const ReplyPool, ticket: Ticket) ?*const Slot {
+        if (ticket.slot >= self.slots.len) return null;
+        const slot = &self.slots[ticket.slot];
+        return if (slot.active and slot.gen == ticket.gen) slot else null;
+    }
+
     /// Slots of `class` `target` could still take.
     pub fn room(self: *const ReplyPool, class: Class, target: u16) i32 {
         const c = &self.classes[@backingInt(class)];

@@ -279,6 +279,8 @@ pub const QueueHandler = struct {
         request_id: u64,
         /// A one-shot consume: completed as soon as it is answered.
         ack: bool,
+        /// Proposed from a wait an enqueue woke, not as its dequeue ran.
+        woken: bool,
         queue: [12]u8,
         claims: u32,
     };
@@ -580,7 +582,7 @@ pub const QueueHandler = struct {
         if (consumerRefusal(consumer)) |r| return .{ .refused = r };
         const params: Params = .{ .ns = req.ns_id, .count = count, .lease_ms = lease_ms orelse qe.DEFAULT_LEASE_MS, .ack = ack, .consumer = consumer };
         const self = shard.queue_handler;
-        if (try self.deliverHere(shard, conn.replyTo(), req.header.request_id, req.key, params)) return .wait;
+        if (try self.deliverHere(shard, conn.replyTo(), req.header.request_id, req.key, params, false)) return .wait;
         self.recordDequeue(shard, req.ns_id, req.key, 0, 0);
         if (block_ms == 0) return .{ .answer = empty };
         var kb: [waiter_pool_mod.MAX_WAITER_KEY]u8 = undefined;
@@ -599,6 +601,21 @@ pub const QueueHandler = struct {
     }
 
     const empty: DequeueResponse.Value = .{ .messages = .{ .bytes = "", .count = 0 }, .term = 0, .index = 0, .expires_at_ms = 0 };
+
+    /// A client closed its side. What a wake is taking for it comes leased,
+    /// not completed: no one may be there to have it. A dequeue that took as
+    /// it ran keeps its ack, or every client that asks and then half-closes
+    /// would get its messages twice.
+    pub fn clientClosed(self: *QueueHandler, owner: u16, fd: i32, conn_id: u32) void {
+        for (self.pending.items) |*pd| {
+            if (pd.woken and pd.reply_to.isSocket(owner, fd, conn_id)) pd.ack = false;
+        }
+    }
+
+    /// The body of a dequeue's answer that took no messages.
+    pub fn emptyBody(buf: *[64]u8) []const u8 {
+        return DequeueResponse.encodeInto(buf, empty) catch unreachable;
+    }
 
     /// A waiting dequeue whose wait ran out: no messages.
     pub fn answerEmpty(shard: *Shard, reply_to: ReplyTo, request_id: u64) void {
@@ -644,7 +661,7 @@ pub const QueueHandler = struct {
     /// Propose a deliver of `name`'s due messages, to be answered to
     /// `reply_to` when it applies. False when none is due, or it couldn't be
     /// proposed (and is answered as none).
-    fn deliverHere(self: *QueueHandler, shard: *Shard, reply_to: ReplyTo, request_id: u64, name: []const u8, p: Params) Error!bool {
+    fn deliverHere(self: *QueueHandler, shard: *Shard, reply_to: ReplyTo, request_id: u64, name: []const u8, p: Params, woken: bool) Error!bool {
         const hash = machine.hashOf(name);
         if (metaOf(shard, p.ns, name) == null) return false;
         const queue = queueKey(p.ns, hash);
@@ -662,7 +679,7 @@ pub const QueueHandler = struct {
             return false;
         };
         self.claimed.putAssumeCapacity(queue, held + take);
-        self.pending.appendAssumeCapacity(.{ .index = proposed.index, .term = proposed.term, .reply_to = reply_to, .request_id = request_id, .ack = p.ack, .queue = queue, .claims = take });
+        self.pending.appendAssumeCapacity(.{ .index = proposed.index, .term = proposed.term, .reply_to = reply_to, .request_id = request_id, .ack = p.ack, .woken = woken, .queue = queue, .claims = take });
         return true;
     }
 
@@ -784,7 +801,7 @@ pub const QueueHandler = struct {
         // The name is the meta's: the waiter holds only its hash.
         var b: [12]u8 = undefined;
         const meta = (readOf(shard).get(machine.Metas, machine.storeKey(&b, got.params.ns, &got.hash)) catch return false) orelse return false;
-        return self.deliverHere(shard, waiter.reply_to, waiter.request_id, meta.v.name, got.params) catch false;
+        return self.deliverHere(shard, waiter.reply_to, waiter.request_id, meta.v.name, got.params, true) catch false;
     }
 
     // ── Reports ─────────────────────────────────────────────────────────
