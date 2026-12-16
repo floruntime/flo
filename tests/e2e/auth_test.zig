@@ -100,6 +100,36 @@ test "e2e/auth: a principal is made, given a key and grants, and taken apart aga
     try testing.expect(std.mem.indexOf(u8, logs, "flo_key_") == null);
 }
 
+test "e2e/auth: a key revoked, a grant taken or a principal disabled stays so when the server is killed right after the answer" {
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4, .durability = .async_flush } });
+    defer ctx.deinit();
+    try ok(ctx, &.{ "auth", "principal", "create", "ci", "writer:team-a-*", "reader:orders" });
+    var key = try runs(ctx, 0, &.{ "auth", "key", "create", "ci" });
+    defer key.deinit();
+    const text = key.stdoutTrimmed();
+    try expectKey(text);
+    var idb: [24]u8 = undefined;
+    const id = try std.fmt.bufPrint(&idb, "{d}", .{try std.fmt.parseInt(u64, text["flo_key_".len..][0..16], 16)});
+    const revoked = try std.fmt.allocPrint(testing.allocator, "key\t{s}\tci\trevoked\n", .{id});
+    defer testing.allocator.free(revoked);
+
+    // Each answer came first, so each must outlive the crash.
+    const steps = [_]struct { args: []const []const u8, want: []const u8 }{
+        .{ .args = &.{ "auth", "ungrant", "ci", "orders" }, .want = "\tci\tenabled\t1\twriter:team-a-*\n" },
+        .{ .args = &.{ "auth", "principal", "disable", "ci" }, .want = "\tci\tdisabled\t1\twriter:team-a-*\n" },
+        .{ .args = &.{ "auth", "key", "revoke", id }, .want = revoked },
+    };
+    for (steps) |step| {
+        try ok(ctx, step.args);
+        ctx.server.kill();
+        try ctx.restartServer();
+        var l = try listed(ctx);
+        defer l.deinit();
+        errdefer std.debug.print("{s}\n", .{l.stdout});
+        try testing.expect(l.stdoutContains(step.want));
+    }
+}
+
 /// Sends every op on principals and keys on `conn`; each must be refused as
 /// the admin socket's alone.
 fn expectAllRefused(conn: *src.cli_client.Client) !void {

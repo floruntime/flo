@@ -51,7 +51,7 @@ pub fn createAuthCommand(allocator: Allocator) !*commander.Command {
             .action(wrapHandler(runKeyCreate)))
         .subcommand(commander.newBuilder(allocator)
         .name("generate")
-        .about("Print a new key without a server, for FLO_ADMIN_KEY or an admin.key file: a node that has no admin yet makes it its first one's")
+        .about("Print a new key without a server, for FLO_ADMIN_KEY or the file FLO_ADMIN_KEY_FILE names: a node that has no admin yet makes it its first one's")
         .examples(&.{"FLO_ADMIN_KEY=$(flo auth key generate) flo server start"})
         .action(wrapHandler(runKeyGenerate)));
     const auth = commander.newBuilder(allocator)

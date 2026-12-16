@@ -7,9 +7,11 @@
 //! which also answers one that was cut from the log, refused, or left when
 //! the node stopped leading. Then, on shard 0:
 //! - until a build shows the entry. A removal shows once a build is stamped
-//!   with its fence. Anything else also waits for the disk: a copy leaves
-//!   out what isn't flushed.
+//!   with its fence, whether or not it is on disk: it takes effect at once.
+//!   A copy leaves out anything else that isn't flushed.
 //! - until every shard installed that build or a later one.
+//! - until the entry is on this node's disk. Without this a crash could
+//!   bring back a key whose revoke was answered.
 
 const std = @import("std");
 const hub_mod = @import("hub.zig");
@@ -26,8 +28,13 @@ pub const Outcome = union(enum) {
     usable,
     /// A build shows it, but this shard hasn't installed one in time.
     lagging: usize,
-    /// No build shows it in time.
+    /// It is on disk, and no build shows it in time.
     not_built,
+    /// Every shard judges by it, and it isn't on disk in time: a crash now
+    /// undoes it. Only a removal, as nothing else shows before its flush.
+    in_force_unsaved,
+    /// Not known to be on disk, nor that every shard judges by it.
+    unsaved,
 };
 
 pub fn Waits(comptime T: type) type {
@@ -59,7 +66,8 @@ pub fn Waits(comptime T: type) type {
         /// The lowest index some wait needs a build to reach the disk for,
         /// or 0. The builder tracks only the additions its rows hold, so a
         /// revoke of a key no copy ever showed leaves nothing there to ask
-        /// for another build.
+        /// for another build. Removals are `removalUnsaved`'s: they need the
+        /// flush and no build after it.
         pub fn needsFlush(self: *const Self, b: *const Builder) u64 {
             var low: u64 = 0;
             for (self.items.items) |w| {
@@ -69,21 +77,36 @@ pub fn Waits(comptime T: type) type {
             return low;
         }
 
+        /// Whether some removal isn't on disk, with the log flushed through
+        /// `on_disk`.
+        pub fn removalUnsaved(self: *const Self, on_disk: u64) bool {
+            for (self.items.items) |w| if (w.removal and w.index > on_disk) return true;
+            return false;
+        }
+
         /// Takes out every wait that is over, in the order they came, each
         /// handed to `to.waitOver(what, outcome)` once it is off the count.
-        pub fn finish(self: *Self, hub: *Hub, b: *const Builder, now_ms: i64, to: anytype) void {
+        /// The log is flushed through `on_disk`.
+        pub fn finish(self: *Self, hub: *Hub, b: *const Builder, on_disk: u64, now_ms: i64, to: anytype) void {
             // One pass, moving the rest down: a client can have many here.
             var kept: usize = 0;
             var i: usize = 0;
             while (i < self.items.items.len) : (i += 1) {
                 const w = &self.items.items[i];
                 if (w.seq == 0 and shows(b, w.index, w.removal)) w.seq = b.seq;
-                const outcome: ?Outcome = if (w.seq == 0)
-                    (if (now_ms < w.deadline_ms) null else .not_built)
-                else if (hub.lagging(w.seq)) |shard|
-                    (if (now_ms < w.deadline_ms) null else .{ .lagging = shard })
+                const saved = w.index <= on_disk;
+                const lagging: ?usize = if (w.seq == 0) null else hub.lagging(w.seq);
+                const in_force = w.seq != 0 and lagging == null;
+                const outcome: ?Outcome = if (in_force and saved)
+                    .usable
+                else if (now_ms < w.deadline_ms)
+                    null
+                else if (!saved)
+                    (if (in_force) .in_force_unsaved else .unsaved)
+                else if (lagging) |shard|
+                    .{ .lagging = shard }
                 else
-                    .usable;
+                    .not_built;
                 const done = w.*;
                 if (outcome) |o| {
                     _ = hub.install_waiters.fetchSub(1, .seq_cst);
@@ -135,6 +158,8 @@ const Rig = struct {
     hub: *Hub,
     b: Builder = .{},
     w: TestWaits = .{},
+    /// What the log is flushed through.
+    disk: u64 = 0,
 
     fn init() !Rig {
         return .{ .hub = try Hub.create(testing.allocator, 2) };
@@ -156,6 +181,7 @@ const Rig = struct {
         t.b.seq += 1;
         t.b.built_applied = at;
         t.b.built_watermark = disk;
+        t.disk = disk;
         t.b.built_removed_through = fence;
         t.install(0);
     }
@@ -167,7 +193,7 @@ const Rig = struct {
     /// The one wait that is over at `now`, or null; more than one fails.
     fn next(t: *Rig, now: i64) ?Done {
         var got: Over = .{};
-        t.w.finish(t.hub, &t.b, now, &got);
+        t.w.finish(t.hub, &t.b, t.disk, now, &got);
         std.debug.assert(got.n <= 1);
         return if (got.n == 1) got.last else null;
     }
@@ -226,14 +252,43 @@ test "access waits: a build that holds one create doesn't answer a later one" {
     try testing.expectEqual(@as(u32, 60), t.next(2).?.what);
 }
 
-test "access waits: a removal waits for its fence, not the disk" {
+test "access waits: a removal every shard judges by is answered once it is on disk, and asks for the flush but no build" {
     var t = try Rig.init();
     defer t.deinit();
     try t.applied(5, true, 0, 50);
-    try testing.expectEqual(@as(u64, 0), t.w.needsFlush(&t.b));
-    t.build(5, 0, 5);
+    t.build(5, 4, 5);
     t.install(1);
-    try testing.expectEqual(Outcome.usable, t.next(1).?.outcome);
+    try testing.expect(t.hub.allInstalled(t.b.seq));
+    try testing.expect(t.next(1) == null);
+    try testing.expectEqual(@as(u64, 0), t.w.needsFlush(&t.b));
+    try testing.expect(t.w.removalUnsaved(t.disk));
+    t.disk = 5;
+    try testing.expect(!t.w.removalUnsaved(t.disk));
+    try testing.expectEqual(Outcome.usable, t.next(2).?.outcome);
+    // On disk first: still not before every shard judges by it.
+    t.disk = 6;
+    try t.applied(6, true, 0, 60);
+    try testing.expect(t.next(3) == null);
+    t.build(6, 6, 6);
+    try testing.expect(t.next(3) == null);
+    t.install(1);
+    try testing.expectEqual(Outcome.usable, t.next(4).?.outcome);
+}
+
+test "access waits: out of time and not on disk, a change is never answered as done, and one in force is told apart" {
+    var t = try Rig.init();
+    defer t.deinit();
+    try t.applied(5, true, 0, 50);
+    t.build(5, 4, 5);
+    // Not on disk outweighs the shard behind.
+    try testing.expect(t.next(WAIT_MS - 1) == null);
+    try testing.expectEqual(Outcome.unsaved, t.next(WAIT_MS).?.outcome);
+    try t.applied(5, true, 0, 51);
+    t.install(1);
+    try testing.expect(t.next(WAIT_MS - 1) == null);
+    try testing.expectEqual(Outcome.in_force_unsaved, t.next(WAIT_MS).?.outcome);
+    try t.applied(6, false, 0, 60);
+    try testing.expectEqual(Outcome.unsaved, t.next(WAIT_MS).?.outcome);
 }
 
 test "access waits: a revoke of a key no copy showed asks for the flush and build nothing else would" {
@@ -268,6 +323,7 @@ test "access waits: the deadline runs from the apply and names the shard behind,
     try t.applied(5, false, 500, 50);
     try testing.expectEqual(@as(?u32, WAIT_MS), t.w.timeoutMs(500));
     try testing.expect(t.next(500 + WAIT_MS - 1) == null);
+    t.disk = 5;
     try testing.expectEqual(Outcome.not_built, t.next(500 + WAIT_MS).?.outcome);
     try t.applied(5, false, 2_000, 51);
     t.build(5, 5, 0);
@@ -295,7 +351,7 @@ test "access waits: many changes no build shows ask for one flush and one build 
     t.install(1);
     try testing.expectEqual(@as(u64, 0), t.w.needsFlush(&t.b));
     var all: Over = .{};
-    t.w.finish(t.hub, &t.b, 1, &all);
+    t.w.finish(t.hub, &t.b, t.disk, 1, &all);
     try testing.expectEqual(@as(usize, 100), all.n);
     try testing.expectEqual(Outcome.usable, all.last.outcome);
     try testing.expectEqual(@as(u32, 0), t.hub.install_waiters.load(.seq_cst));

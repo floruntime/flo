@@ -488,7 +488,7 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
     if (ctx.flagChanged("endpoint")) return outcome.usage(ctx, "-e/--endpoint names a server to talk to; server start listens on --port", .{});
     if (admin_seed.bad) |why| {
         admin_seed.refused = true;
-        return outcome.usage(ctx, "{s}. Make one with `flo auth key generate`", .{why});
+        return outcome.usage(ctx, "{s}", .{why});
     }
 
     // Get flag values (convert to appropriate types)

@@ -332,7 +332,7 @@ pub const AccessHandler = struct {
         conn.response_deferred = true;
         const hub = shard.access_hub.?;
         if (reply.reply_to == .remote) return deliver(shard, reply, .usable);
-        self.waits.add(shard.allocator, hub, index, removal, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .not_built);
+        self.waits.add(shard.allocator, hub, index, removal, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .unsaved);
     }
 
     /// The leader's answer to a change this node forwarded for `reply_to`,
@@ -349,14 +349,14 @@ pub const AccessHandler = struct {
         if (Created.decodeAll(resp.data, &diag)) |c| reply.id = c.id else |_| {}
         // It is committed, so it can't be refused as past the cap: it is
         // answered without the wait.
-        if (self.waits.items.items.len >= MAX_WAITING) deliver(shard, reply, .not_built) else self.waits.add(shard.allocator, hub, index, false, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .not_built);
+        if (self.waits.items.items.len >= MAX_WAITING) deliver(shard, reply, .unsaved) else self.waits.add(shard.allocator, hub, index, false, @intCast(Shard.nowMs()), reply) catch deliver(shard, reply, .unsaved);
         return true;
     }
 
     /// Shard 0, once a tick, after it built and installed what was due.
     pub fn settle(self: *AccessHandler, shard: *Shard) void {
         if (self.waits.items.items.len == 0) return;
-        self.waits.finish(shard.access_hub.?, &shard.access_builder, @intCast(Shard.nowMs()), Answer{ .shard = shard });
+        self.waits.finish(shard.access_hub.?, &shard.access_builder, shard.accessWatermark(), @intCast(Shard.nowMs()), Answer{ .shard = shard });
     }
 
     /// The loop has stopped: each waiting client's change is committed and
@@ -381,11 +381,18 @@ pub const AccessHandler = struct {
 
     const NOT_BUILT = "unavailable: the change is committed, but this node hasn't built the key table that shows it yet, so it isn't in force here; it will be without resending";
 
+    const UNSAVED = "unavailable: the change is committed, but it isn't known to be on this node's disk, so a crash now could undo it, and some shards may still judge by what was there before";
+
+    pub const IN_FORCE_UNSAVED = "unavailable: the change is in force on every shard, but it isn't on disk yet, so a crash now could undo it. It is still being written; if the server crashes, look at `flo auth list`";
+
     fn deliver(shard: *Shard, reply: Reply, outcome: waits_mod.Outcome) void {
         const lagging: ?u16 = switch (outcome) {
             .usable => null,
             .lagging => |s| @intCast(s),
             .not_built => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .committed_not_applied, .ran = .yes, .message = NOT_BUILT }),
+            .unsaved => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .committed_not_applied, .ran = .yes, .message = UNSAVED }),
+            // It did apply, so no reason that says otherwise.
+            .in_force_unsaved => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .unclassified, .ran = .yes, .message = IN_FORCE_UNSAVED }),
         };
         if (reply.id == 0) return send(shard, Changed, reply, .{ .lagging_shard = lagging });
         send(shard, Created, reply, .{ .id = reply.id, .lagging_shard = lagging });

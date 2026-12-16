@@ -41,6 +41,8 @@ pub const Mint = struct {
     /// The file is to be compared with the committed key: at start, and
     /// when an entry on keys applies. Nothing else changes the answer.
     look: bool = true,
+    /// This start saw the key it proposed become the admin's.
+    made: bool = false,
     /// Said once per start.
     said_kept: bool = false,
     said_unsafe: bool = false,
@@ -81,6 +83,7 @@ pub const Mint = struct {
         const read: ReadView = .{ .store = &shard.defaultPartition().store };
         const admin = machine.meta(read).admin_key_id;
         if (admin != 0) {
+            if (m.in_flight != null) m.made = true;
             m.in_flight = null;
             m.allowed = false;
             if (m.seed) |s| if (s.set) {
@@ -164,7 +167,12 @@ pub const Mint = struct {
         };
         const row = machine.key(read, admin);
         if (row != null and key.id == admin and std.mem.eql(u8, &key.sha256, row.?.sha256)) {
-            if (!m.said_kept) log.info("the first admin key was created on node {d}, at {s}. Keep it somewhere safe, then delete the file", .{ m.node_id, path });
+            if (!m.said_kept) {
+                if (m.made)
+                    log.info("the first admin key was created on node {d}, at {s}. Keep it somewhere safe, then delete the file", .{ m.node_id, path })
+                else
+                    log.info("{s} still holds the first admin's key. Keep it somewhere safe, then delete the file", .{path});
+            }
             m.said_kept = true;
             return;
         }

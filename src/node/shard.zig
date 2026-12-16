@@ -7843,32 +7843,42 @@ pub const Shard = struct {
     /// sleep through it. A busy shard costs a load.
     /// What shard 0's access builder may hold: what is on disk, or with no
     /// data directory what applied, since such a shard keeps nothing.
-    fn accessWatermark(self: *const Shard) u64 {
+    pub fn accessWatermark(self: *const Shard) u64 {
         if (self.durable_log == null) return self.raft_node.last_applied;
         // No path restores a store above the log tip yet; one that does
         // passes its snapshot's last index here.
         return access_hub_mod.watermark(self.flushed_index, 0);
     }
 
-    /// Shard 0, once a tick: flush what an access addition waits on, and
-    /// build and publish copies when a removal applied or a flushed
-    /// addition is due. A halted or suspended shard still does this, so the
-    /// copy as of the halt keeps serving.
+    /// Shard 0, once a tick: build and publish copies when a removal applied
+    /// or a flushed addition is due, and flush what either waits on. A halted
+    /// or suspended shard still does this, so the copy as of the halt keeps
+    /// serving.
     fn settleAccess(self: *Shard) void {
         if (self.id != 0) return;
         const hub = self.access_hub orelse return;
         const b = &self.access_builder;
+        // Before the flush: until a copy holds the removal, every shard
+        // refuses every key, and a slow disk must not draw that out.
+        if (b.removalPending(hub)) self.buildAccess(hub);
         b.holdFor(self.access_handler.waits.needsFlush(b));
-        if (b.oldest_unflushed != 0 and self.accessWatermark() < b.oldest_unflushed) {
+        const on_disk = self.accessWatermark();
+        if ((b.oldest_unflushed != 0 and on_disk < b.oldest_unflushed) or self.access_handler.waits.removalUnsaved(on_disk)) {
             self.flushSegmentToDisk() catch |err| {
                 const now: i64 = @intCast(nowMs());
                 if (now - self.access_flush_warn_ms >= 30_000) {
                     self.access_flush_warn_ms = now;
-                    log.warn("access: key and grant changes are not on disk ({s}); new access waits until they are, removals already hold", .{@errorName(err)});
+                    log.warn("access: key and grant changes are not on disk ({s}); new access waits until they are, and removals hold but a crash would undo them", .{@errorName(err)});
                 }
             };
         }
         b.flushed(self.accessWatermark());
+        self.buildAccess(hub);
+    }
+
+    /// Builds and publishes a copy if one is due.
+    fn buildAccess(self: *Shard, hub: *access_hub_mod.Hub) void {
+        const b = &self.access_builder;
         const now: i64 = @intCast(nowMs());
         if (!b.shouldBuild(hub, now)) return;
         const fenced = b.removalPending(hub);
@@ -15401,6 +15411,62 @@ test "Shard: a key create refused in the pass that parks it answers the first cr
         id.* = (try AccessTest.Created.decodeAll(r.data, &diag)).id;
     }
     try std.testing.expectEqual(ids[0], ids[1]);
+}
+
+test "Shard: a key revoked or a grant taken holds on every shard before the disk has it, and is answered only once it does" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testDataDir(&tmp);
+    defer std.testing.allocator.free(dir);
+    var t: AccessTest = undefined;
+    try t.initAt(dir);
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    const s1 = &t.two.shards[1];
+    const dl = s0.durable_log.?;
+    const sha: [32]u8 = @splat(7);
+    var gb: [256]u8 = undefined;
+    _ = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{ .{ .role = .reader, .pattern = "orders" }, .{ .role = .reader, .pattern = "ledger" } }) });
+    const k = try t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+    const V = access_hub_mod.Verdict;
+
+    // The flush fails: in force on both shards, and no answer.
+    dl.test_mark_error = error.InputOutput;
+    try t.ask("auth.ungrant", "ci", .{ .pattern = "orders" });
+    s0.settleAccess();
+    s1.takeAccessCopy();
+    try std.testing.expect(s0.accessWatermark() < s0.raft_node.last_applied);
+    for (0..2) |s| try std.testing.expectEqual(V.no_namespace, t.check(s, k.id, &sha, "orders", .reader));
+    s0.access_handler.settle(s0);
+    try std.testing.expect((try t.answer()) == null);
+    // It goes through: answered, with no shard behind.
+    s0.settleAccess();
+    s0.access_handler.settle(s0);
+    const done = (try t.answer()).?;
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), done.header.status);
+
+    // One look does both, and the table was built before the flush.
+    try t.ask("auth.ungrant", "ci", .{ .pattern = "ledger" });
+    s0.settleAccess();
+    try std.testing.expect(s0.access_builder.built_watermark < s0.raft_node.last_applied);
+    try std.testing.expect(s0.accessWatermark() >= s0.raft_node.last_applied);
+    s1.takeAccessCopy();
+    s0.access_handler.settle(s0);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), (try t.answer()).?.header.status);
+
+    // Out of time with the disk still failing: never a plain ok.
+    dl.test_mark_error = error.InputOutput;
+    try t.ask("auth.key.revoke", "", .{ .id = k.id });
+    s0.settleAccess();
+    s1.takeAccessCopy();
+    for (0..2) |s| try std.testing.expectEqual(V.revoked, t.check(s, k.id, &sha, "orders", .reader));
+    s0.access_handler.waits.items.items[0].deadline_ms = 0;
+    s0.access_handler.settle(s0);
+    const late = (try t.answer()).?;
+    try std.testing.expectEqual(proto.StatusCode.unavailable, late.getStatus());
+    const why = try late.refused();
+    try std.testing.expectEqual(proto.Ran.yes, why.ran);
+    try std.testing.expectEqualStrings(AccessHandler.IN_FORCE_UNSAVED, why.message);
 }
 
 test "Shard: a revoke of a key no table ever showed is answered usable: the wait asks for the flush and build nothing else needs" {

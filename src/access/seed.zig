@@ -17,6 +17,10 @@ pub var bad: ?[]const u8 = null;
 /// Whether a server start was refused for it.
 pub var refused: bool = false;
 
+const MAKE_ONE = ". Make one with `flo auth key generate`";
+/// Holds a reason with the file's path in it. A path past it is cut.
+var bad_buf: [512]u8 = undefined;
+
 const Taken = struct {
     /// The key's text, when the variable holds a key.
     key: key_text.Held = .{},
@@ -56,10 +60,11 @@ fn hold(out: *key_text.Held, text: []const u8) void {
 
 /// The key in the file at `path`, into `out`, through links and whatever
 /// its mode: a container's secrets are mounted as both.
-fn readFile(path: []const u8, out: *key_text.Held) error{Unreadable}!void {
-    const path_z = std.posix.toPosixPath(path) catch return error.Unreadable;
+/// On failure, the cause for a person.
+fn readFile(path: []const u8, out: *key_text.Held) ?[]const u8 {
+    const path_z = std.posix.toPosixPath(path) catch return "its path is too long";
     const fd = std.c.open(&path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) return error.Unreadable;
+    if (fd < 0) return cause(fd);
     defer _ = std.c.close(fd);
     // One byte past a key and its line end, so a longer file holds none.
     var buf: [key_text.LEN + 3]u8 = undefined;
@@ -69,12 +74,26 @@ fn readFile(path: []const u8, out: *key_text.Held) error{Unreadable}!void {
         const got = std.c.read(fd, buf[n..].ptr, buf.len - n);
         if (got < 0) {
             if (std.posix.errno(got) == .INTR) continue;
-            return error.Unreadable;
+            return cause(got);
         }
         if (got == 0) break;
         n += @intCast(got);
     }
     hold(out, buf[0..n]);
+    return null;
+}
+
+fn cause(rc: anytype) []const u8 {
+    return switch (std.posix.errno(rc)) {
+        .NOENT => "there is no such file",
+        .ACCES, .PERM => "permission denied",
+        .ISDIR => "it is a directory",
+        else => |e| @tagName(e),
+    };
+}
+
+fn said(comptime fmt: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(&bad_buf, fmt, args) catch &bad_buf;
 }
 
 /// Take the key out of this process's environment into `held`, and return
@@ -89,11 +108,19 @@ pub fn take() std.process.Environ {
     if (t.key_set and t.file != null) {
         bad = KEY_VAR ++ " and " ++ FILE_VAR ++ " are both set; set one";
     } else if (t.key_set) {
-        if (t.key.set) held = t.key else bad = KEY_VAR ++ " is not a Flo key";
+        if (t.key.set) held = t.key else bad = KEY_VAR ++ " is not a Flo key" ++ MAKE_ONE;
     } else if (t.file) |path| {
-        if (readFile(path, &t.key)) {
-            if (t.key.set) held = t.key else bad = "the file " ++ FILE_VAR ++ " names does not hold a Flo key";
-        } else |_| bad = "the file " ++ FILE_VAR ++ " names could not be read";
+        // The key put where its file's path goes: the path is said below.
+        bad = if (std.mem.indexOf(u8, path, key_text.PREFIX) != null)
+            FILE_VAR ++ " holds a key, not the path of a file; set " ++ KEY_VAR ++ " instead"
+        else if (readFile(path, &t.key)) |why|
+            said(FILE_VAR ++ " names a file that can't be read: {s} ({s})", .{ path, why })
+        else if (!t.key.set)
+            said(FILE_VAR ++ " names a file that does not hold a Flo key: {s}" ++ MAKE_ONE, .{path})
+        else blk: {
+            held = t.key;
+            break :blk null;
+        };
     }
     _ = libc.unsetenv(KEY_VAR);
     return .{ .block = .{ .slice = std.mem.sliceTo(std.c.environ, null) } };
@@ -137,16 +164,16 @@ test "seed: a file's key is read with its line end, and a longer file holds none
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/k", .{tmp.sub_path});
     var h: key_text.Held = .{};
-    try testing.expectError(error.Unreadable, readFile(path, &h));
+    try testing.expectEqualStrings("there is no such file", readFile(path, &h).?);
     var text: [key_text.LEN + 1]u8 = undefined;
     try key_text.generate(text[0..key_text.LEN]);
     text[key_text.LEN] = '\n';
     try stdx.fs.createOwnerNoReplace(path, &text);
-    try readFile(path, &h);
+    try testing.expect(readFile(path, &h) == null);
     try testing.expectEqualStrings(text[0..key_text.LEN], &h.text);
     try stdx.fs.deleteFile(path);
     try stdx.fs.createOwnerNoReplace(path, &text ++ &text);
     h.wipe();
-    try readFile(path, &h);
+    try testing.expect(readFile(path, &h) == null);
     try testing.expect(!h.set);
 }
