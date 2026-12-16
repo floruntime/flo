@@ -39,7 +39,7 @@ pub fn Outcome(comptime Response: type) type {
 /// With `may_defer`, `answer` and `refused` may set `response_deferred`
 /// rather than answer, having given the request to another waiter: that
 /// waiter alone answers it then, once. Either runs only after the write has
-/// left the table, and neither runs when the node stops leading first or the
+/// left the table, or never entered it, and neither runs when the node stops leading first or the
 /// entry was cut: the table answers those itself.
 pub const Park = struct { proposed: ProposeResult, answer: Shard.AnswerFn, refused: ?Shard.AnswerFn = null, may_defer: bool = false, release: ?Shard.ReleaseFn = null, ctx: u64 = 0 };
 

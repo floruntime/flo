@@ -52,6 +52,8 @@ pub const AccessHandler = struct {
     /// The last entry whose apply moved the removal fence.
     fence_moved_at: u64 = 0,
     waits: waits_mod.Waits(Reply) = .{},
+    /// Changes proposed and not yet applied, whose answers may join `waits`.
+    parked: u32 = 0,
     /// What a list page is built in, kept between lists.
     list_buf: ?*ListBuf = null,
 
@@ -61,9 +63,18 @@ pub const AccessHandler = struct {
         grants: [access_ops.Grants.max_size]u8,
     };
 
-    /// Clients still waiting are dropped: the node is stopping.
+    /// The most changes under way or waiting at once. A create sent again
+    /// waits without logging anything, so no cap on the log bounds these.
+    /// Only these ops count: other writes can't keep an admin from a revoke.
+    pub const MAX_WAITING: usize = 1024;
+
+    /// Those still waiting were answered at `stopping`; a shard that never
+    /// ran its stop drops them here.
     pub fn deinit(self: *AccessHandler, gpa: std.mem.Allocator, hub: *hub_mod.Hub) void {
-        while (self.waits.takeAny(hub)) |_| {}
+        const Drop = struct {
+            pub fn waitStopped(_: @This(), _: Reply) void {}
+        };
+        self.waits.takeAll(hub, Drop{});
         self.waits.deinit(gpa);
         if (self.list_buf) |b| gpa.destroy(b);
     }
@@ -97,12 +108,13 @@ pub const AccessHandler = struct {
         self.next_key_id = 0;
     }
 
-    pub const Error = error{ OutOfMemory, NotReady, NoPrincipal, NoKey, LeaderUnknown, WritesStopped, TooManyProposals, Internal };
+    pub const Error = error{ OutOfMemory, NotReady, TooManyWaiting, NoPrincipal, NoKey, LeaderUnknown, WritesStopped, TooManyProposals, Internal };
 
     pub fn refusal(err: Error) Refused {
         return switch (err) {
             error.OutOfMemory => refused(.internal_error, .internal, "internal error: out of memory"),
             error.NotReady => refused(.unavailable, .leader_unknown, "unavailable: a new leader is catching up; nothing was changed — retry"),
+            error.TooManyWaiting => refused(.overloaded, .too_many_waiters, "overloaded: too many key and grant changes under way; nothing was changed — retry"),
             error.NoPrincipal => refused(.not_found, .not_found, "no such principal"),
             error.NoKey => refused(.not_found, .not_found, "no such key"),
             error.LeaderUnknown => refused(.unavailable, .leader_unknown, persistence.failureMessage(error.NotLeader, "")),
@@ -127,6 +139,8 @@ pub const AccessHandler = struct {
     fn ready(shard: *Shard) Error!ReadView {
         std.debug.assert(shard.id == 0);
         if (shard.access_hub == null or !shard.raft_node.leaderReady()) return error.NotReady;
+        const self = &shard.access_handler;
+        if (self.waits.items.items.len + self.parked >= MAX_WAITING) return error.TooManyWaiting;
         return rows(shard);
     }
 
@@ -146,8 +160,19 @@ pub const AccessHandler = struct {
         };
     }
 
+    /// A proposed change, counted until its entry's answer runs or the
+    /// table answers for it.
+    fn park(shard: *Shard, proposed: persistence.ProposeResult, answer: Shard.AnswerFn, refusedAtApply: ?Shard.AnswerFn) table_run.Park {
+        shard.access_handler.parked += 1;
+        return .{ .proposed = proposed, .answer = answer, .refused = refusedAtApply, .may_defer = true, .release = unparked };
+    }
+
+    fn unparked(shard: *Shard, _: u64) void {
+        shard.access_handler.parked -= 1;
+    }
+
     fn change(shard: *Shard, comptime P: type, t: entry_mod.EntryType, v: P.Value) Error!Outcome(Changed) {
-        return .{ .park = .{ .proposed = try propose(shard, P, t, v), .answer = changed, .may_defer = true } };
+        return .{ .park = park(shard, try propose(shard, P, t, v), changed, null) };
     }
 
     fn runPrincipalCreate(shard: *Shard, _: *Connection, req: Request, grants: access_ops.Grants.Value) Error!Outcome(Created) {
@@ -163,7 +188,7 @@ pub const AccessHandler = struct {
         const id = @max(m.next_principal_id, self.next_principal_id);
         const proposed = try propose(shard, ae.PrincipalCreate, .access_principal_create, .{ .principal_id = id, .name = req.key, .grants = grants });
         self.next_principal_id = id + 1;
-        return .{ .park = .{ .proposed = proposed, .answer = created, .may_defer = true } };
+        return .{ .park = park(shard, proposed, created, null) };
     }
 
     /// A create is retried with the same secret when its answer was lost,
@@ -185,7 +210,7 @@ pub const AccessHandler = struct {
         const id = @max(m.next_key_id, self.next_key_id);
         const proposed = try propose(shard, ae.KeyCreate, .access_key_create, .{ .key_id = id, .principal_id = owner, .sha256 = sha256 });
         self.next_key_id = id + 1;
-        return .{ .park = .{ .proposed = proposed, .answer = created, .refused = createRefused, .may_defer = true } };
+        return .{ .park = park(shard, proposed, created, createRefused) };
     }
 
     const Existing = union(enum) {
@@ -299,9 +324,28 @@ pub const AccessHandler = struct {
     /// Shard 0, once a tick, after it built and installed what was due.
     pub fn settle(self: *AccessHandler, shard: *Shard) void {
         if (self.waits.items.items.len == 0) return;
-        const now: i64 = @intCast(Shard.nowMs());
-        while (self.waits.next(shard.access_hub.?, &shard.access_builder, now)) |d| deliver(shard, d.what, d.outcome);
+        self.waits.finish(shard.access_hub.?, &shard.access_builder, @intCast(Shard.nowMs()), Answer{ .shard = shard });
     }
+
+    /// The loop has stopped: each waiting client's change is committed and
+    /// applied, and it is told so.
+    pub fn stopping(self: *AccessHandler, shard: *Shard) void {
+        self.waits.takeAll(shard.access_hub orelse return, Answer{ .shard = shard });
+    }
+
+    const Answer = struct {
+        shard: *Shard,
+
+        pub fn waitOver(a: Answer, reply: Reply, outcome: waits_mod.Outcome) void {
+            deliver(a.shard, reply, outcome);
+        }
+
+        pub fn waitStopped(a: Answer, reply: Reply) void {
+            a.shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .unclassified, .ran = .yes, .message = STOPPING });
+        }
+    };
+
+    pub const STOPPING = "unavailable: the change is committed and the server is stopping; it holds when it starts again";
 
     const NOT_BUILT = "unavailable: the change is committed, but this node hasn't built the key table that shows it yet, so it isn't in force here; it will be without resending";
 

@@ -36,7 +36,6 @@ pub fn Waits(comptime T: type) type {
 
         /// `seq` is the build that shows the entry, 0 until one does.
         pub const Wait = struct { index: u64, removal: bool, deadline_ms: i64, seq: u64 = 0, what: T };
-        pub const Done = struct { what: T, outcome: Outcome };
 
         items: std.ArrayListUnmanaged(Wait) = .empty,
 
@@ -70,30 +69,41 @@ pub fn Waits(comptime T: type) type {
             return low;
         }
 
-        /// The next wait that is over, taken out; call until null.
-        pub fn next(self: *Self, hub: *Hub, b: *const Builder, now_ms: i64) ?Done {
-            for (self.items.items, 0..) |*w, i| {
+        /// Takes out every wait that is over, in the order they came, each
+        /// handed to `to.waitOver(what, outcome)` once it is off the count.
+        pub fn finish(self: *Self, hub: *Hub, b: *const Builder, now_ms: i64, to: anytype) void {
+            // One pass, moving the rest down: a client can have many here.
+            var kept: usize = 0;
+            var i: usize = 0;
+            while (i < self.items.items.len) : (i += 1) {
+                const w = &self.items.items[i];
                 if (w.seq == 0 and shows(b, w.index, w.removal)) w.seq = b.seq;
-                const outcome: Outcome = if (w.seq == 0) late: {
-                    if (now_ms < w.deadline_ms) continue;
-                    break :late .not_built;
-                } else if (hub.lagging(w.seq)) |shard| late: {
-                    if (now_ms < w.deadline_ms) continue;
-                    break :late .{ .lagging = shard };
-                } else .usable;
-                return .{ .what = self.remove(hub, i), .outcome = outcome };
+                const outcome: ?Outcome = if (w.seq == 0)
+                    (if (now_ms < w.deadline_ms) null else .not_built)
+                else if (hub.lagging(w.seq)) |shard|
+                    (if (now_ms < w.deadline_ms) null else .{ .lagging = shard })
+                else
+                    .usable;
+                const done = w.*;
+                if (outcome) |o| {
+                    _ = hub.install_waiters.fetchSub(1, .seq_cst);
+                    to.waitOver(done.what, o);
+                } else {
+                    self.items.items[kept] = done;
+                    kept += 1;
+                }
             }
-            return null;
+            self.items.shrinkRetainingCapacity(kept);
         }
 
-        /// Any wait, taken out: the node is stopping.
-        pub fn takeAny(self: *Self, hub: *Hub) ?T {
-            return if (self.items.items.len == 0) null else self.remove(hub, 0);
-        }
-
-        fn remove(self: *Self, hub: *Hub, i: usize) T {
-            _ = hub.install_waiters.fetchSub(1, .seq_cst);
-            return self.items.orderedRemove(i).what;
+        /// Takes out every wait, over or not, each handed to
+        /// `to.waitStopped(what)`: the node is stopping.
+        pub fn takeAll(self: *Self, hub: *Hub, to: anytype) void {
+            for (self.items.items) |w| {
+                _ = hub.install_waiters.fetchSub(1, .seq_cst);
+                to.waitStopped(w.what);
+            }
+            self.items.clearRetainingCapacity();
         }
 
         /// How long shard 0 may sleep with these waits, or null for as long
@@ -131,7 +141,7 @@ const Rig = struct {
     }
 
     fn deinit(t: *Rig) void {
-        while (t.w.takeAny(t.hub)) |_| {}
+        t.w.takeAll(t.hub, Drop{});
         t.w.deinit(testing.allocator);
         t.hub.destroy();
     }
@@ -154,9 +164,31 @@ const Rig = struct {
         t.hub.installed_seq[shard].store(t.b.seq, .seq_cst);
     }
 
-    fn next(t: *Rig, now: i64) ?TestWaits.Done {
-        return t.w.next(t.hub, &t.b, now);
+    /// The one wait that is over at `now`, or null; more than one fails.
+    fn next(t: *Rig, now: i64) ?Done {
+        var got: Over = .{};
+        t.w.finish(t.hub, &t.b, now, &got);
+        std.debug.assert(got.n <= 1);
+        return if (got.n == 1) got.last else null;
     }
+};
+
+const Done = struct { what: u32, outcome: Outcome };
+
+/// Counts the waits that end, and checks they come in order.
+const Over = struct {
+    n: usize = 0,
+    last: Done = undefined,
+
+    pub fn waitOver(o: *Over, what: u32, outcome: Outcome) void {
+        std.debug.assert(o.n == 0 or o.last.what < what);
+        o.n += 1;
+        o.last = .{ .what = what, .outcome = outcome };
+    }
+};
+
+const Drop = struct {
+    pub fn waitStopped(_: Drop, _: u32) void {}
 };
 
 test "access waits: an addition answers once a build holds it from disk and every shard installed that build" {
@@ -176,7 +208,7 @@ test "access waits: an addition answers once a build holds it from disk and ever
     t.build(5, 5, 0);
     try testing.expect(t.next(103) == null);
     t.install(1);
-    try testing.expectEqual(TestWaits.Done{ .what = 50, .outcome = .usable }, t.next(104).?);
+    try testing.expectEqual(Done{ .what = 50, .outcome = .usable }, t.next(104).?);
     try testing.expectEqual(@as(u32, 0), t.hub.install_waiters.load(.seq_cst));
 }
 
@@ -262,5 +294,9 @@ test "access waits: many changes no build shows ask for one flush and one build 
     t.build(104, 104, 0);
     t.install(1);
     try testing.expectEqual(@as(u64, 0), t.w.needsFlush(&t.b));
-    for (5..105) |i| try testing.expectEqual(TestWaits.Done{ .what = @intCast(i), .outcome = .usable }, t.next(1).?);
+    var all: Over = .{};
+    t.w.finish(t.hub, &t.b, 1, &all);
+    try testing.expectEqual(@as(usize, 100), all.n);
+    try testing.expectEqual(Outcome.usable, all.last.outcome);
+    try testing.expectEqual(@as(u32, 0), t.hub.install_waiters.load(.seq_cst));
 }
