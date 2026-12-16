@@ -5057,11 +5057,12 @@ pub const Shard = struct {
             if (!f.active) continue;
             if (f.reply) |reply| {
                 if (now < f.deadline_ms) continue;
-                if (now -| self.late_apply_warn_ms >= WARN_INTERVAL_MS) {
+                const ok = answersOk(reply);
+                if (ok and now -| self.late_apply_warn_ms >= WARN_INTERVAL_MS) {
                     self.late_apply_warn_ms = now;
                     log.warn("shard {d}: answering a write the leader committed at index {d} before this node applied it (applied {d}); this node is behind", .{ self.id, f.applied_by, self.raft_node.last_applied });
                 }
-                if (f.changesAccess())
+                if (ok and f.changesAccess())
                     // What the answer promises is about this node's shards,
                     // and they don't have the change.
                     self.deliverDeferredRefusal(f.reply_to, f.request_id, .unavailable, COMMITTED_NOT_HERE)
@@ -5687,7 +5688,11 @@ pub const Shard = struct {
         }
         // A write's answer waits for this node to apply what it committed,
         // so its client reads its own write here; a read changed nothing.
-        if (f.read or self.raft_node.last_applied >= committed) {
+        // Nor did a refused change to keys or grants, and its operator is
+        // told at once. Another write's refusal waits too: what it was
+        // refused for, such as a newer version, must be readable here.
+        const refused_access = f.changesAccess() and !answersOk(bytes);
+        if (f.read or refused_access or self.raft_node.last_applied >= committed) {
             self.releaseReply(f, bytes, committed);
             self.dropForward(f);
             return;
@@ -5716,6 +5721,13 @@ pub const Shard = struct {
     fn releaseReply(self: *Shard, f: *const Forward, bytes: []const u8, applied_by: u64) void {
         if (f.changesAccess() and self.access_handler.holdForwarded(self, f.reply_to, f.request_id, applied_by, bytes)) return;
         self.deliverDeferred(f.reply_to, bytes);
+    }
+
+    /// Whether a leader's answer says the request was done. One that can't
+    /// be read never says so.
+    fn answersOk(bytes: []const u8) bool {
+        const resp = proto.Response.parse(bytes) catch return false;
+        return resp.header.status == @backingInt(proto.StatusCode.ok);
     }
 
     pub const COMMITTED_NOT_HERE: proto.Refusal = .{ .reason = .committed_not_applied, .ran = .yes, .message = "the change is committed, and this node has not applied it yet: its shards may still judge by what was there before. Do not resend" };
@@ -15117,7 +15129,7 @@ test "Shard: a refused first admin is tried again after a wait that doubles, not
     try std.testing.expectEqual(@as(u64, 0), m.admin());
 }
 
-test "Shard: a key file others can read, or that is a link, makes no admin and is left; one holding no key refuses the start" {
+test "Shard: a key file others can read, a link, or one that can't be opened or holds no key refuses the start, and makes no admin" {
     const startRefusal = @import("../access/mint.zig").startRefusal;
     var m: MintTest = undefined;
     try m.init();
@@ -15130,11 +15142,29 @@ test "Shard: a key file others can read, or that is a link, makes no admin and i
     const at = m.logged();
     m.tick(0);
     try std.testing.expectEqual(at, m.logged());
-    try startRefusal(m.mint(), m.rows());
-    // Put right, and the next try takes it.
+    try std.testing.expectError(error.AdminKeyUnusable, startRefusal(m.mint(), m.rows()));
+    // Another user's file, owner-only, can't be opened at all; nor can this.
+    if (std.c.geteuid() != 0) {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0));
+        try std.testing.expectError(error.AdminKeyUnusable, startRefusal(m.mint(), m.rows()));
+    }
+    // Put right, and the next try takes it, its name on disk first.
     try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0o600));
+    try startRefusal(m.mint(), m.rows());
+    const syncs = @import("stdx").fs.dir_syncs.load(.monotonic);
     m.tick(1_000);
+    try std.testing.expectEqual(syncs + 1, @import("stdx").fs.dir_syncs.load(.monotonic));
     try m.expectCommitted(key_text.parse(&text).?);
+    // Its admin made, the file refuses no start.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(&path_z, 0o644));
+    try startRefusal(m.mint(), m.rows());
+
+    var l: MintTest = undefined;
+    try l.init();
+    defer l.deinit();
+    const link_z = try std.posix.toPosixPath(l.path);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("elsewhere", &link_z));
+    try std.testing.expectError(error.AdminKeyUnusable, startRefusal(l.mint(), l.rows()));
 
     var n: MintTest = undefined;
     try n.init();
@@ -21741,6 +21771,71 @@ test "Shard: a key op's answer this node couldn't apply in time says committed, 
         try std.testing.expectEqual(proto.Reason.committed_not_applied, why.reason);
         try std.testing.expectEqual(proto.Ran.yes, why.ran);
     }
+}
+
+test "Shard: a key op the leader refused is answered with its refusal though this node is behind, never as committed; another write's refusal waits" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    const now = Shard.nowMs();
+    const behind = s0.raft_node.last_applied + 1;
+    var eb: [256]u8 = undefined;
+    const refusal = proto.Response.serializeRefusal(.not_found, 8, proto.notRun("no such key"), &eb);
+    var payload: [12 + 256]u8 = undefined;
+    std.mem.writeInt(u32, payload[0..4], 1, .little);
+    std.mem.writeInt(u64, payload[4..12], behind, .little);
+    @memcpy(payload[12..][0..refusal.len], refusal);
+    const frame: RaftFrame = .{ .source_node = 2, .group_id = 0, .msg_type = .forward_reply, .payload = payload[0 .. 12 + refusal.len] };
+    for ([_]proto.OpCode{ .auth_key_revoke, .kv_put }) |op| {
+        const k = ForwardedKeyOp.init(&t, op, 8);
+        s0.forwards[0] = k.f;
+        s0.forward_count += 1;
+        s0.takeForwardReply(frame);
+        if (op == .kv_put) {
+            try std.testing.expect((try t.answer()) == null);
+            try std.testing.expectEqual(@as(u32, 1), s0.replies_held);
+            s0.forwards[0].deadline_ms = now;
+            s0.sweepForwards(now);
+        }
+        try std.testing.expectEqual(@as(u32, 0), s0.forward_count);
+        try std.testing.expectEqual(@as(u32, 0), s0.replies_held);
+        const why = try (try t.answer()).?.refused();
+        try std.testing.expectEqualStrings("no such key", why.message);
+        try std.testing.expectEqual(proto.Ran.no, why.ran);
+    }
+
+    // However one came to be held, the deadline doesn't call it committed,
+    // and nor does the log.
+    var k = ForwardedKeyOp.init(&t, .auth_key_revoke, 8);
+    k.f.applied_by = behind;
+    k.f.deadline_ms = now;
+    k.f.reply = try s0.allocator.dupe(u8, refusal);
+    s0.forwards[0] = k.f;
+    s0.forward_count += 1;
+    s0.replies_held += 1;
+    s0.late_apply_warn_ms = 0;
+    s0.sweepForwards(now);
+    try std.testing.expectEqualStrings("no such key", (try (try t.answer()).?.refused()).message);
+    try std.testing.expectEqual(@as(u64, 0), s0.late_apply_warn_ms);
+}
+
+test "Shard: no op that only an admin socket may send waits for a namespace, so none is held or sent on by that wait" {
+    var n: usize = 0;
+    for (0..proto.MAX_OPCODES) |c| {
+        const code: u16 = @intCast(c);
+        const info = op_class.of(code) orelse continue;
+        switch (info.capability orelse continue) {
+            .operator, .node_admin, .access => {},
+            .open, .internal => continue,
+        }
+        errdefer std.debug.print("op 0x{x}\n", .{code});
+        n += 1;
+        // What `askShard0` and the edge's holds take, and `ensureThenRun`.
+        try std.testing.expect(!Shard.namespaced(code));
+        try std.testing.expect(!dispatcher_mod.opCreates(@fromBackingInt(code)));
+    }
+    try std.testing.expect(n >= 20);
 }
 
 test "Shard: a forward carries a namespace's id only once this node's table has published it" {

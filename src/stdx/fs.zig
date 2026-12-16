@@ -480,9 +480,9 @@ fn fdMeta(fd: std.posix.fd_t) error{Unexpected}!Meta {
 /// Why a file holding a secret can't be trusted, or null when it can: a
 /// regular file this user owns that nobody else may open.
 pub fn secretFileUnsafe(m: Meta, euid: u32) ?[]const u8 {
-    if (m.mode & Meta.IFMT != Meta.IFREG) return "is not a regular file";
-    if (m.uid != euid) return "is owned by another user";
-    if (m.mode & 0o077 != 0) return "can be opened by its group or by other users";
+    if (m.mode & Meta.IFMT != Meta.IFREG) return NOT_REGULAR;
+    if (m.uid != euid) return NOT_MINE;
+    if (m.mode & 0o077 != 0) return NOT_PRIVATE;
     return null;
 }
 
@@ -494,6 +494,20 @@ pub const OwnerRead = union(enum) {
     unsafe: []const u8,
 };
 
+/// How to put right what `secretFileUnsafe` or a link refused, in words
+/// for the one `why` names.
+pub fn secretFix(why: []const u8) []const u8 {
+    if (std.mem.eql(u8, why, NOT_MINE)) return "make it owned by the user the server runs as (chown)";
+    if (std.mem.eql(u8, why, NOT_PRIVATE)) return "make it one only its owner can read (chmod 600)";
+    if (std.mem.eql(u8, why, IS_LINK)) return "put the file itself there, not a link to it";
+    return "put a regular file there";
+}
+
+const NOT_REGULAR = "is not a regular file";
+const NOT_MINE = "is owned by another user";
+const NOT_PRIVATE = "can be opened by its group or by other users";
+const IS_LINK = "is a link";
+
 /// Read the secret in `sub_path` into `buf`: only from a file that
 /// `secretFileUnsafe` passes, judged by the open file, and never through a
 /// link. A file that fills `buf` is longer than any secret it is sized for.
@@ -503,7 +517,7 @@ pub fn readOwner(sub_path: []const u8, buf: []u8) error{ ReadFailed, NameTooLong
     const fd = std.c.open(&path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true });
     if (fd < 0) return switch (std.posix.errno(fd)) {
         .NOENT => .absent,
-        .LOOP => .{ .unsafe = "is a link" },
+        .LOOP => .{ .unsafe = IS_LINK },
         else => error.ReadFailed,
     };
     defer _ = std.c.close(fd);

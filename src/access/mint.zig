@@ -101,7 +101,13 @@ pub const Mint = struct {
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "{s}/" ++ FILENAME, .{dir}) catch return error.NameTooLong;
         const found = try keyInFile(path);
-        if (found) |k| m.saySeedDiffers(path, k);
+        if (found) |k| {
+            m.saySeedDiffers(path, k);
+            // Its name may not be on disk: a crash can come between making
+            // the file and syncing its directory, and a commit that outlives
+            // the name is an admin whose key is gone.
+            try stdx.fs.syncDir(dir);
+        }
         const key = found orelse made: {
             var text: [key_text.LEN + 1]u8 = undefined;
             defer std.crypto.secureZero(u8, &text);
@@ -159,7 +165,7 @@ fn keyInFile(path: []const u8) !?key_text.Known {
     switch (try stdx.fs.readOwner(path, &buf)) {
         .absent => return null,
         .unsafe => |why| {
-            log.err("{s} {s}, so the key in it is not used: delete it, or make it a file only this user can read (0600)", .{ path, why });
+            log.err("{s} {s}, so the key in it is not used: {s}, or delete it for a new key to be made", .{ path, why, stdx.fs.secretFix(why) });
             return error.Unsafe;
         },
         .bytes => |b| return key_text.parseOffServer(key_text.trimmed(b)) orelse {
@@ -170,14 +176,21 @@ fn keyInFile(path: []const u8) !?key_text.Known {
 }
 
 /// At start, with shard 0 replayed and nothing running yet: refuses a node
-/// that is to make its first admin from a file that holds no key. Found
-/// now, not after it serves with no admin.
-pub fn startRefusal(m: *const Mint, read: ReadView) error{AdminKeyMalformed}!void {
+/// that is to make its first admin from a file it can't use. Found now, not
+/// after it serves with no admin.
+pub fn startRefusal(m: *const Mint, read: ReadView) error{ AdminKeyMalformed, AdminKeyUnusable }!void {
     const dir = m.dir orelse return;
     if (!m.allowed or machine.meta(read).admin_key_id != 0) return;
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrint(&pb, "{s}/" ++ FILENAME, .{dir}) catch return;
-    _ = keyInFile(path) catch |err| if (err == error.Malformed) return error.AdminKeyMalformed;
+    _ = keyInFile(path) catch |err| switch (err) {
+        error.Malformed => return error.AdminKeyMalformed,
+        error.Unsafe => return error.AdminKeyUnusable,
+        else => {
+            log.err("{s} could not be read ({s}): make it a file the user the server runs as owns (chown) and can read (chmod 600), or delete it for a new key to be made", .{ path, @errorName(err) });
+            return error.AdminKeyUnusable;
+        },
+    };
 }
 
 /// At start, beside `startRefusal`: a key the operator set is used for a

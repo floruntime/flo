@@ -26,9 +26,10 @@ const Taken = struct {
 };
 
 /// The two variables in `entries`, with each `FLO_ADMIN_KEY` value's bytes
-/// zeroed where they are. An empty one counts as unset.
-fn scrub(entries: []const ?[*:0]const u8) Taken {
-    var t: Taken = .{};
+/// zeroed where they are. An empty one counts as unset. Into `t`, the
+/// caller's to wipe: returned, the key would leave a copy behind.
+fn scrub(entries: []const ?[*:0]const u8, t: *Taken) void {
+    t.* = .{};
     for (entries) |entry| {
         const e = std.mem.span(entry orelse continue);
         const eq = std.mem.findScalar(u8, e, '=') orelse continue;
@@ -44,7 +45,6 @@ fn scrub(entries: []const ?[*:0]const u8) Taken {
             hold(&t.key, value);
         }
     }
-    return t;
 }
 
 fn hold(out: *key_text.Held, text: []const u8) void {
@@ -54,9 +54,9 @@ fn hold(out: *key_text.Held, text: []const u8) void {
     out.set = true;
 }
 
-/// The key in the file at `path`, through links and whatever its mode: a
-/// container's secrets are mounted as both.
-fn readFile(path: []const u8) error{Unreadable}!key_text.Held {
+/// The key in the file at `path`, into `out`, through links and whatever
+/// its mode: a container's secrets are mounted as both.
+fn readFile(path: []const u8, out: *key_text.Held) error{Unreadable}!void {
     const path_z = std.posix.toPosixPath(path) catch return error.Unreadable;
     const fd = std.c.open(&path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return error.Unreadable;
@@ -74,9 +74,7 @@ fn readFile(path: []const u8) error{Unreadable}!key_text.Held {
         if (got == 0) break;
         n += @intCast(got);
     }
-    var h: key_text.Held = .{};
-    hold(&h, buf[0..n]);
-    return h;
+    hold(out, buf[0..n]);
 }
 
 /// Take the key out of this process's environment into `held`, and return
@@ -85,15 +83,16 @@ pub fn take() std.process.Environ {
     const libc = struct {
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    var t = scrub(std.mem.sliceTo(std.c.environ, null));
+    var t: Taken = undefined;
+    scrub(std.mem.sliceTo(std.c.environ, null), &t);
     defer t.key.wipe();
     if (t.key_set and t.file != null) {
         bad = KEY_VAR ++ " and " ++ FILE_VAR ++ " are both set; set one";
     } else if (t.key_set) {
         if (t.key.set) held = t.key else bad = KEY_VAR ++ " is not a Flo key";
     } else if (t.file) |path| {
-        if (readFile(path)) |h| {
-            if (h.set) held = h else bad = "the file " ++ FILE_VAR ++ " names does not hold a Flo key";
+        if (readFile(path, &t.key)) {
+            if (t.key.set) held = t.key else bad = "the file " ++ FILE_VAR ++ " names does not hold a Flo key";
         } else |_| bad = "the file " ++ FILE_VAR ++ " names could not be read";
     }
     _ = libc.unsetenv(KEY_VAR);
@@ -111,7 +110,8 @@ test "seed: the key is taken out of the environment's own bytes, every copy of i
     var b2: [256]u8 = undefined;
     const one = try std.fmt.bufPrintSentinel(&b1, "FLO_ADMIN_KEY={s}", .{&text}, 0);
     const two = try std.fmt.bufPrintSentinel(&b2, "FLO_ADMIN_KEY={s}", .{&other}, 0);
-    const t = scrub(&.{ "PATH=/bin", one.ptr, "FLO_ADMIN_KEYS=kept", "NOEQUALS", two.ptr });
+    var t: Taken = undefined;
+    scrub(&.{ "PATH=/bin", one.ptr, "FLO_ADMIN_KEYS=kept", "NOEQUALS", two.ptr }, &t);
     try testing.expect(t.key_set and t.key.set);
     try testing.expectEqualStrings(&text, &t.key.text);
     try testing.expect(std.mem.allEqual(u8, one["FLO_ADMIN_KEY=".len..], 0));
@@ -121,11 +121,13 @@ test "seed: the key is taken out of the environment's own bytes, every copy of i
 test "seed: a value that is no key made off the server is set and not held; an empty one is unset" {
     var b: [64]u8 = undefined;
     const dev = try std.fmt.bufPrintSentinel(&b, "FLO_ADMIN_KEY=dev", .{}, 0);
-    const t = scrub(&.{dev.ptr});
+    var t: Taken = undefined;
+    scrub(&.{dev.ptr}, &t);
     try testing.expect(t.key_set and !t.key.set);
-    const none = scrub(&.{ "FLO_ADMIN_KEY=", "FLO_ADMIN_KEY_FILE=" });
-    try testing.expect(!none.key_set and none.file == null);
-    try testing.expectEqualStrings("/run/k", scrub(&.{"FLO_ADMIN_KEY_FILE=/run/k"}).file.?);
+    scrub(&.{ "FLO_ADMIN_KEY=", "FLO_ADMIN_KEY_FILE=" }, &t);
+    try testing.expect(!t.key_set and t.file == null);
+    scrub(&.{"FLO_ADMIN_KEY_FILE=/run/k"}, &t);
+    try testing.expectEqualStrings("/run/k", t.file.?);
 }
 
 test "seed: a file's key is read with its line end, and a longer file holds none" {
@@ -134,14 +136,17 @@ test "seed: a file's key is read with its line end, and a longer file holds none
     defer tmp.cleanup();
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/k", .{tmp.sub_path});
-    try testing.expectError(error.Unreadable, readFile(path));
+    var h: key_text.Held = .{};
+    try testing.expectError(error.Unreadable, readFile(path, &h));
     var text: [key_text.LEN + 1]u8 = undefined;
     try key_text.generate(text[0..key_text.LEN]);
     text[key_text.LEN] = '\n';
     try stdx.fs.createOwnerNoReplace(path, &text);
-    const h = try readFile(path);
+    try readFile(path, &h);
     try testing.expectEqualStrings(text[0..key_text.LEN], &h.text);
     try stdx.fs.deleteFile(path);
     try stdx.fs.createOwnerNoReplace(path, &text ++ &text);
-    try testing.expect(!(try readFile(path)).set);
+    h.wipe();
+    try readFile(path, &h);
+    try testing.expect(!h.set);
 }
