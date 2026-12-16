@@ -84,6 +84,12 @@ pub fn offServer(id: u64) bool {
 
 /// The first admin's name: kept for `auth_init`, refused to any other.
 pub const ADMIN_NAME = "admin";
+
+/// What a removal already made is refused with. Its answer tells that the
+/// removal holds, so it waits for the disk as the first one's did.
+pub const REVOKED_ALREADY = "key already revoked";
+pub const DISABLED_ALREADY = "principal already disabled";
+pub const NO_GRANT = "no such grant";
 pub const SECRET_TAKEN = "a key with this secret exists";
 
 pub const PrincipalRow = Record(&.{
@@ -465,7 +471,7 @@ fn applyKeyRevoke(view: *View, c: access_entries.KeyRevoke.Value, out: *Result) 
     const k = idKey(&kb, c.key_id);
     const row = (try view.get(KeyFam, k)) orelse return out.refuse(.not_found, .not_found, "no such key");
     if (row.v.principal_id != c.principal_id) return out.refuse(.bad_request, .condition_failed, "the key belongs to another principal");
-    if (row.v.revoked) return out.refuse(.conflict, .condition_failed, "key already revoked");
+    if (row.v.revoked) return out.refuse(.conflict, .condition_failed, REVOKED_ALREADY);
     var v = row.v;
     v.revoked = true;
     try view.put(KeyFam, k, .{ .v = v });
@@ -564,7 +570,7 @@ fn applyGrant(view: *View, e: *const Entry, c: access_entries.GrantSet.Value, ou
 fn applyUngrant(view: *View, c: access_entries.Ungrant.Value, out: *Result) ApplyError!void {
     var gk: [GRANT_KEY_LEN]u8 = undefined;
     const k = grantKey(&gk, c.principal_id, c.pattern);
-    if (try view.get(GrantFam, k) == null) return out.refuse(.not_found, .not_found, "no such grant");
+    if (try view.get(GrantFam, k) == null) return out.refuse(.not_found, .not_found, NO_GRANT);
     var pb: [ID_KEY_LEN]u8 = undefined;
     const pk = idKey(&pb, c.principal_id);
     // A grant row has its principal, which counts it: a delete waits for
@@ -581,7 +587,7 @@ fn applyEnable(view: *View, e: *const Entry, c: access_entries.Enable.Value, out
     var pb: [ID_KEY_LEN]u8 = undefined;
     const k = idKey(&pb, c.principal_id);
     const row = (try view.get(PrincipalFam, k)) orelse return out.refuse(.not_found, .not_found, "no such principal");
-    if (row.v.enabled == c.enabled) return out.refuse(.conflict, .condition_failed, if (c.enabled) "principal already enabled" else "principal already disabled");
+    if (row.v.enabled == c.enabled) return out.refuse(.conflict, .condition_failed, if (c.enabled) "principal already enabled" else DISABLED_ALREADY);
     var v = row.v;
     v.enabled = c.enabled;
     v.enabled_index = e.header.index;

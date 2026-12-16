@@ -77,7 +77,7 @@ pub const table = [_]ops.Op{
         .request = Record(&.{}),
         .response = Changed,
         .cli = .{ .key = principal_key, .examples = &.{"flo auth principal disable ci"} },
-        .doc = "Stop every key of a principal authenticating, until it is enabled; on the admin socket only.",
+        .doc = "Stop every key of a principal authenticating, until it is enabled; asked again, it is answered the same. On the admin socket only.",
     },
     .{
         .name = "auth.principal.enable",
@@ -129,7 +129,7 @@ pub const table = [_]ops.Op{
         }),
         .response = Changed,
         .cli = .{ .key = null, .args = &.{"id"}, .examples = &.{"flo auth key revoke 7"} },
-        .doc = "Revoke a key: it never authenticates again, and its id stays taken. On the admin socket only.",
+        .doc = "Revoke a key: it never authenticates again, and its id stays taken. Asked again, it is answered the same. On the admin socket only.",
     },
     .{
         .name = "auth.key.delete",

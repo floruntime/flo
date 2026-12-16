@@ -119,8 +119,10 @@ test "e2e/auth: a key revoked, a grant taken or a principal disabled stays so wh
         .{ .args = &.{ "auth", "principal", "disable", "ci" }, .want = "\tci\tdisabled\t1\twriter:team-a-*\n" },
         .{ .args = &.{ "auth", "key", "revoke", id }, .want = revoked },
     };
-    for (steps) |step| {
+    for (steps, 0..) |step, i| {
         try ok(ctx, step.args);
+        // Asked again before the crash, it says the same of the disk.
+        if (i > 0) try ok(ctx, step.args);
         ctx.server.kill();
         try ctx.restartServer();
         var l = try listed(ctx);

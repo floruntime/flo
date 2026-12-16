@@ -273,6 +273,11 @@ test "access waits: a removal every shard judges by is answered once it is on di
     try testing.expect(t.next(3) == null);
     t.install(1);
     try testing.expectEqual(Outcome.usable, t.next(4).?.outcome);
+    // On disk and out of time with a shard behind: that shard is named.
+    t.disk = 7;
+    try t.applied(7, true, 0, 70);
+    t.build(7, 7, 7);
+    try testing.expectEqual(Outcome{ .lagging = 1 }, t.next(WAIT_MS).?.outcome);
 }
 
 test "access waits: out of time and not on disk, a change is never answered as done, and one in force is told apart" {

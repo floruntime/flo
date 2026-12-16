@@ -14850,6 +14850,40 @@ test "Shard: two key creates at once with one secret both answer the first's key
     const ks = try Ask.both(s, c);
     try std.testing.expectEqual(ks[0].id, ks[1].id);
 
+    // Nor do two removals: the one refused as it applies is answered as a
+    // repeat is, once the first holds.
+    try Ask.ask(s, c, &body, "auth.grant", 10, "a", .{ .role = .reader, .pattern = "*" });
+    try ParkTest.ack(s);
+    for ([_]bool{ true, false }) |revoke| {
+        const at = s.raft_node.log.lastIndex();
+        for (0..2) |i| {
+            if (revoke)
+                try Ask.ask(s, c, &body, "auth.key.revoke", 11 + i, "", .{ .id = ks[0].id })
+            else
+                try Ask.ask(s, c, &body, "auth.ungrant", 13 + i, "a", .{ .pattern = "*" });
+        }
+        try std.testing.expectEqual(at + 2, s.raft_node.log.lastIndex());
+        try ParkTest.ack(s);
+        try std.testing.expect(s.access_handler.waits.items.items.len >= 2);
+        for (0..3) |_| {
+            s.access_builder.last_build_ms -= 1000;
+            s.settleAccess();
+            s.access_handler.settle(s);
+        }
+        var rb: [1024]u8 = undefined;
+        if (revoke) {
+            // With the grant's own answer before them.
+            var three: [3]proto.Response = undefined;
+            try ParkTest.responses(s, c.conn, c.pair[1], &rb, &three);
+            for (three) |x| try std.testing.expectEqual(proto.StatusCode.ok, x.getStatus());
+        } else {
+            var two: [2]proto.Response = undefined;
+            try ParkTest.responses(s, c.conn, c.pair[1], &rb, &two);
+            try std.testing.expectEqual(proto.StatusCode.ok, two[0].getStatus());
+            try std.testing.expectEqualStrings("no such grant", (try two[1].refused()).message);
+        }
+    }
+
     // One applied and waiting when its client closes: the wait ends, and
     // its answer finds no one.
     try Ask.ask(s, c, &body, "auth.principal.disable", 5, "a", .{});
@@ -15454,6 +15488,21 @@ test "Shard: a key revoked or a grant taken holds on every shard before the disk
     s0.access_handler.settle(s0);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), (try t.answer()).?.header.status);
 
+    // On disk, and shard 1 hasn't taken the table: no answer yet, and out
+    // of time it names that shard, which still lets the key in.
+    _ = try t.ok("auth.grant", "ci", .{ .role = .reader, .pattern = "orders" });
+    try t.ask("auth.ungrant", "ci", .{ .pattern = "orders" });
+    s0.settleAccess();
+    s0.access_handler.settle(s0);
+    try std.testing.expect(s0.accessWatermark() >= s0.raft_node.last_applied);
+    try std.testing.expect((try t.answer()) == null);
+    s0.access_handler.waits.items.items[0].deadline_ms = 0;
+    s0.access_handler.settle(s0);
+    var diag: schema.Diagnostic = .{};
+    const behind = try AccessTest.auth_ops.op("auth.ungrant").response.decodeAll((try t.answer()).?.data, &diag);
+    try std.testing.expectEqual(@as(?u16, 1), behind.lagging_shard);
+    s1.takeAccessCopy();
+
     // Out of time with the disk still failing: never a plain ok.
     dl.test_mark_error = error.InputOutput;
     try t.ask("auth.key.revoke", "", .{ .id = k.id });
@@ -15466,7 +15515,40 @@ test "Shard: a key revoked or a grant taken holds on every shard before the disk
     try std.testing.expectEqual(proto.StatusCode.unavailable, late.getStatus());
     const why = try late.refused();
     try std.testing.expectEqual(proto.Ran.yes, why.ran);
+    try std.testing.expectEqual(proto.Reason.in_force_unsaved, why.reason);
     try std.testing.expectEqualStrings(AccessHandler.IN_FORCE_UNSAVED, why.message);
+
+    // Asked again with the disk still failing: not ok either. Once it has
+    // the first revoke: ok, with nothing more logged.
+    const last = s0.raft_node.log.lastIndex();
+    dl.test_mark_error = error.InputOutput;
+    try t.ask("auth.key.revoke", "", .{ .id = k.id });
+    s0.settleAccess();
+    s0.access_handler.settle(s0);
+    try std.testing.expect((try t.answer()) == null);
+    s0.access_handler.waits.items.items[0].deadline_ms = 0;
+    s0.access_handler.settle(s0);
+    const unsaved = (try t.answer()).?;
+    try std.testing.expectEqual(proto.Reason.committed_not_applied, (try unsaved.refused()).reason);
+    _ = try t.ok("auth.key.revoke", "", .{ .id = k.id });
+    try std.testing.expectEqual(last, s0.raft_node.log.lastIndex());
+    try std.testing.expect(s0.accessWatermark() >= last);
+}
+
+test "Shard: a removal asked for twice: a revoke and a disable are answered the same again, an ungrant finds no grant" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const sha: [32]u8 = @splat(7);
+    var gb: [64]u8 = undefined;
+    _ = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "orders" }}) });
+    const k = try t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+    _ = try t.ok("auth.principal.disable", "ci", .{});
+    _ = try t.ok("auth.principal.disable", "ci", .{});
+    _ = try t.ok("auth.key.revoke", "", .{ .id = k.id });
+    _ = try t.ok("auth.key.revoke", "", .{ .id = k.id });
+    _ = try t.ok("auth.ungrant", "ci", .{ .pattern = "orders" });
+    try t.refuses("auth.ungrant", "ci", .{ .pattern = "orders" }, "no such grant");
 }
 
 test "Shard: a revoke of a key no table ever showed is answered usable: the wait asks for the flush and build nothing else needs" {

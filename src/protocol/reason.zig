@@ -129,6 +129,10 @@ pub const Reason = enum(u16) {
     /// clients counts as one address). Sent unasked, with request id 0,
     /// before the server closes the connection unread.
     connections_per_address = 43,
+    /// A change to keys or grants is in force on every shard of the node,
+    /// and isn't on its disk yet: a crash before it is could undo it. Asked
+    /// again, it is answered once the disk has it.
+    in_force_unsaved = 44,
 };
 
 /// Whether a refused request took effect.

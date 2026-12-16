@@ -43,6 +43,8 @@ pub const Reply = struct {
     request_id: u64,
     /// The id a create gave, or 0 for a change that answers none.
     id: u64,
+    /// The grant to remove isn't there: refused so, rather than answered.
+    no_grant: bool = false,
 };
 
 pub const AccessHandler = struct {
@@ -186,7 +188,7 @@ pub const AccessHandler = struct {
     }
 
     fn change(shard: *Shard, comptime P: type, t: entry_mod.EntryType, v: P.Value) Error!Outcome(Changed) {
-        return .{ .park = park(shard, try propose(shard, P, t, v), changed, null) };
+        return .{ .park = park(shard, try propose(shard, P, t, v), changed, changeRefused) };
     }
 
     fn runPrincipalCreate(shard: *Shard, _: *Connection, req: Request, grants: access_ops.Grants.Value) Error!Outcome(Created) {
@@ -243,9 +245,18 @@ pub const AccessHandler = struct {
         return .{ .live = k.created_index };
     }
 
-    fn runKeyRevoke(shard: *Shard, _: *Connection, _: Request, id: u64) Error!Outcome(Changed) {
+    /// Answers a removal that was made before, changing nothing: its first
+    /// answer may have been lost, or have said a crash could undo it. Waits
+    /// for everything applied here, the removal with it, to be on disk and
+    /// judged by.
+    fn again(shard: *Shard, conn: *Connection, request_id: u64, no_grant: bool) Outcome(Changed) {
+        shard.access_handler.holdReply(shard, conn, shard.raft_node.last_applied, false, .{ .reply_to = conn.replyTo(), .request_id = request_id, .id = 0, .no_grant = no_grant });
+        return .wait;
+    }
+
+    fn runKeyRevoke(shard: *Shard, conn: *Connection, req: Request, id: u64) Error!Outcome(Changed) {
         const k = machine.key(try ready(shard), id) orelse return error.NoKey;
-        if (k.revoked) return .{ .refused = refused(.conflict, .condition_failed, "key already revoked") };
+        if (k.revoked) return again(shard, conn, req.header.request_id, false);
         return change(shard, ae.KeyRevoke, .access_key_revoke, .{ .key_id = id, .principal_id = k.principal_id });
     }
 
@@ -255,19 +266,19 @@ pub const AccessHandler = struct {
         return change(shard, ae.KeyDelete, .access_key_delete, .{ .key_id = id, .sha256 = k.sha256 });
     }
 
-    fn runDisable(shard: *Shard, _: *Connection, req: Request) Error!Outcome(Changed) {
-        return enable(shard, req, false);
+    fn runDisable(shard: *Shard, conn: *Connection, req: Request) Error!Outcome(Changed) {
+        return enable(shard, conn, req, false);
     }
 
-    fn runEnable(shard: *Shard, _: *Connection, req: Request) Error!Outcome(Changed) {
-        return enable(shard, req, true);
+    fn runEnable(shard: *Shard, conn: *Connection, req: Request) Error!Outcome(Changed) {
+        return enable(shard, conn, req, true);
     }
 
-    fn enable(shard: *Shard, req: Request, enabled: bool) Error!Outcome(Changed) {
+    fn enable(shard: *Shard, conn: *Connection, req: Request, enabled: bool) Error!Outcome(Changed) {
         const read = try ready(shard);
         const id = machine.principalByName(read, req.key) orelse return error.NoPrincipal;
         const p = machine.principal(read, id) orelse return error.NoPrincipal;
-        if (p.enabled == enabled) return .{ .refused = refused(.conflict, .condition_failed, if (enabled) "principal already enabled" else "principal already disabled") };
+        if (p.enabled == enabled) return if (enabled) .{ .refused = refused(.conflict, .condition_failed, "principal already enabled") } else again(shard, conn, req.header.request_id, false);
         return change(shard, ae.Enable, .access_principal_enable, .{ .principal_id = id, .enabled = enabled });
     }
 
@@ -291,10 +302,10 @@ pub const AccessHandler = struct {
         return change(shard, ae.GrantSet, .access_grant, .{ .principal_id = id, .role = role, .pattern = pattern });
     }
 
-    fn runUngrant(shard: *Shard, _: *Connection, req: Request, pattern: []const u8) Error!Outcome(Changed) {
+    fn runUngrant(shard: *Shard, conn: *Connection, req: Request, pattern: []const u8) Error!Outcome(Changed) {
         const read = try ready(shard);
         const id = machine.principalByName(read, req.key) orelse return error.NoPrincipal;
-        if (machine.grant(read, id, pattern) == null) return .{ .refused = refused(.not_found, .not_found, "no such grant") };
+        if (machine.grant(read, id, pattern) == null) return again(shard, conn, req.header.request_id, true);
         return change(shard, ae.Ungrant, .access_ungrant, .{ .principal_id = id, .pattern = pattern });
     }
 
@@ -303,6 +314,16 @@ pub const AccessHandler = struct {
     fn changed(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
         const self = &shard.access_handler;
         self.hold(shard, conn, request_id, result.index, self.fence_moved_at == result.index, 0);
+    }
+
+    /// A change refused as it applied. A removal another request made first
+    /// is answered as `again` does.
+    fn changeRefused(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
+        const r = result.refused().?;
+        const no_grant = std.mem.eql(u8, r.refusal.message, machine.NO_GRANT);
+        if (!no_grant and !std.mem.eql(u8, r.refusal.message, machine.REVOKED_ALREADY) and !std.mem.eql(u8, r.refusal.message, machine.DISABLED_ALREADY))
+            return shard.sendRefusal(conn, request_id, r.status, r.refusal);
+        shard.access_handler.holdReply(shard, conn, result.index, false, .{ .reply_to = conn.replyTo(), .request_id = request_id, .id = 0, .no_grant = no_grant });
     }
 
     fn created(shard: *Shard, conn: *Connection, request_id: u64, result: *const Result) void {
@@ -328,7 +349,10 @@ pub const AccessHandler = struct {
     /// here. A request another node forwarded is answered now: its client is
     /// that node's, whose own shards are the ones it will ask.
     fn hold(self: *AccessHandler, shard: *Shard, conn: *Connection, request_id: u64, index: u64, removal: bool, id: u64) void {
-        const reply: Reply = .{ .reply_to = conn.replyTo(), .request_id = request_id, .id = id };
+        self.holdReply(shard, conn, index, removal, .{ .reply_to = conn.replyTo(), .request_id = request_id, .id = id });
+    }
+
+    fn holdReply(self: *AccessHandler, shard: *Shard, conn: *Connection, index: u64, removal: bool, reply: Reply) void {
         conn.response_deferred = true;
         const hub = shard.access_hub.?;
         if (reply.reply_to == .remote) return deliver(shard, reply, .usable);
@@ -381,9 +405,11 @@ pub const AccessHandler = struct {
 
     const NOT_BUILT = "unavailable: the change is committed, but this node hasn't built the key table that shows it yet, so it isn't in force here; it will be without resending";
 
+    const GRANT_STILL_SEEN = "unavailable: there is no such grant, but a shard may still judge by one that was just removed; it will catch up by itself";
+
     const UNSAVED = "unavailable: the change is committed, but it isn't known to be on this node's disk, so a crash now could undo it, and some shards may still judge by what was there before";
 
-    pub const IN_FORCE_UNSAVED = "unavailable: the change is in force on every shard, but it isn't on disk yet, so a crash now could undo it. It is still being written; if the server crashes, look at `flo auth list`";
+    pub const IN_FORCE_UNSAVED = "unavailable: the change is in force on every shard now, but it isn't saved to disk yet: a crash before it is could undo it and bring the access back. Before relying on it, run it again, or after a restart check `flo auth list`";
 
     fn deliver(shard: *Shard, reply: Reply, outcome: waits_mod.Outcome) void {
         const lagging: ?u16 = switch (outcome) {
@@ -391,9 +417,12 @@ pub const AccessHandler = struct {
             .lagging => |s| @intCast(s),
             .not_built => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .committed_not_applied, .ran = .yes, .message = NOT_BUILT }),
             .unsaved => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .committed_not_applied, .ran = .yes, .message = UNSAVED }),
-            // It did apply, so no reason that says otherwise.
-            .in_force_unsaved => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .unclassified, .ran = .yes, .message = IN_FORCE_UNSAVED }),
+            .in_force_unsaved => return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .in_force_unsaved, .ran = .yes, .message = IN_FORCE_UNSAVED }),
         };
+        if (reply.no_grant) {
+            if (lagging != null) return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .unavailable, .{ .reason = .committed_not_applied, .ran = .yes, .message = GRANT_STILL_SEEN });
+            return shard.deliverDeferredRefusal(reply.reply_to, reply.request_id, .not_found, .{ .reason = .not_found, .ran = .no, .message = machine.NO_GRANT });
+        }
         if (reply.id == 0) return send(shard, Changed, reply, .{ .lagging_shard = lagging });
         send(shard, Created, reply, .{ .id = reply.id, .lagging_shard = lagging });
     }
