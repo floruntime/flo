@@ -107,6 +107,17 @@ test "e2e/salvage: a shard offline on a segment that won't read comes up with th
         defer testing.allocator.free(want);
         try testing.expect(refused.contains(want));
     }
+    // With none named, it says what to pass.
+    {
+        const offline = try CliRunner.init(testing.allocator, ctx.server.flo_binary, "127.0.0.1:1");
+        defer offline.deinit();
+        var refused = try offline.runRaw(&.{ "server", "salvage", "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0" });
+        defer refused.deinit();
+        try testing.expect(refused.exit_code != 0);
+        const want = try std.fmt.allocPrint(testing.allocator, "run again with --truncate-after {s}", .{keep});
+        defer testing.allocator.free(want);
+        try testing.expect(refused.contains(want));
+    }
     // What the header hides may be a repair: refused unless told to undo
     // it, and no higher cut would keep it.
     {

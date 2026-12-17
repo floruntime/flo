@@ -206,7 +206,7 @@ The shard takes the newest snapshot whose root, log entry and pieces all check o
 Two things are not passed over:
 
 - **A snapshot the log disagrees with.** One past the log's end, or taken of another entry than the log now holds, says the log lost writes it had. The shard goes offline rather than start without them. A snapshot past the end is looked for whatever `snapshots` is set to; another entry is seen only by a start with `on`, and only down to the first snapshot it can use. `flo server salvage` renames such a snapshot out of the way, and never deletes it. A salvage that undoes a repair, or may, does so to every snapshot of the shard, since one may hold the repair's effect. It may where a segment is missing or won't read, or a snapshot past the log's end says its tail is gone.
-- **A file that isn't the node's own.** A link, another owner, or a file other users can open stops a node that writes snapshots from starting. With `off` it is a warning, and `/status` says `"snapshots": {"unread": true}`.
+- **A file that isn't the node's own.** A link, another owner, or a file other users can open stops a node that writes snapshots from starting. With `off` it is a warning, and `/status` says `"snapshots": {"unread": true}`. Every start looks at `snapshots/`, each snapshot's directory and its `root` file; only one with `on` reads a root or opens a piece, so only it finds a piece that isn't the node's own.
 
 The sealed segments at or below the snapshot aren't checked at such a start: damage there is found when something reads it. The segment still being written to always is.
 

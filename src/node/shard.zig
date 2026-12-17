@@ -11914,6 +11914,18 @@ const SnapshotStart = union(enum) {
     seed: snapshot_load.Seed,
 };
 
+// Each names the cut that sets the snapshot aside and drops nothing: the
+// log's last entry. A lower one drops entries that read. Both fit a reason's
+// buffer at any index.
+
+fn pastEnd(shard_id: u16, last: u64, s: u64) silent_loss.Damage {
+    return .init(.index_hole, "the log ends at {d} and a snapshot is at {d}: entries between are gone. `flo server salvage --shard {d} --truncate-after {d}` sets it aside", .{ last, s, shard_id, last });
+}
+
+fn logChanged(shard_id: u16, last: u64, s: u64) silent_loss.Damage {
+    return .init(.log_changed, "log entry {d} isn't its snapshot's: writes were lost and replaced, or two copies mixed. `flo server salvage --shard {d} --truncate-after {d}` sets it aside", .{ s, shard_id, last });
+}
+
 /// What a lone shard's snapshots say of its log, whatever the setting is,
 /// and with it on, the state and the log's place from the newest one that
 /// can be used. The ones passed over are added to `bad`. Nothing is changed
@@ -11935,7 +11947,7 @@ fn startFromSnapshot(
     const last = if (files.len == 0) 0 else files[files.len - 1].last_index;
     var open = switch (snapshot_boot.census(allocator, shard_dir, last, boot.snapshots != .off)) {
         .none => return .none,
-        .past_end => |s| return .{ .damage = silent_loss.Damage.init(.index_hole, "the log ends at {d}, and a snapshot of it at {d} is in {s}/{s}: the entries between are gone. `flo server salvage` sets it aside", .{ last, s, std.fs.path.basename(shard_dir), @import("../storage/snapshot.zig").DIR }) },
+        .past_end => |s| return .{ .damage = pastEnd(shard_id, last, s) },
         .refuse => |why| {
             if (boot.snapshots == .off) {
                 log.warn("shard {d}: {s}/{f}. Snapshots are off, so it is left as it is; the log was not held against what is there", .{ shard_id, shard_dir, why });
@@ -11992,7 +12004,7 @@ fn startFromSnapshot(
     )) {
         .use => |x| x,
         .whole_log => return .none,
-        .log_changed => |s| return .{ .damage = silent_loss.Damage.init(.log_changed, "the log's entry at {d} isn't its snapshot's: writes were lost and replaced, or the directory mixes two copies. `flo server salvage` sets that snapshot aside", .{s}) },
+        .log_changed => |s| return .{ .damage = logChanged(shard_id, last, s) },
         .refuse => |why| return refuseSnapshot(shard_id, shard_dir, &why),
         .cancelled => return error.BootCancelled,
     };
@@ -45232,6 +45244,13 @@ test "Shard: a snapshot this start found damaged doesn't cost the good one it fe
     for ([_]u64{ s, s2 }) |x| try std.testing.expect(try t.exists("/{d:0>20}/root", .{x}));
 }
 
+test "Shard: the way out a snapshot's refusal names isn't cut short by the reason's buffer, whatever the indices" {
+    const most: u64 = std.math.maxInt(u64);
+    const shard_id: u16 = std.math.maxInt(u16);
+    for ([_]silent_loss.Damage{ pastEnd(shard_id, most, most), logChanged(shard_id, most, most) }) |d|
+        try std.testing.expect(std.mem.endsWith(u8, d.reason(), "`flo server salvage --shard 65535 --truncate-after 18446744073709551615` sets it aside"));
+}
+
 test "Shard: a snapshot past the log's end takes the shard offline whatever the setting, and stays" {
     var t: SnapTest = undefined;
     try t.init();
@@ -45245,10 +45264,10 @@ test "Shard: a snapshot past the log's end takes the shard offline whatever the 
         var sh = try t.open(.sync, how);
         defer sh.deinit();
         try std.testing.expectEqual(silent_loss.Path.index_hole, sh.offline.?.path);
-        var ib: [32]u8 = undefined;
-        try std.testing.expect(std.mem.indexOf(u8, sh.offline.?.reason(), try std.fmt.bufPrint(&ib, "at {d} ", .{past})) != null);
-        // The way out, not cut short by the reason's buffer.
-        try std.testing.expect(std.mem.endsWith(u8, sh.offline.?.reason(), "`flo server salvage` sets it aside"));
+        var db: [std.fs.max_path_bytes]u8 = undefined;
+        var r = try offline_mod.readable(std.testing.allocator, try offline_mod.shardDir(&db, t.data_dir, 0));
+        defer r.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(pastEnd(0, r.last_index, past).reason(), sh.offline.?.reason());
         try std.testing.expect(try t.exists("/{d:0>20}/root", .{past}));
     }
 }
@@ -45275,8 +45294,10 @@ test "Shard: a log holding another entry where a snapshot was taken takes the sh
     {
         var sh = try t.open(.sync, .on);
         defer sh.deinit();
-        // The way out, not cut short by the reason's buffer.
-        try std.testing.expect(std.mem.endsWith(u8, sh.offline.?.reason(), "`flo server salvage` sets that snapshot aside"));
+        var db: [std.fs.max_path_bytes]u8 = undefined;
+        var r = try offline_mod.readable(std.testing.allocator, try offline_mod.shardDir(&db, t.data_dir, 0));
+        defer r.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(logChanged(0, r.last_index, at[1]).reason(), sh.offline.?.reason());
     }
     try std.testing.expectEqual(@as(?silent_loss.Path, null), (try Started.of(&t, .write, &from)).offline);
     try std.testing.expect(try t.exists("/{d:0>20}/root", .{at[1]}));

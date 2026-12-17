@@ -237,6 +237,7 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\Where they are all that is wrong, name the log's last entry, or 0 for a
                     \\shard whose log is gone: they are set aside and nothing is cut.
                     \\
+                    \\Without --truncate-after it names the highest entry it can keep.
                     \\Without --yes it prints what it would drop, and the highest entry it can
                     \\keep (the last before the damage), and stops.
                 )
@@ -1042,7 +1043,6 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     const shard_flag = ctx.getChangedUint("shard") orelse return outcome.usage(ctx, "--shard is required: the shard that is offline (its /status says)", .{});
     if (shard_flag > std.math.maxInt(u16)) return outcome.usage(ctx, "--shard {d} is past the last shard", .{shard_flag});
     const shard: u16 = @intCast(shard_flag);
-    const after = ctx.getChangedUint("truncate-after") orelse return outcome.usage(ctx, "--truncate-after is required: the last entry to keep (run with any value to see the highest that reads)", .{});
     var config = try offlineConfig(ctx);
     defer config.deinit();
     const data_dir = expandTilde(ctx.allocator, config.data_dir) catch |err|
@@ -1091,6 +1091,10 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     if (r.damage()) |why| ctx.print("damage:      {s}\n", .{why});
     ctx.print("committed:   through {d} (as last flushed)\n", .{r.commit});
     if (r.pending_cut) |j| ctx.print("note:        a cut after {d} is pending\n", .{j});
+    const after = ctx.getChangedUint("truncate-after") orelse {
+        const most = @min(r.through, r.pending_cut orelse r.through);
+        return outcome.usage(ctx, "--truncate-after is required: the last entry to keep. The highest shard {d} can keep is {d}: run again with --truncate-after {d}", .{ shard, most, most });
+    };
 
     const asides: []const offline.Aside = switch (offline.snapshotsToSetAside(ctx.allocator, dir, shard, &r, after) catch |err|
         return if (err == error.SnapshotNotSetAside)
