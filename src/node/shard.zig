@@ -45513,20 +45513,60 @@ test "Shard: a salvage whose rename didn't reach the disk cuts nothing, and the 
     try uncut(dir, at[1] - 1);
 }
 
-test "Shard: a salvage that undoes a repair sets every snapshot aside, so a start with them on ends where a replay does" {
-    var t: SnapTest = undefined;
-    try t.init();
-    defer t.deinit();
-    const at = try snapshotBetweenHaltAndRepair(&t);
-    var from: u64 = 0;
-    try std.testing.expectEqual(@as(?u64, null), (try Started.of(&t, .off, &from)).halted);
-    // Keeps the halted entry and the snapshot past it, and drops the repair.
-    try std.testing.expectEqual(@as(usize, 2), try salvageTo(&t, at.between));
-    for ([_]u64{ at.older, at.between }) |s| try std.testing.expect(try t.exists("/{d:0>20}.aside/root", .{s}));
-    const loaded = try Started.of(&t, .on, &from);
-    try std.testing.expectEqual(@as(u64, 0), from);
-    try std.testing.expectEqual(@as(?u64, at.halt), loaded.halted);
-    try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
+test "Shard: a salvage that undoes a repair, or may undo one in a segment it can't read, sets every snapshot aside, so a start with them on ends where a replay does" {
+    const fs = @import("stdx").fs;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |unread| {
+        errdefer std.debug.print("the repair's segment unreadable: {}\n", .{unread});
+        var t: SnapTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const at = try snapshotBetweenHaltAndRepair(&t);
+        var from: u64 = 0;
+        try std.testing.expectEqual(@as(?u64, null), (try Started.of(&t, .off, &from)).halted);
+        if (unread) {
+            // The same log in two segments, the repair in the second: its
+            // header reads, and says it holds one; its entries don't.
+            const segs = try std.fmt.allocPrint(a, "{s}/00000/segs", .{t.data_dir});
+            defer a.free(segs);
+            var parts = [_]SegmentWriter{ SegmentWriter.init(a, 0), SegmentWriter.init(a, 0) };
+            defer for (&parts) |*w| w.deinit();
+            {
+                var sh = try t.open(.sync, .off);
+                defer sh.deinit();
+                var buf: [4096]u8 = undefined;
+                for (1..sh.raft_node.log.lastIndex() + 1) |k|
+                    try parts[@intFromBool(k > at.between)].addEntry(&sh.raft_node.log.getEntryCopy(k, &buf).?);
+            }
+            try deleteSegments(&t);
+            try fs.makePath(segs);
+            for (&parts) |*w| {
+                w.commit_index_at_seal = w.last_index;
+                try w.writeToFile(segs);
+            }
+            const path = try std.fmt.allocPrint(a, "{s}/{d:0>10}.flseg", .{ segs, at.between + 1 });
+            defer a.free(path);
+            const bytes = try fs.readFileAlloc(a, path, 1 << 20);
+            defer a.free(bytes);
+            bytes[@import("../storage/ual/segment.zig").HEADER_SIZE + 2] ^= 0xff;
+            const f = try fs.createFile(path, .{});
+            defer fs.closeFile(f);
+            try fs.writeAll(f, bytes);
+        }
+        var db: [std.fs.max_path_bytes]u8 = undefined;
+        var r = try offline_mod.readable(a, try offline_mod.shardDir(&db, t.data_dir, 0));
+        defer r.deinit(a);
+        try std.testing.expectEqual(unread, r.skips_unread);
+        try std.testing.expectEqual(@as(usize, if (unread) 0 else 1), r.skips.items.len);
+        try std.testing.expectEqual(@as(usize, 0), r.unreadable_headers);
+        // Keeps the halted entry and the snapshot past it, and drops the repair.
+        try std.testing.expectEqual(@as(usize, 2), try salvageTo(&t, at.between));
+        for ([_]u64{ at.older, at.between }) |s| try std.testing.expect(try t.exists("/{d:0>20}.aside/root", .{s}));
+        const loaded = try Started.of(&t, .on, &from);
+        try std.testing.expectEqual(@as(u64, 0), from);
+        try std.testing.expectEqual(@as(?u64, at.halt), loaded.halted);
+        try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
+    }
 }
 
 test "Shard: with a segment past the cut whose header won't read, one salvage sets every snapshot aside, one the log contradicts among them, and the shard starts" {

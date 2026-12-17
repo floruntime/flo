@@ -19,7 +19,8 @@ every key is read back. Each value names the write that made it.
                flush put them on disk. A shard starts one at most a second
                after the last (the task `segment_flush`, registered in
                src/node/shard.zig), so on a disk that keeps up a write waits a
-               second and a flush: one acknowledged more than 2 s before the
+               second and a flush. This test allows a second for the flush, its own
+               figure and no promise of the code's: one acknowledged more than 2 s before the
                kill may not be missing, nor one older than a write that
                survived. Not `async_flush_bound_seconds`: that counts from a
                flush that failed, and none here does.
@@ -322,7 +323,7 @@ def main():
     print("binary:", sp.run([FLO, "--version"], capture_output=True, text=True).stdout.strip())
     compared = []
     writes, tally, server = Writes(), {s: [0, 0, 0, 0, 0.0] for s in STEPS}, Server().ready()
-    print(f"{args.mode}, judged as {JUDGE}: " + ("no acknowledged write may be missing" if JUDGE == "sync" else f"only the newest writes, acknowledged under {MAY_LOSE_S:.0f} s (a flush every {FLUSH_EVERY_S:.0f} s, and one flush) before the kill, may be missing"), flush=True)
+    print(f"{args.mode}, judged as {JUDGE}: " + ("no acknowledged write may be missing" if JUDGE == "sync" else f"only the newest writes, acknowledged under {MAY_LOSE_S:.0f} s before the kill, may be missing ({FLUSH_EVERY_S:.0f} s between flushes, from the code; the other {MAY_LOSE_S - FLUSH_EVERY_S:.0f} s is this test's allowance for a flush, not a promise)"), flush=True)
     try:
         # Two snapshots first: the steps that delete one, or load one, need them.
         done, until = writes.start(server), time.time() + 180
