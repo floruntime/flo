@@ -312,7 +312,8 @@ pub const Readable = struct {
     }
 
     /// Whether a cut after `after` drops a repair of an entry it keeps, or
-    /// may: one in a segment that won't read can't be named.
+    /// may: one in a segment that won't read can't be named. With such a
+    /// segment nor can a snapshot be held to the log's entry at its index.
     pub fn mayUndo(self: *const Readable, after: u64) bool {
         for (self.skips.items) |sk| if (sk.at > after and sk.skipped <= after) return true;
         return self.skips_unread or self.unreadable_headers > 0;
@@ -545,8 +546,7 @@ pub const Salvage = enum {
 /// the marker records it cleared.
 ///
 /// The snapshots go first: cut first and stopped there, the shard could not
-/// start. Stopped anywhere, a second run finishes. Run again for a lower cut
-/// before that one is done, it takes the lower, as `salvageAfter` does.
+/// start. Stopped anywhere, a second run finishes.
 pub fn salvage(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *const Readable, after: u64, asides: []const snapshot_boot.Aside) !apply_marker.Held {
     const what = try checkSalvage(r, after, asides.len > 0);
     var segs_buf: [std.fs.max_path_bytes]u8 = undefined;

@@ -45529,6 +45529,61 @@ test "Shard: a salvage that undoes a repair sets every snapshot aside, so a star
     try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
 }
 
+test "Shard: with a segment past the cut whose header won't read, one salvage sets every snapshot aside, one the log contradicts among them, and the shard starts" {
+    const snapshot = @import("../storage/snapshot.zig");
+    const fs = @import("stdx").fs;
+    const rewrite = struct {
+        fn f(path: []const u8, bytes: []const u8) !void {
+            const file = try fs.createFile(path, .{});
+            defer fs.closeFile(file);
+            try fs.writeAll(file, bytes);
+        }
+    }.f;
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const at = try twoSnapshots(&t, .sync);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bad: []const u8 = undefined;
+    {
+        // Segments of their own past the snapshots.
+        var sh = try t.open(.sync, .off);
+        defer sh.deinit();
+        const dl = sh.durable_log.?;
+        dl.max_segment_bytes = 1;
+        for (0..3) |_| {
+            _ = try sh.stream_handler.appendPayloadToStream("s", "default", "x");
+            _ = sh.applyCommitted();
+            try sh.flushSegmentToDisk();
+        }
+        const segs = try dl.segments();
+        bad = try a.dupe(u8, segs[segs.len - 1].path);
+        try std.testing.expect(segs[segs.len - 1].first_index > at[1] + 1);
+    }
+    const bytes = try fs.readFileAlloc(a, bad, 1 << 20);
+    @memcpy(bytes[0..4], "XXXX");
+    try rewrite(bad, bytes);
+    // The older snapshot was taken of another entry than the log holds.
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const path = try t.path(&buf, "/{d:0>20}/root", .{at[0]});
+    var root = try snapshot.decodeRoot(a, try fs.readFileAlloc(a, path, 1 << 20));
+    root.entry_crc ^= 1;
+    try rewrite(path, try snapshot.encodeRoot(a, &root));
+
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    var r = try offline_mod.readable(std.testing.allocator, try offline_mod.shardDir(&db, t.data_dir, 0));
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r.unreadable_headers == 1 and r.through > at[1]);
+    try std.testing.expectEqual(@as(usize, 2), try salvageTo(&t, r.through));
+    for (at) |s| try std.testing.expect(try t.exists("/{d:0>20}.aside/root", .{s}));
+    var from: u64 = 0;
+    const loaded = try Started.of(&t, .on, &from);
+    try std.testing.expectEqual(@as(?silent_loss.Path, null), loaded.offline);
+    try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
+}
+
 test "Shard: a salvage killed once its cut is recorded is finished by a start, and a lower one after that sets aside and cuts again" {
     const fs = @import("stdx").fs;
     const a = std.testing.allocator;

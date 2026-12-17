@@ -15,10 +15,18 @@ After each kill the server starts with snapshots = "on", must say it started fro
 the newest snapshot that has a root (or, with none, replayed the whole log), and
 every key is read back. Each value names the write that made it.
   sync         no acknowledged write may be missing.
-  async_flush  may lose the newest writes, acknowledged before the background
-               flush, about once a second. One acknowledged more than 3 s
-               before the kill (async_flush_bound_seconds), or one older than a
-               write that survived, may not be missing.
+  async_flush  may lose the newest writes, acknowledged before a background
+               flush put them on disk. A shard starts one at most a second
+               after the last (the task `segment_flush`, registered in
+               src/node/shard.zig), so on a disk that keeps up a write waits a
+               second and a flush: one acknowledged more than 2 s before the
+               kill may not be missing, nor one older than a write that
+               survived. Not `async_flush_bound_seconds`: that counts from a
+               flush that failed, and none here does.
+
+After the first kill at each step, a copy of the data starts with snapshots =
+"off" too and replays the whole log: every key must read back the same from both,
+value and version.
 
 What it can't show: a missing fsync. The kernel keeps what a killed process
 wrote; only a power cut loses that. The unit tests hold the order of the syncs.
@@ -42,8 +50,10 @@ R = random.Random(args.seed)
 DIR = f"/tmp/flo-snapshot-kill-{os.getpid()}"
 DATA, LOG, CONFIG = DIR + "/data", DIR + "/log", DIR + "/flo.toml"
 SNAPS, SEGS = DATA + "/00000/snapshots", DATA + "/00000/segs"
+COPY, OFF_CONFIG = DIR + "/copy", DIR + "/off.toml"
 WRITERS, KEYS, SIZE = 8, 560, 100 << 10
-MAY_LOSE_S = 3.0
+FLUSH_EVERY_S = 1.0  # the task `segment_flush`, src/node/shard.zig
+MAY_LOSE_S = FLUSH_EVERY_S + 1.0  # and one flush, on a busy machine
 
 WRITE_STEPS = {
     "a piece written, no root yet": lambda was, now: any(p and not r and not t and s not in was for s, (r, t, p) in now.items()),
@@ -67,10 +77,10 @@ class Failed(Exception):
 class Server:
     """One process this script started; only ever signalled by its own pid."""
 
-    def __init__(self):
+    def __init__(self, data=DATA, config=CONFIG):
         self.at = os.path.getsize(LOG) if os.path.exists(LOG) else 0
         with open(LOG, "ab") as log:
-            self.p = sp.Popen([FLO, "server", "start", "--port", "0", "--data-dir", DATA, "--config", CONFIG, "--shards", "1"], stdout=log, stderr=log)
+            self.p = sp.Popen([FLO, "server", "start", "--port", "0", "--data-dir", data, "--config", config, "--shards", "1"], stdout=log, stderr=log)
         self.began = time.time()
         self.port = None
 
@@ -196,6 +206,41 @@ class Writes:
         return checked, len(lost), oldest
 
 
+def every_key(server):
+    """What each key reads back as: its value and version."""
+    out = {}
+
+    def read(keys):
+        for k in keys:
+            out[k] = server.flo("kv", "get", k, "-o", "json")
+
+    keys = [f"k{i}" for i in range(KEYS)]
+    ts = [threading.Thread(target=read, args=(keys[i::WRITERS],)) for i in range(WRITERS)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return out
+
+
+def same_off(killed_copy, on):
+    """Hold the server started from its snapshot to one that replays the whole
+    log of the same killed data."""
+    off = Server(killed_copy, OFF_CONFIG).ready()
+    try:
+        if "started from the snapshot" in off.said():
+            raise Failed("with snapshots off the server started from one")
+        a, b = every_key(on), every_key(off)
+        held = sum('"version"' in v for v in a.values())
+        if not held:
+            raise Failed("no key read back with a version")
+        if differ := [k for k in a if a[k] != b[k]]:
+            raise Failed(f"{len(differ)} keys read back otherwise with snapshots off, e.g. {differ[0]}: {a[differ[0]][-80:]} / {b[differ[0]][-80:]}")
+        return held
+    finally:
+        off.kill()
+
+
 def back_up(killed, writes):
     """Start after a kill, hold what the server says it started from to the
     files, and check every write."""
@@ -272,8 +317,12 @@ def main():
     os.makedirs(DIR, mode=0o700)
     with open(CONFIG, "w") as f:
         f.write(f'[storage]\ndurability = "{args.mode}"\nsnapshots = "on"\n[metrics]\nenabled = false\n[admin]\nsocket = "{DIR}/a.sock"\n')
+    with open(OFF_CONFIG, "w") as f:
+        f.write(f'[storage]\ndurability = "{args.mode}"\nsnapshots = "off"\n[metrics]\nenabled = false\n[admin]\nsocket = "{DIR}/b.sock"\n')
+    print("binary:", sp.run([FLO, "--version"], capture_output=True, text=True).stdout.strip())
+    compared = []
     writes, tally, server = Writes(), {s: [0, 0, 0, 0, 0.0] for s in STEPS}, Server().ready()
-    print(f"{args.mode}, judged as {JUDGE}: " + ("no acknowledged write may be missing" if JUDGE == "sync" else f"only the newest writes, acknowledged under {MAY_LOSE_S:.0f} s before the kill, may be missing"), flush=True)
+    print(f"{args.mode}, judged as {JUDGE}: " + ("no acknowledged write may be missing" if JUDGE == "sync" else f"only the newest writes, acknowledged under {MAY_LOSE_S:.0f} s (a flush every {FLUSH_EVERY_S:.0f} s, and one flush) before the kill, may be missing"), flush=True)
     try:
         # Two snapshots first: the steps that delete one, or load one, need them.
         done, until = writes.start(server), time.time() + 180
@@ -304,8 +353,16 @@ def main():
                         server.kill()
                         done()
                         landed = kill_starting(step, server.took)
-                    server, said, (checked, lost, oldest) = back_up(killed, writes)
                     t = tally[step]
+                    compare = landed and not t[0]
+                    if compare:  # a clone: APFS copies no data
+                        sp.run(["cp", "-cRp", DATA, COPY], check=True)
+                    server, said, (checked, lost, oldest) = back_up(killed, writes)
+                    if compare:
+                        held = same_off(COPY, server)
+                        shutil.rmtree(COPY)
+                        compared.append(step)
+                        print(f"  {step}: {held} keys the same, value and version, with snapshots off", flush=True)
                     t[0] += landed
                     t[1] += not landed
                     if landed:
@@ -319,7 +376,7 @@ def main():
         bare = [s for s, t in tally.items() if not t[0]]
         if bare:
             raise Failed(f"no kill landed at: {', '.join(bare)}")
-        print("RESULT: ok")
+        print(f"RESULT: ok; on and off the same after a kill at {len(compared)} of {len(STEPS)} steps")
     except Failed as e:
         print(f"RESULT: FAILED: {e}")
         return 1
