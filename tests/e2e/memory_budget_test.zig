@@ -705,7 +705,6 @@ fn waitsAtShare(shards: u16) !void {
     var sb: [16]u8 = undefined;
     const sched = try nameAt(&sb, "sw-sched-", shards, shardOf(shards, act), &.{});
     try ctx.exec(&.{ "action", "register", act, "-n", ns });
-    try ctx.exec(&.{ "worker", "register", "sw-w", act, "-n", ns });
     var y: [5][1024]u8 = undefined;
     try createDef(ctx, ns, try std.fmt.bufPrint(&y[0], "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n    timeout_ms: 100\n    on_timeout: flo.Completed\n  transitions:\n    success: flo.Completed\n", .{kid}), kid);
     try createDef(ctx, ns, try std.fmt.bufPrint(&y[1], "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n  transitions:\n    success: call\nsteps:\n  call:\n    run: \"@actions/{s}\"\n    transitions:\n      success: flo.Completed\n      failure: flo.Failed\n", .{ caller, act }), caller);
@@ -795,6 +794,8 @@ fn waitsAtShare(shards: u16) !void {
     // Deleted: each goes on, on its backoff, and the schedule fires.
     for (ids.items) |id| try ctx.exec(&.{ "workflow", "run-delete", id, "-n", ns });
     if (!try historyHas(ctx, ns, "sw-par-1", "child_completed")) return error.ChildNeverRan;
+    // Only now: one that sends no heartbeats is soon given no work.
+    try ctx.exec(&.{ "worker", "register", "sw-w", act, "-n", ns });
     var task_buf: [512]u8 = undefined;
     var task: ?[]const u8 = null;
     for (0..60) |_| {
