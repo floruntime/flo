@@ -5,6 +5,7 @@ server's stack with `sample`.
 
   zig build && scripts/snapshot-kill-test.py --mode sync --rounds 5
   zig build && scripts/snapshot-kill-test.py --mode async_flush --rounds 5
+  zig build && scripts/snapshot-kill-test.py --mode async_flush --keys 8 --only root
 
 A kill counts for a step only if it landed there: the server is frozen
 (SIGSTOP), the step is read from its snapshot files or its stack, and only then
@@ -72,8 +73,12 @@ START_STEPS = {
     "start: filling the state from it": "snapshot_load.fill",
     "start: replaying the log after it": "replaySegments",
 }
-FIRST_FLUSH = "started, a write taken but none flushed yet"
+# Under sync nothing outside the server says it took a write before the flush
+# that acknowledges it, so there the step claims no more than the files show.
+FIRST_FLUSH = "started, clients writing, nothing flushed yet" if args.mode == "sync" else "started, a write taken but none flushed yet"
 STEPS = [s for s in [*WRITE_STEPS, *START_STEPS, FIRST_FLUSH] if not args.only or args.only in s]
+if not STEPS:
+    ap.error(f"--only {args.only!r} names no step")
 
 
 class Failed(Exception):
@@ -220,11 +225,16 @@ class Writes:
 
 def every_key(server):
     """What each key reads back as: its value and version."""
-    out = {}
+    out, failed = {}, []
 
     def read(keys):
         for k in keys:
-            out[k] = server.flo("kv", "get", k, "-o", "json")
+            r = sp.run([FLO, "kv", "get", k, "-o", "json", "--endpoint", f"127.0.0.1:{server.port}"], capture_output=True, text=True)
+            out[k] = r.stdout.strip()
+            # No such key is an answer; a read that got none is not, though
+            # it failed the same on both servers.
+            if '"version"' not in out[k] and "not_found/not_found" not in r.stdout + r.stderr:
+                failed.append((k, (r.stdout + r.stderr).strip()[:200]))
 
     keys = [f"k{i}" for i in range(KEYS)]
     ts = [threading.Thread(target=read, args=(keys[i::WRITERS],), daemon=True) for i in range(WRITERS)]
@@ -232,6 +242,8 @@ def every_key(server):
         t.start()
     for t in ts:
         t.join()
+    if failed:
+        raise Failed(f"{len(failed)} keys could not be read to compare, e.g. {failed[0]}")
     return out
 
 
@@ -315,7 +327,7 @@ def kill_before_flush(writes):
         time.sleep(R.uniform(0.005, 0.03 if args.mode == "sync" else 0.3))
         server.freeze()
         # Under async_flush some are acknowledged by now; under sync none can be.
-        took = writes.n > first and (args.mode == "sync" or any(e[0] > first and e[2] for es in writes.of.values() for e in es))
+        took = args.mode == "sync" or (writes.n > first and any(e[0] > first and e[2] for es in writes.of.values() for e in es))
         return took and log_files() == before, server.frozen
     finally:
         server.kill()
