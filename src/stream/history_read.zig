@@ -20,8 +20,8 @@ const Record = schema.Record;
 
 pub const Window = StreamHandler.HistoryWindow;
 
-/// How long a history read is held for its chunks to land, or come back
-/// from disk, before it is answered with what landed.
+/// How long a history read is held for its chunks to land, or the first of
+/// its page to come back from disk, before it is answered with what it has.
 pub const HOLD_MS: u32 = 5_000;
 
 /// The most events one page holds, whatever its limit asks.
@@ -147,12 +147,15 @@ pub const Page = struct { events: []const SeqEvent, more: ?u64 };
 
 pub const Answer = union(enum) {
     page: Page,
-    /// Not all of it here yet: a chunk in flight to its rows, or one being
-    /// read back from disk. Held, then asked again.
+    /// A chunk of it in flight to its rows, or none of it here yet, its
+    /// first chunk being read back from disk. Held, then asked again.
     wait,
-    /// At its deadline, a chunk still being read back from disk: answered
-    /// retryable, never as a short page that looks whole.
+    /// At its deadline, its first chunk still being read back from disk:
+    /// answered retryable, never as a history with no events.
     disk_late,
+    /// Its first chunk can't be read from disk right now: answered
+    /// retryable at once, since nothing in flight would wake it.
+    disk_blocked,
 };
 
 fn wireSize(e: SeqEvent) usize {
@@ -162,15 +165,17 @@ fn wireSize(e: SeqEvent) usize {
 /// `src`'s history as applied, at most `asked` events from `window`, read
 /// from `stream`'s rows and `rv`'s history families. A read whose chunks
 /// haven't all landed waits, unless it is `final` (its deadline): then the
-/// rest is said missing. Points into `a`.
+/// rest is said missing. One that meets a chunk on disk is answered with the
+/// events ahead of it and a cursor, and waits only when there are none: a
+/// page can need more chunks than the disk cache holds, so one read again
+/// from its start until all were in hand might never be answered. Points
+/// into `a`.
 pub fn read(a: Allocator, stream: *StreamHandler, rv: contract_view.ReadView, src: Source, window: Window, asked: u32, final: bool) error{OutOfMemory}!Answer {
     const limit = std.math.clamp(asked, 1, MAX_PAGE);
     // One piece past the page says more follow; twice a page's record
     // bytes fill it, whatever they hold, an event's answer taking at least
     // three fifths of its record (`READ_BYTES`).
     const landed = try stream.readHistory(a, src.family, src.ns, src.owner, src.run, src.created_ns, src.ended_ms, window, @as(usize, limit) + 1, READ_BYTES);
-    if (landed.pending and !final) return .wait;
-    if (landed.pending) return .disk_late;
     // Every seq below `flushed` was sent: those past what landed are still
     // on their way.
     const through = history_machine.landedThrough(rv, a, src.family, src.ns, src.owner, src.run, src.created_ns, src.ended_ms);
@@ -193,7 +198,7 @@ pub fn read(a: Allocator, stream: *StreamHandler, rv: contract_view.ReadView, sr
     try decodeRecords(a, src.pending, window, &pending);
 
     // Oldest first: landed, then missing, then pending; newest first, the
-    // reverse.
+    // reverse. Short of a chunk on disk, what comes after it isn't in it.
     var all: std.ArrayListUnmanaged(SeqEvent) = .empty;
     if (window.newest_first) {
         std.mem.reverse(SeqEvent, pending.items);
@@ -202,8 +207,14 @@ pub fn read(a: Allocator, stream: *StreamHandler, rv: contract_view.ReadView, sr
         try all.appendSlice(a, landed_events.items);
     } else {
         try all.appendSlice(a, landed_events.items);
-        try all.appendSlice(a, missing.items);
-        try all.appendSlice(a, pending.items);
+        if (!landed.pending) {
+            try all.appendSlice(a, missing.items);
+            try all.appendSlice(a, pending.items);
+        }
+    }
+    if (landed.pending and all.items.len == 0) {
+        if (stream.held == .blocked) return .disk_blocked;
+        return if (final) .disk_late else .wait;
     }
     // At most `limit` events, and no more than a page's bytes.
     var n: usize = 0;
@@ -212,7 +223,7 @@ pub fn read(a: Allocator, stream: *StreamHandler, rv: contract_view.ReadView, sr
         bytes += wireSize(all.items[n]);
         if (bytes > PAGE_BYTES) break;
     }
-    const more = all.items.len > n or landed.pieces.len > limit;
+    const more = all.items.len > n or landed.pieces.len > limit or landed.pending;
     const page = all.items[0..n];
     // Held only when what isn't landed yet is in this page: one the events
     // in hand fill, or wholly before or after the gap, is answered now.
