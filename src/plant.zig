@@ -184,6 +184,8 @@ pub const Plant = enum {
     quota_start_admits,
     /// An action invoke, direct or a call's, is admitted past the quota.
     quota_invoke_admits,
+    /// A signal's check against the quota leaves out the chunk it sends.
+    quota_signal_omits_own,
     /// A history message a repair skipped leaves its bytes untaken: its
     /// namespace's in-flight history counts it until the trim.
     history_skip_untaken,
