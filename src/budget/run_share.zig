@@ -16,6 +16,11 @@
 //!   counts every id the namespace table can hold, the reserved ones too,
 //!   so `N`, the namespaces holding runs, is at most `CAPACITY`.
 //! - Admitted iff `own + r <= G`, or `T + r <= C` and `own + r <= K`.
+//! - A start that isn't a workflow step's call stops at 3/4 of `C` and of
+//!   `K` (`Asker`), where that quarter is worth keeping (`LEAST_KEPT`):
+//!   the last quarter is for calls. Without it, live
+//!   parents fill the limit while each waits for a child it has no room
+//!   for, and none ever ends.
 //!
 //! So `T - sum(min(own, G)) <= C` after every apply: an admission by the
 //! first lane raises both sides alike, one by the second leaves `T <= C`,
@@ -185,6 +190,33 @@ pub fn limitsFor(bound: u64) ?Limits {
     };
 }
 
+/// Who asks for a run: a workflow step's call, a child run or an action's,
+/// or anything else that starts one. A call may use the whole of each bound.
+pub const Asker = enum { call, start };
+
+/// The least quarter worth keeping for calls: one that holds any run a call
+/// makes, which both runs machines check at compile time.
+/// Under it, a bound of less than 64 KiB, none is kept: a start that fits
+/// the bound would be refused for a quarter no call may fit. It turns on
+/// the bound alone, never on the run, so two checks of one start, on an
+/// estimate and then on its real size, keep alike.
+pub const LEAST_KEPT: u64 = 16 << 10;
+
+/// How much of `bound` the runs of `who` may fill.
+fn upTo(bound: u64, who: Asker) u64 {
+    const kept = bound / 4;
+    return if (who == .call or kept < LEAST_KEPT) bound else bound - kept;
+}
+
+/// The figure a start from a source is held at, for the operator: what the
+/// bound `kind` lets runs that aren't calls fill.
+pub fn startBound(l: Limits, kind: Over.Kind) u64 {
+    return upTo(switch (kind) {
+        .own => l.limit,
+        .full => l.budget,
+    }, .start);
+}
+
 /// Which bound an admission would pass, and the namespace's own bytes, the
 /// one figure its client is told.
 pub const Over = struct {
@@ -195,16 +227,16 @@ pub const Over = struct {
 
 /// The verdict on a reserve of `r` for a namespace holding `own` on a
 /// shard holding `total`: null when admitted.
-pub fn judge(l: Limits, own: u64, total: u64, r: u64) ?Over {
+pub fn judge(l: Limits, own: u64, total: u64, r: u64, who: Asker) ?Over {
     if (plant.is(.share_admits_over)) return null;
-    return judgeFigures(l, own, total, r);
+    return judgeFigures(l, own, total, r, who);
 }
 
 /// The rule itself, which no plant touches: for a model to judge by.
-pub fn judgeFigures(l: Limits, own: u64, total: u64, r: u64) ?Over {
+pub fn judgeFigures(l: Limits, own: u64, total: u64, r: u64, who: Asker) ?Over {
     if (own +| r <= l.always) return null;
-    if (own +| r > l.limit) return .{ .kind = .own, .own = own };
-    if (total +| r > l.budget) return .{ .kind = .full, .own = own };
+    if (own +| r > upTo(l.limit, who)) return .{ .kind = .own, .own = own };
+    if (total +| r > upTo(l.budget, who)) return .{ .kind = .full, .own = own };
     return null;
 }
 
@@ -228,38 +260,38 @@ pub fn heldOf(read: ReadView, ns: NamespaceId) struct { own: u64, total: u64 } {
 
 /// The verdict on admitting a run of reserve `r` in `ns`, as `view`
 /// stages the rows: what an apply judges.
-pub fn verdict(view: *View, ns: NamespaceId, r: u64) persistence.ApplyError!?Over {
+pub fn verdict(view: *View, ns: NamespaceId, r: u64, who: Asker) persistence.ApplyError!?Over {
     const l = limits(.{ .store = view.store }) orelse return null;
     const h = try heldIn(view, ns);
-    return judge(l, h.own, h.total, r);
+    return judge(l, h.own, h.total, r, who);
 }
 
 /// The same as committed: a leader's check before it proposes.
-pub fn preCheck(read: ReadView, ns: NamespaceId, r: u64) ?Over {
+pub fn preCheck(read: ReadView, ns: NamespaceId, r: u64, who: Asker) ?Over {
     const l = limits(read) orelse return null;
     const h = heldOf(read, ns);
-    return judge(l, h.own, h.total, r);
+    return judge(l, h.own, h.total, r, who);
 }
 
-/// How many reserves of `r` in `ns` the rule admits one after another, as
+/// How many starts of reserve `r` in `ns` the rule admits one after another, as
 /// committed: null when nothing is bound. Each lane's test only fails
 /// later as both figures rise, so the count is the longer lane's.
-pub fn roomFor(read: ReadView, ns: NamespaceId, r: u64) ?u64 {
+pub fn roomFor(read: ReadView, ns: NamespaceId, r: u64, who: Asker) ?u64 {
     const l = limits(read) orelse return null;
     if (plant.is(.share_admits_over)) return null;
     const h = heldOf(read, ns);
     const each = @max(r, 1);
     const always = (l.always -| h.own) / each;
-    const shared = @min((l.budget -| h.total) / each, (l.limit -| h.own) / each);
+    const shared = @min((upTo(l.budget, who) -| h.total) / each, (upTo(l.limit, who) -| h.own) / each);
     return @max(always, shared);
 }
 
 /// Whether the rule, as committed, refuses a reserve of `r` in `ns`: for a
 /// model, from the figures, so a verdict that admits past them is caught.
-pub fn wouldRefuse(read: ReadView, ns: NamespaceId, r: u64) ?Over {
+pub fn wouldRefuse(read: ReadView, ns: NamespaceId, r: u64, who: Asker) ?Over {
     const l = limits(read) orelse return null;
     const h = heldOf(read, ns);
-    return judgeFigures(l, h.own, h.total, r);
+    return judgeFigures(l, h.own, h.total, r, who);
 }
 
 /// The client's refusal of a start or invoke past a bound, counted by
@@ -282,7 +314,7 @@ pub fn count(store: *@import("../contract/store.zig").Store, o: Over) void {
 /// The caller knows the namespace it named, so it isn't said.
 pub fn why(buf: []u8, shard: u16, o: Over) []const u8 {
     return switch (o.kind) {
-        .own => std.fmt.bufPrint(buf, "limit: this namespace holds {d} bytes of runs, its limit here: delete runs to start more", .{o.own}) catch "limit: this namespace's runs are at its limit here: delete runs to start more",
+        .own => std.fmt.bufPrint(buf, "limit: this namespace holds {d} bytes of runs, the most it may hold and start another: delete runs to start more", .{o.own}) catch "limit: this namespace's runs hold the most they may and start another: delete runs to start more",
         .full => std.fmt.bufPrint(buf, "limit: shard {d}'s memory for runs is full: delete runs or retry later", .{shard}) catch "limit: the shard's memory for runs is full: delete runs or retry later",
     };
 }
@@ -393,12 +425,12 @@ pub fn totalRule(store: *const @import("../contract/store.zig").Store) ?[]const 
 test "run share: a namespace is admitted within what it may always hold, or within its limit while the shard has room; the limit is an eighth of the budget, raised to the floor and held to the budget" {
     // A budget of 256 MiB: the limit is an eighth of it.
     const big: Limits = .{ .budget = 256 << 20, .limit = 32 << 20, .always = (256 << 20) / ns_table.CAPACITY };
-    try std.testing.expect(judge(big, 0, 0, 1000) == null);
-    try std.testing.expectEqual(Over.Kind.own, judge(big, big.limit - 999, 0, 1000).?.kind);
-    try std.testing.expect(judge(big, big.limit - 1000, 0, 1000) == null);
+    try std.testing.expect(judge(big, 0, 0, 1000, .call) == null);
+    try std.testing.expectEqual(Over.Kind.own, judge(big, big.limit - 999, 0, 1000, .call).?.kind);
+    try std.testing.expect(judge(big, big.limit - 1000, 0, 1000, .call) == null);
     // The shard full: refused past what it may always hold, admitted within.
-    try std.testing.expectEqual(Over.Kind.full, judge(big, big.always, big.budget, 1).?.kind);
-    try std.testing.expect(judge(big, big.always - 1000, big.budget + 5000, 1000) == null);
+    try std.testing.expectEqual(Over.Kind.full, judge(big, big.always, big.budget, 1, .call).?.kind);
+    try std.testing.expect(judge(big, big.always - 1000, big.budget + 5000, 1000, .call) == null);
     // The limit, from a bound share: an eighth, the floor, the budget.
     const store_mod = @import("../contract/store.zig");
     var store = store_mod.Store.init(std.testing.allocator);
@@ -455,6 +487,8 @@ fn moveForTest(store: *@import("../contract/store.zig").Store, ns: NamespaceId, 
 /// machines do, a reserve at a time, on `store`'s rows.
 const Fill = struct {
     store: @import("../contract/store.zig").Store,
+    /// What fills it: calls, which may use the whole bound, unless it says.
+    who: Asker = .call,
     /// Whether every start checks the bound, a walk of every namespace.
     each: bool = true,
 
@@ -474,7 +508,7 @@ const Fill = struct {
 
     /// One start of reserve `r` in `ns`: admitted and charged, or refused.
     fn start(f: *Fill, ns: u32, r: u64) !?Over {
-        if (preCheck(.{ .store = &f.store }, .of(ns), r)) |o| return o;
+        if (preCheck(.{ .store = &f.store }, .of(ns), r, f.who)) |o| return o;
         try moveForTest(&f.store, .of(ns), r, 0);
         if (f.each) try f.holds();
         return null;
@@ -624,7 +658,8 @@ test "run share: roomFor is how many starts the rule admits in turn, in each lan
         // The budget full: only what it may always hold is left.
         .{ 0, l.budget, l.always / 3 },
     };
-    for (cases, 0..) |c, k| {
+    for ([_]Asker{ .call, .start }) |who| for (cases, 0..) |c, k| {
+        f.who = who;
         const ns: u32 = @intCast(200 + k);
         const other: u32 = @intCast(300 + k);
         // Each case on its own: the earlier ones' bytes taken off.
@@ -635,11 +670,59 @@ test "run share: roomFor is how many starts the rule admits in turn, in each lan
         for (held.items) |h| try moveForTest(&f.store, .of(h.ns), 0, h.bytes);
         if (c[0] > 0) try moveForTest(&f.store, .of(ns), c[0], 0);
         if (c[1] > 0) try moveForTest(&f.store, .of(other), c[1], 0);
-        const room = roomFor(.{ .store = &f.store }, .of(ns), c[2]).?;
+        const room = roomFor(.{ .store = &f.store }, .of(ns), c[2], who).?;
         const n = try f.fill(ns, c[2], 1 << 20);
         std.testing.expectEqual(@as(usize, @intCast(room)), n) catch |err| {
-            std.debug.print("case {d}: roomFor {d}, admitted {d}\n", .{ k, room, n });
+            std.debug.print("{t} case {d}: roomFor {d}, admitted {d}\n", .{ who, k, room, n });
             return err;
         };
+    };
+}
+
+test "run share: starts stop at three quarters of the namespace's limit and of the shard's budget, and calls go on to the whole of each" {
+    const r = 4096;
+    // One namespace: its own limit.
+    var f = try Fill.init(64 << 20);
+    defer f.deinit();
+    f.each = false;
+    const l = f.limitsOf();
+    f.who = .start;
+    _ = try f.fill(1, r, 1 << 20);
+    try std.testing.expect(f.own(1) <= l.limit - l.limit / 4 and f.own(1) + r > l.limit - l.limit / 4);
+    try std.testing.expectEqual(Over.Kind.own, (try f.start(1, r)).?.kind);
+    f.who = .call;
+    try std.testing.expect(try f.fill(1, r, 1 << 20) > 0);
+    try std.testing.expect(f.own(1) <= l.limit and f.own(1) + r > l.limit);
+    // Many: the shard's budget, each far from its own limit.
+    var g = try Fill.init(64 << 20);
+    defer g.deinit();
+    g.each = false;
+    g.who = .start;
+    for (0..12) |i| _ = try g.fill(@intCast(100 + i), r, @intCast(l.budget / 12 / r));
+    try std.testing.expect(g.total() <= l.budget - l.budget / 4 + 12 * l.always);
+    try std.testing.expectEqual(Over.Kind.full, (try g.start(100, r)).?.kind);
+    g.who = .call;
+    try std.testing.expect(try g.start(100, r) == null);
+    // What a namespace may always hold is never taken by the quarter kept.
+    g.who = .start;
+    try moveForTest(&g.store, .of(99), l.budget, 0);
+    try std.testing.expect(try g.start(7, l.always) == null);
+}
+
+test "run share: a bound whose quarter can't hold any run keeps none, whatever the run's size; one that can keeps it" {
+    const small: Limits = .{ .budget = 4 * LEAST_KEPT - 4, .limit = 4 * LEAST_KEPT - 4, .always = 0 };
+    const large: Limits = .{ .budget = 4 * LEAST_KEPT, .limit = 4 * LEAST_KEPT, .always = 0 };
+    // A start judged on an estimate, then on its real, smaller size, at
+    // every fill: never let go on and then refused.
+    for ([_]Limits{ small, large }) |l| {
+        var own: u64 = 0;
+        while (own <= l.limit) : (own += 512) for ([_]u64{ 1, 2_000, 4_000, LEAST_KEPT }) |real| for ([_]u64{ 0, 500, 5_000 }) |more| {
+            if (judge(l, own, own, real + more, .start) == null) try std.testing.expect(judge(l, own, own, real, .start) == null);
+        };
     }
+    try std.testing.expect(judge(small, small.limit - 1_000, 0, 1_000, .start) == null);
+    try std.testing.expectEqual(small.limit, startBound(small, .own));
+    try std.testing.expectEqual(Over.Kind.own, judge(large, 3 * LEAST_KEPT - 999, 0, 1_000, .start).?.kind);
+    try std.testing.expect(judge(large, 3 * LEAST_KEPT - 999, 0, 1_000, .call) == null);
+    try std.testing.expectEqual(3 * LEAST_KEPT, startBound(large, .full));
 }

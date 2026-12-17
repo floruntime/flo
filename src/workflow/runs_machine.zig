@@ -1221,7 +1221,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // refused start raises nothing. One that starts ended is charged what
     // it holds, never more than a reserve.
     const reserve = startReserve(n.ns, n.run, run.workflow, run.version, run.idempotency_key);
-    if (try run_share.verdict(view, n.ns, reserve)) |o| {
+    if (try run_share.verdict(view, n.ns, reserve, if (s.isChild()) .call else .start)) |o| {
         if (!s.isChild()) return run_share.refuse(out, view, o);
         try view.rollback(mark);
         var wb: [160]u8 = undefined;
@@ -1496,9 +1496,9 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
         const k = (try calls_mod.callKeyAlloc(view.arena, n.ns, st.caller_slot, st.settles)) orelse return error.Halt;
         if (try view.get(calls_mod.Calls, k)) |call| {
             switch (call.v.state) {
-                .done, .refused, .no_action, .over_budget => {},
-                // Held at its callee's quota, it never settles: it waits.
-                .sent, .started, .over_quota => if (!plant.is(.runs_settle_before_call_ends)) return out.refuse(.conflict, .unclassified, "conflict: the run's call hasn't ended"),
+                // Refused for room, it has no start out: its step may give up.
+                .done, .refused, .no_action, .over_budget, .over_quota => {},
+                .sent, .started => if (!plant.is(.runs_settle_before_call_ends)) return out.refuse(.conflict, .unclassified, "conflict: the run's call hasn't ended"),
             }
             if (!plant.is(.runs_settled_call_kept)) try view.delete(calls_mod.Calls, k);
         }
@@ -1695,6 +1695,16 @@ pub fn startReserve(ns: NamespaceId, run: []const u8, workflow: []const u8, vers
     total += charge(KEY_PREFIX + 2 + workflow.len + 8 + run.len, 0); // ended_at
     if (idem.len > 0) total += charge(KEY_PREFIX + 2 + workflow.len + idem.len, idemLen(run));
     return total + he_machine.endedRowCharge(workflow, run);
+}
+
+comptime {
+    // The room kept for calls holds the largest child run. A child has no
+    // idempotency key.
+    @setEvalBranchQuota(1_000_000);
+    const name: [he.MAX_OWNER]u8 = @splat(0);
+    const version: [@import("parser.zig").MAX_VERSION]u8 = @splat(0);
+    const id: [MAX_RUN_ID]u8 = @splat(0);
+    if (startReserve(.default, &id, &name, &version, "") > run_share.LEAST_KEPT) @compileError("a child run outgrew run_share.LEAST_KEPT: raise it");
 }
 
 /// A run record's encoded bytes with every bytes field empty.
@@ -2933,7 +2943,7 @@ test "workflow runs machine: what arrives late for a deleted run is refused or c
     try testing.expect(parentOf(.{ .store = &f.store }, .default, "c1") == null);
 }
 
-test "workflow runs machine: a repair skip leaves a call held over its callee's memory share or quota as it is; a held call is asked again, and a quota-held one never settles a step" {
+test "workflow runs machine: a repair skip leaves a call held over its callee's memory share or quota as it is; a held call is asked again, its first start's time then, and a step may take the end of one held, not of one asked again" {
     inline for (.{ .{ ae.Answer.over_budget, calls_mod.State.over_budget }, .{ ae.Answer.over_quota, calls_mod.State.over_quota } }) |c| {
         var f = Fixture.init();
         defer f.deinit();
@@ -2956,16 +2966,47 @@ test "workflow runs machine: a repair skip leaves a call held over its callee's 
         try machine.skipped.?(&view, &e, "repaired");
         try view.commit();
         try testing.expectEqual(c[1], calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1").?.state);
-        // A step can't take a quota-held call's end: it has none.
-        if (c[1] == .over_quota) {
-            const settle = try f.step("r1", .{ .rev = f.get("r1").?.rev, .settles = "a1" });
-            try testing.expectEqualStrings("conflict: the run's call hasn't ended", settle.refused().?.refusal.message);
-        }
         // Asked again: sent, its start sent with it.
         var crb: [ae.CallRetry.max_size]u8 = undefined;
         _ = try f.answer(.step_call_retry, try ae.CallRetry.encodeInto(&crb, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1" }));
-        try testing.expectEqual(calls_mod.State.sent, calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1").?.state);
+        const sent = calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1").?;
+        try testing.expectEqual(calls_mod.State.sent, sent.state);
+        // Its wait for a missing action starts here, none of it spent on room.
+        try testing.expectEqual(sent.last_ns, sent.first_ns);
+        // Its start is out: a step that gave up on the refusal before it is
+        // refused. Held again, the step takes it, its record gone.
+        const early = try f.step("r1", .{ .rev = f.get("r1").?.rev, .settles = "a1" });
+        try testing.expectEqualStrings("conflict: the run's call hasn't ended", early.refused().?.refusal.message);
+        _ = try f.answer(.call_reply, held);
+        try testing.expect((try f.step("r1", .{ .rev = f.get("r1").?.rev, .settles = "a1" })).refused() == null);
+        try testing.expect(calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1") == null);
+        // The retry, logged after it: no call, so nothing is sent.
+        const gone = try f.answer(.step_call_retry, try ae.CallRetry.encodeInto(&crb, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1" }));
+        try testing.expect(gone.refused() == null);
+        try testing.expect(calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1") == null);
     }
+}
+
+test "workflow runs machine: a call asked again for a missing action keeps its first start's time, so its wait for one ends" {
+    var f = Fixture.init();
+    defer f.deinit();
+    _ = try f.start("r1", "wf", "workflow_started", "", 1);
+    var cb: [ae.Call.max_size]u8 = undefined;
+    const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "s", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = true, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
+    _ = try f.step("r1", .{ .rev = 0, .wait = .call, .wait_on = "a1", .call = call });
+    const slot = calls_mod.callerSlot(.default, "wf");
+    const first = calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1").?.first_ns;
+    var rb: [ae.Reply.max_size]u8 = undefined;
+    _ = try f.answer(.call_reply, try ae.Reply.encodeInto(&rb, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .answer = .no_action, .why = null }));
+    var crb: [ae.CallRetry.max_size]u8 = undefined;
+    // Asked again a second later.
+    f.index += 1;
+    const e = entry_mod.buildEntry(.step_call_retry, entry_mod.Flags.NONE, 1, f.index, first + std.time.ns_per_s, try ae.CallRetry.encodeInto(&crb, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1" }));
+    _ = try Fixture.run(&machine, &f, &e);
+    const sent = calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1").?;
+    try testing.expectEqual(calls_mod.State.sent, sent.state);
+    try testing.expectEqual(first + std.time.ns_per_s, sent.last_ns);
+    try testing.expectEqual(first, sent.first_ns);
 }
 
 test "workflow runs machine: a step whose counters are past their bound is refused, writing nothing" {
@@ -3908,7 +3949,7 @@ test "workflow runs machine: a start past its namespace's limit is refused memor
     const rf = (try f.start("r2", "wf", "workflow_started", "", 60)).refused().?;
     try testing.expectEqual(proto.StatusCode.limit, rf.status);
     try testing.expectEqual(proto.Reason.memory_share, rf.refusal.reason);
-    try testing.expect(std.mem.indexOf(u8, rf.refusal.message, "bytes of runs, its limit here: delete runs to start more") != null);
+    try testing.expect(std.mem.indexOf(u8, rf.refusal.message, "bytes of runs, the most it may hold and start another: delete runs to start more") != null);
     try testing.expect(f.get("r2") == null);
     try testing.expectEqual(own, completedOf(&f, .default));
     try testing.expectEqual(@as(u64, 1), f.store.share_refusals_own);
@@ -3925,6 +3966,30 @@ test "workflow runs machine: a start past its namespace's limit is refused memor
     try testing.expect((try f.deleteOf("r1")).refused() == null);
     try testing.expect(!refusedFor(try f.start("r2", "wf", "workflow_started", "", 63), .memory_share));
     try testing.expectEqual(@as(u64, 2), f.store.share_refusals_own);
+}
+
+test "workflow runs machine: in the last quarter of its namespace's limit, or of the shard's run budget, a client's, a trigger's and a schedule's start are refused and a child's is admitted" {
+    const settings = @import("../settings/machine.zig");
+    for ([_]bool{ true, false }) |own| {
+        var f = Fixture.init();
+        defer f.deinit();
+        try settings.bindForTest(&f.store, 64 << 20);
+        const l = run_share.limits(.{ .store = &f.store }).?;
+        _ = try f.start("r1", "wf", "workflow_started", "", 1);
+        try askChild(&f, "kid1");
+        if (own) {
+            try run_share.setForTest(&f.store, .default, run_share.startBound(l, .own));
+        } else {
+            try run_share.setForTest(&f.store, .default, l.always);
+            try run_share.setForTest(&f.store, .of(9), run_share.startBound(l, .full) - l.always);
+        }
+        for ([_][]const u8{ "workflow_started", "trigger_started", "schedule_started" }, [_][]const u8{ "c", "t", "s" }) |event, id| {
+            try testing.expect(refusedFor(try f.start(id, "wf", event, "", 60), .memory_share));
+            try testing.expect(f.get(id) == null);
+        }
+        try testing.expect((try f.start("kid1", "wf", "child_started", "", 61)).refused() == null);
+        try testing.expect(f.get("kid1") != null);
+    }
 }
 
 test "workflow runs machine: with the shard's run budget full a start past what a namespace may always hold is refused as full, naming no figure but its own; within it, admitted" {
@@ -3963,7 +4028,7 @@ test "workflow runs machine: a child's start past its namespace's limit is answe
     try testing.expect(parentOf(.{ .store = &f.store }, .default, "kid1") == null);
     const told = lastReply(&f).?;
     try testing.expectEqual(ae.Answer.over_quota, told.answer);
-    try testing.expect(std.mem.indexOf(u8, told.why.?, "its limit here") != null);
+    try testing.expect(std.mem.indexOf(u8, told.why.?, "the most it may hold and start another") != null);
     try testing.expectEqual(@as(u64, 1), f.store.share_refusals_own);
     try testing.expectEqual(own, completedOf(&f, .default));
 }

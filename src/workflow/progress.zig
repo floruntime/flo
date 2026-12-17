@@ -4,9 +4,9 @@
 //! state is left in one node's memory. The machine stores the bytes and
 //! never reads them.
 //!
-//! `[version:u8 = 3][retry_count:u32][poll_attempt:u32]
+//! `[version:u8 = 5][retry_count:u32][poll_attempt:u32]
 //!  [waiting_for_room:u8][call_unregistered_noted:u8][call_over_budget_noted:u8]
-//!  [call_over_quota_noted:u8]
+//!  [call_over_quota_noted:u8][room_waited_ms:u32]
 //!  [call_retry_at_ms:i64][call_retry_index:u64]
 //!  [lap_tokens_milli:u32][lap_at_ms:i64][paced_ms:u32][unpaced_ms:u16]
 //!  [in_stretch:u8][steps_taken:u64]
@@ -17,7 +17,7 @@
 const std = @import("std");
 const plan_types = @import("plan_types.zig");
 
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 
 /// The most laps a run's bucket holds, in thousandths of a lap.
 pub const LAP_CAP_MILLI: u32 = 16_000;
@@ -37,6 +37,10 @@ pub const Progress = struct {
     /// The step's call is held by its callee's namespace's run-history
     /// quota, and said so.
     call_over_quota_noted: bool = false,
+    /// How long the step's calls have waited for room in all, its retries'
+    /// and a plan's executors' too: only a call whose run starts, or a new
+    /// step, sets it back to 0.
+    room_waited_ms: u32 = 0,
     /// When the step's call may next be asked again, and the index of the
     /// last time it was.
     call_retry_at_ms: i64 = 0,
@@ -62,7 +66,7 @@ pub const Progress = struct {
     plan_order: [plan_types.MAX_PLAN_EXECUTORS]u8 = @splat(0),
     plan_order_len: u8 = 0,
 
-    pub const max_size = 1 + 4 + 4 + 1 + 1 + 1 + 1 + 8 + 8 + 4 + 8 + 4 + 2 + 1 + 8 + 1 + 1 + 4 + 1 + plan_types.MAX_PLAN_EXECUTORS;
+    pub const max_size = 1 + 4 + 4 + 1 + 1 + 1 + 1 + 4 + 8 + 8 + 4 + 8 + 4 + 2 + 1 + 8 + 1 + 1 + 4 + 1 + plan_types.MAX_PLAN_EXECUTORS;
 
     pub fn encode(p: *const Progress, buf: *[max_size]u8) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
@@ -73,6 +77,7 @@ pub const Progress = struct {
         w.writeByte(@intFromBool(p.call_unregistered_noted)) catch unreachable;
         w.writeByte(@intFromBool(p.call_over_budget_noted)) catch unreachable;
         w.writeByte(@intFromBool(p.call_over_quota_noted)) catch unreachable;
+        w.writeInt(u32, p.room_waited_ms, .little) catch unreachable;
         w.writeInt(i64, p.call_retry_at_ms, .little) catch unreachable;
         w.writeInt(u64, p.call_retry_index, .little) catch unreachable;
         w.writeInt(u32, p.lap_tokens_milli, .little) catch unreachable;
@@ -105,6 +110,7 @@ pub const Progress = struct {
         p.call_unregistered_noted = (r.takeByte() catch return error.Malformed) != 0;
         p.call_over_budget_noted = (r.takeByte() catch return error.Malformed) != 0;
         p.call_over_quota_noted = (r.takeByte() catch return error.Malformed) != 0;
+        p.room_waited_ms = r.takeInt(u32, .little) catch return error.Malformed;
         p.call_retry_at_ms = r.takeInt(i64, .little) catch return error.Malformed;
         p.call_retry_index = r.takeInt(u64, .little) catch return error.Malformed;
         p.lap_tokens_milli = r.takeInt(u32, .little) catch return error.Malformed;
@@ -147,6 +153,7 @@ test "progress: every counter a step decides on round-trips through its logged b
         .call_unregistered_noted = true,
         .call_over_budget_noted = true,
         .call_over_quota_noted = true,
+        .room_waited_ms = 899_999,
         .call_retry_at_ms = -5,
         .call_retry_index = 1 << 40,
         .plan_executor_idx = 2,
