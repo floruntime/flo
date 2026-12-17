@@ -241,8 +241,9 @@ pub const ShardSlot = struct {
     role: Atomic(u8) = .init(@backingInt(Role.follower)),
     last_applied: Atomic(u64) = .init(0),
     commit_index: Atomic(u64) = .init(0),
-    /// While replaying: the index of the last entry read back, and the last
-    /// index the segments hold, which it reaches when replay is done.
+    /// While replaying: the index of the last entry replayed, and the last
+    /// index the segments hold. A whole replay ends with them equal; one
+    /// from a snapshot that covers the whole log leaves the first at 0.
     replay_index: Atomic(u64) = .init(0),
     replay_last: Atomic(u64) = .init(0),
     /// Written once, before the state first reads `offline`, `halted` or

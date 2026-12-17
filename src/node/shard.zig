@@ -45510,7 +45510,8 @@ test "Shard: damage in a segment never sealed that ends at the snapshot takes th
     const whole = try Started.of(&t, .on, &from);
     try std.testing.expectEqual(@as(?silent_loss.Path, null), whole.offline);
     try std.testing.expectEqual(s, from);
-    try std.testing.expect(whole.last_index >= last);
+    // And the one that opens the start's own term.
+    try std.testing.expectEqual(last + 1, whole.last_index);
 
     for ([_][]u8{ flushed[0], lagging }) |bytes| {
         bytes[damage] ^= 1;
