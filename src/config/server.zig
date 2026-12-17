@@ -1156,8 +1156,7 @@ test "config: what flo.toml can't hold is refused, not ignored" {
         // Smaller than the largest entry: every such write would be refused.
         .{ .body = "[storage]\nhot_buffer_capacity = 1048576\n", .err = error.InvalidSetting },
         .{ .body = "[storage]\ndurability = \"fast\"\n", .err = error.InvalidSetting },
-        // Written, never yet read at boot: there is no "on".
-        .{ .body = "[storage]\nsnapshots = \"on\"\n", .err = error.InvalidSetting },
+        .{ .body = "[storage]\nsnapshots = \"yes\"\n", .err = error.InvalidSetting },
         .{ .body = "[storage]\nsnapshots = true\n", .err = error.InvalidSetting },
         .{ .body = "[logging]\nlevel = \"loud\"\n", .err = error.InvalidSetting },
         .{ .body = "[logging]\nformat = \"xml\"\n", .err = error.InvalidSetting },
