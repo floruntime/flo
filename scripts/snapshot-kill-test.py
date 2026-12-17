@@ -78,10 +78,13 @@ class Failed(Exception):
 class Server:
     """One process this script started; only ever signalled by its own pid."""
 
+    running = []  # every one not yet killed: a check that fails leaves none behind
+
     def __init__(self, data=DATA, config=CONFIG):
         self.at = os.path.getsize(LOG) if os.path.exists(LOG) else 0
         with open(LOG, "ab") as log:
             self.p = sp.Popen([FLO, "server", "start", "--port", "0", "--data-dir", data, "--config", config, "--shards", "1"], stdout=log, stderr=log)
+        Server.running.append(self)
         self.began = time.time()
         self.port = None
 
@@ -96,6 +99,7 @@ class Server:
                 self.port, self.took = int(m[1]), time.time() - self.began
                 return self
             if self.p.poll() is not None or time.time() - self.began > 120:
+                self.kill()
                 raise Failed("the server did not start:\n" + self.said()[-3000:])
             time.sleep(0.005)
 
@@ -117,6 +121,8 @@ class Server:
         if self.p.poll() is None:
             self.p.kill()
             self.p.wait()
+        if self in Server.running:
+            Server.running.remove(self)
 
     def flo(self, *a):
         return sp.run([FLO, *a, "--endpoint", f"127.0.0.1:{self.port}"], capture_output=True, text=True).stdout.strip()
@@ -382,7 +388,8 @@ def main():
         print(f"RESULT: FAILED: {e}")
         return 1
     finally:
-        server.kill()
+        for left in list(Server.running):
+            left.kill()
         shutil.rmtree(DIR, ignore_errors=True)
     return 0
 
