@@ -167,7 +167,7 @@ class Writes:
 
     def start(self, server):
         stop = threading.Event()
-        ts = [threading.Thread(target=self.run, args=(server, stop, w, random.Random(R.random()))) for w in range(WRITERS)]
+        ts = [threading.Thread(target=self.run, args=(server, stop, w, random.Random(R.random())), daemon=True) for w in range(WRITERS)]
         for t in ts:
             t.start()
         return lambda: (stop.set(), [t.join() for t in ts])
@@ -196,7 +196,7 @@ class Writes:
                 self.of[key] = [] if at is None else [[sent[at][0], sent[at][1], sent[at][2] or killed]]
 
         keys = list(self.of)
-        ts = [threading.Thread(target=read, args=(keys[i::WRITERS],)) for i in range(WRITERS)]
+        ts = [threading.Thread(target=read, args=(keys[i::WRITERS],), daemon=True) for i in range(WRITERS)]
         for t in ts:
             t.start()
         for t in ts:
@@ -222,7 +222,7 @@ def every_key(server):
             out[k] = server.flo("kv", "get", k, "-o", "json")
 
     keys = [f"k{i}" for i in range(KEYS)]
-    ts = [threading.Thread(target=read, args=(keys[i::WRITERS],)) for i in range(WRITERS)]
+    ts = [threading.Thread(target=read, args=(keys[i::WRITERS],), daemon=True) for i in range(WRITERS)]
     for t in ts:
         t.start()
     for t in ts:
@@ -318,7 +318,8 @@ def kill_before_flush(writes):
 
 
 def main():
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # through `finally`
+    # Through `finally`; the threads are daemons, so none holds the exit up.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     if sys.platform != "darwin":
         sys.exit("macOS only: it reads a frozen server's stack with `sample`")
     os.makedirs(DIR, mode=0o700)
@@ -328,9 +329,10 @@ def main():
         f.write(f'[storage]\ndurability = "{args.mode}"\nsnapshots = "off"\n[metrics]\nenabled = false\n[admin]\nsocket = "{DIR}/b.sock"\n')
     print("binary:", sp.run([FLO, "--version"], capture_output=True, text=True).stdout.strip())
     compared = []
-    writes, tally, server = Writes(), {s: [0, 0, 0, 0, 0.0] for s in STEPS}, Server().ready()
+    writes, tally = Writes(), {s: [0, 0, 0, 0, 0.0] for s in STEPS}
     print(f"{args.mode}, judged as {JUDGE}: " + ("no acknowledged write may be missing" if JUDGE == "sync" else f"only the newest writes, acknowledged under {MAY_LOSE_S:.0f} s before the kill, may be missing ({FLUSH_EVERY_S:.0f} s between flushes, from the code; the other {MAY_LOSE_S - FLUSH_EVERY_S:.0f} s is this test's allowance for a flush, not a promise)"), flush=True)
     try:
+        server = Server().ready()
         # Two snapshots first: the steps that delete one, or load one, need them.
         done, until = writes.start(server), time.time() + 180
         while sum(r for r, _, _ in snapshots().values()) < 2 and time.time() < until:
@@ -374,7 +376,7 @@ def main():
                     t[1] += not landed
                     if landed:
                         t[2], t[3], t[4] = t[2] + checked, t[3] + lost, max(t[4], oldest)
-                        print(f"  {step}: then {said}; {checked} acknowledged writes checked, {lost} missing", flush=True)
+                        print(f"  load {os.getloadavg()[0]:.0f}, {step}: then {said}; {checked} acknowledged writes checked, {lost} missing", flush=True)
                         break
         server.kill()
         print(f"\n{'step':<50}{'landed':>7}{'elsewhere':>11}{'checked':>9}{'missing':>9}{'oldest ms':>11}")
