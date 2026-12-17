@@ -355,6 +355,7 @@ fn parseInlinePlans(allocator: Allocator, root: JsonValue, d: D) ParseError![]In
     var iter = plans_obj.object.iterator();
     while (iter.next()) |entry| {
         const plan_name = entry.key_ptr.*;
+        try checkName(d, "a plan's name", plan_name);
         const plan_obj = entry.value_ptr.*;
         if (plan_obj != .object) return wrongKind(d, plan_name, "a map", plan_obj);
 
@@ -406,6 +407,7 @@ fn parseStep(allocator: Allocator, obj: JsonValue, d: D) ParseError!Step {
 fn parseRunStep(allocator: Allocator, obj: JsonValue, d: D) ParseError!Step {
     try checkKeys(d, obj, &.{ "run", "input_mapping", "retry", "poll", "transitions" });
     const target = try reqString(d, obj, "run");
+    try checkName(d, "what a step runs", target);
 
     const input_mapping: ?[]u8 = if (try optString(d, obj, "input_mapping")) |m| try dupe(allocator, m) else null;
     errdefer if (input_mapping) |m| allocator.free(m);
@@ -446,8 +448,12 @@ fn parseWaitForSignalStep(allocator: Allocator, obj: JsonValue, d: D) ParseError
     const mark = d.push("wait_for_signal");
     try checkKeys(d, wait_obj, &.{ "type", "timeout_ms", "on_timeout" });
     const signal_type = try reqString(d, wait_obj, "type");
+    try checkName(d, "a signal type", signal_type);
     const timeout_ms = try optAtLeast(d, wait_obj, "timeout_ms", 1);
-    const on_timeout: ?[]u8 = if (try optString(d, wait_obj, "on_timeout")) |t| try dupe(allocator, t) else null;
+    const on_timeout: ?[]u8 = if (try optString(d, wait_obj, "on_timeout")) |t| blk: {
+        try checkName(d, "a timeout's step or terminal", t);
+        break :blk try dupe(allocator, t);
+    } else null;
     errdefer if (on_timeout) |t| allocator.free(t);
     d.pop(mark);
 
@@ -487,6 +493,7 @@ fn parseTransitions(allocator: Allocator, obj: JsonValue, d: D) ParseError![]Tra
         const target = entry.value_ptr.*;
         if (outcome.len > MAX_OUTCOME_NAME) return d.fail(ParseError.InvalidFieldType, "an outcome a transition follows is at most {d} bytes, not {d}", .{ MAX_OUTCOME_NAME, outcome.len });
         if (target != .string) return wrongKind(d, outcome, "a step or terminal name", target);
+        try checkName(d, "a transition's step or terminal", target.string);
 
         const outcome_d = try dupe(allocator, outcome);
         errdefer allocator.free(outcome_d);
@@ -512,6 +519,7 @@ fn parseSteps(allocator: Allocator, root: JsonValue, d: D) ParseError![]NamedSte
     var iter = steps_obj.object.iterator();
     while (iter.next()) |entry| {
         const step_name = entry.key_ptr.*;
+        try checkName(d, "a step's name", step_name);
         const mark = d.push(step_name);
         defer d.pop(mark);
 
@@ -526,6 +534,14 @@ fn parseSteps(allocator: Allocator, root: JsonValue, d: D) ParseError![]NamedSte
 }
 
 pub const MAX_TERMINAL_NAME: usize = 256;
+/// The longest step, plan or executor name, signal type, or `run` target:
+/// a run's log keeps these whole (`runs_machine.MAX_NAME`).
+pub const MAX_NAME: usize = 1024;
+
+fn checkName(d: D, what: []const u8, name: []const u8) ParseError!void {
+    if (name.len > MAX_NAME) return d.fail(ParseError.InvalidFieldType, "{s} is at most {d} bytes, not {d}", .{ what, MAX_NAME, name.len });
+}
+
 /// The longest version a definition names.
 pub const MAX_VERSION: usize = 256;
 
@@ -713,6 +729,8 @@ fn parseExecutorConfig(allocator: Allocator, obj: JsonValue, d: D) ParseError!Ex
     try checkKeys(d, obj, &.{ "name", "run", "retry", "breaker" });
     const name = try reqString(d, obj, "name");
     const action = try reqString(d, obj, "run");
+    try checkName(d, "an executor's name", name);
+    try checkName(d, "what an executor runs", action);
 
     const retry: ?RetryPolicy = if (try optObject(d, obj, "retry")) |r| blk: {
         const mark = d.push("retry");
@@ -1326,4 +1344,36 @@ test "parser: lap_rate and max_steps out of range are refused by name; in range 
     defer none.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?u32, null), none.lap_rate);
     try std.testing.expectEqual(@as(?u64, null), none.max_steps);
+}
+
+test "parser: a name a run's log couldn't keep whole is refused, and one at the bound isn't" {
+    const at = comptime @import("stdx").repeat("n", MAX_NAME);
+    const past = at ++ "n";
+    const Case = struct { what: []const u8, def: []const u8 };
+    const cases = struct {
+        fn with(comptime n: []const u8) [7]Case {
+            const head = "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1\",";
+            const end = "\"transitions\":{\"success\":\"flo.Completed\"}}";
+            const start = "\"start\":{\"run\":\"@actions/a\"," ++ end;
+            const wait = "\"start\":{\"wait_for_signal\":{\"timeout_ms\":5,";
+            return .{
+                .{ .what = "a step's name", .def = head ++ start ++ ",\"steps\":{\"" ++ n ++ "\":{\"run\":\"@actions/a\"," ++ end ++ "}}" },
+                .{ .what = "what a step runs", .def = head ++ "\"start\":{\"run\":\"" ++ n ++ "\"," ++ end ++ "}" },
+                .{ .what = "a transition's step or terminal", .def = head ++ "\"start\":{\"run\":\"@actions/a\",\"transitions\":{\"success\":\"" ++ n ++ "\"}}}" },
+                .{ .what = "a signal type", .def = head ++ wait ++ "\"type\":\"" ++ n ++ "\"}," ++ end ++ "}" },
+                .{ .what = "a timeout's step or terminal", .def = head ++ wait ++ "\"type\":\"t\",\"on_timeout\":\"" ++ n ++ "\"}," ++ end ++ "}" },
+                .{ .what = "a plan's name", .def = head ++ start ++ ",\"plans\":{\"" ++ n ++ "\":{\"executors\":[{\"name\":\"e\",\"run\":\"@actions/a\"}]}}}" },
+                .{ .what = "an executor's name", .def = head ++ start ++ ",\"plans\":{\"p\":{\"executors\":[{\"name\":\"" ++ n ++ "\",\"run\":\"@actions/a\"}]}}}" },
+            };
+        }
+    };
+    for (comptime cases.with(at), comptime cases.with(past)) |ok, bad| {
+        errdefer std.debug.print("{s}\n", .{ok.what});
+        var diag: Diagnostic = .{};
+        var def = try parseWorkflow(std.testing.allocator, ok.def, &diag);
+        def.deinit(std.testing.allocator);
+        try std.testing.expectError(ParseError.InvalidFieldType, parseWorkflow(std.testing.allocator, bad.def, &diag));
+        try std.testing.expect(std.mem.startsWith(u8, diag.message(), bad.what));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "is at most 1024 bytes, not 1025") != null);
+    }
 }

@@ -244,6 +244,20 @@ fn sendStart(view: *View, ns: NamespaceId, slot: u16, run: []const u8, c: Call.V
     }
 }
 
+/// Whether call `c` ended with its run completed: the only end with a result.
+pub fn completed(c: Call.Value) bool {
+    return c.state == .done and c.status == @backingInt(ae.DoneStatus.completed);
+}
+
+/// Completed call `c`'s outcome and result as its step's output: "success"
+/// when its worker named no outcome, "{}" when it gave no result.
+pub fn outputOf(c: Call.Value) struct { outcome: []const u8, output: []const u8 } {
+    return .{
+        .outcome = if (c.outcome.len == 0) "success" else c.outcome,
+        .output = if (c.result.len == 0) "{}" else c.result,
+    };
+}
+
 /// The key a step's call `p` is recorded under, for the step's keys.
 pub fn recordKey(a: std.mem.Allocator, p: ae.Call.Value) error{OutOfMemory}!?[]u8 {
     return callKeyAlloc(a, .of(p.ns), callerSlot(.of(p.ns), p.caller_workflow), p.run);

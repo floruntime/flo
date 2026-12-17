@@ -4,12 +4,12 @@
 //! state is left in one node's memory. The machine stores the bytes and
 //! never reads them.
 //!
-//! `[version:u8 = 5][retry_count:u32][poll_attempt:u32]
+//! `[version:u8 = 6][retry_count:u32][poll_attempt:u32]
 //!  [waiting_for_room:u8][call_unregistered_noted:u8][call_over_budget_noted:u8]
 //!  [call_over_quota_noted:u8][room_waited_ms:u32]
 //!  [call_retry_at_ms:i64][call_retry_index:u64]
 //!  [lap_tokens_milli:u32][lap_at_ms:i64][paced_ms:u32][unpaced_ms:u16]
-//!  [in_stretch:u8][steps_taken:u64]
+//!  [in_stretch:u8][steps_taken:u64][steps_unwaited:u16][mid_plan:u8]
 //!  [plan_executor_idx:u8][plan_executor_natural_idx:u8]
 //!  [plan_executor_retry_count:u32][plan_order_len:u8][plan_order:u8 * len]`,
 //! little-endian. Empty is a run with none taken yet: a full bucket.
@@ -17,7 +17,7 @@
 const std = @import("std");
 const plan_types = @import("plan_types.zig");
 
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 /// The most laps a run's bucket holds, in thousandths of a lap.
 pub const LAP_CAP_MILLI: u32 = 16_000;
@@ -57,6 +57,13 @@ pub const Progress = struct {
     /// Steps taken over the run's life, against its definition's
     /// `max_steps`.
     steps_taken: u64 = 0,
+    /// Steps taken since it last waited or took a signal: a loop that never
+    /// waits ends at a bound (`MAX_ADVANCE_STEPS`), however many passes it
+    /// is logged in.
+    steps_unwaited: u16 = 0,
+    /// The step stopped inside its plan, its record full: it has started and
+    /// is counted, and goes on at the plan's next executor.
+    mid_plan: bool = false,
     /// A plan's pass: where it is in its executor order, the executor's
     /// own index, its retries, and the order itself (`plan_order_len` 0:
     /// not started).
@@ -66,7 +73,7 @@ pub const Progress = struct {
     plan_order: [plan_types.MAX_PLAN_EXECUTORS]u8 = @splat(0),
     plan_order_len: u8 = 0,
 
-    pub const max_size = 1 + 4 + 4 + 1 + 1 + 1 + 1 + 4 + 8 + 8 + 4 + 8 + 4 + 2 + 1 + 8 + 1 + 1 + 4 + 1 + plan_types.MAX_PLAN_EXECUTORS;
+    pub const max_size = 1 + 4 + 4 + 1 + 1 + 1 + 1 + 4 + 8 + 8 + 4 + 8 + 4 + 2 + 1 + 8 + 2 + 1 + 1 + 1 + 4 + 1 + plan_types.MAX_PLAN_EXECUTORS;
 
     pub fn encode(p: *const Progress, buf: *[max_size]u8) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
@@ -86,6 +93,8 @@ pub const Progress = struct {
         w.writeInt(u16, p.unpaced_ms, .little) catch unreachable;
         w.writeByte(@intFromBool(p.in_stretch)) catch unreachable;
         w.writeInt(u64, p.steps_taken, .little) catch unreachable;
+        w.writeInt(u16, p.steps_unwaited, .little) catch unreachable;
+        w.writeByte(@intFromBool(p.mid_plan)) catch unreachable;
         w.writeByte(p.plan_executor_idx) catch unreachable;
         w.writeByte(p.plan_executor_natural_idx) catch unreachable;
         w.writeInt(u32, p.plan_executor_retry_count, .little) catch unreachable;
@@ -119,6 +128,8 @@ pub const Progress = struct {
         p.unpaced_ms = r.takeInt(u16, .little) catch return error.Malformed;
         p.in_stretch = (r.takeByte() catch return error.Malformed) != 0;
         p.steps_taken = r.takeInt(u64, .little) catch return error.Malformed;
+        p.steps_unwaited = r.takeInt(u16, .little) catch return error.Malformed;
+        p.mid_plan = (r.takeByte() catch return error.Malformed) != 0;
         p.plan_executor_idx = r.takeByte() catch return error.Malformed;
         p.plan_executor_natural_idx = r.takeByte() catch return error.Malformed;
         p.plan_executor_retry_count = r.takeInt(u32, .little) catch return error.Malformed;
@@ -165,6 +176,8 @@ test "progress: every counter a step decides on round-trips through its logged b
         .unpaced_ms = 999,
         .in_stretch = true,
         .steps_taken = 1 << 50,
+        .steps_unwaited = 255,
+        .mid_plan = true,
         .plan_order_len = 5,
     };
     for (0..5) |i| p.plan_order[i] = @intCast(4 - i);

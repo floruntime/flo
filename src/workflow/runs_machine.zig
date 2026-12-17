@@ -206,6 +206,10 @@ pub const MAX_PROGRESS: usize = 1024;
 
 /// The most a logged event's type, a step's name or an outcome holds.
 pub const MAX_NAME = 1024;
+comptime {
+    // Every name a definition gives a run's log fits it.
+    std.debug.assert(parser.MAX_NAME == MAX_NAME);
+}
 /// The most a step's event detail or output holds: an entry, less the
 /// rest of the step.
 pub const MAX_BODY = MAX_PERSIST_PAYLOAD - 4 * MAX_NAME;
@@ -225,6 +229,19 @@ pub const StepOutput = Record(&.{
 /// The events and outputs one step may log.
 pub const MAX_STEP_EVENTS: u32 = 64;
 pub const MAX_STEP_OUTPUTS: u32 = 16;
+
+/// Where an ending step's output is. A whole input or step output is named,
+/// not carried: the shard holds it already, and it may be as long as an entry.
+pub const OutputOf = enum(u8) {
+    /// No output.
+    none = 0,
+    /// `output` is it.
+    value = 1,
+    /// The run's input.
+    input = 2,
+    /// The output of the step `output` names.
+    step = 3,
+};
 
 /// A `workflow_step` value: the step its leader took, decided from the run
 /// at `rev`. Its key is the run's.
@@ -247,10 +264,14 @@ pub const Step = Record(&.{
     .{ .name = "caller_slot", .T = Int(u16) },
     // The run's workflow, which counts its runs (`workflow.per_def`).
     .{ .name = "workflow", .T = Bytes(MAX_PERSIST_PAYLOAD) },
+    // Whether the step keeps that call's result as its step's output: copied
+    // at apply from the call's record, under the record's own step, so the
+    // entry needn't hold it. Only a completed call's.
+    .{ .name = "takes_result", .T = schema.Bool },
     // When the step ends the run: how (a terminal `RunStatus`; 0 for a step
-    // that doesn't) and its output.
+    // that doesn't) and its output (`OutputOf` says what `output` is).
     .{ .name = "ends", .T = Int(u8) },
-    .{ .name = "has_output", .T = schema.Bool },
+    .{ .name = "output_of", .T = schema.Enum(OutputOf) },
     .{ .name = "output", .T = Bytes(MAX_PERSIST_PAYLOAD) },
     // The call the step makes (an `ae.Call`; empty for none): recorded in
     // `step.calls` and its start sent in this apply, its callee the run's
@@ -1489,13 +1510,21 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
     // run (the call then goes with the run, unanswered).
     const leaves_call = run.wait == .call and !(st.wait == .call and std.mem.eql(u8, st.wait_on, run.wait_on));
     if (!plant.is(.runs_call_left_unsettled)) if (leaves_call and ends == null and st.settles.len == 0) return out.refuse(.conflict, .unclassified, "conflict: the step leaves its run's call unsettled");
+    if (st.takes_result and st.settles.len == 0) return out.refuse(.bad_request, .unclassified, "a step takes a call's result only with its end");
+    var result: ?calls_mod.Call.Value = null;
     if (st.settles.len > 0) {
         if (run.wait != .call or !std.mem.eql(u8, run.wait_on, st.settles)) return out.refuse(.conflict, .unclassified, "conflict: the run waits on another call");
         if (st.caller_slot != calls_mod.callerSlot(n.ns, run.workflow)) return error.Halt;
         // Its record goes with the step that takes its end. One already
         // gone (cleared with a repair) can't be unfinished: taken as lost.
         const k = (try calls_mod.callKeyAlloc(view.arena, n.ns, st.caller_slot, st.settles)) orelse return error.Halt;
-        if (try view.get(calls_mod.Calls, k)) |call| {
+        const found = try view.get(calls_mod.Calls, k);
+        if (st.takes_result) {
+            const c = (found orelse return out.refuse(.conflict, .unclassified, "conflict: the call whose result the step takes is gone")).v;
+            if (!plant.is(.runs_result_of_any_call)) if (!calls_mod.completed(c)) return out.refuse(.conflict, .unclassified, "conflict: the call whose result the step takes didn't complete");
+            result = c;
+        }
+        if (found) |call| {
             switch (call.v.state) {
                 // Refused for room, it has no start out: its step may give up.
                 .done, .refused, .no_action, .over_budget, .over_quota => {},
@@ -1517,10 +1546,19 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
     }
     var events = st.events.iterator();
     while (events.next() catch return error.Halt) |ev| try appendHist(view, n, &run, ev.event, ev.detail, ev.at_ms);
-    var outputs = st.outputs.iterator();
-    while (outputs.next() catch return error.Halt) |o| {
-        try view.put(OutFam, try outKey(view.arena, n.ns, n.run, o.step), .{ .v = .{ .outcome = o.outcome, .output = o.output } });
+    if (ends == null) {
+        var outputs = st.outputs.iterator();
+        while (outputs.next() catch return error.Halt) |o| {
+            try view.put(OutFam, try outKey(view.arena, n.ns, n.run, o.step), .{ .v = .{ .outcome = o.outcome, .output = o.output } });
+        }
+        if (result) |c| if (!plant.is(.runs_result_not_copied)) {
+            const step = if (plant.is(.runs_result_under_next_step)) st.step else c.step;
+            const o = calls_mod.outputOf(c);
+            try view.put(OutFam, try outKey(view.arena, n.ns, n.run, step), .{ .v = .{ .outcome = o.outcome, .output = o.output } });
+        };
     }
+    // Before the run moves on: its input and its steps' outputs go with it.
+    const output: ?[]const u8 = if (ends != null) try endOutput(view, n, &run, &st, result) else null;
     run.rev += 1;
     run.step = st.step;
     run.wait = st.wait;
@@ -1531,8 +1569,28 @@ fn applyStep(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64
     run.wait_timeout_to = st.wait_timeout_to;
     run.progress = st.progress;
     run.status = @backingInt(if (st.wait == .none) RunStatus.running else RunStatus.waiting);
-    if (ends) |status| return endRun(view, n, cmd.key, &run, status, if (st.has_output) st.output else null, .{ .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch, .tokens_milli = st.end_tokens_milli }, stamp_ms);
+    if (ends) |status| return endRun(view, n, cmd.key, &run, status, output, .{ .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch, .tokens_milli = st.end_tokens_milli }, stamp_ms);
     try view.put(RunFam, cmd.key, .{ .v = run });
+}
+
+/// The output an ending step `st` gives its run. A step's output is this
+/// step's own by value, else the result it takes, else what is kept from
+/// before: a step that just failed has `{}`, not an earlier lap's output.
+fn endOutput(view: *View, n: Named, run: *const Run.Value, st: *const Step.Value, result: ?calls_mod.Call.Value) ApplyError!?[]const u8 {
+    switch (st.output_of) {
+        .none => return null,
+        .value => return st.output,
+        .input => return run.input,
+        .step => {
+            if (!plant.is(.runs_output_skips_own)) {
+                var outputs = st.outputs.iterator();
+                while (outputs.next() catch return error.Halt) |o| if (std.mem.eql(u8, o.step, st.output)) return o.output;
+            }
+            if (result) |c| if (std.mem.eql(u8, c.step, st.output)) return calls_mod.outputOf(c).output;
+            const row = (try view.get(OutFam, try outKey(view.arena, n.ns, n.run, st.output))) orelse return null;
+            return row.v.output;
+        },
+    }
 }
 
 fn applyComplete(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ms: i64, out: *Result) ApplyError!void {
@@ -2051,8 +2109,9 @@ const Fixture = struct {
             .caller_slot = calls_mod.callerSlot(.default, spec.workflow),
             .workflow = spec.workflow,
             .ends = if (spec.ends) |e| @backingInt(e) else 0,
-            .has_output = spec.ends != null,
-            .output = if (spec.ends != null) "out" else "",
+            .takes_result = spec.takes_result,
+            .output_of = spec.output_of orelse if (spec.ends != null) .value else .none,
+            .output = spec.output orelse if (spec.ends != null) "out" else "",
             .call = spec.call,
             .takes = .{ .bytes = tw.written(), .count = @intCast(spec.takes.len) },
             .end_paced_ms = 0,
@@ -2224,6 +2283,10 @@ const StepSpec = struct {
     settles: []const u8 = "",
     progress: []const u8 = "",
     ends: ?RunStatus = null,
+    takes_result: bool = false,
+    /// By default an ending step's output is "out", by value.
+    output_of: ?OutputOf = null,
+    output: ?[]const u8 = null,
     call: []const u8 = "",
     workflow: []const u8 = "wf",
     output_step: []const u8 = "",
@@ -2875,6 +2938,52 @@ test "workflow runs machine: a step's call is recorded and its start sent with i
     try testing.expectEqual(Wait.none, f.get("r1").?.wait);
     // Its record went with it.
     try testing.expect(calls_mod.callOf(.{ .store = &f.store }, .default, slot, "a1") == null);
+}
+
+test "workflow runs machine: a step takes a result only from a call that completed, and keeps it under the call's step" {
+    const slot = calls_mod.callerSlot(.default, "wf");
+    const End = union(enum) { done: ae.DoneStatus, answer: ae.Answer, cleared, none };
+    for ([_]struct { end: End, kept: bool }{
+        .{ .end = .{ .done = .completed }, .kept = true },
+        .{ .end = .{ .done = .failed }, .kept = false },
+        .{ .end = .{ .done = .timed_out }, .kept = false },
+        .{ .end = .{ .answer = .over_quota }, .kept = false },
+        .{ .end = .{ .answer = .refused }, .kept = false },
+        .{ .end = .cleared, .kept = false },
+        .{ .end = .none, .kept = false },
+    }) |c| {
+        errdefer std.debug.print("end: {any}\n", .{c.end});
+        var f = Fixture.init();
+        defer f.deinit();
+        _ = try f.start("r1", "wf", "workflow_started", "", 1);
+        var cb: [ae.Call.max_size]u8 = undefined;
+        const call = try ae.Call.encodeInto(&cb, .{ .ns = NamespaceId.default.int(), .kind = .action, .caller_run = "r1", .caller_workflow = "wf", .step = "made", .target = "act", .version = "", .run = "a1", .input = "{}", .can_wait = false, .pace_tokens = 0, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false });
+        _ = try f.step("r1", .{ .rev = 0, .at = "made", .wait = .call, .wait_on = "a1", .call = call });
+        var db: [ae.Done.max_size]u8 = undefined;
+        switch (c.end) {
+            .done => |status| _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = status, .outcome = "", .result = "\"r\"", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false })),
+            .answer => |answer| _ = try f.answer(.call_reply, try ae.Reply.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .answer = answer, .why = null })),
+            .cleared => {
+                _ = try f.answer(.call_done, try ae.Done.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1", .status = .completed, .outcome = "", .result = "", .back_paced_ms = 0, .back_unpaced_ms = 0, .back_in_stretch = false, .back_tokens_milli = 0, .back_reported = false }));
+                _ = try f.answer(.step_call_clear, try ae.CallClear.encodeInto(&db, .{ .ns = NamespaceId.default.int(), .slot = slot, .run = "a1" }));
+            },
+            .none => {},
+        }
+        const got = try f.step("r1", .{ .rev = 1, .at = "next", .settles = "a1", .takes_result = true });
+        try testing.expectEqual(c.kept, got.refused() == null);
+        // Refused, it moved nothing.
+        if (!c.kept) {
+            try testing.expectEqual(@as(u64, 1), f.get("r1").?.rev);
+            continue;
+        }
+        const ok = try outKey(testing.allocator, .default, "r1", "made");
+        defer testing.allocator.free(ok);
+        const row = (try (view_mod.ReadView{ .store = &f.store }).get(OutFam, ok)).?.v;
+        try testing.expectEqualStrings("success", row.outcome);
+        try testing.expectEqualStrings("\"r\"", row.output);
+        // Nor without the call's end.
+        try testing.expect((try f.step("r1", .{ .rev = 2, .takes_result = true })).refused() != null);
+    }
 }
 
 test "workflow runs machine: a call settled refused stays refused when its run's end arrives after" {

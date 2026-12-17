@@ -886,21 +886,21 @@ test "e2e/workflow_pacing: a timer loop whose wait is longer than its pace's lap
     try testing.expect(!st.stdoutContains("failed"));
 }
 
-test "e2e/workflow_pacing: a child ended by a step too large to log, under a parent that calls it again, ends failed each time and its parent goes on at its pace" {
+test "e2e/workflow_pacing: a child ended by an output too large for its step, under a parent that calls it again, ends failed each time and its parent goes on at its pace" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 1 } });
     defer ctx.deinit();
     try ctx.exec(&.{ "namespace", "create", NS });
     try ctx.exec(&.{ "action", "register", "big", "-n", NS });
-    // An action result an answer may carry, but not the step that takes it
-    // with the step's other fields: that step can't be logged.
+    // Its output holds its action's result twice: more than a step can log.
     try create(ctx,
         \\{"kind":"Workflow","name":"bigkid","version":"1.0.0","lap_rate":16,
+        \\"output":"{\"a\":\"$.steps.start.output\",\"b\":\"$.steps.start.output\"}",
         \\"start":{"run":"@actions/big","transitions":{"success":"flo.Completed","failure":"flo.Failed"}}}
     , "e2e-pace-bigkid.yaml");
     var db: [1024]u8 = undefined;
     try create(ctx, try loopDef(&db, "bigpar", "bigkid", "\"lap_rate\":16,"), "e2e-pace-bigpar.yaml");
     try ctx.exec(&.{ "workflow", "start", "bigpar", "{}", "--run-id", "bp1", "-n", NS });
-    const result = try testing.allocator.alloc(u8, 63_000);
+    const result = try testing.allocator.alloc(u8, 40_000);
     defer testing.allocator.free(result);
     @memset(result, 'a');
     @memcpy(result[0..6], "{\"x\":\"");
@@ -939,7 +939,7 @@ test "e2e/workflow_pacing: a child ended by a step too large to log, under a par
     }
     for (seen[0..n]) |k| {
         const out = try ctx.execCapture(&.{ "workflow", "history", k, "--limit", "1000", "-n", NS });
-        try testing.expect(std.mem.indexOf(u8, out, "step record too large to log") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "; this step has room for ") != null);
     }
     // The parent goes on: waiting on its next kid, never past its pace.
     const laps = try eventsOf(ctx, "bp1", "step_started");

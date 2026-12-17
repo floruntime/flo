@@ -1186,6 +1186,72 @@ test "e2e/workflow: on many shards, a step whose action another shard owns resum
     for (runs) |run_id| try expectRunCompletes(ctx, run_id, 1500);
 }
 
+test "e2e/workflow: on 12 shards, a child's large result reaches its parent, whose next step takes it beside a large input" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 12 } });
+    defer ctx.deinit();
+    // The child's action is on another shard than the child, and the
+    // parent's on another than the parent.
+    var kb: [32]u8 = undefined;
+    const made = try actionPlaced(&kb, "big-made", "big-kid", false);
+    var nb: [32]u8 = undefined;
+    const next = try actionPlaced(&nb, "big-next", "big-parent", false);
+    for ([_][]const u8{ made, next }) |action| try ctx.exec(&.{ "action", "register", action });
+    const yaml = try std.fmt.allocPrint(testing.allocator,
+        \\kind: Workflow
+        \\name: big-kid
+        \\version: 1.0.0
+        \\output: "$.steps.start.output"
+        \\start:
+        \\  run: "@actions/{s}"
+        \\  transitions:
+        \\    success: flo.Completed
+        \\    failure: flo.Failed
+        \\
+    , .{made});
+    defer testing.allocator.free(yaml);
+    const kid = try writeTempYaml(testing.allocator, yaml, "big-kid.yaml");
+    defer cleanupTempFile(testing.allocator, kid);
+    try ctx.exec(&.{ "workflow", "create", "-f", kid });
+    const parent_yaml = try std.fmt.allocPrint(testing.allocator,
+        \\kind: Workflow
+        \\name: big-parent
+        \\version: 1.0.0
+        \\output: "$.steps.start.output"
+        \\start:
+        \\  run: "@workflow/big-kid"
+        \\  transitions:
+        \\    success: next
+        \\    failure: flo.Failed
+        \\steps:
+        \\  next:
+        \\    run: "@actions/{s}"
+        \\    transitions:
+        \\      success: flo.Completed
+        \\      failure: flo.Failed
+        \\
+    , .{next});
+    defer testing.allocator.free(parent_yaml);
+    const parent = try writeTempYaml(testing.allocator, parent_yaml, "big-parent.yaml");
+    defer cleanupTempFile(testing.allocator, parent);
+    try ctx.exec(&.{ "workflow", "create", "-f", parent });
+    // Together past a log entry.
+    const input = "\"" ++ comptime @import("stdx").repeat("i", 40_000) ++ "\"";
+    const result = "\"" ++ comptime @import("stdx").repeat("r", 60_000) ++ "\"";
+    try ctx.exec(&.{ "workflow", "start", "big-parent", input, "--run-id", "big-run" });
+    for ([_][]const u8{ made, next }, [_][]const u8{ result, "{}" }) |action, gives| {
+        var taken = try ctx.cli.run(&.{ "worker", "await", action, "--worker-id", "big-w", "--block", "5000" });
+        defer taken.deinit();
+        const id = extractTaskId(std.mem.trim(u8, taken.stdout, &std.ascii.whitespace)) orelse return error.AssertionFailed;
+        try testing.expect(std.mem.indexOf(u8, taken.stdout, input[1 .. input.len - 1]) != null);
+        try ctx.exec(&.{ "worker", "complete", id, "--worker-id", "big-w", "--result", gives });
+    }
+    try expectRunCompletes(ctx, "big-run", 5000);
+    // Its output is the child's result, whole: its history holds it.
+    const history = try ctx.execCapture(&.{ "workflow", "history", "big-run", "--limit", "1000" });
+    try testing.expect(std.mem.indexOf(u8, history, "workflow_output") != null);
+    try testing.expect(std.mem.indexOf(u8, history, result[1 .. result.len - 1]) != null);
+}
+
 test "e2e/workflow: on 4 shards, a run whose chosen id reads as another shard's slot is told when its action on a third shard ends" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
     defer ctx.deinit();
