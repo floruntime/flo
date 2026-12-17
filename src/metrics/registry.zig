@@ -193,7 +193,7 @@ pub const WorkflowMetrics = struct {
     steps_executed_total: Atomic(u64) = Atomic(u64).init(0),
     /// A step's call of an action not registered yet, asked for again.
     action_call_retries_total: Atomic(u64) = Atomic(u64).init(0),
-    /// Workflow steps' calls given up, refused for room: by runs, at the
+    /// Workflow steps' calls given up after waiting for room: by runs, at the
     /// namespace's run limit, its run-history quota or the shard's run
     /// budget; by memory, at the shard's memory share.
     calls_gave_up_runs_total: Atomic(u64) = Atomic(u64).init(0),
@@ -270,7 +270,9 @@ pub const WorkflowMetrics = struct {
         _ = self.steps_executed_total.fetchAdd(1, .monotonic);
     }
 
-    pub fn recordCallGaveUp(self: *WorkflowMetrics, by: enum { runs, memory }) void {
+    pub const GaveUp = enum { runs, memory };
+
+    pub fn recordCallGaveUp(self: *WorkflowMetrics, by: GaveUp) void {
         _ = switch (by) {
             .runs => &self.calls_gave_up_runs_total,
             .memory => &self.calls_gave_up_memory_total,
@@ -2211,7 +2213,7 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_action_call_retries_total Calls of an action not registered yet, asked for again\n", .{});
     try writer.print("# TYPE flo_workflow_action_call_retries_total counter\n", .{});
     try writer.print("flo_workflow_action_call_retries_total {d}\n", .{snapshot.action_call_retries_total});
-    try writer.print("# HELP flo_workflow_calls_gave_up_total Workflow steps' calls given up, refused for room: by runs, at the namespace's run limit or run-history quota or the shard's run budget; by memory, at the shard's memory share\n", .{});
+    try writer.print("# HELP flo_workflow_calls_gave_up_total Workflow steps' calls given up after waiting for room: by runs, at the namespace's run limit or run-history quota or the shard's run budget; by memory, at the shard's memory share\n", .{});
     try writer.print("# TYPE flo_workflow_calls_gave_up_total counter\n", .{});
     try writer.print("flo_workflow_calls_gave_up_total{{by=\"runs\"}} {d}\n", .{snapshot.calls_gave_up_runs_total});
     try writer.print("flo_workflow_calls_gave_up_total{{by=\"memory\"}} {d}\n", .{snapshot.calls_gave_up_memory_total});

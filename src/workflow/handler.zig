@@ -77,6 +77,8 @@ const bulk = @import("../stream/runs_delete.zig");
 const waiter_pool_mod = @import("../node/waiter_pool.zig");
 const runs_machine = @import("runs_machine.zig");
 const progress_mod = @import("progress.zig");
+const metrics_registry = @import("../metrics/registry.zig");
+const GaveUp = metrics_registry.WorkflowMetrics.GaveUp;
 const pacing = @import("pacing.zig");
 const start_rate = @import("start_rate.zig");
 const children_mod = runs_machine;
@@ -483,6 +485,9 @@ pub const WorkflowHandler = struct {
         /// How long the step's calls have waited for room in all
         /// (`ROOM_WAIT_MS`).
         room_waited_ms: u32 = 0,
+        /// The step being decided gives up a call that waited for room:
+        /// counted once the step is logged.
+        call_gave_up: ?GaveUp = null,
         /// When this leader may next ask again for that call, and the index
         /// of the last time it did: until that applies, the step waits on
         /// it, so it can't give up as the start goes out again.
@@ -3392,6 +3397,11 @@ pub const WorkflowHandler = struct {
     /// room, which later ones find on their last ask. Without an end, live
     /// parents can fill a limit while each waits for a child with no room
     /// to start, and none of them ever ends.
+    ///
+    /// Room goes to whoever asks next, and a new call asks at once: under
+    /// steady calls an old one, minutes from its next ask, may give up while
+    /// newer ones pass. Asking more often would narrow that, but a shard may
+    /// hold tens of thousands waiting, and each ask is logged.
     pub const ROOM_WAIT_MS: u32 = 15 * 60_000;
     pub const ROOM_SPREAD_MS: u32 = 60_000;
     /// With that spent, how long after a refusal the step takes it: its
@@ -4011,7 +4021,8 @@ pub const WorkflowHandler = struct {
             std.fmt.bufPrint(&rb, "{s}; waited {d} s for room", .{ refusedWhy(call), run.room_waited_ms / 1000 }) catch refusedWhy(call)
         else
             refusedWhy(call);
-        if (for_room) if (shard.metrics_registry) |m| m.workflow.recordCallGaveUp(if (call.?.state == .over_quota) .runs else .memory);
+        // One that may not wait for memory (`callSettled`) gave up nothing.
+        if (for_room) run.call_gave_up = if (call.?.state == .over_quota) .runs else if (call.?.can_wait or child) .memory else null;
         // Its run started: the next call's wait for room is its own.
         if (call) |c| if (c.state == .done) {
             run.room_waited_ms = 0;
@@ -4367,6 +4378,7 @@ pub const WorkflowHandler = struct {
         // Its lap is logged: the next is the pace's only if put off again.
         if (self.paced_runs.fetchRemove(run_key)) |e| self.allocator.free(e.key);
         self.applyPlanEffects(shard, run);
+        if (run.call_gave_up) |by| if (shard.metrics_registry) |m| m.workflow.recordCallGaveUp(by);
         const owned = self.allocator.dupe(u8, run_key) catch return .logged;
         const gop = self.stepping.getOrPut(self.allocator, owned) catch {
             self.allocator.free(owned);
@@ -11828,7 +11840,7 @@ const RoomTest = struct {
     handler: WorkflowHandler = undefined,
     actions: ActionsHandler = undefined,
     shard: Shard = undefined,
-    registry: @import("../metrics/registry.zig").MetricsRegistry = undefined,
+    registry: metrics_registry.MetricsRegistry = undefined,
     now: i64 = 0,
     idle: usize = 0,
     passes: usize = 0,
@@ -11839,6 +11851,8 @@ const RoomTest = struct {
         t.handler = WorkflowHandler.init(testing.allocator);
         t.actions = ActionsHandler.init(testing.allocator);
         t.shard = try createTestShard(&t.actions);
+        t.registry = .init(testing.allocator);
+        t.shard.metrics_registry = &t.registry;
         t.handler.store = &t.shard.defaultPartition().store;
         t.handler.history = t.shard.stream_handler;
         t.shard.workflow_handler = &t.handler;
@@ -11862,6 +11876,7 @@ const RoomTest = struct {
         destroyTestShard(&t.shard);
         t.actions.deinit();
         t.handler.deinit();
+        t.registry.deinit();
     }
 
     /// The namespace's runs at their limit, or holding nothing else.
@@ -12195,6 +12210,44 @@ test "a step's wait for room: a child refused for its shard's memory, then at it
     _ = try t.toEnd(80);
     try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
     try testing.expectEqual(@as(usize, 1), t.events("child_refused", "for room"));
+}
+
+test "a step's wait for room: a call given up is counted once, when the step that gives it up is logged; one that could never wait isn't" {
+    var t: RoomTest = .{};
+    try t.init(roomDef("@workflow/kid-wf", "0"));
+    defer t.deinit();
+    const m = &t.registry.workflow;
+    t.begin();
+    const deadline = WorkflowHandler.roomDeadlineMs("run-r");
+    while (try t.waited() < deadline or t.call().?.state != .over_quota) try t.next();
+    t.now += 1_000;
+    // Its step isn't logged: a full log, pass after pass.
+    _ = t.handler.takeRun(&t.shard, RoomTest.KEY).?;
+    const role = t.shard.raft_node.role;
+    t.shard.raft_node.role = .follower;
+    t.handler.resumeFromAction(&t.shard, RoomTest.KEY, t.now);
+    _ = t.handler.commitRun(&t.shard, RoomTest.KEY);
+    t.shard.raft_node.role = role;
+    try testing.expectEqual(WorkflowHandler.RunStatus.waiting, t.status());
+    try testing.expectEqual(@as(u64, 0), m.calls_gave_up_runs_total.load(.monotonic));
+    _ = try t.toEnd(8);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
+    try testing.expectEqual(@as(u64, 1), m.calls_gave_up_runs_total.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), m.calls_gave_up_memory_total.load(.monotonic));
+
+    // A plan's first of two executors doesn't wait for memory; its last does.
+    var p: RoomTest = .{};
+    try p.init("{\"kind\":\"Workflow\",\"name\":\"room-wf\",\"version\":\"1.0.0\",\"plans\":{\"p\":{\"executors\":[" ++
+        "{\"name\":\"a\",\"run\":\"@actions/step-a\"},{\"name\":\"b\",\"run\":\"@actions/step-b\"}]}}," ++
+        "\"start\":{\"run\":\"@plan/p\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}");
+    defer p.deinit();
+    try p.full(false);
+    try @import("../settings/machine.zig").bindForTest(&p.shard.defaultPartition().store, 1);
+    p.begin();
+    _ = try p.toEnd(80);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, p.status());
+    try testing.expectEqual(@as(usize, 2), p.events("action_refused", ""));
+    try testing.expectEqual(@as(u64, 1), p.registry.workflow.calls_gave_up_memory_total.load(.monotonic));
 }
 
 test "a step's wait for room: where the bound is too small to keep any for calls, a parent that fills it fails when its wait is spent, and its room comes back" {
