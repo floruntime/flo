@@ -10657,6 +10657,8 @@ test "runs parked on actions never registered cost no step per tick, and don't h
     handler.store = &shard.defaultPartition().store;
     handler.history = shard.stream_handler;
     shard.workflow_handler = &handler;
+    // Its clock stands still: no retry comes due however slow the machine.
+    handler.test_now_ms = @import("stdx").time.milliTimestamp();
     // They wait an hour for their action to be registered.
     actions.missing_action_wait_ms = 3_600_000;
     createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
