@@ -32,6 +32,10 @@ value and version.
 What it can't show: a missing fsync. The kernel keeps what a killed process
 wrote; only a power cut loses that. The unit tests hold the order of the syncs.
 
+--mode async_flush --keys 8 is what holds the writer's wait for its log: with
+560 keys a snapshot takes longer to write than the second between flushes, so
+the log is on disk before the root with or without the wait.
+
 --judge sync on an async_flush server is the test of the test: it must fail.
 Needs a Debug build: an optimized one's stack lacks the steps' names.
 """
@@ -43,6 +47,7 @@ ap.add_argument("--judge", choices=["sync", "async_flush"])
 ap.add_argument("--rounds", type=int, default=5, help="kills wanted at each step")
 ap.add_argument("--seed", type=int, default=1)
 ap.add_argument("--flo", default="zig-out/bin/flo")
+ap.add_argument("--keys", type=int, default=560, help="keys written, at least 8; with few a snapshot is written faster than the log is flushed")
 ap.add_argument("--only", help="one step, by a part of its name")
 args = ap.parse_args()
 JUDGE = args.judge or args.mode
@@ -52,7 +57,7 @@ DIR = f"/tmp/flo-snapshot-kill-{os.getpid()}"
 DATA, LOG, CONFIG = DIR + "/data", DIR + "/log", DIR + "/flo.toml"
 SNAPS, SEGS = DATA + "/00000/snapshots", DATA + "/00000/segs"
 COPY, OFF_CONFIG = DIR + "/copy", DIR + "/off.toml"
-WRITERS, KEYS, SIZE = 8, 560, 100 << 10
+WRITERS, KEYS, SIZE = 8, args.keys, 100 << 10
 FLUSH_EVERY_S = 1.0  # the task `segment_flush`, src/node/shard.zig
 MAY_LOSE_S = FLUSH_EVERY_S + 1.0  # and one flush, on a busy machine
 
