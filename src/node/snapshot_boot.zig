@@ -118,7 +118,8 @@ pub const Aside = struct {
         past_cut,
         /// The log holds another entry at its index.
         changed,
-        /// The cut drops a repair, and this may hold its effect.
+        /// The log won't hold a repair it did, or may have, and this may
+        /// hold its effect.
         repair_undone,
     },
 };
@@ -133,12 +134,15 @@ pub const Asides = union(enum) {
 /// what a start would find. Changes nothing. Every root at or below the cut
 /// is held to the log, where a start stops at the first it can use.
 ///
-/// `all`: the cut undoes a repair. A snapshot taken after the repair was
-/// made known, and below where it is logged, was taken with the entry
-/// skipped: started from, it would leave out what a replay applies. Which
-/// ones were can't be told from their roots, so every one goes. They only
-/// save time.
-pub fn toSetAside(a: Allocator, shard_dir: []const u8, shard_id: u16, format: u32, after: u64, all: bool, log: Log) Allocator.Error!Asides {
+/// `undoes`: the cut undoes a repair, or may. A snapshot taken after the
+/// repair was made known, and below where it is logged, was taken with the
+/// entry skipped: started from, it would leave out what a replay applies.
+/// Which ones were can't be told from their roots, so every one goes. They
+/// only save time. The same where one is past `last`, the log's last entry
+/// before the cut: the log lost its tail, and a repair in it can't be named.
+/// That one is the proof, so it is renamed last: a run stopped before it
+/// leaves the next one what it needs.
+pub fn toSetAside(a: Allocator, shard_dir: []const u8, shard_id: u16, format: u32, after: u64, last: u64, undoes: bool, log: Log) Allocator.Error!Asides {
     const listed = listing(a, shard_dir);
     var open = switch (listed) {
         .found => |o| o,
@@ -148,6 +152,9 @@ pub fn toSetAside(a: Allocator, shard_dir: []const u8, shard_id: u16, format: u3
     defer open.deinit(a);
     var out: std.ArrayListUnmanaged(Aside) = .empty;
     defer out.deinit(a);
+    const all = undoes or for (open.list) |f| {
+        if (f.root == .rooted and f.s > last) break true;
+    } else false;
     for (open.list) |f| {
         switch (f.root) {
             .rooted => {},

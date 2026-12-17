@@ -226,8 +226,10 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\
                     \\A repair after the cut that skips an entry before it would be dropped
                     \\too, and that entry would run again: salvage refuses, unless
-                    \\--undo-repairs says to. A cut that undoes a repair, or may, also sets
-                    \\every snapshot of the shard aside: one may hold the repair's effect.
+                    \\--undo-repairs says to. So it does where a segment is missing, since
+                    \\it may have held one. A cut that undoes a repair, or may, also sets
+                    \\every snapshot of the shard aside: one may hold the repair's effect. A
+                    \\log that lost its end, as a snapshot past it shows, has that done too.
                     \\
                     \\A snapshot of entries the log won't hold, or holds otherwise, keeps the
                     \\shard offline too. Those are renamed to end in .aside, never deleted.
@@ -1090,7 +1092,10 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     if (r.pending_cut) |j| ctx.print("note:        a cut after {d} is pending\n", .{j});
 
     const asides: []const offline.Aside = switch (offline.snapshotsToSetAside(ctx.allocator, dir, shard, &r, after) catch |err|
-        return outcome.localRefusal(ctx, "cannot look for shard {d}'s snapshots: {}; nothing was cut", .{ shard, err })) {
+        return if (err == error.SnapshotNotSetAside)
+            outcome.localRefusal(ctx, "shard {d}'s snapshots directory could not be synced, so one an earlier salvage set aside may come back; nothing was cut. Run salvage again", .{shard})
+        else
+            outcome.localRefusal(ctx, "cannot look for shard {d}'s snapshots: {}; nothing was cut", .{ shard, err })) {
         .list => |l| l,
         .refuse => |why| return if (why == .blocked)
             outcome.localRetryable(ctx, "shard {d}: {f}. Nothing was cut", .{ shard, why })
@@ -1115,14 +1120,15 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     const undone = r.undone(after, undone_buf);
     for (undone) |sk| ctx.print("repair:      the cut drops the repair at entry {d}, which skips entry {d}: entry {d} applies again at the next start, or the shard halts on it\n", .{ sk.at, sk.skipped, sk.skipped });
     if (r.skips_unread) ctx.print("repair:      past the damage, a segment that holds a repair won't read: the cut drops it, and the entry it skips may apply again\n", .{});
+    if (r.hole) ctx.print("repair:      past the damage, a segment is missing and may have held a repair: an entry it skipped may apply again\n", .{});
     if (r.unreadable_headers > 0 and !r.skips_unread) ctx.print("note:        a segment whose header won't read may hold a repair this can't name\n", .{});
-    if ((undone.len > 0 or r.skips_unread) and !ctx.getBool("undo-repairs")) {
-        return outcome.localRefusal(ctx, "the cut would undo a repair (above); run again with --undo-repairs to cut anyway, or keep more with a higher --truncate-after", .{});
+    if ((undone.len > 0 or r.skips_unread or r.hole) and !ctx.getBool("undo-repairs")) {
+        return outcome.localRefusal(ctx, "the cut would undo a repair, or may (above); run again with --undo-repairs to cut anyway, or keep more with a higher --truncate-after", .{});
     }
     for (asides) |x| switch (x.why) {
         .past_cut => ctx.print("snapshot:    the one at entry {d} holds the state through it, which the log won't: set aside, not deleted\n", .{x.s}),
         .changed => ctx.print("snapshot:    the one at entry {d} was taken of another entry than the log holds there: set aside, not deleted\n", .{x.s}),
-        .repair_undone => ctx.print("snapshot:    the one at entry {d} may hold the effect of a repair the cut drops: set aside, not deleted\n", .{x.s}),
+        .repair_undone => ctx.print("snapshot:    the one at entry {d} may hold the effect of a repair the log won't hold: set aside, not deleted\n", .{x.s}),
     };
     var loss_buf: [400]u8 = undefined;
     if (what == .cut) ctx.print("\nWARNING: {s}\n", .{offline.lossText(&loss_buf, &r, after, shard)});

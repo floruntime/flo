@@ -203,6 +203,52 @@ test "e2e/salvage: a cut that drops a repair of an entry it keeps is refused unl
     try testing.expectEqualStrings("halted", try shardState(ctx.server.metrics_port, &state_buf));
 }
 
+test "e2e/salvage: a cut below a missing segment is refused unless told to undo the repair it may have held" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .shards = 1, .durability = .sync, .metrics_enabled = true, .faults = true },
+    });
+    defer ctx.deinit();
+    try sealEachFlush(ctx);
+    for ([_][]const u8{ "kept1", "kept2", "lost1", "lost2" }) |k| try ctx.exec(&.{ "kv", "set", k, "v" });
+    ctx.server.stop();
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (names.items) |n| testing.allocator.free(n);
+        names.deinit(testing.allocator);
+    }
+    const segs = try segments(ctx, &names);
+    defer testing.allocator.free(segs);
+    const gone = names.items[names.items.len - 2];
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ segs, gone });
+    defer testing.allocator.free(path);
+    try stdx.fs.deleteFile(path);
+    var keep_buf: [24]u8 = undefined;
+    const keep = try std.fmt.bufPrint(&keep_buf, "{d}", .{try std.fmt.parseInt(u64, gone[0 .. gone.len - ".flseg".len], 10) - 1});
+    {
+        var refused = try salvage(ctx, keep, true);
+        defer refused.deinit();
+        try testing.expect(refused.exit_code != 0);
+        try testing.expect(refused.stdoutContains("a segment is missing and may have held a repair"));
+        try testing.expect(refused.contains("--undo-repairs"));
+        try testing.expect(!refused.stdoutContains("now ends at entry"));
+    }
+    {
+        const offline = try CliRunner.init(testing.allocator, ctx.server.flo_binary, "127.0.0.1:1");
+        defer offline.deinit();
+        var done = try offline.runRaw(&.{ "server", "salvage", "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0", "--truncate-after", keep, "--undo-repairs", "--yes" });
+        defer done.deinit();
+        try testing.expectEqual(@as(u8, 0), done.exit_code);
+        try testing.expect(done.stdoutContains("now ends at entry"));
+    }
+    try ctx.restartServer();
+    var state_buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("ok", try shardState(ctx.server.metrics_port, &state_buf));
+    try testing.expectEqualStrings("v", try ctx.execCapture(&.{ "kv", "get", "kept2" }));
+    var r = try ctx.execResult(&.{ "kv", "get", "lost1" });
+    defer r.deinit();
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, r.stderr, "\n"), "[not_found/not_found]"));
+}
+
 /// Spoil the header of shard 0's second-to-last segment; returns the first
 /// index it held.
 fn spoilSecondLast(ctx: *stdx.testing.TestContext) !u64 {

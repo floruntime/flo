@@ -45562,8 +45562,38 @@ test "Shard: a salvage whose rename didn't reach the disk cuts nothing, and the 
     files_mod.test_steps = &steps;
     defer files_mod.test_steps = null;
     try std.testing.expectEqual(@as(usize, 0), try salvageTo(&t, at[1] - 1));
-    try std.testing.expectEqualSlices(files_mod.Step, &.{.snapshots_dir_synced}, steps.items);
+    // As none was found to rename, and before the cut.
+    try std.testing.expectEqualSlices(files_mod.Step, &.{ .snapshots_dir_synced, .snapshots_dir_synced }, steps.items);
     try uncut(dir, at[1] - 1);
+}
+
+test "Shard: where nothing is cut, a salvage whose rename didn't reach the disk is finished by the next, which syncs it before it says nothing is left" {
+    const files_mod = @import("../storage/snapshot_files.zig");
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const at = try twoSnapshots(&t, .sync);
+    var b1: [std.fs.max_path_bytes:0]u8 = undefined;
+    var b2: [std.fs.max_path_bytes:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.rename(try t.path(&b1, "/{d:0>20}", .{at[1]}), try t.path(&b2, "/{d:0>20}", .{at[1] + 1_000_000})));
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    var r = try offline_mod.readable(std.testing.allocator, try offline_mod.shardDir(&db, t.data_dir, 0));
+    defer r.deinit(std.testing.allocator);
+    defer files_mod.test_sync_fails = null;
+    // Each renames one and fails to sync it, the proof last; then one with
+    // none left to rename.
+    for ([_][2]bool{ .{ true, false }, .{ true, true }, .{ true, true } }) |gone| {
+        files_mod.test_sync_fails = .snapshots_dir_synced;
+        try std.testing.expectError(error.SnapshotNotSetAside, salvageTo(&t, r.last_index));
+        try std.testing.expectEqual(@as(?files_mod.Step, null), files_mod.test_sync_fails);
+        for ([_]u64{ at[0], at[1] + 1_000_000 }, gone) |s, is| try std.testing.expectEqual(is, try t.exists("/{d:0>20}.aside/root", .{s}));
+    }
+    var steps: std.ArrayListUnmanaged(files_mod.Step) = .empty;
+    defer steps.deinit(std.testing.allocator);
+    files_mod.test_steps = &steps;
+    defer files_mod.test_steps = null;
+    try std.testing.expectError(error.NothingToCut, salvageTo(&t, r.last_index));
+    try std.testing.expectEqualSlices(files_mod.Step, &.{.snapshots_dir_synced}, steps.items);
 }
 
 test "Shard: a salvage that undoes a repair, or may undo one in a segment it can't read, sets every snapshot aside, so a start with them on ends where a replay does" {
@@ -45615,6 +45645,63 @@ test "Shard: a salvage that undoes a repair, or may undo one in a segment it can
         // Keeps the halted entry and the snapshot past it, and drops the repair.
         try std.testing.expectEqual(@as(usize, 2), try salvageTo(&t, at.between));
         for ([_]u64{ at.older, at.between }) |s| try std.testing.expect(try t.exists("/{d:0>20}.aside/root", .{s}));
+        const loaded = try Started.of(&t, .on, &from);
+        try std.testing.expectEqual(@as(u64, 0), from);
+        try std.testing.expectEqual(@as(?u64, at.halt), loaded.halted);
+        try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
+    }
+}
+
+test "Shard: where the segment that held a repair is gone, from the log's middle or with its end, a salvage sets every snapshot aside, so a start with them on ends where a replay does" {
+    const fs = @import("stdx").fs;
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |middle| {
+        errdefer std.debug.print("gone from the middle: {}\n", .{middle});
+        var t: SnapTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const at = try snapshotBetweenHaltAndRepair(&t);
+        const segs = try std.fmt.allocPrint(a, "{s}/00000/segs", .{t.data_dir});
+        defer a.free(segs);
+        // Through the snapshot before the repair; through the repair; the
+        // rest, with a snapshot of its own.
+        var parts: [3]SegmentWriter = undefined;
+        for (&parts) |*w| w.* = SegmentWriter.init(a, 0);
+        defer for (&parts) |*w| w.deinit();
+        var newest: u64 = 0;
+        {
+            var sh = try t.open(.sync, .write);
+            defer sh.deinit();
+            _ = sh.applyCommitted();
+            newest = (try t.writeToBar(&sh, 60)).?;
+            try SnapTest.finish(&sh);
+            try sh.flushSegmentToDisk();
+            var buf: [4096]u8 = undefined;
+            var repaired = false;
+            for (1..sh.raft_node.log.lastIndex() + 1) |k| {
+                const e = sh.raft_node.log.getEntryCopy(k, &buf).?;
+                try parts[if (k <= at.between) 0 else if (repaired) 2 else 1].addEntry(&e);
+                if (k > at.between and e.header.entry_type == @backingInt(entry_mod.EntryType.repair_skip)) repaired = true;
+            }
+            try std.testing.expect(repaired and newest >= parts[2].first_index);
+        }
+        try deleteSegments(&t);
+        try fs.makePath(segs);
+        for (&parts, 0..) |*w, i| {
+            if (i == 1 or (i == 2 and !middle)) continue;
+            w.commit_index_at_seal = w.last_index;
+            try w.writeToFile(segs);
+        }
+        var db: [std.fs.max_path_bytes]u8 = undefined;
+        var r = try offline_mod.readable(a, try offline_mod.shardDir(&db, t.data_dir, 0));
+        defer r.deinit(a);
+        // Nothing that reads names the repair.
+        try std.testing.expectEqual(at.between, r.through);
+        try std.testing.expectEqual(middle, r.hole);
+        try std.testing.expect(!r.skips_unread and r.unreadable_headers == 0 and r.skips.items.len == 0);
+        try std.testing.expectEqual(@as(usize, 2), try salvageTo(&t, at.between));
+        for ([_]u64{ at.between, newest }) |s| try std.testing.expect(try t.exists("/{d:0>20}.aside/root", .{s}));
+        var from: u64 = 0;
         const loaded = try Started.of(&t, .on, &from);
         try std.testing.expectEqual(@as(u64, 0), from);
         try std.testing.expectEqual(@as(?u64, at.halt), loaded.halted);
@@ -45736,10 +45823,11 @@ test "Shard: where only snapshots keep a shard offline, a salvage sets them asid
         // where to cut instead of that there is nothing to do.
         for ([_]u64{ r.last_index + 1, at[1] + 2_000_000 }) |past|
             try std.testing.expectError(if (no_log) error.NoLogButSnapshots else error.EndsBelowSnapshots, salvageTo(&t, past));
-        try std.testing.expectEqual(@as(usize, if (no_log) 2 else 1), try salvageTo(&t, r.last_index));
+        // The older too: a repair may have gone with the entries between.
+        try std.testing.expectEqual(@as(usize, 2), try salvageTo(&t, r.last_index));
         const got = try Started.of(&t, .on, &from);
         try std.testing.expectEqual(@as(?silent_loss.Path, null), got.offline);
-        try std.testing.expectEqual(if (no_log) 0 else at[0], from);
+        try std.testing.expectEqual(@as(u64, 0), from);
         if (!no_log) try std.testing.expectEqualDeep(whole, got);
         // Nothing is left to do, and it says so.
         try std.testing.expectError(if (no_log) error.NoLog else error.NothingToCut, salvageTo(&t, r.last_index));

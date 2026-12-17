@@ -290,6 +290,9 @@ pub const Readable = struct {
     /// Past the damage, a file whose header says it holds a skip won't
     /// read: what it skips is unknown.
     skips_unread: bool = false,
+    /// No segment holds some entries below ones that are held: what they
+    /// were, a repair perhaps, is unknown.
+    hole: bool = false,
 
     /// A skip at index `at` of the entry at `skipped`.
     pub const SkipAt = struct { at: u64, skipped: u64 };
@@ -312,11 +315,12 @@ pub const Readable = struct {
     }
 
     /// Whether a cut after `after` drops a repair of an entry it keeps, or
-    /// may: one in a segment that won't read can't be named. With such a
-    /// segment nor can a snapshot be held to the log's entry at its index.
+    /// may: one in a segment that won't read, or is gone, can't be named.
+    /// With such a segment nor can a snapshot be held to the log's entry at
+    /// its index.
     pub fn mayUndo(self: *const Readable, after: u64) bool {
         for (self.skips.items) |sk| if (sk.at > after and sk.skipped <= after) return true;
-        return self.skips_unread or self.unreadable_headers > 0;
+        return self.skips_unread or self.unreadable_headers > 0 or self.hole;
     }
 
     pub fn damage(self: *const Readable) ?[]const u8 {
@@ -390,6 +394,7 @@ pub fn readable(allocator: std.mem.Allocator, dir: []const u8) !Readable {
         // which copy is the log.
         if (r.pending_cut == null and i > 0 and !files[i - 1].unreadable and f.first_index <= files[i - 1].last_index)
             return error.OverlappingSegments;
+        if (i > 0 and !files[i - 1].unreadable and files[i - 1].last_index < end and f.first_index > files[i - 1].last_index + 1) r.hole = true;
     }
     r.first_index = files[0].first_index;
     // Nothing drops a log's start, a snapshot's neither, so one that doesn't
@@ -505,7 +510,8 @@ pub const Aside = snapshot_boot.Aside;
 
 /// The stopped shard's snapshots a salvage after `after` sets aside: those
 /// that would keep the shard offline, and every one when the cut may undo a
-/// repair. `r` is `readable(dir)`. Changes nothing; free the list.
+/// repair, or the log lost its tail. `r` is `readable(dir)`. Renames
+/// nothing; free the list.
 pub fn snapshotsToSetAside(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *const Readable, after: u64) !snapshot_boot.Asides {
     // Where the log ends short of `after`, its end is what a start holds
     // them to.
@@ -528,7 +534,12 @@ pub fn snapshotsToSetAside(allocator: std.mem.Allocator, dir: []const u8, shard:
     const arena = try allocator.alloc(u8, 4 * 1024 * 1024);
     defer allocator.free(arena);
     var look: Look = .{ .dl = &dl, .arena = arena };
-    return snapshot_boot.toSetAside(allocator, dir, shard, data_format.CURRENT, end, r.mayUndo(after), .{ .ctx = &look, .last = end, .entryAt = Look.entryAt });
+    const found = try snapshot_boot.toSetAside(allocator, dir, shard, data_format.CURRENT, end, r.last_index, r.mayUndo(after), .{ .ctx = &look, .last = end, .entryAt = Look.entryAt });
+    // With none left an earlier run may have renamed the last and not synced
+    // it, and where nothing is left to cut either, `salvage` stops before it
+    // would.
+    if (found == .list and found.list.len == 0) snapshot_files.syncNames(dir) catch return error.SnapshotNotSetAside;
+    return found;
 }
 
 pub const SalvageCutError = error{ NoLog, NoLogButSnapshots, EndsBelowSnapshots, KeepsNothing, PastReadable, NothingToCut, PendingCutLower };
