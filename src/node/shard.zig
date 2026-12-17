@@ -12016,7 +12016,7 @@ fn logStart(shard_id: u16, boot: *const Shard.Boot, start: *const snapshot_boot.
     for (bad) |b| log.warn("shard {d}: the snapshot at {d} can't be started from: {s}", .{ shard_id, b.s, b.why.text() });
     switch (start.from) {
         .none => {},
-        .snapshot, .older_snapshot => log.info("shard {d}: started from the snapshot at {d}, with {d} entries after it, in {d} ms; the log at or below it was not checked", .{ shard_id, start.index, start.entries_after, took_ms }),
+        .snapshot, .older_snapshot => log.info("shard {d}: started from the snapshot at {d}, with {d} entries after it, in {d} ms; the sealed segments at or below it were not checked", .{ shard_id, start.index, start.entries_after, took_ms }),
         .whole_log => log.info("shard {d}: there is no snapshot yet; replayed the whole log, {d} entries, in {d} ms", .{ shard_id, start.entries_after, took_ms }),
         .whole_log_no_good => log.warn("shard {d}: no snapshot could be used; replayed the whole log, {d} entries, in {d} ms", .{ shard_id, start.entries_after, took_ms }),
     }
@@ -12079,8 +12079,12 @@ fn replaySegments(
     var prod: PartitionReplay = .{ .partition = partition, .raft = raft, .marker = marker, .losses = losses, .shard_id = shard_id };
     const ctx: ReplayCtx = .{ .raft_log = raft_log, .snapshot_at = from.applied_through, .watermark = watermark, .skips = skips, .shard_id = shard_id, .apply = prod.applier() };
     for (files) |sf| {
-        // Its state is in the snapshot: nothing in it would be used.
-        if (sf.last_index <= from.applied_through) continue;
+        // Its state is in the snapshot: nothing in it would be used. One not
+        // sealed is read for its entries' checks alone: recovery leaves
+        // damage there for this to report. Unreported, the next seal would
+        // checksum it as good, and with a mark that lags, the next flush
+        // would write over the synced entries past it.
+        if (sf.sealed and sf.last_index <= from.applied_through) continue;
         // Before reading and checksumming a whole segment it would not use.
         if (boot.cancelled()) {
             out.cancelled = true;
@@ -12145,13 +12149,16 @@ fn replaySegmentFile(
             out.cancelled = true;
             return;
         }
-        out.entries += 1;
-        if (boot.health) |slot| slot.replay_index.store(seg_entry.header.index, .monotonic);
-        if (out.entries % 4096 == 0) {
-            const now = Shard.nowMs();
-            if (now >= out.next_line_ms) {
-                out.next_line_ms = now + REPLAY_PROGRESS_MS;
-                log.info("shard {d} replaying: index {d} of {d}", .{ ctx.shard_id, seg_entry.header.index, last });
+        // One the snapshot covers is checked, not replayed.
+        if (seg_entry.header.index > ctx.snapshot_at) {
+            out.entries += 1;
+            if (boot.health) |slot| slot.replay_index.store(seg_entry.header.index, .monotonic);
+            if (out.entries % 4096 == 0) {
+                const now = Shard.nowMs();
+                if (now >= out.next_line_ms) {
+                    out.next_line_ms = now + REPLAY_PROGRESS_MS;
+                    log.info("shard {d} replaying: index {d} of {d}", .{ ctx.shard_id, seg_entry.header.index, last });
+                }
             }
         }
 
@@ -45434,6 +45441,95 @@ test "Shard: a repair that fails its check in a segment never sealed is damage, 
         // Found before a snapshot was chosen: none is said to be no good.
         try std.testing.expectEqual(@as(u32, 0), sh.start.no_good_total);
         if (how == .on) try std.testing.expect(std.mem.endsWith(u8, sh.offline.?.reason(), "a replay of the whole log would stop there too"));
+    }
+}
+
+test "Shard: damage in a segment never sealed that ends at the snapshot takes the shard offline, and what was synced past a mark that lags is not written over" {
+    const fs = @import("stdx").fs;
+    const a = std.testing.allocator;
+    const header = @import("../storage/ual/segment.zig").HEADER_SIZE;
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var path: []u8 = &.{};
+    defer a.free(path);
+    // The segment as it was flushed through the snapshot, and one flush on.
+    var flushed: [2][]u8 = .{ &.{}, &.{} };
+    defer for (flushed) |b| a.free(b);
+    var s: u64 = 0;
+    var last: u64 = 0;
+    var damage: usize = 0;
+    {
+        var sh = try t.open(.sync, .write);
+        defer sh.deinit();
+        const payload = @as([200]u8, @splat('s'));
+        // Each applied before the next, so the bar is the log's last entry.
+        while (sh.snapshot_window == null) : (t.keys += 1) {
+            try std.testing.expect(t.keys < 60);
+            if (t.keys % 2 == 0) {
+                _ = try KVHandler.testProposePut(&sh, "k", "v");
+            } else _ = try sh.stream_handler.appendPayloadToStream("s", "default", &payload);
+            _ = sh.applyCommitted();
+        }
+        s = sh.snapshot_window.?.s;
+        try SnapTest.finish(&sh);
+        try std.testing.expectEqual(s, sh.snapshot_writer.?.last_root);
+        for (&flushed) |*bytes| {
+            try sh.flushSegmentToDisk();
+            const files = try sh.durable_log.?.segments();
+            const newest = files[files.len - 1];
+            try std.testing.expect(!newest.sealed);
+            if (last == 0) {
+                try std.testing.expectEqual(s, newest.last_index);
+                path = try a.dupe(u8, newest.path);
+                const opened = try SegmentReader.initFromFile(a, path);
+                defer a.free(opened.buf);
+                damage = header + opened.reader.findOffset(s - 1).? + entry_mod.HEADER_SIZE;
+                _ = try KVHandler.testProposePut(&sh, "past", "v");
+                _ = sh.applyCommitted();
+            } else {
+                try std.testing.expectEqualStrings(path, newest.path);
+                try std.testing.expect(newest.last_index > s);
+            }
+            last = newest.last_index;
+            bytes.* = try fs.readFileAlloc(a, path, 1 << 24);
+        }
+    }
+    const lagging = try std.mem.concat(a, u8, &.{ flushed[0][0..header], flushed[1][header..] });
+    defer a.free(lagging);
+    const write = struct {
+        fn to(p: []const u8, bytes: []const u8) !void {
+            const f = try fs.createFile(p, .{});
+            defer fs.closeFile(f);
+            try fs.writeAll(f, bytes);
+        }
+    }.to;
+    // Undamaged, the entries past the mark are found, and the start keeps them.
+    var from: u64 = 0;
+    try write(path, lagging);
+    const whole = try Started.of(&t, .on, &from);
+    try std.testing.expectEqual(@as(?silent_loss.Path, null), whole.offline);
+    try std.testing.expectEqual(s, from);
+    try std.testing.expect(whole.last_index >= last);
+
+    for ([_][]u8{ flushed[0], lagging }) |bytes| {
+        bytes[damage] ^= 1;
+        try write(path, bytes);
+        for ([_]@import("../config/server.zig").Snapshots{ .on, .off }) |how| {
+            errdefer std.debug.print("{t}, mark lags: {}\n", .{ how, bytes.ptr == lagging.ptr });
+            {
+                var sh = try t.open(.sync, how);
+                defer sh.deinit();
+                try std.testing.expect(sh.offline != null);
+                try std.testing.expectEqual(silent_loss.Path.segment_bad_entry, sh.offline.?.path);
+                try std.testing.expectEqual(@as(u32, 0), sh.start.no_good_total);
+                _ = sh.applyCommitted();
+                try sh.flushSegmentToDisk();
+            }
+            const after = try fs.readFileAlloc(a, path, 1 << 24);
+            defer a.free(after);
+            try std.testing.expectEqualSlices(u8, bytes, after);
+        }
     }
 }
 
