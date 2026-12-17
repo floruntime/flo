@@ -86,9 +86,11 @@ pub const Damage = struct {
     /// This node ran out of memory applying an entry: the log on disk is
     /// whole, and a restart once memory is free applies it again.
     out_of_memory: bool = false,
-    /// It is in the log's first segment: a salvage keeps what comes before
-    /// the damage, and nothing does.
+    /// Nothing in the log comes before it: a salvage keeps what does.
     unsalvageable: bool = false,
+    /// The file itself may be whole: it can't be read for its permissions,
+    /// or a disk that fails.
+    unread: bool = false,
     buf: [192]u8 = undefined,
     len: usize = 0,
 

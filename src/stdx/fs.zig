@@ -242,25 +242,30 @@ fn syncDirAt(base: Dir, sub_path: []const u8) SyncDirError!void {
     // Called directly rather than through `File.sync`: std treats EINVAL as a
     // programmer bug and panics in debug builds, but some filesystems refuse
     // to sync a directory, and that must surface as an error, not a crash.
-    while (true) {
-        switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
-            .SUCCESS => {
-                _ = dir_syncs.fetchAdd(1, .monotonic);
-                return;
-            },
-            .INTR => continue,
-            .INVAL => {
-                log.err("cannot fsync directory {s}: its filesystem does not support it, so writes there cannot be made durable; put the data directory on a local filesystem such as ext4, XFS or APFS", .{sub_path});
-                return error.DirSyncUnsupported;
-            },
-            .BADF => unreachable, // opened above, and not O_PATH
-            .IO => return error.InputOutput,
-            .NOSPC => return error.NoSpaceLeft,
-            .DQUOT => return error.DiskQuota,
-            .ACCES, .PERM => return error.AccessDenied,
-            else => |e| return std.posix.unexpectedErrno(e),
-        }
+    switch (fsyncDir(dir)) {
+        .SUCCESS => {},
+        .INVAL => {
+            log.err("cannot fsync directory {s}: its filesystem does not support it, so writes there cannot be made durable; put the data directory on a local filesystem such as ext4, XFS or APFS", .{sub_path});
+            return error.DirSyncUnsupported;
+        },
+        .BADF => unreachable, // opened above, and not O_PATH
+        .IO => return error.InputOutput,
+        .NOSPC => return error.NoSpaceLeft,
+        .DQUOT => return error.DiskQuota,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => |e| return std.posix.unexpectedErrno(e),
     }
+}
+
+fn fsyncDir(dir: Dir) std.posix.E {
+    while (true) switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
+        .INTR => continue,
+        .SUCCESS => {
+            _ = dir_syncs.fetchAdd(1, .monotonic);
+            return .SUCCESS;
+        },
+        else => |e| return e,
+    };
 }
 
 /// `makePath`, then, if the directory was created, fsync its parent so its
@@ -271,6 +276,63 @@ fn syncDirAt(base: Dir, sub_path: []const u8) SyncDirError!void {
 pub fn makePathDurable(sub_path: []const u8) (Dir.CreateDirPathError || SyncDirError)!void {
     const status = try cwd().createDirPathStatus(io(), sub_path, OWNER_DIR);
     if (status == .created) try syncDir(path.dirname(sub_path) orelse ".");
+}
+
+/// fsync every directory above `sub_path`, so the names that lead to it
+/// survive power loss, whoever made them and however many are new. Only a
+/// disk that fails is an error (`parentFailure`); a parent that can't be
+/// synced otherwise is passed over with a warning: an execute-only home
+/// directory, or a container's read-only root, is fine to run under.
+pub fn syncParents(sub_path: []const u8) ParentSyncError!void {
+    var at = sub_path;
+    while (true) {
+        const parent = path.dirname(at);
+        // Above a relative path's first name is the working directory.
+        if (parent == null and path.isAbsolute(at)) return;
+        const above = parent orelse ".";
+        if (cwd().openDir(io(), above, .{ .iterate = true })) |dir| {
+            defer closeDir(dir);
+            const e = fsyncDir(dir);
+            if (parentFailure(e)) |failure| return failure;
+            if (e != .SUCCESS) notSynced(above, @tagName(e), sub_path);
+        } else |err| notSynced(above, @errorName(err), sub_path);
+        at = parent orelse return;
+    }
+}
+
+pub const ParentSyncError = error{ InputOutput, NoSpaceLeft, DiskQuota };
+
+/// The error that syncing a parent directory is refused for, if `e` is one:
+/// the disk failed. Any other says only that this directory can't be synced.
+fn parentFailure(e: std.posix.E) ?ParentSyncError {
+    return switch (e) {
+        .IO => error.InputOutput,
+        .NOSPC => error.NoSpaceLeft,
+        .DQUOT => error.DiskQuota,
+        else => null,
+    };
+}
+
+fn notSynced(dir: []const u8, why: []const u8, sub_path: []const u8) void {
+    log.warn("cannot sync directory {s} ({s}): if {s} is new, a power cut soon after could lose it", .{ dir, why, sub_path });
+}
+
+test "syncing a parent fails only for a disk that does, and passes over one that can't be opened" {
+    for ([_]std.posix.E{ .SUCCESS, .ROFS, .OPNOTSUPP, .NOSYS, .INVAL, .ACCES, .PERM, .BADF }) |e| try std.testing.expectEqual(@as(?ParentSyncError, null), parentFailure(e));
+    try std.testing.expectEqual(@as(?ParentSyncError, error.InputOutput), parentFailure(.IO));
+    try std.testing.expectEqual(@as(?ParentSyncError, error.NoSpaceLeft), parentFailure(.NOSPC));
+    try std.testing.expectEqual(@as(?ParentSyncError, error.DiskQuota), parentFailure(.DQUOT));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io(), ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const below = try std.fs.path.join(std.testing.allocator, &.{ root, "missing", "data" });
+    defer std.testing.allocator.free(below);
+    const before = dir_syncs.load(.monotonic);
+    try syncParents(below);
+    // Every one above the missing one is still synced.
+    try std.testing.expectEqual(before + std.mem.count(u8, below, "/") - 1, dir_syncs.load(.monotonic));
 }
 
 /// Rename `old_path` to `new_path`, then fsync the directory holding
