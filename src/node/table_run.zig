@@ -124,7 +124,7 @@ fn decodeMessage(buf: []u8, comptime name: []const u8, diag: schema.Diagnostic) 
     const field = if (diag.field.len == 0) "body" else diag.field;
     return switch (diag.reason) {
         .field_too_long => std.fmt.bufPrint(buf, "bad request: {s}: {s} is longer than {d} bytes", .{ name, field, diag.bound }),
-        .out_of_range => std.fmt.bufPrint(buf, "bad request: {s}: {s} is out of range (at most {d})", .{ name, field, diag.bound }),
+        .out_of_range => std.fmt.bufPrint(buf, "bad request: {s}: {s} is out of range (at {s} {d})", .{ name, field, if (diag.below) "least" else "most", diag.bound }),
         else => if (diag.field.len == 0)
             std.fmt.bufPrint(buf, "bad request: {s}: {d} bytes past the end of the body", .{ name, diag.bound })
         else
@@ -484,4 +484,17 @@ test "table_run: no table op's function drops a decoded field with `_ =`" {
         };
     }
     try std.testing.expectEqual(@as(usize, 0), found);
+}
+
+test "table_run: a value outside its range is answered with the side it fell on" {
+    const R = schema.Record(&.{.{ .name = "lease_ms", .T = schema.Range(u64, 5_000, 43_200_000) }});
+    var diag: schema.Diagnostic = .{};
+    var body: [8]u8 = undefined;
+    var buf: [128]u8 = undefined;
+    std.mem.writeInt(u64, &body, 1_000, .little);
+    try std.testing.expectError(error.Refused, R.decodeAll(&body, &diag));
+    try std.testing.expectEqualStrings("bad request: q.take: lease_ms is out of range (at least 5000)", decodeMessage(&buf, "q.take", diag));
+    std.mem.writeInt(u64, &body, 43_200_001, .little);
+    try std.testing.expectError(error.Refused, R.decodeAll(&body, &diag));
+    try std.testing.expectEqualStrings("bad request: q.take: lease_ms is out of range (at most 43200000)", decodeMessage(&buf, "q.take", diag));
 }

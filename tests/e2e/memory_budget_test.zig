@@ -607,7 +607,7 @@ fn nameAt(buf: []u8, prefix: []const u8, shards: u16, at: ?u16, not: []const u16
 }
 
 fn createDef(ctx: *stdx.testing.TestContext, ns: []const u8, yaml: []const u8, name: []const u8) !void {
-    var fb: [64]u8 = undefined;
+    var fb: [256]u8 = undefined;
     const path = try stdx.testing.writeTempYaml(testing.allocator, yaml, try std.fmt.bufPrint(&fb, "share-wait-{s}.yaml", .{name}));
     defer stdx.testing.cleanupTempFile(testing.allocator, path);
     try ctx.exec(&.{ "workflow", "create", "-f", path, "-n", ns });
@@ -631,11 +631,12 @@ fn runsOfWf(ctx: *stdx.testing.TestContext, ns: []const u8, wf: []const u8) !usi
     return std.mem.count(u8, r.stdout, "\"run_id\"");
 }
 
-/// The task id `worker await` printed, if it printed one.
+/// The task id `worker await` printed, if it printed one: its action's
+/// name is part of it.
 fn taskOf(out: []const u8) ?[]const u8 {
     const start = (std.mem.indexOf(u8, out, "Task: ") orelse return null) + "Task: ".len;
     const end = std.mem.indexOfScalarPos(u8, out, start, '\n') orelse out.len;
-    return if (end > start and end - start <= 128) out[start..end] else null;
+    return if (end > start and end - start <= 512) out[start..end] else null;
 }
 
 /// Polls `run`'s status in `ns` until its status line is `want`.
@@ -686,11 +687,13 @@ fn waitsAtShare(shards: u16) !void {
     try ctx.exec(&.{ "namespace", "create", ns });
 
     // The targets, a filler on each target's shard, and the callers on
-    // shards of their own.
-    var ab: [16]u8 = undefined;
-    const act = try nameAt(&ab, "sw-act-", shards, null, &.{});
-    var kb: [16]u8 = undefined;
-    const kid = try nameAt(&kb, "sw-kid-", shards, null, &.{});
+    // shards of their own. The targets' names are long, so a run of one is
+    // the larger: the room the last filler leaves never fits it.
+    const long = comptime stdx.repeat("-a-long-name", 14);
+    var ab: [200]u8 = undefined;
+    const act = try nameAt(&ab, "sw-act" ++ long ++ "-", shards, null, &.{});
+    var kb: [200]u8 = undefined;
+    const kid = try nameAt(&kb, "sw-kid" ++ long ++ "-", shards, null, &.{shardOf(shards, act)});
     var fab: [16]u8 = undefined;
     const fill_a = try nameAt(&fab, "sw-fa-", shards, shardOf(shards, act), &.{});
     var fkb: [16]u8 = undefined;
@@ -702,18 +705,30 @@ fn waitsAtShare(shards: u16) !void {
     var sb: [16]u8 = undefined;
     const sched = try nameAt(&sb, "sw-sched-", shards, shardOf(shards, act), &.{});
     try ctx.exec(&.{ "action", "register", act, "-n", ns });
-    try ctx.exec(&.{ "worker", "register", "sw-w", act, "-n", ns });
-    var y: [5][512]u8 = undefined;
+    var y: [5][1024]u8 = undefined;
     try createDef(ctx, ns, try std.fmt.bufPrint(&y[0], "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n    timeout_ms: 100\n    on_timeout: flo.Completed\n  transitions:\n    success: flo.Completed\n", .{kid}), kid);
     try createDef(ctx, ns, try std.fmt.bufPrint(&y[1], "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n  transitions:\n    success: call\nsteps:\n  call:\n    run: \"@actions/{s}\"\n    transitions:\n      success: flo.Completed\n      failure: flo.Failed\n", .{ caller, act }), caller);
     try createDef(ctx, ns, try std.fmt.bufPrint(&y[2], "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n  transitions:\n    success: call\nsteps:\n  call:\n    run: \"@workflow/{s}\"\n    transitions:\n      success: flo.Completed\n      failure: flo.Failed\n", .{ parent, kid }), parent);
     try createWaitingWorkflow(ctx, ns, fill_a);
     if (!std.mem.eql(u8, fill_k, fill_a)) try createWaitingWorkflow(ctx, ns, fill_k);
+    // A workflow on each target's shard that ends by itself, and one whose
+    // step calls it again and again.
+    var lb: [2][2][16]u8 = undefined;
+    var loops: [2][]const u8 = undefined;
+    for ([_][]const u8{ act, kid }, &lb, &loops, 0..) |target, *bufs, *loop, i| {
+        const called = try nameAt(&bufs[0], if (i == 0) "sw-ea-" else "sw-ek-", shards, shardOf(shards, target), &.{});
+        loop.* = try nameAt(&bufs[1], if (i == 0) "sw-la-" else "sw-lk-", shards, null, &.{ shardOf(shards, act), shardOf(shards, kid) });
+        var eb: [512]u8 = undefined;
+        try createDef(ctx, ns, try std.fmt.bufPrint(&eb, "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n    timeout_ms: 20\n    on_timeout: flo.Completed\n  transitions:\n    success: flo.Completed\n", .{called}), called);
+        try createDef(ctx, ns, try std.fmt.bufPrint(&eb, "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  wait_for_signal:\n    type: go\n  transitions:\n    success: call\nsteps:\n  call:\n    run: \"@workflow/{s}\"\n    transitions:\n      success: call\n      failure: flo.Failed\n", .{ loop.*, called }), loop.*);
+        var ib: [16]u8 = undefined;
+        try ctx.exec(&.{ "workflow", "start", loop.*, "{}", "--run-id", try std.fmt.bufPrint(&ib, "sw-loop-{d}", .{i}), "-n", ns });
+    }
     // The callers' runs, started before their shards could fill.
     try ctx.exec(&.{ "workflow", "start", caller, "{}", "--run-id", "sw-call-1", "-n", ns });
     try ctx.exec(&.{ "workflow", "start", parent, "{}", "--run-id", "sw-par-1", "-n", ns });
 
-    // Each target's shard filled with runs to the namespace's limit.
+    // Each target's shard filled with runs as far as starts may.
     var ids: std.ArrayList([]u8) = .empty;
     defer {
         for (ids.items) |id| testing.allocator.free(id);
@@ -727,6 +742,14 @@ fn waitsAtShare(shards: u16) !void {
         const r = refused orelse return error.NeverRefused;
         try testing.expect(r.stderrContains("[limit/memory_share]"));
     }
+    // No more starts, but a workflow's calls still run, to the limit itself.
+    for ([_][]const u8{ "sw-loop-0", "sw-loop-1" }) |run| {
+        try ctx.exec(&.{ "workflow", "signal", run, "--type", "go", "-n", ns });
+        if (!try historyHas(ctx, ns, run, "call_held_over_quota")) return error.CallsNeverHeld;
+        // On one shard the first fills it for both.
+        if (shards > 1 or std.mem.eql(u8, run, "sw-loop-0")) if (!try historyHas(ctx, ns, run, "child_completed")) return error.CallNeverRan;
+        try ctx.exec(&.{ "workflow", "cancel", run, "-n", ns });
+    }
     // A schedule on the action's shard: held there, it starts nothing.
     try createDef(ctx, ns, try std.fmt.bufPrint(&y[3], "kind: Workflow\nname: {s}\nversion: 1.0.0\nschedule:\n  interval: 200\nstart:\n  wait_for_signal:\n    type: never\n  transitions:\n    success: flo.Completed\n", .{sched}), sched);
 
@@ -739,7 +762,7 @@ fn waitsAtShare(shards: u16) !void {
         var h = try ctx.execResult(&.{ "workflow", "history", run, "-n", ns });
         defer h.deinit();
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.stdout, "call_held_over_quota"));
-        try testing.expect(std.mem.indexOf(u8, h.stdout, "bytes of runs, its limit here") != null);
+        try testing.expect(std.mem.indexOf(u8, h.stdout, "bytes of runs, the most it may hold and start another") != null);
         var st = try ctx.execResult(&.{ "workflow", "status", run, "-n", ns });
         defer st.deinit();
         try testing.expect(std.mem.indexOf(u8, st.stdout, "failed") == null);
@@ -771,7 +794,9 @@ fn waitsAtShare(shards: u16) !void {
     // Deleted: each goes on, on its backoff, and the schedule fires.
     for (ids.items) |id| try ctx.exec(&.{ "workflow", "run-delete", id, "-n", ns });
     if (!try historyHas(ctx, ns, "sw-par-1", "child_completed")) return error.ChildNeverRan;
-    var task_buf: [128]u8 = undefined;
+    // Only now: one that sends no heartbeats is soon given no work.
+    try ctx.exec(&.{ "worker", "register", "sw-w", act, "-n", ns });
+    var task_buf: [512]u8 = undefined;
     var task: ?[]const u8 = null;
     for (0..60) |_| {
         var got = try ctx.execResult(&.{ "worker", "await", act, "--worker-id", "sw-w", "--block", "1000", "-n", ns });

@@ -905,11 +905,12 @@ pub const Actions = struct {
         } else false else false;
         // Whether its namespace's runs here were at their limit, or the
         // shard's run budget full, as committed: from the figures, not the
-        // verdict, so a verdict that admits past them is caught.
+        // verdict, so a verdict that admits past them is caught. Every
+        // invoke here is direct.
         const share_over: bool = if (kind == .invoke and def_before != null and !quota_over) blk: {
             const p = ae.Invoke.decodeAll(e.payload, &diag) catch return error.Halt;
             const reserve = try action_machine.invokeReserveOf(self.scratch.allocator(), p);
-            break :blk @import("../budget/run_share.zig").wouldRefuse(self.read(), .of(p.ns), reserve) != null;
+            break :blk @import("../budget/run_share.zig").wouldRefuse(self.read(), .of(p.ns), reserve, .start) != null;
         } else false;
 
         const applied = try self.rewritten(e, r);

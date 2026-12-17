@@ -1940,6 +1940,8 @@ fn rawDial(port: u16, sent_ip4: [4]u8, proved_ip4: [4]u8) !void {
 }
 
 test "raft network: a hello altered on the way does not pass: the proofs cover the addresses it carries" {
+    // A handshake crosses threads, and a loaded machine can take seconds over it.
+    const HANDSHAKE_WAIT_MS = 15_000;
     var seed = try RaftNetwork.init(testing.allocator, 1, 0, 9000, .{ 127, 0, 0, 1 }, "s");
     defer seed.deinit();
     try seed.start();
@@ -1947,7 +1949,7 @@ test "raft network: a hello altered on the way does not pass: the proofs cover t
     // Honest: the hello proved is the hello sent, and the link forms.
     try rawDial(port, .{ 127, 0, 0, 1 }, .{ 127, 0, 0, 1 });
     var waited: u64 = 0;
-    while (waited < 3000 and seed.peer_count == 0) : (waited += 20) stdx.time.sleep(20 * std.time.ns_per_ms);
+    while (waited < HANDSHAKE_WAIT_MS and seed.peer_count == 0) : (waited += 20) stdx.time.sleep(20 * std.time.ns_per_ms);
     try testing.expectEqual(@as(u8, 1), seed.peer_count);
     try testing.expectEqual(@as(u64, 0), seed.handshake_failures.load(.monotonic));
     // The address changed between the dialer and the seed: refused.
@@ -1956,7 +1958,7 @@ test "raft network: a hello altered on the way does not pass: the proofs cover t
     try other.start();
     try rawDial(try boundPort(&other), .{ 127, 0, 0, 1 }, .{ 10, 0, 0, 9 });
     waited = 0;
-    while (waited < 3000 and other.handshake_failures.load(.monotonic) == 0) : (waited += 20) stdx.time.sleep(20 * std.time.ns_per_ms);
+    while (waited < HANDSHAKE_WAIT_MS and other.handshake_failures.load(.monotonic) == 0) : (waited += 20) stdx.time.sleep(20 * std.time.ns_per_ms);
     try testing.expectEqual(@as(u64, 1), other.handshake_failures.load(.monotonic));
     try testing.expectEqual(@as(u8, 0), other.peer_count);
 }

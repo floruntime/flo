@@ -77,6 +77,8 @@ const bulk = @import("../stream/runs_delete.zig");
 const waiter_pool_mod = @import("../node/waiter_pool.zig");
 const runs_machine = @import("runs_machine.zig");
 const progress_mod = @import("progress.zig");
+const metrics_registry = @import("../metrics/registry.zig");
+const GaveUp = metrics_registry.WorkflowMetrics.GaveUp;
 const pacing = @import("pacing.zig");
 const start_rate = @import("start_rate.zig");
 const children_mod = runs_machine;
@@ -216,6 +218,8 @@ pub const WorkflowHandler = struct {
     child_rate_until: std.AutoHashMapUnmanaged(u32, i64) = .empty,
     /// The wait of the last start the rate held, for its caller to keep.
     rate_wait_ms: ?i64 = null,
+    /// What held the start `rate_wait_ms` was last set for.
+    rate_wait_by: start_rate.By = .namespace,
     /// The earliest a source the rate holds may start again: the loop
     /// sleeps no later (`nextStepDueInMs`). On `triggerNowMs`.
     rate_wake_ms: ?i64 = null,
@@ -478,6 +482,12 @@ pub const WorkflowHandler = struct {
         /// said once in its history, however long the hold.
         call_over_budget_noted: bool = false,
         call_over_quota_noted: bool = false,
+        /// How long the step's calls have waited for room in all
+        /// (`ROOM_WAIT_MS`).
+        room_waited_ms: u32 = 0,
+        /// The step being decided gives up a call that waited for room:
+        /// counted once the step is logged.
+        call_gave_up: ?GaveUp = null,
         /// When this leader may next ask again for that call, and the index
         /// of the last time it did: until that applies, the step waits on
         /// it, so it can't give up as the start goes out again.
@@ -1574,7 +1584,7 @@ pub const WorkflowHandler = struct {
         // Its namespace's runs here at their limit, or the shard's run
         // budget full: refused now, as apply would, so it spends no start
         // token and logs nothing.
-        if (run_share.preCheck(self.defsRead(), req.ns_id, runs_machine.startReserve(req.ns_id, run_id_str, workflow_name, version, idempotency_key orelse ""))) |o| {
+        if (run_share.preCheck(self.defsRead(), req.ns_id, runs_machine.startReserve(req.ns_id, run_id_str, workflow_name, version, idempotency_key orelse ""), .start)) |o| {
             // Counted with the refusals at apply, on this leader only.
             run_share.count(&shard.defaultPartition().store, o);
             var mb: [persistence_mod.Result.MESSAGE_MAX]u8 = undefined;
@@ -1584,9 +1594,9 @@ pub const WorkflowHandler = struct {
         const proposed = self.proposeStart(shard, req.ns_id, run_id_str, workflow_name, version, input, idempotency_key, "workflow_started", null) catch |err| {
             if (err == error.StartRate) {
                 _ = self.takeRateWait();
+                if (shard.metrics_registry) |m| m.workflow.recordRateRefused(self.rate_wait_by);
                 var mb: [160]u8 = undefined;
-                const l = self.start_limits;
-                const msg = std.fmt.bufPrint(&mb, "limit: ns {d} starts on shard {d} at its rate of {d} a second (the shard's namespaces together: {d})", .{ req.ns_id.int(), shard.id, l.nsRate(), l.shard_rate }) catch "limit: the namespace's start rate on this shard";
+                const msg = rateRefusal(&mb, self.rate_wait_by, req.ns_id, shard.id, self.start_limits.nsRate());
                 shard.sendRefusal(conn, req.header.request_id, .limit, .{ .reason = .start_rate, .ran = .no, .message = msg });
                 return null;
             }
@@ -1594,6 +1604,17 @@ pub const WorkflowHandler = struct {
             return null;
         };
         return proposed;
+    }
+
+    /// What a client refused by the start rate is told: its namespace's own
+    /// rate, or a busy shard. Held by its share reads as the shard busy: a
+    /// share's size would tell one namespace how many others are asking.
+    /// The operator's metric says which.
+    fn rateRefusal(buf: []u8, by: start_rate.By, ns: NamespaceId, shard_id: u16, ns_rate: u32) []const u8 {
+        return switch (by) {
+            .namespace => std.fmt.bufPrint(buf, "limit: ns {d} starts on shard {d} at its rate of {d} a second", .{ ns.int(), shard_id, ns_rate }) catch "limit: the namespace's start rate on this shard",
+            .shard, .share => std.fmt.bufPrint(buf, "limit: shard {d} is busy starting runs: ns {d} may start again shortly", .{ shard_id, ns.int() }) catch "limit: the shard is busy starting runs",
+        };
     }
 
     pub fn hasDutyWork(self: *const WorkflowHandler) bool {
@@ -2831,11 +2852,6 @@ pub const WorkflowHandler = struct {
                     self.addHistoryEvent(run, "step_completed", step_label, now_ms);
                     if (shard.metrics_registry) |m| m.workflow.recordStepExecuted();
 
-                    // Reset retry + poll counters on step transition
-                    run.retry_count = 0;
-                    run.poll_attempt = 0;
-                    run.poll_next_at_ms = 0;
-
                     // Follow transition
                     const transition = run_step.resolveTransition(outcome) orelse {
                         // No matching transition — fail
@@ -3292,7 +3308,8 @@ pub const WorkflowHandler = struct {
 
     /// Whether a step's call is settled, so the step resumes: its run
     /// ended; its action wasn't registered and the step can't wait, or has
-    /// waited `missing_action_wait_ms`; or its entry applied without making
+    /// waited `missing_action_wait_ms`; it was refused for room and its step
+    /// has waited all it may (`ROOM_WAIT_MS`); or its entry applied without making
     /// a call. Meanwhile one whose action isn't registered is asked for
     /// again, waiting longer each time.
     fn callSettled(self: *WorkflowHandler, shard: *Shard, run: *RunRecord, action_rid: []const u8, now_ms: i64) bool {
@@ -3314,7 +3331,7 @@ pub const WorkflowHandler = struct {
                 if (now_ns >= waitedOutNs(c, shard.actions_handler.missing_action_wait_ms)) return true;
                 const wait_ms = heldRetryMs(c.state, c.attempts);
                 if (now_ns < c.last_ns +| wait_ms * std.time.ns_per_ms or now_ms < run.call_retry_at_ms) return false;
-                self.retryCall(shard, run, action_rid, c, now_ms);
+                _ = self.retryCall(shard, run, action_rid, c, now_ms);
                 return false;
             },
             .over_budget => {
@@ -3322,6 +3339,8 @@ pub const WorkflowHandler = struct {
                 // step never waits for its workflow to be created, but does
                 // wait for memory to free on the child's shard.
                 if (!c.can_wait and c.kind == .action) return true;
+                const wait = roomWait(c, run.room_waited_ms, run.call_retry_at_ms, keyName(run.ns_key));
+                if (wait.spent) return now_ms >= wait.due_ms;
                 // Said once, however long the hold: memory frees when it
                 // frees, and each ask again adds nothing to history.
                 if (!run.call_over_budget_noted) {
@@ -3329,26 +3348,27 @@ pub const WorkflowHandler = struct {
                     self.addHistoryEvent(run, "call_held_over_budget", c.outcome, now_ms);
                 }
                 if (run.call_retry_index > shard.raft_node.last_applied or self.callRetrying(shard, run.ns_key)) return false;
-                const now_ns: u64 = @intCast(@max(now_ms, 0) *| std.time.ns_per_ms);
-                const wait_ms = heldRetryMs(c.state, c.attempts);
-                if (now_ns < c.last_ns +| wait_ms * std.time.ns_per_ms or now_ms < run.call_retry_at_ms) return false;
-                self.retryCall(shard, run, action_rid, c, now_ms);
+                if (now_ms < wait.due_ms) return false;
+                // Only a wait that was asked out counts: not one for the
+                // start rate, a busy log or a node that was down.
+                if (self.retryCall(shard, run, action_rid, c, now_ms)) run.room_waited_ms +|= wait.planned_ms;
                 return false;
             },
             .over_quota => {
-                // It always waits, a step that can't wait too: room comes
-                // as the callee's namespace deletes runs or raises its
-                // quota, and failing would lose the step for a limit. Said
-                // once, however long the hold.
+                // A step that can't wait does too: room comes as runs end
+                // and are deleted or the quota is raised. Said once,
+                // however long the hold.
+                const wait = roomWait(c, run.room_waited_ms, run.call_retry_at_ms, keyName(run.ns_key));
+                if (wait.spent) return now_ms >= wait.due_ms;
                 if (!run.call_over_quota_noted) {
                     run.call_over_quota_noted = true;
                     self.addHistoryEvent(run, "call_held_over_quota", c.outcome, now_ms);
                 }
                 if (run.call_retry_index > shard.raft_node.last_applied or self.callRetrying(shard, run.ns_key)) return false;
-                const now_ns: u64 = @intCast(@max(now_ms, 0) *| std.time.ns_per_ms);
-                const wait_ms = heldRetryMs(c.state, c.attempts);
-                if (now_ns < c.last_ns +| wait_ms * std.time.ns_per_ms or now_ms < run.call_retry_at_ms) return false;
-                self.retryCall(shard, run, action_rid, c, now_ms);
+                if (now_ms < wait.due_ms) return false;
+                // Only a wait that was asked out counts: not one for the
+                // start rate, a busy log or a node that was down.
+                if (self.retryCall(shard, run, action_rid, c, now_ms)) run.room_waited_ms +|= wait.planned_ms;
                 return false;
             },
         }
@@ -3372,24 +3392,68 @@ pub const WorkflowHandler = struct {
         return if (state == .over_quota) quotaRetryMs(attempts) else callRetryMs(attempts);
     }
 
-    /// Asks again for a call whose action wasn't registered, or whose
-    /// action's shard was at its memory share. Not proposed (a busy log, a
-    /// step-down): asked again a second later.
-    fn retryCall(self: *WorkflowHandler, shard: *Shard, run: *RunRecord, action_rid: []const u8, c: calls_mod.Call.Value, now_ms: i64) void {
+    /// How long a step's calls wait for room in all before it gives up,
+    /// plus up to `ROOM_SPREAD_MS` by its run's id: an early failure frees
+    /// room, which later ones find on their last ask. Without an end, live
+    /// parents can fill a limit while each waits for a child with no room
+    /// to start, and none of them ever ends.
+    ///
+    /// Room goes to whoever asks next, and a new call asks at once: under
+    /// steady calls an old one, minutes from its next ask, may give up while
+    /// newer ones pass. Asking more often would narrow that, but a shard may
+    /// hold tens of thousands waiting, and each ask is logged.
+    pub const ROOM_WAIT_MS: u32 = 15 * 60_000;
+    pub const ROOM_SPREAD_MS: u32 = 60_000;
+    /// With that spent, how long after a refusal the step takes it: its
+    /// tries then come slower than any pace counts as spinning.
+    pub const ROOM_SPENT_MS: u64 = 100;
+
+    pub fn roomDeadlineMs(run_id: []const u8) u32 {
+        return ROOM_WAIT_MS + @as(u32, @intCast(std.hash.Wyhash.hash(0, run_id) % ROOM_SPREAD_MS));
+    }
+
+    const RoomWait = struct {
+        /// The step has waited all it may: it gives up at `due_ms`.
+        /// Otherwise it asks again then, having waited `planned_ms` more.
+        spent: bool,
+        due_ms: i64,
+        planned_ms: u32,
+    };
+
+    /// What a call refused for room waits for next, its step having waited
+    /// `waited_ms` so far. Both sites that wait on a held call read it here.
+    fn roomWait(c: calls_mod.Call.Value, waited_ms: u32, retry_at_ms: i64, run_id: []const u8) RoomWait {
+        const left = roomDeadlineMs(run_id) -| waited_ms;
+        if (left == 0) return .{ .spent = true, .due_ms = ceilMs(c.last_ns +| ROOM_SPENT_MS * std.time.ns_per_ms), .planned_ms = 0 };
+        const planned: u32 = @intCast(@min(heldRetryMs(c.state, c.attempts), left));
+        return .{ .spent = false, .due_ms = @max(ceilMs(c.last_ns +| @as(u64, planned) * std.time.ns_per_ms), retry_at_ms), .planned_ms = planned };
+    }
+
+    /// Whether a settled call was refused for room: no fault of its target.
+    fn refusedForRoom(call: ?calls_mod.Call.Value) bool {
+        const c = call orelse return false;
+        return c.state == .over_budget or c.state == .over_quota;
+    }
+
+    /// Asks again for a call whose action wasn't registered, or that was
+    /// refused for room: whether it was proposed. Not proposed (a busy log,
+    /// a step-down): asked again a second later.
+    fn retryCall(self: *WorkflowHandler, shard: *Shard, run: *RunRecord, action_rid: []const u8, c: calls_mod.Call.Value, now_ms: i64) bool {
         run.call_retry_at_ms = now_ms +| 1_000;
         const ns = keyNamespace(run.ns_key);
         // Its start is sent again: not while its outbox has no room.
-        if (shard.sendWait(shard.router.slotToShard(router.nsKeySlot(ns, c.target)), .main, ns) != null) return;
+        if (shard.sendWait(shard.router.slotToShard(router.nsKeySlot(ns, c.target)), .main, ns) != null) return false;
         var buf: [ae.CallRetry.max_size]u8 = undefined;
-        const payload = ae.CallRetry.encodeInto(&buf, .{ .ns = ns.int(), .slot = calls_mod.callerSlot(ns, run.workflow_name_owned), .run = action_rid }) catch return;
-        run.call_retry_index = (proposeCharged(shard, ns, .step_call_retry, payload) catch return).index;
+        const payload = ae.CallRetry.encodeInto(&buf, .{ .ns = ns.int(), .slot = calls_mod.callerSlot(ns, run.workflow_name_owned), .run = action_rid }) catch return false;
+        run.call_retry_index = (proposeCharged(shard, ns, .step_call_retry, payload) catch return false).index;
         self.noteCallRetry(shard, run.ns_key, run.call_retry_index);
         if (shard.metrics_registry) |m| m.workflow.recordActionCallRetry();
         // A hold over memory or the quota was said once, when it started.
-        if (c.state == .over_budget or c.state == .over_quota) return;
+        if (c.state == .over_budget or c.state == .over_quota) return true;
         var nb: [ae.MAX_ACTION_NAME + 96]u8 = undefined;
         const next_s = callRetryMs(c.attempts +| 1) / 1000;
         self.addHistoryEvent(run, "action_call_retry", std.fmt.bufPrint(&nb, "waiting for action {s} to be registered, retry in {d} s", .{ c.target, next_s }) catch c.target, now_ms);
+        return true;
     }
 
     fn proposeClear(shard: *Shard, ns: NamespaceId, slot: u16, action_rid: []const u8) !void {
@@ -3501,7 +3565,7 @@ pub const WorkflowHandler = struct {
         const quota = if (taken or !held) null else hq.preCheck(self.defsRead(), ns, runs_machine.reserveOf(p.workflow, run_id));
         // Then the namespace's run limit and the shard's run budget, as at
         // apply.
-        const share = if (taken or !held or quota != null) null else run_share.preCheck(self.defsRead(), ns, runs_machine.startReserve(ns, run_id, p.workflow, p.version, ""));
+        const share = if (taken or !held or quota != null) null else run_share.preCheck(self.defsRead(), ns, runs_machine.startReserve(ns, run_id, p.workflow, p.version, ""), .call);
         const answer: ?ae.Answer = if (taken) .conflict else if (!held) .no_action else if (quota != null or share != null) .over_quota else if (gate.atShare(&shard.defaultPartition().store) != null) .over_budget else null;
         if (answer) |a| {
             // A refusal is told to the parent: not past its outbox's room.
@@ -3821,23 +3885,19 @@ pub const WorkflowHandler = struct {
                 if (!c.can_wait and c.kind == .action) return .step;
                 if (retrying) return .none;
                 const p = progress_mod.Progress.decode(rec.progress) catch return .step;
-                if (!p.call_over_budget_noted) return .step;
+                const wait = roomWait(c, p.room_waited_ms, p.call_retry_at_ms, keyName(run_key));
+                if (!wait.spent and !p.call_over_budget_noted) return .step;
                 if (p.call_retry_index > shard.raft_node.last_applied) return .none;
-                const now_ns: u64 = @intCast(@max(now_ms, 0) *| std.time.ns_per_ms);
-                const next_ns = c.last_ns +| heldRetryMs(c.state, c.attempts) * std.time.ns_per_ms;
-                if (now_ns >= next_ns and now_ms >= p.call_retry_at_ms) return .step;
-                return .{ .later = @max(ceilMs(next_ns), p.call_retry_at_ms) };
+                return if (now_ms >= wait.due_ms) .step else .{ .later = wait.due_ms };
             },
             .over_quota => {
-                // Always waits, `can_wait` or not (`callSettled`).
+                // Waits, `can_wait` or not (`callSettled`).
                 if (retrying) return .none;
                 const p = progress_mod.Progress.decode(rec.progress) catch return .step;
-                if (!p.call_over_quota_noted) return .step;
+                const wait = roomWait(c, p.room_waited_ms, p.call_retry_at_ms, keyName(run_key));
+                if (!wait.spent and !p.call_over_quota_noted) return .step;
                 if (p.call_retry_index > shard.raft_node.last_applied) return .none;
-                const now_ns: u64 = @intCast(@max(now_ms, 0) *| std.time.ns_per_ms);
-                const next_ns = c.last_ns +| heldRetryMs(c.state, c.attempts) * std.time.ns_per_ms;
-                if (now_ns >= next_ns and now_ms >= p.call_retry_at_ms) return .step;
-                return .{ .later = @max(ceilMs(next_ns), p.call_retry_at_ms) };
+                return if (now_ms >= wait.due_ms) .step else .{ .later = wait.due_ms };
             },
         }
     }
@@ -3911,11 +3971,11 @@ pub const WorkflowHandler = struct {
                 .cancelled => .failed,
             },
             .no_action => .no_action,
-            // Settled only when its step can't wait: refused, saying why.
-            .refused, .over_budget => .refused,
-            // Not settled: `callSettled` resumes only a settled one. A call
-            // held at its callee's quota never settles.
-            .sent, .started, .over_quota => return,
+            // For room, settled once its step can't wait or has waited all
+            // it may: refused, saying why.
+            .refused, .over_budget, .over_quota => .refused,
+            // Not settled: `callSettled` resumes only a settled one.
+            .sent, .started => return,
         } else .lost;
 
         // A child that failed, was cancelled or timed out takes the step's
@@ -3954,6 +4014,20 @@ pub const WorkflowHandler = struct {
             .refused, .lost => definition.StepOutcome.execution_failure,
         };
 
+        // Why it was refused, and how long the step waited for room if so.
+        var rb: [ae.MAX_OUTCOME + 64]u8 = undefined;
+        const for_room = refusedForRoom(call);
+        const refused_why = if (for_room and run.room_waited_ms > 0)
+            std.fmt.bufPrint(&rb, "{s}; waited {d} s for room", .{ refusedWhy(call), run.room_waited_ms / 1000 }) catch refusedWhy(call)
+        else
+            refusedWhy(call);
+        // One that may not wait for memory (`callSettled`) gave up nothing.
+        if (for_room) run.call_gave_up = if (call.?.state == .over_quota) .runs else if (call.?.can_wait or child) .memory else null;
+        // Its run started: the next call's wait for room is its own.
+        if (call) |c| if (c.state == .done) {
+            run.room_waited_ms = 0;
+        };
+
         // Record completion before clearing state (step_label points into pending_step_name_owned)
         run.status = .running;
         if (child) switch (settled) {
@@ -3964,7 +4038,7 @@ pub const WorkflowHandler = struct {
                 self.addHistoryEvent(run, "child_not_found", named, now_ms);
             },
             .lost => self.addHistoryEvent(run, "child_lost", outcome, now_ms),
-            .refused => self.addHistoryEvent(run, "child_refused", refusedWhy(call), now_ms),
+            .refused => self.addHistoryEvent(run, "child_refused", refused_why, now_ms),
             else => self.addHistoryEvent(run, "child_completed", outcome, now_ms),
         } else switch (settled) {
             .no_action => {
@@ -3982,7 +4056,7 @@ pub const WorkflowHandler = struct {
                 self.addHistoryEvent(run, "action_not_found", detail, now_ms);
             },
             .lost => self.addHistoryEvent(run, "action_lost", outcome, now_ms),
-            .refused => self.addHistoryEvent(run, "action_refused", refusedWhy(call), now_ms),
+            .refused => self.addHistoryEvent(run, "action_refused", refused_why, now_ms),
             else => self.addHistoryEvent(run, "action_completed", outcome, now_ms),
         }
         self.addHistoryEvent(run, "step_completed", step_label, now_ms);
@@ -4029,8 +4103,9 @@ pub const WorkflowHandler = struct {
                 };
 
                 // Health for a plan executor's async completion, under any
-                // selection, as for a synchronous one.
-                if (run_step.isPlan()) {
+                // selection, as for a synchronous one. One refused for room
+                // says nothing of its executor.
+                if (run_step.isPlan() and !for_room) {
                     if (def.getPlan(run_step.targetName())) |plan| {
                         if (run.plan_executor_natural_idx < plan.executors.len) {
                             const attempted_executor = plan.executors[run.plan_executor_natural_idx];
@@ -4303,6 +4378,7 @@ pub const WorkflowHandler = struct {
         // Its lap is logged: the next is the pace's only if put off again.
         if (self.paced_runs.fetchRemove(run_key)) |e| self.allocator.free(e.key);
         self.applyPlanEffects(shard, run);
+        if (run.call_gave_up) |by| if (shard.metrics_registry) |m| m.workflow.recordCallGaveUp(by);
         const owned = self.allocator.dupe(u8, run_key) catch return .logged;
         const gop = self.stepping.getOrPut(self.allocator, owned) catch {
             self.allocator.free(owned);
@@ -4588,9 +4664,13 @@ pub const WorkflowHandler = struct {
         run.current_step_name_owned = self.allocator.dupe(u8, step_name) catch null;
         // Reset plan state on step transition
         resetPlanPass(run);
-        // Reset poll state — a new step starts its own poll budget
+        // A new step starts its own retries and poll budget, and so does one
+        // that transitions to itself.
+        run.retry_count = 0;
         run.poll_attempt = 0;
         run.poll_next_at_ms = 0;
+        // And its own wait for room.
+        run.room_waited_ms = 0;
     }
 
     // ── Stream Trigger Polling ─────────────────────────────────────────
@@ -4864,7 +4944,7 @@ pub const WorkflowHandler = struct {
             // short (above); another namespace's, or a share bound larger,
             // leaves it to its backoff.
             if (schedule.share_hold.waiting(term, now_ms)) continue;
-            if (run_share.preCheck(self.defsRead(), schedule.ns, sourceReserve(schedule.ns, schedule.workflow_name_owned))) |o| {
+            if (run_share.preCheck(self.defsRead(), schedule.ns, sourceReserve(schedule.ns, schedule.workflow_name_owned), .start)) |o| {
                 const at = self.shareBound(o);
                 if (schedule.share_hold.held(at, now_ms)) self.noteStartsHeld("schedule", .share, schedule.ns, schedule.workflow_name_owned, shard.id, at);
                 continue;
@@ -5118,7 +5198,7 @@ pub const WorkflowHandler = struct {
             }
             trigger.quota_hold.clear();
             if (trigger.share_hold.waiting(shard.raft_node.current_term, wall_ms)) continue;
-            if (run_share.preCheck(self.defsRead(), trigger.ns, sourceReserve(trigger.ns, trigger.workflow_name_owned))) |o| {
+            if (run_share.preCheck(self.defsRead(), trigger.ns, sourceReserve(trigger.ns, trigger.workflow_name_owned), .start)) |o| {
                 const at = self.shareBound(o);
                 if (trigger.share_hold.held(at, wall_ms)) self.noteStartsHeld("trigger", .share, trigger.ns, trigger.workflow_name_owned, shard.id, at);
                 continue;
@@ -5129,7 +5209,7 @@ pub const WorkflowHandler = struct {
             // for none the trigger waits, its cursor where it is. Never none
             // for the rate: the first start it holds sets the trigger's wait.
             const room = triggerReadLimit(shard, trigger) orelse continue;
-            const rate_room = switch (self.rateRoom(shard, trigger.ns)) {
+            const rate_room = switch (self.rateRoom(shard, trigger.ns, room / @max(@as(usize, trigger.batch_size), 1))) {
                 .starts => |n| n *| @max(@as(usize, trigger.batch_size), 1),
                 // No start would pass: wait for one without reading.
                 .wait_until => |u| {
@@ -5141,7 +5221,7 @@ pub const WorkflowHandler = struct {
             };
             // No more starts than its namespace's runs have room for, each
             // a batch at most: the rest would be refused at apply.
-            const share_room: usize = if (run_share.roomFor(self.defsRead(), trigger.ns, sourceReserve(trigger.ns, trigger.workflow_name_owned))) |n|
+            const share_room: usize = if (run_share.roomFor(self.defsRead(), trigger.ns, sourceReserve(trigger.ns, trigger.workflow_name_owned), .start)) |n|
                 @intCast(@min(n, std.math.maxInt(u32)) *| @max(@as(usize, trigger.batch_size), 1))
             else
                 std.math.maxInt(usize);
@@ -5681,8 +5761,9 @@ pub const WorkflowHandler = struct {
         if (!got.found_existing) got.value_ptr.* = .{ .bucket = self.seedBucket(ns, now) };
         switch (start_rate.decide(&self.rate_shard, got.value_ptr, now, self.start_limits)) {
             .take => |tokens| return start_rate.encode(tokens, buf),
-            .wait_until => |at| {
-                self.rate_wait_ms = at;
+            .wait => |w| {
+                self.rate_wait_ms = w.at;
+                self.rate_wait_by = w.by;
                 return error.StartRate;
             },
         }
@@ -5722,12 +5803,13 @@ pub const WorkflowHandler = struct {
 
     const RateRoom = union(enum) { starts: usize, wait_until: i64 };
 
-    /// Starts `ns` may make here now, by both buckets, at least 1: what a
-    /// trigger reads ahead for; or, when its next start wouldn't pass, when
-    /// it would. Decided on copies, so asking takes nothing. A start the
-    /// rate then holds partway sets the trigger's wait; a page it read in
-    /// full is read again at once (`takeRecords`).
-    fn rateRoom(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId) RateRoom {
+    /// Starts `ns` may make here now, one after another, from 1 to `most`
+    /// (the starts the caller has room for): what a trigger reads ahead for;
+    /// or, when its next start wouldn't pass, when it would. Decided on
+    /// copies, so asking takes nothing. A start the rate then holds partway
+    /// sets the trigger's wait; a page it read in full is read again at once
+    /// (`takeRecords`).
+    fn rateRoom(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId, most: usize) RateRoom {
         if (@import("builtin").is_test and self.test_start_rate_off) return .{ .starts = std.math.maxInt(usize) };
         // A term not begun yet: its first start begins it.
         if (self.rate_term != shard.raft_node.current_term) return .{ .starts = 1 };
@@ -5741,11 +5823,11 @@ pub const WorkflowHandler = struct {
             // A namespace with no bucket yet is seeded again on each ask, so
             // one seeded empty would never pass here: its start, held, sets
             // the wait.
-            .wait_until => |u| if (known != null) return .{ .wait_until = u },
+            .wait => |w| return if (known != null) .{ .wait_until = w.at } else .{ .starts = 1 },
         }
-        const shard_has = self.rate_shard.bucket.at(now, @max(l.shard_rate, 1), l.shard_burst) / start_rate.START;
-        const ns_has = if (known) |b| b.bucket.at(now, l.nsRate(), l.burst) / start_rate.START else l.burst;
-        return .{ .starts = @max(1, @min(shard_has, ns_has)) };
+        var n: usize = 1;
+        while (n < most and start_rate.decide(&sh, &nb, now, l) == .take) n += 1;
+        return .{ .starts = n };
     }
 
     const MARKER_EVENT = "history_trimmed";
@@ -5956,21 +6038,17 @@ pub const WorkflowHandler = struct {
         }
     }
 
-    /// The bound a source's start was held at, as committed: the
-    /// namespace's limit, or the shard's whole run budget when it is full;
-    /// 0 when there is no bound.
+    /// The bound a source's start was held at, as committed: what starts may
+    /// fill of the namespace's limit, or of the shard's run budget when that
+    /// is full; 0 when there is no bound.
     fn shareBound(self: *const WorkflowHandler, o: run_share.Over) u64 {
-        const l = run_share.limits(self.defsRead()) orelse return 0;
-        return switch (o.kind) {
-            .own => l.limit,
-            .full => l.budget,
-        };
+        return run_share.startBound(run_share.limits(self.defsRead()) orelse return 0, o.kind);
     }
 
     /// The bound an applied refusal of a source's start was at: judged
     /// again on what is committed now, its limit if it has eased since.
     fn shareHeldAt(self: *const WorkflowHandler, ns: NamespaceId, workflow: []const u8) u64 {
-        const o = run_share.preCheck(self.defsRead(), ns, sourceReserve(ns, workflow)) orelse run_share.Over{ .kind = .own, .own = 0 };
+        const o = run_share.preCheck(self.defsRead(), ns, sourceReserve(ns, workflow), .start) orelse run_share.Over{ .kind = .own, .own = 0 };
         return self.shareBound(o);
     }
 
@@ -6551,6 +6629,7 @@ pub const WorkflowHandler = struct {
         run.call_unregistered_noted = p.call_unregistered_noted;
         run.call_over_budget_noted = p.call_over_budget_noted;
         run.call_over_quota_noted = p.call_over_quota_noted;
+        run.room_waited_ms = p.room_waited_ms;
         run.call_retry_at_ms = p.call_retry_at_ms;
         run.call_retry_index = p.call_retry_index;
         run.plan_executor_idx = p.plan_executor_idx;
@@ -6596,6 +6675,7 @@ pub const WorkflowHandler = struct {
             .call_unregistered_noted = run.call_unregistered_noted,
             .call_over_budget_noted = run.call_over_budget_noted,
             .call_over_quota_noted = run.call_over_quota_noted,
+            .room_waited_ms = run.room_waited_ms,
             .call_retry_at_ms = run.call_retry_at_ms,
             .call_retry_index = run.call_retry_index,
             .plan_executor_idx = run.plan_executor_idx,
@@ -7009,7 +7089,8 @@ fn deliverToSelf(shard: *Shard) bool {
     var h = std.mem.zeroes(@import("../storage/ual/entry.zig").Header);
     h.entry_type = @backingInt(@import("../storage/ual/entry.zig").EntryType.channel_inbound);
     h.index = test_inbound_index;
-    h.timestamp_ns = @intCast(@max(@import("stdx").time.milliTimestamp(), 0) *| std.time.ns_per_ms);
+    const clock = shard.raft_node.wall_clock;
+    h.timestamp_ns = clock.now_ns(clock.ctx);
     h.payload_len = @intCast(inbound.len);
     const e: @import("../storage/ual/entry.zig").Entry = .{ .header = h, .payload = inbound };
     var out = persistence_mod.Result.start(&e);
@@ -7740,7 +7821,7 @@ test "step executor: a step whose action isn't registered doesn't give up while 
     // go out, so the step waits for it rather than give up under it.
     const run = handler.takeRun(&shard, testKey(.default, "run-r")).?;
     const rid = run.pending_action_run_id_owned.?;
-    handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, @import("stdx").time.milliTimestamp());
+    _ = handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, @import("stdx").time.milliTimestamp());
     try testing.expect(run.call_retry_index > shard.raft_node.last_applied);
     // Logged with the decision's step, as the duty would.
     _ = handler.commitRun(&shard, testKey(.default, "run-r"));
@@ -7775,12 +7856,12 @@ test "step executor: a call asked for again waits while its action's outbox has 
     // No room: nothing is proposed.
     shard.outbox_caps = .{ .other = .{ .shard = 0, .channel = 1 << 30 } };
     const before = shard.raft_node.log.lastIndex();
-    handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, @import("stdx").time.milliTimestamp());
+    _ = handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, @import("stdx").time.milliTimestamp());
     try testing.expectEqual(before, shard.raft_node.log.lastIndex());
     try testing.expectEqual(@as(u64, 0), run.call_retry_index);
     // Room: it is.
     shard.outbox_caps = .{};
-    handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, @import("stdx").time.milliTimestamp());
+    _ = handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, @import("stdx").time.milliTimestamp());
     try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
 }
 
@@ -7952,7 +8033,7 @@ test "step executor: a retry asked for at the start of a new term is kept for th
     const rid = run.pending_action_run_id_owned.?;
     shard.raft_node.current_term += 1;
     const before = shard.raft_node.log.lastIndex();
-    handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, due);
+    _ = handler.retryCall(&shard, run, rid, WorkflowHandler.callOf(&shard, run, rid).?, due);
     handler.dropRun(key);
     for (0..10) |_| _ = try refusedCallPass(&handler, &shard, key, due);
     try testing.expectEqual(@as(usize, 1), retriesSince(&shard, before));
@@ -8028,14 +8109,18 @@ test "step executor: a deleted run's retry record goes with it" {
     settleTest(&shard);
     // A record left for it, as a retry in flight would leave one.
     handler.noteCallRetry(&shard, key, shard.raft_node.last_applied + 100);
-    const r = handler.appliedRun(key).?;
-    const d: runs_machine.Delete = .{ .workflow = r.workflow, .idem = r.idempotency_key, .created_ns = r.created_ns };
-    var del_buf: [128]u8 = undefined;
-    var out: Result = .{};
-    try handler.applyDirect(.workflow_run_delete, 0, key, d.encode(&del_buf).?, 8, &out);
-    try testing.expect(out.refused() == null);
+    try deleteTestRun(&handler, key);
     try testing.expect(handler.appliedRun(key) == null);
     try testing.expectEqual(@as(usize, 0), handler.call_retrying.count());
+}
+
+fn deleteTestRun(handler: *WorkflowHandler, key: []const u8) !void {
+    const r = handler.appliedRun(key).?;
+    const d: runs_machine.Delete = .{ .workflow = r.workflow, .idem = r.idempotency_key, .created_ns = r.created_ns };
+    var buf: [128]u8 = undefined;
+    var out: Result = .{};
+    try handler.applyDirect(.workflow_run_delete, 0, key, d.encode(&buf).?, 8, &out);
+    try testing.expect(out.refused() == null);
 }
 
 test "step executor: a call due while its namespace's history share is held waits on that hold, logging nothing" {
@@ -9145,6 +9230,35 @@ test "workflow cancel: in flight, a finished action and a first step both wait f
     try testing.expectEqual(@as(u32, 0), handler.stepping.count());
 }
 
+test "workflow cancel: in flight, a held call due isn't asked again, though its clear wasn't logged, nor once the cancel applies" {
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |cancelled| {
+        var handler = WorkflowHandler.init(allocator);
+        defer handler.deinit();
+        var actions = ActionsHandler.init(allocator);
+        defer actions.deinit();
+        var shard = try createTestShard(&actions);
+        defer destroyTestShard(&shard);
+        const key = testKey(.default, "run-c");
+        retryDueRun(&handler, &shard, &actions, key, "run-c");
+        const due = @import("stdx").time.milliTimestamp() + 60_000;
+        const before = shard.raft_node.log.lastIndex();
+        if (cancelled) {
+            const rec = handler.appliedRun(key).?;
+            var vb: [256]u8 = undefined;
+            const value = (runs_machine.Complete{ .status = .cancelled, .output = null, .event = WorkflowHandler.terminalEventType(.cancelled), .detail = "", .workflow = rec.workflow, .created_ns = rec.created_ns, .end = .{} }).encode(&vb).?;
+            handler.noteEnding(key, try handler.propose(&shard, key, value));
+        }
+        for (0..3) |_| handler.checkPendingActionsAt(&shard, due);
+        try testing.expectEqual(@as(usize, @intFromBool(!cancelled)), retriesSince(&shard, before));
+        if (!cancelled) continue;
+        settleTest(&shard);
+        try testing.expectEqual(WorkflowHandler.RunStatus.cancelled, handler.inspect(key).?.status);
+        for (0..3) |_| handler.checkPendingActionsAt(&shard, due + 60_000);
+        try testing.expectEqual(@as(usize, 0), retriesSince(&shard, before));
+    }
+}
+
 test "workflow_enabled entries disable and enable a workflow on every replica, and refuse one gone" {
     const allocator = testing.allocator;
     var handler = WorkflowHandler.init(allocator);
@@ -9244,6 +9358,73 @@ test "step executor: an action completed naming no outcome takes the success tra
         settleTest(&shard);
     }
     try testing.expectEqual(WorkflowHandler.RunStatus.completed, handler.inspect(testKey(.default, "run-e")).?.*.status);
+}
+
+test "step executor: a step starts with all its retries, however the run reached it" {
+    const allocator = testing.allocator;
+    const B =
+        \\"b":{"run":"@actions/b","retry":{"max_attempts":2},"transitions":{"success":"b","failure":"flo.Failed"}}}}
+    ;
+    const A =
+        \\{"kind":"Workflow","name":"rc-wf","version":"1.0.0","start":{"run":"@actions/a","retry":{"max_attempts":2},
+    ;
+    const Via = enum { action, signal, timeout, no_wait };
+    const defs = std.EnumArray(Via, []const u8).init(.{
+        .action = A ++
+            \\"transitions":{"success":"b"}},"steps":{
+        ++ B,
+        .signal = A ++
+            \\"transitions":{"success":"w"}},"steps":{"w":{"wait_for_signal":{"type":"a"},"transitions":{"success":"b"}},
+        ++ B,
+        .timeout = A ++
+            \\"transitions":{"success":"w"}},"steps":{"w":{"wait_for_signal":{"type":"go","timeout_ms":1000,"on_timeout":"b"},"transitions":{"success":"b"}},
+        ++ B,
+        // No workflow's name is this long: it fails before any call is made.
+        .no_wait = "{\"kind\":\"Workflow\",\"name\":\"rc-wf\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@workflow/" ++ @as([WorkflowHandler.MAX_WORKFLOW_NAME_LEN + 1]u8, @splat('x')) ++
+            \\","retry":{"max_attempts":2},"transitions":{"success":"b","failure":"b"}},"steps":{
+        ++ B,
+    });
+    // `a` uses both its retries and succeeds, or fails in one pass with no call. `b` does too, and goes back to
+    // itself; then it fails until the run ends.
+    const outcomes = [_][]const u8{ "failure", "failure", "success", "failure", "failure", "success", "failure", "failure", "failure" };
+    for (std.enums.values(Via)) |via| {
+        errdefer std.debug.print("b reached by: {s}\n", .{@tagName(via)});
+        var handler = WorkflowHandler.init(allocator);
+        defer handler.deinit();
+        var actions = ActionsHandler.init(allocator);
+        defer actions.deinit();
+        var shard = try createTestShard(&actions);
+        defer destroyTestShard(&shard);
+        handler.store = &shard.defaultPartition().store;
+        handler.history = shard.stream_handler;
+        shard.workflow_handler = &handler;
+        registerTestAction(&shard, "a");
+        registerTestAction(&shard, "b");
+        const key = testKey(.default, "run-rc");
+        createTestDef(&handler, testKey(.default, "rc-wf"), "rc-wf", defs.get(via));
+        createTestRun(&handler, key, "run-rc", "rc-wf");
+        handler.advanceWorkflow(&shard, key);
+        settleTest(&shard);
+        for (outcomes, 0..) |outcome, i| {
+            if (via == .no_wait and i < 3) continue;
+            if (i == 3 and (via == .signal or via == .timeout)) {
+                try testing.expectEqual(WorkflowHandler.RunStatus.waiting, handler.inspect(key).?.status);
+                if (via == .signal) {
+                    signalTestRun(&handler, key, 1, 1); // type "a"
+                    handler.advanceWorkflow(&shard, key);
+                } else handler.checkPendingActionsAt(&shard, handler.nowMs() + 2_000);
+                settleTest(&shard);
+            }
+            const r = handler.inspect(key).?;
+            // Every retry still allowed: the run hasn't ended early.
+            try testing.expect(!r.status.isTerminal());
+            completeTestActionWith(&shard, r.pending_action_run_id_owned.?, outcome);
+            handler.checkPendingActions(&shard);
+            settleTest(&shard);
+        }
+        // And none past them.
+        try testing.expectEqual(WorkflowHandler.RunStatus.failed, handler.inspect(key).?.status);
+    }
 }
 
 test "step executor: retry on failure" {
@@ -10488,6 +10669,8 @@ test "runs parked on actions never registered cost no step per tick, and don't h
     handler.store = &shard.defaultPartition().store;
     handler.history = shard.stream_handler;
     shard.workflow_handler = &handler;
+    // Its clock stands still: no retry comes due however slow the machine.
+    handler.test_now_ms = @import("stdx").time.milliTimestamp();
     // They wait an hour for their action to be registered.
     actions.missing_action_wait_ms = 3_600_000;
     createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
@@ -11481,7 +11664,7 @@ test "step executor: a call its action's shard holds over its memory share waits
     try testing.expectEqual(@as(usize, 1), held);
     // Memory frees: asked again, it starts.
     try settings.bindForTest(&shard.defaultPartition().store, 1 << 40);
-    handler.retryCall(&shard, run, rid, c, @import("stdx").time.milliTimestamp());
+    _ = handler.retryCall(&shard, run, rid, c, @import("stdx").time.milliTimestamp());
     _ = handler.commitRun(&shard, testKey(.default, "run-m"));
     settleTest(&shard);
     const again = handler.takeRun(&shard, testKey(.default, "run-m")).?;
@@ -11534,7 +11717,7 @@ test "a child its shard holds over its memory share is waited for, though its st
     try testing.expectEqual(@as(usize, 1), held);
     // Memory frees: asked again, the child starts.
     try settings.bindForTest(&shard.defaultPartition().store, 1 << 40);
-    handler.retryCall(&shard, run, kid_id, c, @import("stdx").time.milliTimestamp());
+    _ = handler.retryCall(&shard, run, kid_id, c, @import("stdx").time.milliTimestamp());
     try testing.expectEqual(WorkflowHandler.Committed.logged, handler.commitRun(&shard, testKey(.default, "par")));
     settleTest(&shard);
     startTestChildren(&handler, &shard);
@@ -11617,7 +11800,7 @@ test "step executor: a call that can't wait, held at its callee's namespace's qu
     var tries: usize = 0;
     while (at.attempts < 6) : (tries += 1) {
         try testing.expect(tries < 16);
-        handler.retryCall(&shard, cur, cur.pending_action_run_id_owned.?, at, @import("stdx").time.milliTimestamp());
+        _ = handler.retryCall(&shard, cur, cur.pending_action_run_id_owned.?, at, @import("stdx").time.milliTimestamp());
         _ = handler.commitRun(&shard, testKey(.default, "run-q"));
         settleTest(&shard);
         cur = handler.takeRun(&shard, testKey(.default, "run-q")).?;
@@ -11643,12 +11826,469 @@ test "step executor: a call that can't wait, held at its callee's namespace's qu
     // Room again: asked again, it starts.
     try hq.setForTest(&shard.defaultPartition().store, .default, 1 << 30, 0);
     const rid2 = run2.pending_action_run_id_owned.?;
-    handler.retryCall(&shard, run2, rid2, WorkflowHandler.callOf(&shard, run2, rid2).?, @import("stdx").time.milliTimestamp());
+    _ = handler.retryCall(&shard, run2, rid2, WorkflowHandler.callOf(&shard, run2, rid2).?, @import("stdx").time.milliTimestamp());
     _ = handler.commitRun(&shard, testKey(.default, "run-q"));
     settleTest(&shard);
     const again = handler.takeRun(&shard, testKey(.default, "run-q")).?;
     try testing.expectEqual(calls_mod.State.started, WorkflowHandler.callOf(&shard, again, again.pending_action_run_id_owned.?).?.state);
     _ = handler.commitRun(&shard, testKey(.default, "run-q"));
+}
+
+/// One shard with a workflow whose call is refused for room until a test
+/// makes some, and a clock the test moves to whatever the run waits for.
+const RoomTest = struct {
+    handler: WorkflowHandler = undefined,
+    actions: ActionsHandler = undefined,
+    shard: Shard = undefined,
+    registry: metrics_registry.MetricsRegistry = undefined,
+    now: i64 = 0,
+    idle: usize = 0,
+    passes: usize = 0,
+
+    const KEY = testKey(.default, "run-r");
+
+    fn init(t: *RoomTest, def: []const u8) !void {
+        t.handler = WorkflowHandler.init(testing.allocator);
+        t.actions = ActionsHandler.init(testing.allocator);
+        t.shard = try createTestShard(&t.actions);
+        t.registry = .init(testing.allocator);
+        t.shard.metrics_registry = &t.registry;
+        t.handler.store = &t.shard.defaultPartition().store;
+        t.handler.history = t.shard.stream_handler;
+        t.shard.workflow_handler = &t.handler;
+        t.now = @import("stdx").time.milliTimestamp();
+        // Entries are stamped by the test's clock too.
+        t.shard.raft_node.wall_clock = .{ .ctx = t, .now_ns = stampNs };
+        for ([_][]const u8{ "step-a", "step-b" }) |a| registerTestAction(&t.shard, a);
+        createTestDef(&t.handler, testKey(.default, "kid-wf"), "kid-wf", test_kid_json);
+        createTestDef(&t.handler, testKey(.default, "room-wf"), "room-wf", def);
+        createTestRun(&t.handler, KEY, "run-r", "room-wf");
+        try @import("../settings/machine.zig").bindForTest(&t.shard.defaultPartition().store, 1 << 30);
+        try t.full(true);
+    }
+
+    fn stampNs(ctx: ?*anyopaque) u64 {
+        const t: *RoomTest = @ptrCast(@alignCast(ctx.?));
+        return @as(u64, @intCast(t.now)) * std.time.ns_per_ms;
+    }
+
+    fn deinit(t: *RoomTest) void {
+        destroyTestShard(&t.shard);
+        t.actions.deinit();
+        t.handler.deinit();
+        t.registry.deinit();
+    }
+
+    /// The namespace's runs at their limit, or holding nothing else.
+    fn full(t: *RoomTest, on: bool) !void {
+        const store = &t.shard.defaultPartition().store;
+        try run_share.setForTest(store, .default, if (on) run_share.limits(.{ .store = store }).?.limit else 0);
+    }
+
+    fn begin(t: *RoomTest) void {
+        t.handler.advanceWorkflow(&t.shard, KEY);
+        t.answer();
+    }
+
+    /// What was asked is answered: a child's start by its leader, too.
+    fn answer(t: *RoomTest) void {
+        t.handler.test_now_ms = t.now;
+        settleTest(&t.shard);
+        for (0..2) |_| {
+            _ = t.handler.popPaced(&t.shard);
+            t.handler.checkPendingActionsAt(&t.shard, t.now);
+            settleTest(&t.shard);
+        }
+    }
+
+    /// The clock at what the run's call waits for next, and a pass then.
+    fn next(t: *RoomTest) !void {
+        t.passes += 1;
+        if (t.passes > 400) return error.WaitsForEver;
+        // A lap its pace puts off waits for that first.
+        if (t.handler.paced.peek()) |p| t.now = @max(t.now, p.at_ms);
+        switch (t.handler.callWork(&t.shard, KEY, t.now)) {
+            .later => |due| {
+                try testing.expect(due > t.now);
+                // A ms early, nothing is logged.
+                const last = t.shard.raft_node.log.lastIndex();
+                t.handler.checkPendingActionsAt(&t.shard, due - 1);
+                try testing.expectEqual(last, t.shard.raft_node.log.lastIndex());
+                t.now = due;
+            },
+            .step => {},
+            // Its start's answer is on its way, a pass or two off: never
+            // for good.
+            .none => {
+                t.idle += 1;
+                if (t.idle > 8) return error.WaitsOnNothing;
+                return t.answer();
+            },
+        }
+        t.idle = 0;
+        t.answer();
+    }
+
+    /// Passes until the run ends, at most `most`: how many it took.
+    fn toEnd(t: *RoomTest, most: usize) !usize {
+        for (0..most) |i| {
+            if (t.status().isTerminal()) return i;
+            try t.next();
+        }
+        return error.NeverEnded;
+    }
+
+    fn status(t: *RoomTest) WorkflowHandler.RunStatus {
+        // Its record alone: `inspect` reads the whole history.
+        return WorkflowHandler.appliedStatus(t.handler.appliedRun(KEY).?);
+    }
+
+    fn call(t: *RoomTest) ?calls_mod.Call.Value {
+        const rec = t.handler.appliedRun(KEY).?;
+        return calls_mod.callOf(t.handler.defsRead(), .default, calls_mod.callerSlot(.default, rec.workflow), rec.wait_on);
+    }
+
+    fn waited(t: *RoomTest) !u32 {
+        return (try progress_mod.Progress.decode(t.handler.appliedRun(KEY).?.progress)).room_waited_ms;
+    }
+
+    /// How many events named `event`, whose detail has `part`.
+    fn events(t: *RoomTest, event: []const u8, part: []const u8) usize {
+        var n: usize = 0;
+        for (t.handler.inspect(KEY).?.history.items) |evt| {
+            if (std.mem.eql(u8, evt.event_type_owned, event) and std.mem.indexOf(u8, evt.detail_owned, part) != null) n += 1;
+        }
+        return n;
+    }
+};
+
+/// A room test's workflow: `start`'s run target and retries.
+fn roomDef(comptime run: []const u8, comptime retries: []const u8) []const u8 {
+    return "{\"kind\":\"Workflow\",\"name\":\"room-wf\",\"version\":\"1.0.0\",\"start\":{\"run\":\"" ++ run ++ "\",\"retry\":{\"max_attempts\":" ++ retries ++
+        "},\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}";
+}
+
+test "a step's wait for room: its call refused until its time is spent, a child's or an action's, the step fails saying so, having asked all along and once at the end" {
+    inline for (.{ .{ "@workflow/kid-wf", "child_refused" }, .{ "@actions/step-a", "action_refused" } }) |c| {
+        var t: RoomTest = .{};
+        try t.init(roomDef(c[0], "0"));
+        defer t.deinit();
+        const began = t.now;
+        t.begin();
+        try testing.expectEqual(calls_mod.State.over_quota, t.call().?.state);
+        const deadline = WorkflowHandler.roomDeadlineMs("run-r");
+        try testing.expect(deadline >= WorkflowHandler.ROOM_WAIT_MS and deadline < WorkflowHandler.ROOM_WAIT_MS + WorkflowHandler.ROOM_SPREAD_MS);
+        var last: u32 = 0;
+        while (try t.waited() < deadline) {
+            try testing.expectEqual(WorkflowHandler.RunStatus.waiting, t.status());
+            try t.next();
+            if (t.status().isTerminal()) break;
+            try testing.expect(try t.waited() >= last);
+            last = try t.waited();
+        }
+        _ = try t.toEnd(3);
+        try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
+        // 5, 10, 20 .. 320 s, then what was left of it: eight asks.
+        try testing.expect(t.now - began >= 320_000);
+        var wb: [64]u8 = undefined;
+        try testing.expectEqual(@as(usize, 1), t.events(c[1], try std.fmt.bufPrint(&wb, "; waited {d} s for room", .{deadline / 1000})));
+        try testing.expectEqual(@as(usize, 1), t.events(c[1], "bytes of runs"));
+        try testing.expectEqual(@as(usize, 1), t.events("call_held_over_quota", ""));
+    }
+}
+
+test "a step's wait for room: room made just before the end is found by the last ask" {
+    inline for (.{ "@workflow/kid-wf", "@actions/step-a" }) |run| {
+        var t: RoomTest = .{};
+        try t.init(roomDef(run, "0"));
+        defer t.deinit();
+        t.begin();
+        const deadline = WorkflowHandler.roomDeadlineMs("run-r");
+        while (deadline - try t.waited() > WorkflowHandler.quotaRetryMs(t.call().?.attempts)) try t.next();
+        try t.full(false);
+        try t.next();
+        try testing.expectEqual(calls_mod.State.started, t.call().?.state);
+        try testing.expectEqual(WorkflowHandler.RunStatus.waiting, t.status());
+    }
+}
+
+test "a step's wait for room: its retries share one clock, each asking once when it is spent, no sooner than 100 ms after the refusal" {
+    var t: RoomTest = .{};
+    try t.init(roomDef("@workflow/kid-wf", "3"));
+    defer t.deinit();
+    t.begin();
+    const deadline = WorkflowHandler.roomDeadlineMs("run-r");
+    while (try t.waited() < deadline) try t.next();
+    // The three retries left: each call is asked once, then given up.
+    for (0..20) |_| {
+        if (t.status().isTerminal()) break;
+        try testing.expectEqual(deadline, try t.waited());
+        const c = t.call().?;
+        const refused_ms = WorkflowHandler.ceilMs(c.last_ns);
+        if (t.events("step_retry", "") > 0) try testing.expectEqual(@as(u32, 1), c.attempts);
+        const wait = WorkflowHandler.roomWait(c, deadline, 0, "run-r");
+        try testing.expect(wait.spent and wait.due_ms >= refused_ms + 99);
+        try t.next();
+    }
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
+    try testing.expectEqual(@as(usize, 3), t.events("step_retry", ""));
+    try testing.expectEqual(@as(usize, 4), t.events("child_refused", "for room"));
+}
+
+test "a step's wait for room: the most tries one step may make past its time, at the lowest pace, are none of them put off or counted as spinning" {
+    const tries = plan_types.MAX_PLAN_EXECUTORS * (plan_types.MAX_RETRIES + 1);
+    var now: i64 = 1_000_000;
+    // Dry as its time runs out: what its earlier laps left at worst.
+    var b: pacing.Bucket = .{ .tokens_milli = 0, .at_ms = now };
+    for (0..tries) |_| {
+        now += WorkflowHandler.ROOM_SPENT_MS;
+        const out = pacing.decide(.{ .bucket = b, .first_from_seed = false, .first_seen_ms = null, .now_ms = now, .rate = pacing.MIN_RATE, .child = null });
+        try testing.expect(out == .take and !out.take.spun and !out.take.stretch_began);
+        b = out.take.bucket;
+    }
+}
+
+test "a step's wait for room: the step its failure goes to waits its own time, not what is left of the last one's" {
+    var t: RoomTest = .{};
+    try t.init("{\"kind\":\"Workflow\",\"name\":\"room-wf\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@workflow/kid-wf\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"again\"}}," ++
+        "\"steps\":{\"again\":{\"run\":\"@workflow/kid-wf\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}}");
+    defer t.deinit();
+    t.begin();
+    while (t.events("child_refused", "for room") == 0) try t.next();
+    const second = t.now;
+    try testing.expect(!t.status().isTerminal());
+    try testing.expect(try t.waited() <= 5_000);
+    _ = try t.toEnd(80);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
+    try testing.expectEqual(@as(usize, 2), t.events("child_refused", "for room"));
+    try testing.expect(t.now - second >= WorkflowHandler.ROOM_WAIT_MS - 5_000);
+}
+
+test "a step's wait for room: runs held at once give up spread over a minute, each always at the same time" {
+    var least: u32 = std.math.maxInt(u32);
+    var most: u32 = 0;
+    for (0..200) |i| {
+        var b: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&b, "wfrun-{d}", .{i});
+        const at = WorkflowHandler.roomDeadlineMs(id);
+        try testing.expectEqual(at, WorkflowHandler.roomDeadlineMs(id));
+        try testing.expect(at >= WorkflowHandler.ROOM_WAIT_MS and at < WorkflowHandler.ROOM_WAIT_MS + WorkflowHandler.ROOM_SPREAD_MS);
+        least = @min(least, at);
+        most = @max(most, at);
+    }
+    try testing.expect(most - least > WorkflowHandler.ROOM_SPREAD_MS / 2);
+}
+
+test "a step's wait for room: with its time spent neither site settles a refusal before 100 ms, nor notes it held" {
+    var t: RoomTest = .{};
+    try t.init(roomDef("@workflow/kid-wf", "0"));
+    defer t.deinit();
+    t.begin();
+    while (try t.waited() < WorkflowHandler.roomDeadlineMs("run-r")) try t.next();
+    // The last ask refused, with no pass over the parent since.
+    t.handler.startChildren(&t.shard);
+    settleTest(&t.shard);
+    try testing.expectEqual(calls_mod.State.over_quota, t.call().?.state);
+    const due = WorkflowHandler.ceilMs(t.call().?.last_ns + WorkflowHandler.ROOM_SPENT_MS * std.time.ns_per_ms);
+    try testing.expectEqual(WorkflowHandler.CallWork{ .later = due }, t.handler.callWork(&t.shard, RoomTest.KEY, due - 1));
+    try testing.expectEqual(WorkflowHandler.CallWork.step, t.handler.callWork(&t.shard, RoomTest.KEY, due));
+    const run = t.handler.takeRun(&t.shard, RoomTest.KEY).?;
+    const rid = run.pending_action_run_id_owned.?;
+    run.call_over_quota_noted = false;
+    const before = run.history.items.len;
+    try testing.expect(!t.handler.callSettled(&t.shard, run, rid, due - 1));
+    try testing.expect(t.handler.callSettled(&t.shard, run, rid, due));
+    try testing.expectEqual(before, run.history.items.len);
+    t.handler.dropRun(RoomTest.KEY);
+}
+
+test "a step's wait for room: a plan's executors share its clock, and their health is as it was" {
+    var t: RoomTest = .{};
+    try t.init("{\"kind\":\"Workflow\",\"name\":\"room-wf\",\"version\":\"1.0.0\",\"plans\":{\"p\":{\"selection\":\"health-weighted\",\"executors\":[" ++
+        "{\"name\":\"a\",\"run\":\"@actions/step-a\",\"breaker\":{\"failure_threshold\":50}},{\"name\":\"b\",\"run\":\"@actions/step-b\",\"breaker\":{\"failure_threshold\":50}}]}}," ++
+        "\"start\":{\"run\":\"@plan/p\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}");
+    defer t.deinit();
+    const began = t.now;
+    t.begin();
+    _ = try t.toEnd(40);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
+    try testing.expectEqual(@as(usize, 2), t.events("action_refused", "for room"));
+    // One clock's worth of waiting, not two.
+    try testing.expect(t.now - began < 2 * @as(i64, WorkflowHandler.ROOM_WAIT_MS));
+    for ([_][]const u8{ "a", "b" }) |e| if (t.handler.healthOf(.default, "room-wf", "p", e)) |h| {
+        try testing.expectEqual(@as(i64, 0), h.api_total_attempts + h.business_total_attempts);
+    };
+}
+
+test "a step's wait for room: kept over a restart, and by a missing action; cleared by a call that started" {
+    var t: RoomTest = .{};
+    try t.init(roomDef("@actions/step-a", "5"));
+    defer t.deinit();
+    t.begin();
+    while (try t.waited() < 15_000) try t.next();
+    const so_far = try t.waited();
+    // Another handler over the same applied state, as after a restart.
+    t.handler.deinit();
+    t.handler = WorkflowHandler.init(testing.allocator);
+    t.handler.store = &t.shard.defaultPartition().store;
+    t.handler.history = t.shard.stream_handler;
+    t.handler.rewatch = true;
+    for (0..4) |_| t.handler.leadCaches(t.shard.raft_node.current_term);
+    try testing.expectEqual(so_far, try t.waited());
+    // Its next passes find the run again, and the wait goes on from there.
+    for (0..8) |_| {
+        if (try t.waited() > so_far) break;
+        try t.next();
+    }
+    try testing.expect(try t.waited() > so_far);
+    // Room, but no action: its wait for one starts now, and the clock stays.
+    const kept = try t.waited();
+    applyTestActionEntry(&t.shard, .action_delete, test_action_entries.Delete.Value{ .ns = NamespaceId.default.int(), .name = "step-a" }, 1);
+    try t.full(false);
+    for (0..4) |_| {
+        if (t.call().?.state == .no_action) break;
+        try t.next();
+    }
+    try testing.expectEqual(calls_mod.State.no_action, t.call().?.state);
+    try testing.expect(try t.waited() >= kept);
+    // Registered: it starts, fails, and its retry's wait for room is new.
+    registerTestAction(&t.shard, "step-a");
+    for (0..4) |_| {
+        if (t.call().?.state == .started) break;
+        try t.next();
+    }
+    try testing.expectEqual(calls_mod.State.started, t.call().?.state);
+    try testing.expect(try t.waited() >= kept);
+    try t.full(true);
+    const rid = try testing.allocator.dupe(u8, t.handler.appliedRun(RoomTest.KEY).?.wait_on);
+    defer testing.allocator.free(rid);
+    timeOutTestAction(&t.shard, rid);
+    t.answer();
+    try testing.expectEqual(calls_mod.State.over_quota, t.call().?.state);
+    // The test's clock is ahead, so its first ask, 5 s on, may be in already.
+    try testing.expect(try t.waited() <= 5_000);
+}
+
+test "a step's wait for room: an ask that isn't proposed adds nothing to its clock" {
+    var t: RoomTest = .{};
+    try t.init(roomDef("@actions/step-a", "0"));
+    defer t.deinit();
+    t.begin();
+    try testing.expectEqual(@as(u32, 0), try t.waited());
+    const run = t.handler.takeRun(&t.shard, RoomTest.KEY).?;
+    const rid = run.pending_action_run_id_owned.?;
+    const due = t.now + 60_000;
+    const role = t.shard.raft_node.role;
+    t.shard.raft_node.role = .follower;
+    try testing.expect(!t.handler.callSettled(&t.shard, run, rid, due));
+    t.shard.raft_node.role = role;
+    try testing.expectEqual(@as(u32, 0), run.room_waited_ms);
+    // Proposed: what was planned, however late it is asked.
+    try testing.expect(!t.handler.callSettled(&t.shard, run, rid, due + 2_000));
+    try testing.expectEqual(@as(u32, 5_000), run.room_waited_ms);
+    t.handler.dropRun(RoomTest.KEY);
+}
+
+test "a step's wait for room: a child refused for its shard's memory, then at its namespace's limit, waits on one clock and fails" {
+    const settings = @import("../settings/machine.zig");
+    var t: RoomTest = .{};
+    try t.init(roomDef("@workflow/kid-wf", "0"));
+    defer t.deinit();
+    const store = &t.shard.defaultPartition().store;
+    // No run budget to judge by, the memory share past.
+    try settings.bindForTest(store, 1);
+    t.begin();
+    try testing.expectEqual(calls_mod.State.over_budget, t.call().?.state);
+    while (try t.waited() < 100_000) try t.next();
+    const memory = try t.waited();
+    try settings.bindForTest(store, 1 << 30);
+    try t.full(true);
+    while (t.call().?.state != .over_quota) try t.next();
+    try testing.expect(try t.waited() >= memory);
+    // Back to memory, where it gives up.
+    try settings.bindForTest(store, 1);
+    _ = try t.toEnd(80);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
+    try testing.expectEqual(@as(usize, 1), t.events("child_refused", "for room"));
+}
+
+test "a step's wait for room: a call given up is counted once, when the step that gives it up is logged; one that could never wait isn't" {
+    var t: RoomTest = .{};
+    try t.init(roomDef("@workflow/kid-wf", "0"));
+    defer t.deinit();
+    const m = &t.registry.workflow;
+    t.begin();
+    const deadline = WorkflowHandler.roomDeadlineMs("run-r");
+    while (try t.waited() < deadline or t.call().?.state != .over_quota) try t.next();
+    t.now += 1_000;
+    // Its step isn't logged: a full log, pass after pass.
+    _ = t.handler.takeRun(&t.shard, RoomTest.KEY).?;
+    const role = t.shard.raft_node.role;
+    t.shard.raft_node.role = .follower;
+    t.handler.resumeFromAction(&t.shard, RoomTest.KEY, t.now);
+    _ = t.handler.commitRun(&t.shard, RoomTest.KEY);
+    t.shard.raft_node.role = role;
+    try testing.expectEqual(WorkflowHandler.RunStatus.waiting, t.status());
+    try testing.expectEqual(@as(u64, 0), m.calls_gave_up_runs_total.load(.monotonic));
+    _ = try t.toEnd(8);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
+    try testing.expectEqual(@as(u64, 1), m.calls_gave_up_runs_total.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), m.calls_gave_up_memory_total.load(.monotonic));
+
+    // Its failure runs another step at once, whose own steps count nothing.
+    var f: RoomTest = .{};
+    try f.init("{\"kind\":\"Workflow\",\"name\":\"room-wf\",\"version\":\"1.0.0\"," ++
+        "\"start\":{\"run\":\"@workflow/kid-wf\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"after\"}}," ++
+        "\"steps\":{\"after\":{\"run\":\"@actions/step-b\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}}");
+    defer f.deinit();
+    f.begin();
+    while (!std.mem.eql(u8, f.call().?.target, "step-b")) try f.next();
+    try testing.expectEqual(@as(usize, 1), f.events("child_refused", "for room"));
+    const rev = f.handler.appliedRun(RoomTest.KEY).?.rev;
+    for (0..4) |_| try f.next();
+    try testing.expect(f.handler.appliedRun(RoomTest.KEY).?.rev > rev);
+    try testing.expectEqual(WorkflowHandler.RunStatus.waiting, f.status());
+    try testing.expectEqual(@as(u64, 1), f.registry.workflow.calls_gave_up_runs_total.load(.monotonic));
+
+    // A plan's first of two executors doesn't wait for memory; its last does.
+    var p: RoomTest = .{};
+    try p.init("{\"kind\":\"Workflow\",\"name\":\"room-wf\",\"version\":\"1.0.0\",\"plans\":{\"p\":{\"executors\":[" ++
+        "{\"name\":\"a\",\"run\":\"@actions/step-a\"},{\"name\":\"b\",\"run\":\"@actions/step-b\"}]}}," ++
+        "\"start\":{\"run\":\"@plan/p\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}");
+    defer p.deinit();
+    try p.full(false);
+    try @import("../settings/machine.zig").bindForTest(&p.shard.defaultPartition().store, 1);
+    p.begin();
+    _ = try p.toEnd(80);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, p.status());
+    try testing.expectEqual(@as(usize, 2), p.events("action_refused", ""));
+    try testing.expectEqual(@as(u64, 1), p.registry.workflow.calls_gave_up_memory_total.load(.monotonic));
+}
+
+test "a step's wait for room: where the bound is too small to keep any for calls, a parent that fills it fails when its wait is spent, and its room comes back" {
+    const settings = @import("../settings/machine.zig");
+    var t: RoomTest = .{};
+    try t.init(roomDef("@workflow/kid-wf", "0"));
+    defer t.deinit();
+    const store = &t.shard.defaultPartition().store;
+    const read: contract_view.ReadView = .{ .store = store };
+    const r = runs_machine.startReserve(.default, "run-r", "room-wf", "1.0.0", "");
+    // A budget of this one run and a little over: nothing else fits.
+    try settings.bindForTest(store, (r + r / 2) * 1000 / run_share.RUN_SHARE_PERMILLE);
+    try run_share.setForTest(store, .default, r);
+    const l = run_share.limits(read).?;
+    try testing.expectEqual(l.limit, run_share.startBound(l, .own));
+    try testing.expect(run_share.preCheck(read, .default, r, .start) != null);
+    t.begin();
+    try testing.expectEqual(calls_mod.State.over_quota, t.call().?.state);
+    _ = try t.toEnd(80);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, t.status());
+    try testing.expectEqual(@as(usize, 1), t.events("child_refused", "for room"));
+    // Ended, it holds less than it reserved; deleted, nothing, and the next
+    // start fits.
+    try testing.expect(run_share.heldBy(read, .default) < r);
+    try deleteTestRun(&t.handler, RoomTest.KEY);
+    try testing.expect(run_share.preCheck(read, .default, r, .start) == null);
 }
 
 test "a held call waits on its own hold's backoff: the quota's up to 10 minutes, memory's and a missing action's up to one" {
@@ -11694,7 +12334,7 @@ test "step executor: a call first unregistered, then over its action's shard's s
         fn again(h: *WorkflowHandler, sh: *Shard, k: []const u8) void {
             const run = h.takeRun(sh, k).?;
             const rid = run.pending_action_run_id_owned.?;
-            h.retryCall(sh, run, rid, WorkflowHandler.callOf(sh, run, rid).?, @import("stdx").time.milliTimestamp());
+            _ = h.retryCall(sh, run, rid, WorkflowHandler.callOf(sh, run, rid).?, @import("stdx").time.milliTimestamp());
             _ = h.commitRun(sh, k);
             settleTest(sh);
             h.checkPendingActions(sh);
@@ -12461,6 +13101,37 @@ test "workflow handler: a trigger and a schedule held at their namespace's run l
     handler.noteShareEased(eased);
     handler.tickSchedules(&shard);
     try testing.expect(!sched.share_hold.waiting(term, @import("stdx").time.milliTimestamp()));
+}
+
+test "workflow handler: a trigger and a schedule are held once starts may fill no more of their namespace's limit, with its last quarter free" {
+    const settings = @import("../settings/machine.zig");
+    var handler = WorkflowHandler.init(testing.allocator);
+    defer handler.deinit();
+    handler.test_start_rate_off = false;
+    var actions = ActionsHandler.init(testing.allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    createTestDef(&handler, testKey(.default, "wf"), "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}");
+    const store = &shard.defaultPartition().store;
+    try settings.bindForTest(store, 64 << 20);
+    const l = run_share.limits(.{ .store = store }).?;
+    try run_share.setForTest(store, .default, run_share.startBound(l, .own));
+    const trigger = handler.stream_triggers.getPtr(testKey(.default, "wf")).?;
+    handler.triggers_dirty = true;
+    handler.tickStreamTriggers(&shard);
+    try testing.expectEqual(@as(?u64, run_share.startBound(l, .own)), trigger.share_hold.share);
+    const now = @import("stdx").time.milliTimestamp();
+    try handler.registerSchedule(.default, "wf", .{ .interval_ms = 60_000, .max_concurrent = 0 }, now - 600_000);
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(@as(?u64, run_share.startBound(l, .own)), handler.schedules.getPtr(testKey(.default, "wf")).?.share_hold.share);
+    try testing.expectEqual(before, shard.raft_node.log.lastIndex());
+    // Held for room, neither asked its start rate for anything.
+    try testing.expectEqual(@as(usize, 0), handler.rate_ns.count());
 }
 
 test "workflow handler: at its shard's memory share a trigger reads nothing, its place where it is, and is counted held" {
@@ -13922,10 +14593,161 @@ test "workflow start rate: each of the four settings changes what a leader admit
     // shard_start_rate: 1 ms after ready the shard's empty bucket holds one
     // start at 1000 a second, two at 2000.
     try testing.expectEqual(@as(usize, 1), try rateAdmits(&handler, &shard, .{ .rate = 2000, .burst = 10, .shard_rate = 1000, .shard_burst = 10 }, 10, 1_001));
-    try testing.expectEqual(@as(usize, 2), try rateAdmits(&handler, &shard, .{ .rate = 2000, .burst = 10, .shard_rate = 2000, .shard_burst = 10 }, 10, 1_001));
+    try testing.expectEqual(@as(usize, 2), try rateAdmits(&handler, &shard, .{ .rate = 2000, .burst = 10, .shard_rate = 2000, .shard_burst = 3 }, 10, 1_001));
     // shard_start_burst: an idle shard holds its burst and no more.
     try testing.expectEqual(@as(usize, 2), try rateAdmits(&handler, &shard, .{ .rate = 1000, .burst = 10, .shard_rate = 1000, .shard_burst = 2 }, 10, 100_000));
     try testing.expectEqual(@as(usize, 3), try rateAdmits(&handler, &shard, .{ .rate = 1000, .burst = 10, .shard_rate = 1000, .shard_burst = 3 }, 10, 100_000));
+}
+
+test "workflow start rate: a trigger reads ahead for exactly the starts that then pass, and never more than it has room for" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    const ns = NamespaceId.default;
+    const max = start_rate.MAX_SETTING;
+    const Case = struct { l: start_rate.Limits, ns_has: u32, shard_has: u32, taken: u32, stale: bool = false, most: usize, starts: usize };
+    for ([_]Case{
+        // 99 in the shard's bucket: the steps stop it at three.
+        .{ .l = .{}, .ns_has = 256, .shard_has = 99, .taken = 0, .most = 10, .starts = 3 },
+        // Past the eighth, only what is over the slice.
+        .{ .l = .{}, .ns_has = 256, .shard_has = 260, .taken = 9, .most = 10, .starts = 4 },
+        // The same count from a window gone by is no count.
+        .{ .l = .{}, .ns_has = 256, .shard_has = 99, .taken = 9, .stale = true, .most = 10, .starts = 3 },
+        .{ .l = .{}, .ns_has = 2, .shard_has = 1280, .taken = 0, .most = 10, .starts = 2 },
+        // The largest settings: it stops at its room, not at a million.
+        .{ .l = .{ .rate = max, .burst = max, .shard_rate = max, .shard_burst = max }, .ns_has = max, .shard_has = max, .taken = 0, .most = 10, .starts = 10 },
+    }) |c| {
+        handler.start_limits = c.l;
+        RateClock.ms = 1_000;
+        handler.rateBegin(shard.raft_node.current_term);
+        handler.rate_shard.asked_before = 1;
+        handler.rate_shard.bucket.tokens_milli = c.shard_has * start_rate.START;
+        try handler.rate_ns.put(allocator, ns.int(), .{ .bucket = .{ .tokens_milli = c.ns_has * start_rate.START, .since_ms = 1_000 }, .window_ms = if (c.stale) 0 else 1_000, .taken = c.taken });
+        const kept = handler.rate_shard;
+        try testing.expectEqual(WorkflowHandler.RateRoom{ .starts = c.starts }, handler.rateRoom(&shard, ns, c.most));
+        // Asking took nothing, and the starts themselves agree.
+        try testing.expectEqual(kept, handler.rate_shard);
+        var buf: [start_rate.ENCODED_LEN]u8 = undefined;
+        for (0..c.starts) |_| _ = try handler.takeStart(&shard, ns, &buf);
+        if (c.starts < c.most) try testing.expectError(error.StartRate, handler.takeStart(&shard, ns, &buf));
+        _ = handler.takeRateWait();
+    }
+
+    // No bucket here for it yet, and none logged: read for one start,
+    // whose hold sets the wait.
+    handler.start_limits = .{};
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.bucket.tokens_milli = 0;
+    try testing.expectEqual(WorkflowHandler.RateRoom{ .starts = 1 }, handler.rateRoom(&shard, ns, 10));
+}
+
+test "workflow start rate: a client is told its own rate or a busy shard, never a share" {
+    var buf: [160]u8 = undefined;
+    const own = WorkflowHandler.rateRefusal(&buf, .namespace, NamespaceId.of(7), 3, 256);
+    try testing.expectEqualStrings("limit: ns 7 starts on shard 3 at its rate of 256 a second", own);
+    var other: [160]u8 = undefined;
+    const busy = WorkflowHandler.rateRefusal(&buf, .shard, NamespaceId.of(7), 3, 256);
+    try testing.expectEqualStrings("limit: shard 3 is busy starting runs: ns 7 may start again shortly", busy);
+    try testing.expectEqualStrings(busy, WorkflowHandler.rateRefusal(&other, .share, NamespaceId.of(7), 3, 256));
+}
+
+test "workflow start rate: sources past their share ask again no more than each ten milliseconds, and each still starts" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    handler.start_limits = .{ .rate = 1000, .burst = 1000, .shard_rate = 1000, .shard_burst = 1250 };
+    handler.rateBegin(shard.raft_node.current_term);
+    const HELD = 20;
+    const SPAN = 3_000;
+    var asks: [HELD]u32 = @splat(0);
+    var until: [HELD]i64 = @splat(0);
+    var started: [HELD]u32 = @splat(0);
+    var buf: [start_rate.ENCODED_LEN]u8 = undefined;
+    for (0..SPAN) |_| {
+        const now: i64 = @intCast(RateClock.ms);
+        // Another namespace, its own share not spent, takes all down to the
+        // slice, each millisecond.
+        handler.rate_shard.asked_before = 1;
+        while (handler.takeStart(&shard, .default, &buf)) |_| {} else |_| {}
+        // As if a thousand asked: a share of one.
+        handler.rate_shard.asked_before = 1000;
+        for (&asks, &until, &started, 0..) |*a, *u, *s, i| {
+            if (now < u.*) continue;
+            a.* += 1;
+            const ns: NamespaceId = .of(@intCast(100 + i));
+            if (handler.takeStart(&shard, ns, &buf)) |_| s.* += 1 else |_| u.* = handler.takeRateWait().?;
+        }
+        RateClock.ms += 1;
+    }
+    _ = handler.takeRateWait();
+    for (asks, started) |a, s| {
+        // Each of three windows admits its first start.
+        try testing.expect(s >= 3);
+        // Past those, an ask each ten milliseconds; a few more where the
+        // bucket, not the share, held it.
+        try testing.expect(a <= SPAN / start_rate.SLICE_WAIT_MS + 2 * s + 10);
+    }
+}
+
+test "workflow start rate: a start held past its share says so to the operator's count" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    handler.start_limits = .{};
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.asked_before = 1024; // a share of one
+    handler.rate_shard.bucket.tokens_milli = 300 * start_rate.START;
+    try handler.rate_ns.put(allocator, NamespaceId.default.int(), .{ .bucket = .{ .tokens_milli = 100 * start_rate.START, .since_ms = 1_000 }, .window_ms = 1_000, .taken = start_rate.LIGHT });
+    var buf: [start_rate.ENCODED_LEN]u8 = undefined;
+    try testing.expectError(error.StartRate, handler.takeStart(&shard, .default, &buf));
+    try testing.expectEqual(start_rate.By.share, handler.rate_wait_by);
+    try testing.expectEqual(@as(?i64, 2_000), handler.takeRateWait());
+    // The shard's bucket empty, it is the shard's.
+    handler.rate_shard.bucket.tokens_milli = 0;
+    try testing.expectError(error.StartRate, handler.takeStart(&shard, .of(101), &buf));
+    try testing.expectEqual(start_rate.By.shard, handler.rate_wait_by);
+    _ = handler.takeRateWait();
+}
+
+test "workflow start rate: a logged bucket that can't be read holds none, and its trigger reads for the one start that sets the wait" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
+    handler.start_limits = .{};
+    handler.leadCaches(shard.raft_node.current_term);
+    const start: runs_machine.Start = .{ .workflow = "test-wf", .version = "latest", .status = .running, .event = "workflow_started", .idem = null, .trigger = null, .rate = &.{ start_rate.VERSION + 1, 0, 0, 0, 0 }, .input = "{}" };
+    var vb: [512]u8 = undefined;
+    _ = try persistence_mod.proposeEntryIn(&shard, .workflow_start, entry_mod.Flags.NONE, .default, testKey(.default, "r1"), start.encode(&vb).?);
+    _ = shard.applyCommitted();
+    try testing.expect(start_rate.decode(runs_machine.startRateOf(handler.defsRead(), .default).?) == null);
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.bucket.tokens_milli = 1280 * start_rate.START;
+    try testing.expectEqual(WorkflowHandler.RateRoom{ .starts = 1 }, handler.rateRoom(&shard, .default, 10));
+    var buf: [start_rate.ENCODED_LEN]u8 = undefined;
+    try testing.expectError(error.StartRate, handler.takeStart(&shard, .default, &buf));
+    try testing.expectEqual(start_rate.By.namespace, handler.rate_wait_by);
+    _ = handler.takeRateWait();
 }
 
 test "workflow start rate: a trigger whose read the rate capped, and which took a full page, reads again at once, not at its poll interval" {
@@ -14120,8 +14942,9 @@ test "workflow start rate: while one namespace holds the shard short, a bystande
     var took: usize = 0;
     while (handler.takeStart(&shard, a, &buf)) |_| took += 1 else |_| {}
     _ = handler.takeRateWait();
-    try testing.expectEqual(@as(usize, 25), took);
-    _ = try handler.takeStart(&shard, .of(101), &buf);
+    // It stops with the slice, a quarter of the burst, left.
+    try testing.expectEqual(@as(usize, 15), took);
+    for (0..4) |_| _ = try handler.takeStart(&shard, .of(101), &buf);
 }
 
 test "workflow start rate: a child the rate holds waits for its namespace's refill, its record pending, and starts then" {

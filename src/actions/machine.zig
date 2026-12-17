@@ -542,7 +542,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             // and asking again later, as at the quota. Judged on its
             // reserve; charged once admitted.
             const r = try invokeReserveOf(view.arena, p);
-            if (try run_share.verdict(view, .of(p.ns), r)) |o| {
+            if (try run_share.verdict(view, .of(p.ns), r, if (call) .call else .start)) |o| {
                 if (!call) return run_share.refuse(out, view, o);
                 try view.rollback(mark);
                 run_share.count(view.store, o);
@@ -1014,9 +1014,36 @@ fn countEnded(view: *View, ns: NamespaceId, rk: []const u8, id: []const u8, run:
 /// and previews of its outcome, result and error; its places in its
 /// action's lists; and its ended history row.
 pub fn invokeReserveOf(a: std.mem.Allocator, p: ae.Invoke.Value) error{OutOfMemory}!u64 {
-    const id = p.run;
-    // Every int is fixed width: only the bytes fields' lengths matter.
-    const most: Run.Value = .{
+    var w: std.Io.Writer.Allocating = .init(a);
+    (Stored(Run){ .v = endedMost(p) }).encode(&w.writer) catch return error.OutOfMemory;
+    return reserveAt(p.action, p.run, w.written().len);
+}
+
+comptime {
+    // The room kept for calls holds the largest run a call invokes, its
+    // caller's names at the most the entry takes.
+    @setEvalBranchQuota(1_000_000);
+    const why = "an action's run outgrew run_share.LEAST_KEPT: raise it";
+    const p: ae.Invoke.Value = .{
+        .ns = DEFAULT,
+        .action = &@as([ae.MAX_ACTION_NAME]u8, @splat(0)),
+        .run = &@as([ae.MAX_RUN_ID]u8, @splat(0)),
+        .input = "",
+        .labels = null,
+        .source = .workflow,
+        .caller_run = &@as([limits.MAX_QUALIFIED_KEY]u8, @splat(0)),
+        .caller_workflow = &@as([limits.MAX_QUALIFIED_KEY]u8, @splat(0)),
+    };
+    var buf: [run_share.LEAST_KEPT]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    (Stored(Run){ .v = endedMost(p) }).encode(&w) catch @compileError(why);
+    if (reserveAt(p.action, p.run, w.end) > run_share.LEAST_KEPT) @compileError(why);
+}
+
+/// The largest record an invoke's run leaves once it ends. Every int is
+/// fixed width: only the bytes fields' lengths matter.
+fn endedMost(p: ae.Invoke.Value) Run.Value {
+    return .{
         .action = p.action,
         .status = .completed,
         .input = "",
@@ -1029,8 +1056,8 @@ pub fn invokeReserveOf(a: std.mem.Allocator, p: ae.Invoke.Value) error{OutOfMemo
         .deliveries = 0,
         .failures = 0,
         .max_attempts = 0,
-        .holder = try a.alloc(u8, HOLDER_KEPT),
-        .request_key = try a.alloc(u8, ae.MAX_REQUEST_KEY),
+        .holder = &@as([HOLDER_KEPT]u8, @splat(0)),
+        .request_key = &@as([ae.MAX_REQUEST_KEY]u8, @splat(0)),
         .token = .{ .term = 0, .index = 0 },
         .lease_ms = 0,
         .delivered_ns = 0,
@@ -1038,11 +1065,11 @@ pub fn invokeReserveOf(a: std.mem.Allocator, p: ae.Invoke.Value) error{OutOfMemo
         .ended = .none,
         .started_ns = 0,
         .completed_ns = 0,
-        .outcome = try a.alloc(u8, ae.MAX_OUTCOME),
-        .result = try a.alloc(u8, PREVIEW),
+        .outcome = &@as([ae.MAX_OUTCOME]u8, @splat(0)),
+        .result = &@as([PREVIEW]u8, @splat(0)),
         .result_truncated = false,
         .result_hash = 0,
-        .@"error" = try a.alloc(u8, PREVIEW),
+        .@"error" = &@as([PREVIEW]u8, @splat(0)),
         .error_truncated = false,
         .hist_next = 0,
         .hist_flushed = 0,
@@ -1052,14 +1079,16 @@ pub fn invokeReserveOf(a: std.mem.Allocator, p: ae.Invoke.Value) error{OutOfMemo
         .share_reserve = 0,
         .holder_hash = 0,
     };
-    var w: std.Io.Writer.Allocating = .init(a);
-    (Stored(Run){ .v = most }).encode(&w.writer) catch return error.OutOfMemory;
+}
+
+/// The reserve of run `id` of `action`, its ended record `record_len` bytes.
+fn reserveAt(action: []const u8, id: []const u8, record_len: usize) u64 {
     const charge = run_share.recordCharge;
-    const listed = 4 + 2 + p.action.len + 8 + id.len;
-    var total = charge(4 + id.len, w.written().len);
+    const listed = 4 + 2 + action.len + 8 + id.len;
+    var total = charge(4 + id.len, record_len);
     total += charge(listed, 0); // run_at
     total += charge(listed, 0); // ended_at
-    return total + hm.endedRowCharge(p.action, id);
+    return total + hm.endedRowCharge(action, id);
 }
 
 /// What an ended run keeps of its holder, its `worker`.
@@ -2829,6 +2858,21 @@ test "actions machine: a settle resent by its holder after the end answers as th
     var other = settle;
     other.holder = "someone-else";
     try testing.expect((try t.apply(.action_settle, other, 23 * ms)).refused() != null);
+}
+
+test "actions machine: in the last quarter of its namespace's limit a direct invoke is refused and a workflow's call admitted" {
+    var t = TestActions.init(testing.allocator);
+    defer t.deinit();
+    try register(&t, 1);
+    try settings.bindForTest(&t.store, 64 << 20);
+    const l = run_share.limits(.{ .store = &t.store }).?;
+    try run_share.setForTest(&t.store, .default, run_share.startBound(l, .own));
+    const direct: ae.Invoke.Value = .{ .ns = DEFAULT, .action = "send", .run = "d0", .input = "", .labels = null, .source = .direct, .caller_run = null, .caller_workflow = null };
+    try testing.expectEqual(Reason.memory_share, (try t.apply(.action_invoke, direct, 30 * ms)).refused().?.refusal.reason);
+    try testing.expect(t.run(.default, "d0") == null);
+    const call: ae.Invoke.Value = .{ .ns = DEFAULT, .action = "send", .run = "c0", .input = "", .labels = null, .source = .workflow, .caller_run = "wr", .caller_workflow = "wf" };
+    try testing.expect((try applyCall(&t, call, 31 * ms)).refused() == null);
+    try testing.expect(t.run(.default, "c0") != null);
 }
 
 test "actions machine: past its namespace's limit a direct invoke is refused memory_share and a call's answered over_quota, writing nothing" {

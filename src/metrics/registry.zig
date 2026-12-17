@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Atomic = std.atomic.Value;
 const Reason = @import("../protocol/reason.zig").Reason;
 const StreamMetrics = @import("../stream/metrics.zig").Metrics;
+const StartHeldBy = @import("../workflow/start_rate.zig").By;
 const MAX_SHARDS = @import("../config/server.zig").MAX_SHARDS;
 /// The lateness edges `flo_ts_late_points_total` labels, fixed: a shard's
 /// late points are summed over its fields, never one series per field.
@@ -192,6 +193,11 @@ pub const WorkflowMetrics = struct {
     steps_executed_total: Atomic(u64) = Atomic(u64).init(0),
     /// A step's call of an action not registered yet, asked for again.
     action_call_retries_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Workflow steps' calls given up after waiting for room: by runs, at the
+    /// namespace's run limit, its run-history quota or the shard's run
+    /// budget; by memory, at the shard's memory share.
+    calls_gave_up_runs_total: Atomic(u64) = Atomic(u64).init(0),
+    calls_gave_up_memory_total: Atomic(u64) = Atomic(u64).init(0),
     /// An action's answer or end for a call already gone: its workflow
     /// cancelled or ended, or its step resolved.
     action_answers_without_call_total: Atomic(u64) = Atomic(u64).init(0),
@@ -212,9 +218,15 @@ pub const WorkflowMetrics = struct {
     /// Schedules, triggers, and namespaces' child starts, the start rate
     /// holds until their buckets refill. As of the leader's last pass.
     starts_rate_held: Atomic(u64) = Atomic(u64).init(0),
+    /// Client starts the start rate refused, by what held each.
+    starts_rate_refused: [std.enums.values(StartHeldBy).len]Atomic(u64) = @splat(.init(0)),
 
     pub fn init() WorkflowMetrics {
         return .{};
+    }
+
+    pub fn recordRateRefused(self: *WorkflowMetrics, by: StartHeldBy) void {
+        _ = self.starts_rate_refused[@backingInt(by)].fetchAdd(1, .monotonic);
     }
 
     pub fn recordStarted(self: *WorkflowMetrics) void {
@@ -258,6 +270,15 @@ pub const WorkflowMetrics = struct {
         _ = self.steps_executed_total.fetchAdd(1, .monotonic);
     }
 
+    pub const GaveUp = enum { runs, memory };
+
+    pub fn recordCallGaveUp(self: *WorkflowMetrics, by: GaveUp) void {
+        _ = switch (by) {
+            .runs => &self.calls_gave_up_runs_total,
+            .memory => &self.calls_gave_up_memory_total,
+        }.fetchAdd(1, .monotonic);
+    }
+
     pub fn recordActionCallRetry(self: *WorkflowMetrics) void {
         _ = self.action_call_retries_total.fetchAdd(1, .monotonic);
     }
@@ -287,6 +308,8 @@ pub const WorkflowMetrics = struct {
         step_deadline_wakes_total: u64,
         steps_executed_total: u64,
         action_call_retries_total: u64,
+        calls_gave_up_runs_total: u64,
+        calls_gave_up_memory_total: u64,
         action_answers_without_call_total: u64,
         active_schedules: u64,
         action_expires_held: u64,
@@ -294,6 +317,7 @@ pub const WorkflowMetrics = struct {
         duties_quota_held: u64,
         duties_share_held: u64,
         starts_rate_held: u64,
+        starts_rate_refused: [std.enums.values(StartHeldBy).len]u64,
     };
 
     pub fn snapshot(self: *const WorkflowMetrics) Snapshot {
@@ -309,6 +333,8 @@ pub const WorkflowMetrics = struct {
             .step_deadline_wakes_total = self.step_deadline_wakes_total.load(.monotonic),
             .steps_executed_total = self.steps_executed_total.load(.monotonic),
             .action_call_retries_total = self.action_call_retries_total.load(.monotonic),
+            .calls_gave_up_runs_total = self.calls_gave_up_runs_total.load(.monotonic),
+            .calls_gave_up_memory_total = self.calls_gave_up_memory_total.load(.monotonic),
             .action_answers_without_call_total = self.action_answers_without_call_total.load(.monotonic),
             .active_schedules = self.active_schedules.load(.monotonic),
             .action_expires_held = self.action_expires_held.load(.monotonic),
@@ -316,6 +342,11 @@ pub const WorkflowMetrics = struct {
             .duties_quota_held = self.duties_quota_held.load(.monotonic),
             .duties_share_held = self.duties_share_held.load(.monotonic),
             .starts_rate_held = self.starts_rate_held.load(.monotonic),
+            .starts_rate_refused = refused: {
+                var n: [std.enums.values(StartHeldBy).len]u64 = undefined;
+                for (&n, &self.starts_rate_refused) |*to, *from| to.* = from.load(.monotonic);
+                break :refused n;
+            },
         };
     }
 };
@@ -2182,6 +2213,10 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_action_call_retries_total Calls of an action not registered yet, asked for again\n", .{});
     try writer.print("# TYPE flo_workflow_action_call_retries_total counter\n", .{});
     try writer.print("flo_workflow_action_call_retries_total {d}\n", .{snapshot.action_call_retries_total});
+    try writer.print("# HELP flo_workflow_calls_gave_up_total Workflow steps' calls given up after waiting for room: by runs, at the namespace's run limit or run-history quota or the shard's run budget; by memory, at the shard's memory share\n", .{});
+    try writer.print("# TYPE flo_workflow_calls_gave_up_total counter\n", .{});
+    try writer.print("flo_workflow_calls_gave_up_total{{by=\"runs\"}} {d}\n", .{snapshot.calls_gave_up_runs_total});
+    try writer.print("flo_workflow_calls_gave_up_total{{by=\"memory\"}} {d}\n", .{snapshot.calls_gave_up_memory_total});
     try writer.print("# HELP flo_workflow_action_answers_without_call_total A call's answers or ends (an action run's or a child workflow's) for a call already gone\n", .{});
     try writer.print("# TYPE flo_workflow_action_answers_without_call_total counter\n", .{});
     try writer.print("flo_workflow_action_answers_without_call_total {d}\n", .{snapshot.action_answers_without_call_total});
@@ -2204,6 +2239,9 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_starts_rate_held Schedules, triggers, and namespaces' child starts the start rate holds until their buckets refill\n", .{});
     try writer.print("# TYPE flo_workflow_starts_rate_held gauge\n", .{});
     try writer.print("flo_workflow_starts_rate_held {d}\n", .{snapshot.starts_rate_held});
+    try writer.print("# HELP flo_workflow_starts_rate_refused_total Client starts the start rate refused, by what held each: its namespace's rate, the shard's, or the namespace's share of the shard's\n", .{});
+    try writer.print("# TYPE flo_workflow_starts_rate_refused_total counter\n", .{});
+    for (std.enums.values(StartHeldBy), snapshot.starts_rate_refused) |by, n| try writer.print("flo_workflow_starts_rate_refused_total{{by=\"{t}\"}} {d}\n", .{ by, n });
 }
 
 /// Write processing metrics in Prometheus format
@@ -2656,6 +2694,21 @@ test "registry: hand-backs refused at propose are counted by kind and by what be
     try testing.expect(std.mem.indexOf(u8, text, "flo_shard_handbacks_total{shard_id=\"0\",kind=\"group\",outcome=\"retried\"} 1") != null);
     try testing.expect(std.mem.indexOf(u8, text, "flo_shard_handbacks_total{shard_id=\"0\",kind=\"group\",outcome=\"dropped\"} 0") != null);
     try testing.expect(std.mem.indexOf(u8, text, "flo_shard_handbacks_total{shard_id=\"0\",kind=\"action\",outcome=\"dropped\"} 2") != null);
+}
+
+test "registry: client starts the start rate refused are counted by what held them" {
+    const allocator = testing.allocator;
+    var registry = MetricsRegistry.init(allocator);
+    defer registry.deinit();
+    registry.workflow.recordRateRefused(.namespace);
+    registry.workflow.recordRateRefused(.share);
+    registry.workflow.recordRateRefused(.share);
+    const text = try registry.exportPrometheus(allocator);
+    defer allocator.free(text);
+    for ([_][]const u8{ "{by=\"namespace\"} 1\n", "{by=\"shard\"} 0\n", "{by=\"share\"} 2\n" }) |line| {
+        var buf: [96]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, text, try std.fmt.bufPrint(&buf, "flo_workflow_starts_rate_refused_total{s}", .{line})) != null);
+    }
 }
 
 test "registry: double initShards fails" {

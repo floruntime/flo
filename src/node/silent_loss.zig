@@ -86,6 +86,9 @@ pub const Damage = struct {
     /// This node ran out of memory applying an entry: the log on disk is
     /// whole, and a restart once memory is free applies it again.
     out_of_memory: bool = false,
+    /// It is in the log's first segment: a salvage keeps what comes before
+    /// the damage, and nothing does.
+    unsalvageable: bool = false,
     buf: [192]u8 = undefined,
     len: usize = 0,
 
@@ -99,6 +102,13 @@ pub const Damage = struct {
     /// What is wrong, for the log and the client's `unavailable` answer.
     pub fn reason(self: *const Damage) []const u8 {
         return self.buf[0..self.len];
+    }
+
+    /// What an operator can do about it.
+    pub fn remedy(self: *const Damage) []const u8 {
+        if (self.out_of_memory) return "its log is intact: restart the node once memory is free";
+        if (self.unsalvageable) return "no salvage can repair it: copy out what the other shards hold, then move the data directory aside";
+        return "the data directory needs repair";
     }
 };
 

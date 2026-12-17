@@ -1425,7 +1425,7 @@ pub const Shard = struct {
             // by `applyDeferredTail` (see `SegmentHeader.commit_index_at_seal`).
             // A cold boot replays the log and applies none of it.
             //
-            // A `.flseg.tmp` is a rewrite a crash cut short, never part of
+            // A `.flseg.tmp` is a write a crash cut short, never part of
             // the log; the active segment's torn tail is a flush cut short,
             // cut back to its last whole entry. A `.flseg` that will not read
             // is damage, and replay stops there, unless the read failed for
@@ -1462,10 +1462,14 @@ pub const Shard = struct {
                     replayed_stamp = replayed.last_stamp;
                 } else |err| {
                     if (log_files.badHeaderSegment().len == 0) return err;
-                    boot_damage = if (DurableLog.isPermission(err))
+                    const denied = DurableLog.isPermission(err);
+                    boot_damage = if (denied)
                         silent_loss.Damage.init(.segment_header_unreadable, "segment {s}: permission denied; fix the file's permissions and restart", .{log_files.badHeaderSegment()})
                     else
                         silent_loss.Damage.init(.segment_header_unreadable, "segment {s} has a header that will not read ({s})", .{ log_files.badHeaderSegment(), @errorName(err) });
+                    var name_buf: [32]u8 = undefined;
+                    const segment_1 = @import("../storage/ual/segment.zig").segmentFilename(&name_buf, 1).?;
+                    if (!denied and std.mem.eql(u8, log_files.badHeaderSegment(), segment_1)) boot_damage.?.unsalvageable = true;
                 }
             }
             // Replay clears a crash on an entry it found replaced; one past
@@ -1541,7 +1545,7 @@ pub const Shard = struct {
         if (boot_damage) |*damage| {
             losses.note(damage.path, nowMs(), shard_id, "{s}", .{damage.reason()});
             if (cluster_role == .single) {
-                log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. A restart may help if the cause was memory; otherwise the data directory needs repair", .{ shard_id, damage.reason() });
+                log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. A restart may help if the cause was memory; otherwise {s}", .{ shard_id, damage.reason(), if (damage.unsalvageable) damage.remedy() else "the data directory needs repair" });
             } else {
                 log.err("shard {d}: {s}. This node's copy can no longer be trusted and it takes no part in the group. Stop it, move its data directory aside, and start it again with --join <a live member>", .{ shard_id, damage.reason() });
             }
@@ -6713,8 +6717,7 @@ pub const Shard = struct {
     /// What an offline shard answers every request with.
     fn offlineMessage(self: *const Shard, buf: []u8) []const u8 {
         const damage = &(self.offline orelse return "unavailable: shard is offline on this node");
-        const what = if (damage.out_of_memory) "its log is intact: restart the node once memory is free" else "the data directory needs repair";
-        return std.fmt.bufPrint(buf, "unavailable: shard {d} is offline on this node: {s}; {s}", .{ self.id, damage.reason(), what }) catch "unavailable: shard is offline on this node";
+        return std.fmt.bufPrint(buf, "unavailable: shard {d} is offline on this node: {s}; {s}", .{ self.id, damage.reason(), damage.remedy() }) catch "unavailable: shard is offline on this node";
     }
 
     /// Lead nothing, and answer what was in flight with `message`.
@@ -22769,6 +22772,68 @@ test "Shard: a run whose leader stepped down before its first step takes it when
     try std.testing.expect(!shard.workflow_handler.to_step.contains(key));
 }
 
+test "Shard: a new leader asks no held call again before it has applied an earlier leader's cancel of its run" {
+    // `ready` says it has applied them when it hasn't: what its readiness holds back.
+    for ([_]bool{ false, true }) |ready| {
+        var t: ClusterActionsTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const shard = &t.shard;
+        shard.actions_handler.missing_action_wait_ms = 600_000;
+        var one: [1]proto.Response = undefined;
+        const def =
+            \\{"kind":"Workflow","name":"flow","version":"1.0.0",
+            \\"start":{"run":"@actions/none","transitions":{"success":"flo.Completed","failure":"flo.Failed"}}}
+        ;
+        try ParkTest.send(shard, t.c.conn, .workflow_create, 20, "flow", def);
+        try ParkTest.ack(shard);
+        try ParkTest.responses(shard, t.c.conn, t.c.pair[1], &t.buf, &one);
+        try ParkTest.send(shard, t.c.conn, .workflow_start, 21, "flow", "");
+        try ParkTest.ack(shard);
+        try ParkTest.responses(shard, t.c.conn, t.c.pair[1], &t.buf, &one);
+        var id_buf: [32]u8 = undefined;
+        const run_id = id_buf[0..one[0].data.len];
+        @memcpy(run_id, one[0].data);
+        // Its call, answered that no such action is registered.
+        shard.workflow_handler.advanceStartedRuns(shard);
+        try ParkTest.ack(shard);
+        try ParkTest.deliverOwn(shard);
+        var kb: [64]u8 = undefined;
+        const key = try view_mod.idKey(&kb, .default, run_id);
+        const rid = shard.workflow_handler.appliedRun(key).?.wait_on;
+        try std.testing.expectEqual(calls_machine.State.no_action, callIn(shard, "flow", rid).?.state);
+
+        // Cancelled: logged, not applied, and the call's clear not logged.
+        const raft = shard.raft_node;
+        const before = raft.log.lastIndex();
+        try ParkTest.send(shard, t.c.conn, .workflow_cancel, 22, run_id, "");
+        try std.testing.expectEqual(before + 2, raft.log.lastIndex());
+        raft.log.truncateAfter(before + 1);
+
+        // Another node leads with that log: none of the old leader's memory.
+        var fresh = WorkflowHandler.init(std.testing.allocator);
+        defer fresh.deinit();
+        fresh.store = &shard.defaultPartition().store;
+        fresh.namespaces = shard.workflow_handler.namespaces;
+        fresh.history = shard.workflow_handler.history;
+        // The retry is due.
+        fresh.test_now_ms = @import("stdx").time.milliTimestamp() + 60_000;
+        const old = shard.workflow_handler;
+        shard.workflow_handler = &fresh;
+        defer shard.workflow_handler = old;
+        raft.current_term += 1;
+        raft.ready_index = if (ready) raft.last_applied else raft.log.lastIndex();
+        for (0..3) |_| _ = try shard.tick(0);
+        var retries: usize = 0;
+        var i = before + 1;
+        while (i <= raft.log.lastIndex()) : (i += 1) {
+            const e = raft.log.getEntry(i) orelse continue;
+            if (e.header.entry_type == @backingInt(entry_mod.EntryType.step_call_retry)) retries += 1;
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(ready)), retries);
+    }
+}
+
 test "Shard: a workflow create whose trigger names its own namespace says so in its entry, and one naming another doesn't" {
     const pipe_fds = try @import("stdx").io.pipe();
     defer _ = std.c.close(pipe_fds[0]);
@@ -33160,6 +33225,49 @@ test "a missing middle segment takes its shard offline instead of being taken fo
     try t.expectOffline(.index_hole, 1);
 }
 
+test "a stop while a segment is being created, at a first start or a later one, leaves a shard that starts with all it had" {
+    const header = @import("../storage/ual/segment.zig").HEADER_SIZE;
+    for ([_]bool{ true, false }) |first| for ([_]DurableLog.CreateStop{ .{ .header = 0 }, .{ .header = 1 }, .{ .header = header - 1 }, .header_synced, .renamed, .full, .dir_sync }) |stop| {
+        var t: DamageTest = undefined;
+        try t.init();
+        defer t.deinit();
+        if (first) {
+            try @import("stdx").fs.deleteTree(t.segs);
+            try @import("stdx").fs.makePath(t.segs);
+        }
+        var had: u64 = 0;
+        {
+            var shard = try t.open();
+            defer shard.deinit();
+            if (!first) try shard.flushSegmentToDisk();
+            had = try shard.durable_log.?.lastSealedIndex();
+            shard.durable_log.?.test_create_stop = stop;
+            _ = queue_handler_mod.proposeEnqueue(&shard, "q", "new") catch {};
+            if (shard.flushSegmentToDisk()) |_| return error.DidNotStop else |_| {}
+        }
+        var shard = try t.open();
+        defer shard.deinit();
+        try std.testing.expect(shard.offline == null);
+        try std.testing.expect(shard.raft_node.log.lastIndex() >= had);
+    };
+}
+
+test "a segment shorter than its header takes its shard offline, the newest too, and for the first one the message says no salvage can help" {
+    var t: DamageTest = undefined;
+    for ([_]usize{ 0, 1, 3 }) |n| {
+        try t.init();
+        defer t.deinit();
+        var buf: [512]u8 = undefined;
+        try DamageTest.writeFile(try t.segment(n, &buf), "");
+        var shard = try t.open();
+        defer shard.deinit();
+        try std.testing.expectEqual(silent_loss.Path.segment_header_unreadable, shard.offline.?.path);
+        var msg: [320]u8 = undefined;
+        const want = if (n == 0) "no salvage can repair it: copy out" else "the data directory needs repair";
+        try std.testing.expect(std.mem.indexOf(u8, shard.offlineMessage(&msg), want) != null);
+    }
+}
+
 test "a segment whose header will not read takes its shard offline, not the node" {
     var t: DamageTest = undefined;
     try t.init();
@@ -41684,6 +41792,89 @@ const TriggerPair = struct {
     }
 };
 
+/// A trigger of `batch` events a run on shard 0's own stream, the start rate
+/// on, at 1 s on its clock; its shard holding `tokens` starts and its
+/// namespace `taken` in the window.
+const RatedTrigger = struct {
+    const start_rate = @import("../workflow/start_rate.zig");
+    var ms: u64 = 1_000;
+    fn now() u64 {
+        return ms;
+    }
+
+    two: TwoShards = undefined,
+    c: TestClient = undefined,
+    key: []const u8 = "",
+
+    fn init(t: *RatedTrigger, batch: u32, events: usize, tokens: u32, taken: u32) !void {
+        try t.two.init();
+        for (&t.two.shards) |*s| s.wireHandlerShardPtrs();
+        const a = &t.two.shards[0];
+        t.c = try TestClient.open(a);
+        var wb: [16]u8 = undefined;
+        var sb: [16]u8 = undefined;
+        const wf = try workflowOn(&t.two, 0, "wf", &wb);
+        const stream = try workflowOn(&t.two, 0, "ev", &sb);
+        var yb: [512]u8 = undefined;
+        try createWorkflow(&t.two, a, t.c, 1, try std.fmt.bufPrint(&yb, "{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"trigger\":{{\"stream\":\"{s}\",\"batch_size\":{d}}},\"start\":{{\"wait_for_signal\":{{\"type\":\"never\"}},\"transitions\":{{\"success\":\"flo.Completed\"}}}}}}", .{ wf, stream, batch }), wf);
+        for (0..events) |_| _ = try a.stream_handler.appendPayloadToStream(stream, "default", "{}");
+        t.two.settle();
+        const h = a.workflow_handler;
+        t.key = h.nsKey(.default, wf).?;
+        ms = 1_000;
+        h.mono_ms = now;
+        h.test_start_rate_off = false;
+        h.start_limits = .{};
+        h.rate_term = a.raft_node.current_term;
+        h.rate_shard = .init(1_000);
+        h.rate_shard.bucket.tokens_milli = tokens * start_rate.START;
+        try h.rate_ns.put(std.testing.allocator, ns_table.DEFAULT.int(), .{ .bucket = .{ .tokens_milli = 256 * start_rate.START, .since_ms = 1_000 }, .window_ms = 1_000, .taken = taken });
+    }
+
+    fn deinit(t: *RatedTrigger) void {
+        std.testing.allocator.free(t.key);
+        _ = std.c.close(t.c.pair[1]);
+        t.two.deinit();
+    }
+
+    /// One pass over the triggers, forced; the runs there are after it.
+    fn pass(t: *RatedTrigger) usize {
+        const a = &t.two.shards[0];
+        a.workflow_handler.triggers_dirty = true;
+        a.workflow_handler.tickStreamTriggers(a);
+        t.two.settle();
+        return a.workflow_handler.runCount();
+    }
+
+    fn heldUntil(t: *RatedTrigger) ?i64 {
+        return t.two.shards[0].workflow_handler.stream_triggers.getPtr(t.key).?.rate_until_ms;
+    }
+};
+
+test "Shard: start rate: a trigger of two events a run reads both events of each start the shard has room for, and no more" {
+    var t: RatedTrigger = .{};
+    try t.init(2, 30, 99, 0);
+    defer t.deinit();
+    // 99 starts in the bucket admit three. Reading six events exactly, it
+    // was held by none of its starts: it reads on at once.
+    try std.testing.expectEqual(@as(usize, 3), t.pass());
+    try std.testing.expectEqual(@as(?i64, 1_000), t.heldUntil());
+}
+
+test "Shard: start rate: a trigger past its eighth start waits for the shard's slice, and starts again with the next window's first token" {
+    var t: RatedTrigger = .{};
+    try t.init(1, 30, 100, RatedTrigger.start_rate.LIGHT);
+    defer t.deinit();
+    try std.testing.expectEqual(@as(usize, 0), t.pass());
+    // 157 more at 1024 a second.
+    try std.testing.expectEqual(@as(?i64, 1_154), t.heldUntil());
+    // Others kept the bucket down meanwhile: one token as the window turns.
+    const h = t.two.shards[0].workflow_handler;
+    RatedTrigger.ms = 2_000;
+    h.rate_shard.bucket = .{ .tokens_milli = RatedTrigger.start_rate.START, .since_ms = 2_000 };
+    try std.testing.expectEqual(@as(usize, 1), t.pass());
+}
+
 test "Shard: a trigger over a stream another shard owns asks that shard, and starts a run per event from its page" {
     var t: TriggerPair = .{};
     try t.init();
@@ -41854,11 +42045,12 @@ test "Shard: a trigger with room in its namespace's runs for three starts reads 
     const store = &a.defaultPartition().store;
     try settings.bindForTest(store, 64 << 20);
     const read: @import("../contract/view.zig").ReadView = .{ .store = store };
-    // The namespace's runs held to its limit less three and a half starts.
+    // The namespace's runs held to what starts may fill of its limit, less
+    // three and a half of them.
     const r = WorkflowHandler.sourceReserve(.default, t.wf);
     const l = run_share.limits(read).?;
-    try run_share.setForTest(store, .default, l.limit - 3 * r - r / 2);
-    try std.testing.expectEqual(@as(?u64, 3), run_share.roomFor(read, .default, r));
+    try run_share.setForTest(store, .default, run_share.startBound(l, .own) - 3 * r - r / 2);
+    try std.testing.expectEqual(@as(?u64, 3), run_share.roomFor(read, .default, r, .start));
     const refused = store.share_refusals_own + store.share_refusals_full;
     try t.append(10);
     t.round();

@@ -340,8 +340,12 @@ pub fn fileLength(file: File) !u64 {
 
 /// Sync file contents to disk.
 pub fn sync(file: File) !void {
-    return file.sync(@import("io.zig").instance());
+    try file.sync(@import("io.zig").instance());
+    _ = file_syncs.fetchAdd(1, .monotonic);
 }
+
+/// Successful file fsyncs by `sync`, for tests, as `dir_syncs` is.
+pub var file_syncs: std.atomic.Value(u64) = .init(0);
 
 /// Stat a file via its handle.
 pub fn statHandle(file: File) !File.Stat {
