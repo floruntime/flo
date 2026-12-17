@@ -401,6 +401,7 @@ pub const SYSTEM_FILENAME = "SYSTEM";
 pub const LOCK_FILENAME = "flo.lock";
 pub const PID_FILENAME = "flo.pid";
 pub const ADMIN_SOCKET_FILENAME = "admin.sock";
+const ADMIN_KEY_FILENAME = @import("../access/mint.zig").FILENAME;
 /// Where `flo server wipe --keep-as NAME` moves what it keeps: a dot
 /// directory, which a fresh directory may hold.
 pub const KEPT_PREFIX = ".flo-kept-";
@@ -457,6 +458,10 @@ pub const Kind = enum {
     marker,
     /// What a directory may hold and still be empty (`emptyAllows`).
     allowed,
+    /// The first admin's key. Flo writes it, but it makes no directory Flo's,
+    /// and a directory holding one isn't empty: a start there would take
+    /// the key as its admin's.
+    key,
     /// Anything else, a name Flo uses holding something else among them.
     other,
 };
@@ -465,7 +470,8 @@ pub const Kind = enum {
 /// a link: a link named like a marker is `other`.
 pub fn classify(allocator: Allocator, dir: stdx.fs.Dir, name: []const u8, kind: stdx.fs.File.Kind) Kind {
     if (emptyAllows(name)) return .allowed;
-    return if (isMarker(allocator, dir, name, kind)) .marker else .other;
+    if (isMarker(allocator, dir, name, kind)) return .marker;
+    return if (isKeyFile(dir, name, kind)) .key else .other;
 }
 
 fn isMarker(allocator: Allocator, dir: stdx.fs.Dir, name: []const u8, kind: stdx.fs.File.Kind) bool {
@@ -490,6 +496,21 @@ fn isMarker(allocator: Allocator, dir: stdx.fs.Dir, name: []const u8, kind: stdx
     return st.kind == .directory;
 }
 
+/// The admin key file holding a key, or what a crash left of writing it.
+fn isKeyFile(dir: stdx.fs.Dir, name: []const u8, kind: stdx.fs.File.Kind) bool {
+    if (kind != .file) return false;
+    if (std.mem.eql(u8, name, ADMIN_KEY_FILENAME ++ stdx.fs.TMP_SUFFIX)) return true;
+    if (!std.mem.eql(u8, name, ADMIN_KEY_FILENAME)) return false;
+    const key_text = @import("../access/key_text.zig");
+    var buf: [key_text.LEN + 8]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    const io = stdx.io.instance();
+    const file = dir.openFile(io, name, .{ .follow_symlinks = false }) catch return false;
+    defer stdx.fs.closeFile(file);
+    const n = file.readPositionalAll(io, &buf, 0) catch return false;
+    return key_text.parse(key_text.trimmed(buf[0..n])) != null;
+}
+
 /// What a directory's entries say it is.
 pub const Contents = struct {
     /// It holds one of Flo's markers: Flo wrote here.
@@ -507,7 +528,7 @@ pub fn scan(allocator: Allocator, dir: stdx.fs.Dir) !Contents {
         switch (classify(allocator, dir, entry.name, entry.kind)) {
             .marker => c.flo = true,
             .allowed => {},
-            .other => if (c.other == null) {
+            .key, .other => if (c.other == null) {
                 const n = @min(entry.name.len, c.other_buf.len);
                 @memcpy(c.other_buf[0..n], entry.name[0..n]);
                 c.other = c.other_buf[0..n];
@@ -734,6 +755,29 @@ test "data format: a marker is what Flo writes, not only its name" {
     for ([_]struct { name: []const u8, kind: stdx.fs.File.Kind }{ .{ .name = "00000", .kind = .directory }, .{ .name = "SYSTEM", .kind = .file }, .{ .name = "FORMAT", .kind = .file } }) |e| {
         try testing.expectEqual(Kind.marker, classify(a, real, e.name, e.kind));
     }
+}
+
+test "data format: the admin key's file is Flo's, but neither marks a directory nor leaves it empty" {
+    const io = stdx.io.instance();
+    const key_text = @import("../access/key_text.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var text: [key_text.LEN + 1]u8 = undefined;
+    const secret: [32]u8 = @splat(7);
+    key_text.format(text[0..key_text.LEN], 1, &secret);
+    text[key_text.LEN] = '\n';
+    const name = ADMIN_KEY_FILENAME;
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &text });
+    try testing.expectEqual(Kind.key, classify(testing.allocator, tmp.dir, name, .file));
+    try testing.expectEqual(Kind.other, classify(testing.allocator, tmp.dir, name, .sym_link));
+    const c = try scan(testing.allocator, tmp.dir);
+    try testing.expect(!c.flo);
+    try testing.expectEqualStrings(name, c.other.?);
+    // Cut short by a crash, it holds anything.
+    try testing.expectEqual(Kind.key, classify(testing.allocator, tmp.dir, name ++ stdx.fs.TMP_SUFFIX, .file));
+    // Someone else's file of that name.
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "mine\n" });
+    try testing.expectEqual(Kind.other, classify(testing.allocator, tmp.dir, name, .file));
 }
 
 test "data format: FORMAT is written through no link a crash or anyone left in its place" {
