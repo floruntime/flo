@@ -22,9 +22,13 @@ fn status(server: *ServerProcess) !std.json.Parsed(std.json.Value) {
 /// A number under shard 0's `snapshots` in /status; null when the shard
 /// reports none.
 fn snapshotsField(server: *ServerProcess, name: []const u8) !?i64 {
+    return shardField(server, 0, name);
+}
+
+fn shardField(server: *ServerProcess, id: usize, name: []const u8) !?i64 {
     const parsed = try status(server);
     defer parsed.deinit();
-    const shard = parsed.value.object.get("shards").?.array.items[0].object;
+    const shard = parsed.value.object.get("shards").?.array.items[id].object;
     const s = shard.get("snapshots") orelse return null;
     return s.object.get(name).?.integer;
 }
@@ -34,25 +38,30 @@ fn snapshotsField(server: *ServerProcess, name: []const u8) !?i64 {
 /// state doesn't. 120 KiB each and no larger: Linux takes no argument past
 /// 128 KiB.
 fn writeToRoot(server: *ServerProcess, cli: *stdx.testing.CliRunner) !i64 {
+    return writeKeyToRoot(server, cli, 0, "default", "big");
+}
+
+/// The same, of `key` in `ns`, which shard `id` owns.
+fn writeKeyToRoot(server: *ServerProcess, cli: *stdx.testing.CliRunner, id: usize, ns: []const u8, key: []const u8) !i64 {
     const value = try testing.allocator.alloc(u8, 120 << 10);
     defer testing.allocator.free(value);
     @memset(value, 'p');
     var calls: u32 = 0;
     while (calls < 800) : (calls += 1) {
-        var res = try cli.run(&.{ "kv", "set", "big", value });
+        var res = try cli.run(&.{ "kv", "set", key, value, "-n", ns });
         defer res.deinit();
         // Taken, not refused: its version is the count of sets so far.
         var want: [32]u8 = undefined;
         try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "version: {d}", .{calls + 1}), std.mem.trim(u8, res.stdout, &std.ascii.whitespace));
         if (calls < 540) continue;
-        const at = (try snapshotsField(server, "last_root")).?;
+        const at = (try shardField(server, id, "last_root")).?;
         if (at > 0) return at;
     }
     server.dumpLogTail();
     return error.NoSnapshot;
 }
 
-/// How shard 0 says in /status it started.
+/// How a shard says in /status it started.
 const StartSaid = struct {
     from: []const u8,
     index: i64,
@@ -63,9 +72,13 @@ const StartSaid = struct {
 };
 
 fn startSaid(a: std.mem.Allocator, server: *ServerProcess) !StartSaid {
+    return shardSaid(a, server, 0);
+}
+
+fn shardSaid(a: std.mem.Allocator, server: *ServerProcess, id: usize) !StartSaid {
     const parsed = try status(server);
     defer parsed.deinit();
-    const shard = parsed.value.object.get("shards").?.array.items[0].object;
+    const shard = parsed.value.object.get("shards").?.array.items[id].object;
     const s = shard.get("snapshots").?.object.get("start").?.object;
     const bad = s.get("no_good").?.array.items;
     return .{
@@ -296,4 +309,104 @@ test "e2e/snapshots: killed and started again, a server comes up from its snapsh
     try testing.expect(try third.logsContain(try std.fmt.allocPrint(a, "the snapshot at {d} can't be started from", .{root_at})));
     for (asks, said) |ask, want| try testing.expectEqualStrings(want, try anyTier(a, try printed(a, third, ask.args)));
     try testing.expectEqualStrings("kept-e610", try printed(a, third, &.{ "kv", "get", "later" }));
+}
+
+const SHARDS = 12;
+const NS = "snap-ns";
+
+/// A name from `stem` in `NS` on `shard`; on neither shard 0 nor `not` when
+/// null. The first namespace a server creates takes id 16.
+fn nameOn(a: std.mem.Allocator, stem: []const u8, shard: ?usize, not: usize) !struct { []const u8, usize } {
+    const router = src.node.router;
+    for (0..4096) |i| {
+        const name = try std.fmt.allocPrint(a, "{s}{d}", .{ stem, i });
+        const at: usize = switch (src.node.layout.Layout.forTest(SHARDS).router(0).route(router.routeNsKey(.of(16), name))) {
+            .local => 0,
+            .shard => |s| s.shard_id,
+        };
+        if (if (shard) |want| at == want else at != 0 and at != not) return .{ name, at };
+    }
+    return error.TooFewShards;
+}
+
+/// Takes the one task waiting on `action` and completes it.
+fn completeTask(a: std.mem.Allocator, server: *ServerProcess, action: []const u8) !void {
+    const taken = try printed(a, server, &.{ "worker", "await", action, "--worker-id", "snap-w", "--block", "10000", "-n", NS });
+    const at = (std.mem.indexOf(u8, taken, "Task: ") orelse {
+        std.debug.print("no task of {s}: {s}\n", .{ action, taken });
+        return error.NoTask;
+    }) + "Task: ".len;
+    const id = taken[at .. std.mem.indexOfAnyPos(u8, taken, at, " \n") orelse taken.len];
+    _ = try printed(a, server, &.{ "worker", "complete", id, "--worker-id", "snap-w", "--result", "{}", "-n", NS });
+}
+
+/// Waits for what `args` prints to hold `want`.
+fn waitPrinted(a: std.mem.Allocator, server: *ServerProcess, args: []const []const u8, want: []const u8) !void {
+    var said: []const u8 = "";
+    for (0..100) |_| {
+        said = try printed(a, server, args);
+        if (std.mem.indexOf(u8, said, want) != null) return;
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    std.debug.print("'{s}' never in: {s}\n", .{ want, said });
+    return error.NeverSaid;
+}
+
+test "e2e/snapshots: on 12 shards, in a namespace of its own, a shard started from its snapshot and one that replayed go on with a run they share: the call sent before the kill is neither lost nor made twice" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const server = try ServerProcess.initWithConfig(testing.allocator, .{ .shards = SHARDS, .metrics_enabled = true, .snapshots = .on, .durability = .sync });
+    defer server.deinit();
+    try server.start();
+    var ep: [32]u8 = undefined;
+    const cli = try stdx.testing.CliRunner.init(testing.allocator, server.flo_binary, try std.fmt.bufPrint(&ep, "127.0.0.1:{d}", .{server.port}));
+    defer cli.deinit();
+    _ = try printed(a, server, &.{ "namespace", "create", NS });
+
+    // The workflow on one shard, the action it calls on another.
+    const wf, const wf_shard = try nameOn(a, "snap-wf", null, 0);
+    const action, const action_shard = try nameOn(a, "snap-act", null, wf_shard);
+    const big, _ = try nameOn(a, "big", action_shard, 0);
+    const path = try stdx.testing.writeTempYaml(a, try std.fmt.allocPrint(a,
+        \\{{"kind":"Workflow","name":"{s}","version":"1.0.0","start":{{"run":"@actions/{s}","transitions":{{"success":"flo.Completed","failure":"flo.Failed"}}}}}}
+    , .{ wf, action }), "e2e-snap-shards.yaml");
+    defer stdx.testing.cleanupTempFile(a, path);
+    for ([_][]const []const u8{
+        &.{ "workflow", "create", "-f", path, "-n", NS },
+        &.{ "action", "register", action, "-n", NS },
+        &.{ "worker", "register", "snap-w", action, "-n", NS },
+        &.{ "workflow", "start", wf, "{}", "--run-id", "done-run", "-n", NS },
+    }) |args| _ = try printed(a, server, args);
+    try completeTask(a, server, action);
+    try waitPrinted(a, server, &.{ "workflow", "status", "done-run", "-n", NS }, "completed");
+    // Called and not taken yet: the call has crossed once the action's shard
+    // holds its run.
+    _ = try printed(a, server, &.{ "workflow", "start", wf, "{}", "--run-id", "held-run", "-n", NS });
+    const info = &.{ "action", "info", action, "-n", NS };
+    try waitPrinted(a, server, info, "pending: 1");
+    const before = try printed(a, server, info);
+    try testing.expect(std.mem.indexOf(u8, before, "completed: 1") != null);
+
+    const root_at = try writeKeyToRoot(server, cli, action_shard, NS, big);
+    server.kill();
+    const again = try ServerProcess.initWithConfig(testing.allocator, .{ .shards = SHARDS, .metrics_enabled = true, .snapshots = .on, .durability = .sync, .data_dir_of = server.data_dir });
+    defer again.deinit();
+    try again.start();
+    const loaded = try shardSaid(a, again, action_shard);
+    try testing.expectEqualStrings("snapshot", loaded.from);
+    try testing.expectEqual(root_at, loaded.index);
+    try testing.expectEqualStrings("whole_log", (try shardSaid(a, again, wf_shard)).from);
+
+    try waitPrinted(a, again, info, before);
+    try waitPrinted(a, again, &.{ "workflow", "status", "done-run", "-n", NS }, "completed");
+    try completeTask(a, again, action);
+    try waitPrinted(a, again, &.{ "workflow", "status", "held-run", "-n", NS }, "completed");
+    const after = try printed(a, again, info);
+    try testing.expect(std.mem.indexOf(u8, after, "completed: 2") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "pending: 0") != null);
+    // And a new one, through both.
+    _ = try printed(a, again, &.{ "workflow", "start", wf, "{}", "--run-id", "new-run", "-n", NS });
+    try completeTask(a, again, action);
+    try waitPrinted(a, again, &.{ "workflow", "status", "new-run", "-n", NS }, "completed");
 }

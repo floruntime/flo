@@ -311,6 +311,13 @@ pub const Readable = struct {
         return out[0..n];
     }
 
+    /// Whether a cut after `after` drops a repair of an entry it keeps, or
+    /// may: one in a segment that won't read can't be named.
+    pub fn mayUndo(self: *const Readable, after: u64) bool {
+        for (self.skips.items) |sk| if (sk.at > after and sk.skipped <= after) return true;
+        return self.skips_unread or self.unreadable_headers > 0;
+    }
+
     pub fn damage(self: *const Readable) ?[]const u8 {
         return if (self.damage_len == 0) null else self.damage_buf[0..self.damage_len];
     }
@@ -384,8 +391,8 @@ pub fn readable(allocator: std.mem.Allocator, dir: []const u8) !Readable {
             return error.OverlappingSegments;
     }
     r.first_index = files[0].first_index;
-    // Nothing on disk records a snapshot, so a log that doesn't start at 1
-    // has lost its start some other way, and replay can't rebuild from it.
+    // Nothing drops a log's start, a snapshot's neither, so one that doesn't
+    // begin at 1 was damaged. A start refuses it, snapshot or not.
     if (r.first_index > 1) return error.LogStartsAfterOne;
 
     var next: u64 = r.first_index;
@@ -495,9 +502,13 @@ pub fn lossText(buf: []u8, r: *const Readable, after: u64, shard: u16) []const u
 
 pub const Aside = snapshot_boot.Aside;
 
-/// The stopped shard's snapshots a salvage after `after` sets aside: each
-/// would keep the shard offline. Changes nothing; free the list.
-pub fn snapshotsToSetAside(allocator: std.mem.Allocator, dir: []const u8, shard: u16, after: u64) !snapshot_boot.Asides {
+/// The stopped shard's snapshots a salvage after `after` sets aside: those
+/// that would keep the shard offline, and every one when the cut may undo a
+/// repair. `r` is `readable(dir)`. Changes nothing; free the list.
+pub fn snapshotsToSetAside(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *const Readable, after: u64) !snapshot_boot.Asides {
+    // Where the log ends short of `after`, its end is what a start holds
+    // them to.
+    const end = if (r.unreadable_headers > 0) after else @min(after, r.last_index);
     var segs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const segs = try std.fmt.bufPrint(&segs_buf, "{s}/segs", .{dir});
     var writer = SegmentWriter.init(allocator, 0);
@@ -516,10 +527,10 @@ pub fn snapshotsToSetAside(allocator: std.mem.Allocator, dir: []const u8, shard:
     const arena = try allocator.alloc(u8, 4 * 1024 * 1024);
     defer allocator.free(arena);
     var look: Look = .{ .dl = &dl, .arena = arena };
-    return snapshot_boot.toSetAside(allocator, dir, shard, data_format.CURRENT, after, .{ .ctx = &look, .last = after, .entryAt = Look.entryAt });
+    return snapshot_boot.toSetAside(allocator, dir, shard, data_format.CURRENT, end, r.mayUndo(after), .{ .ctx = &look, .last = end, .entryAt = Look.entryAt });
 }
 
-pub const SalvageCutError = error{ NoLog, NoLogButSnapshots, KeepsNothing, PastReadable, NothingToCut, PendingCutLower };
+pub const SalvageCutError = error{ NoLog, NoLogButSnapshots, EndsBelowSnapshots, KeepsNothing, PastReadable, NothingToCut, PendingCutLower };
 
 pub const Salvage = enum {
     cut,
@@ -534,7 +545,8 @@ pub const Salvage = enum {
 /// the marker records it cleared.
 ///
 /// The snapshots go first: cut first and stopped there, the shard could not
-/// start. Stopped anywhere, a second run finishes.
+/// start. Stopped anywhere, a second run finishes. Run again for a lower cut
+/// before that one is done, it takes the lower, as `salvageAfter` does.
 pub fn salvage(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *const Readable, after: u64, asides: []const snapshot_boot.Aside) !apply_marker.Held {
     const what = try checkSalvage(r, after, asides.len > 0);
     var segs_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -552,6 +564,10 @@ pub fn salvage(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *co
         var name: [snapshot_files.ASIDE_NAME_LEN + 1]u8 = undefined;
         _ = snapshot_files.setAside(dir, x.s, &name) catch return error.SnapshotNotSetAside;
     }
+    // With none to rename too: an earlier run may have renamed one and not
+    // synced it. Cut without this, a power cut could bring it back above the
+    // log's end.
+    snapshot_files.syncNames(dir) catch return error.SnapshotNotSetAside;
     if (what == .aside_only) return apply_marker.clearAbove(dir, shard, after);
     try dl.salvageAfter(after);
     // Read back strictly: nothing past the cut, and no commit past it.
@@ -571,7 +587,7 @@ pub fn checkSalvage(r: *const Readable, after: u64, asides: bool) SalvageCutErro
     }
     if (after == 0) return error.KeepsNothing;
     if (r.pending_cut) |j| if (after > j) return error.PendingCutLower;
-    if (after > r.through) return error.PastReadable;
+    if (after > r.through) return if (asides and r.damage() == null and r.unreadable_headers == 0) error.EndsBelowSnapshots else error.PastReadable;
     if (after >= r.last_index and r.unreadable_headers == 0) return if (asides and r.damage() == null) .aside_only else error.NothingToCut;
     return .cut;
 }

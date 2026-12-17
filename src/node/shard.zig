@@ -11935,7 +11935,7 @@ fn startFromSnapshot(
     const last = if (files.len == 0) 0 else files[files.len - 1].last_index;
     var open = switch (snapshot_boot.census(allocator, shard_dir, last, boot.snapshots != .off)) {
         .none => return .none,
-        .past_end => |s| return .{ .damage = silent_loss.Damage.init(.index_hole, "the log ends at {d}, and a snapshot of it at {d} is in {s}/{s}: the entries between were on disk and are gone", .{ last, s, std.fs.path.basename(shard_dir), @import("../storage/snapshot.zig").DIR }) },
+        .past_end => |s| return .{ .damage = silent_loss.Damage.init(.index_hole, "the log ends at {d}, and a snapshot of it at {d} is in {s}/{s}: the entries between are gone. `flo server salvage` sets it aside", .{ last, s, std.fs.path.basename(shard_dir), @import("../storage/snapshot.zig").DIR }) },
         .refuse => |why| {
             if (boot.snapshots == .off) {
                 log.warn("shard {d}: {s}/{f}. Snapshots are off, so it is left as it is; the log was not held against what is there", .{ shard_id, shard_dir, why });
@@ -11954,8 +11954,22 @@ fn startFromSnapshot(
     // snapshot covers.
     var next: u64 = 1;
     for (files) |f| {
-        if (f.first_index != next) return .{ .damage = silent_loss.Damage.init(.index_hole, "no segment holds entries {d}..{d}", .{ next, f.first_index -| 1 }) };
+        if (f.first_index != next) {
+            var hole = silent_loss.Damage.init(.index_hole, "no segment holds entries {d}..{d}", .{ next, f.first_index -| 1 });
+            // As after a whole replay: nothing before it for a salvage to
+            // keep, and one refuses this log.
+            hole.unsalvageable = next == 1;
+            return .{ .damage = hole };
+        }
         next = f.last_index + 1;
+    }
+    if (boot.health) |slot| slot.replay_last.store(last, .monotonic);
+    var newest = open.list.len;
+    while (newest > 0) : (newest -= 1) {
+        const f = open.list[newest - 1];
+        if (f.root == .none) continue;
+        log.info("shard {d}: checking the snapshot at {d}, to start from it", .{ shard_id, f.s });
+        break;
     }
     // Every repair the log holds, not the committed ones alone: the one
     // that skips an entry a snapshot applied may be above the watermark.
@@ -45045,12 +45059,26 @@ fn copyTree(from: []const u8, to: []const u8) !void {
 const Started = struct {
     sums: [contract_store.MAX_FAMILIES]u64,
     last_bar: u64,
+    bar_bytes: u64,
+    bar_threshold: u64,
     log_total: u64,
+    /// Of each namespace's log bytes.
+    log_by_ns: u64,
     last_index: u64,
+    /// Of the membership.
+    config: u64,
+    /// Of the node's namespaces, as they are published, and the next id.
+    namespaces: u64,
+    next_namespace: ns_table.Id,
+    halted: ?u64,
     offline: ?silent_loss.Path,
 
     /// How the last one started: not the same for two that must agree.
     var said: snapshot_boot.Start = .{};
+    /// What the start itself had applied, before this process committed
+    /// anything. The same only where both applied as far: a commit mark
+    /// below the snapshot leaves a replay shorter.
+    var applied: struct { through: u64, stamp: u64 } = .{ .through = 0, .stamp = 0 };
 
     /// A start of a copy of `t`'s directory, which is left as it was.
     fn of(t: *SnapTest, how: @import("../config/server.zig").Snapshots, from: *u64) !Started {
@@ -45064,15 +45092,31 @@ const Started = struct {
         defer t.data_dir = real;
         var sh = try t.open(.sync, how);
         defer sh.deinit();
+        applied = .{ .through = sh.raft_node.last_applied, .stamp = sh.raft_node.applied_stamp };
         _ = sh.applyCommitted();
         from.* = if (sh.snapshot_writer) |w| w.last_root else 0;
         said = sh.start;
         const part = sh.defaultPartition();
+        // As the node does once every shard is up.
+        try raiseNamespaceIdFloor(@as(*[1]Shard, &sh));
+        var names = std.hash.Wyhash.init(0);
+        for (0..ns_table.CAPACITY) |id| if (sh.namespace_handler.table.nameOf(.of(@intCast(id)))) |name| {
+            names.update(std.mem.asBytes(&id));
+            names.update(name);
+        };
+        var cfg_buf: [membership.MAX_SIZE]u8 = undefined;
         return .{
             .sums = SnapTest.sums(&sh),
             .last_bar = part.last_bar,
+            .bar_bytes = part.bar_bytes,
+            .bar_threshold = part.barThreshold(),
             .log_total = part.log_bytes.total,
+            .log_by_ns = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(&part.log_bytes.by_ns)),
             .last_index = sh.raft_node.log.lastIndex(),
+            .config = std.hash.Wyhash.hash(sh.raft_node.committed_config_index, membership.encode(&sh.raft_node.committed_config, &cfg_buf)),
+            .namespaces = names.final(),
+            .next_namespace = nextNamespaceId(&sh),
+            .halted = if (sh.halted) |h| h.index else null,
             .offline = if (sh.offline) |d| d.path else null,
         };
     }
@@ -45083,12 +45127,29 @@ test "Shard: started from a snapshot, a shard holds what replaying its whole log
         var t: SnapTest = undefined;
         try t.init();
         defer t.deinit();
+        {
+            // Below the snapshots: a namespace of its own, and a run, whose
+            // figures for each namespace are records of the store.
+            var sh = try t.open(durability, .off);
+            defer sh.deinit();
+            try std.testing.expect(sh.namespace_handler.proposeCreateOn(sh.raft_node, "other") == .proposed);
+            _ = try sh.stream_handler.appendPayloadToStream("s", "other", "x");
+            _ = try proposeAction(&sh, .action_register, testRegister("act"));
+            _ = try proposeAction(&sh, .action_invoke, testInvoke("act", "run-1"));
+            _ = sh.applyCommitted();
+            try std.testing.expect(sh.halted == null);
+            try sh.flushSegmentToDisk();
+        }
         const at = try twoSnapshots(&t, durability);
         var from: u64 = 0;
         const whole = try Started.of(&t, .off, &from);
+        const replayed = Started.applied;
         const loaded = try Started.of(&t, .on, &from);
         try std.testing.expectEqual(at[1], from);
         try std.testing.expectEqualDeep(whole, loaded);
+        try std.testing.expect(replayed.stamp > 0);
+        try std.testing.expectEqualDeep(replayed, Started.applied);
+        try std.testing.expect(whole.next_namespace.int() > ns_table.FIRST_ALLOCATED.int());
         try std.testing.expectEqual(@as(?silent_loss.Path, null), loaded.offline);
 
         // It takes writes, and the next start has them.
@@ -45179,6 +45240,8 @@ test "Shard: a snapshot past the log's end takes the shard offline whatever the 
         try std.testing.expectEqual(silent_loss.Path.index_hole, sh.offline.?.path);
         var ib: [32]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, sh.offline.?.reason(), try std.fmt.bufPrint(&ib, "at {d} ", .{past})) != null);
+        // The way out, not cut short by the reason's buffer.
+        try std.testing.expect(std.mem.endsWith(u8, sh.offline.?.reason(), "`flo server salvage` sets it aside"));
         try std.testing.expect(try t.exists("/{d:0>20}/root", .{past}));
     }
 }
@@ -45361,7 +45424,7 @@ fn salvageTo(t: *SnapTest, after: u64) !usize {
     const dir = try offline_mod.shardDir(&db, t.data_dir, 0);
     var r = try offline_mod.readable(a, dir);
     defer r.deinit(a);
-    const asides = (try offline_mod.snapshotsToSetAside(a, dir, 0, after)).list;
+    const asides = (try offline_mod.snapshotsToSetAside(a, dir, 0, &r, after)).list;
     defer a.free(asides);
     _ = try offline_mod.salvage(a, dir, 0, &r, after, asides);
     return asides.len;
@@ -45413,6 +45476,97 @@ test "Shard: a salvage stopped between two renames, or before the cut, is finish
     }
 }
 
+test "Shard: a salvage whose rename didn't reach the disk cuts nothing, and the next one syncs it before it cuts though it has none left to rename" {
+    const files_mod = @import("../storage/snapshot_files.zig");
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const at = try twoSnapshots(&t, .sync);
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try offline_mod.shardDir(&db, t.data_dir, 0);
+    const uncut = struct {
+        fn check(d: []const u8, last: u64) !void {
+            var r = try offline_mod.readable(std.testing.allocator, d);
+            defer r.deinit(std.testing.allocator);
+            try std.testing.expectEqual(last, r.last_index);
+            try std.testing.expectEqual(@as(?u64, null), r.pending_cut);
+        }
+    }.check;
+    var r = try offline_mod.readable(std.testing.allocator, dir);
+    const last = r.last_index;
+    r.deinit(std.testing.allocator);
+    defer files_mod.test_sync_fails = null;
+    // Renamed, and then the sync fails; and again, with nothing to rename.
+    for (0..2) |_| {
+        files_mod.test_sync_fails = .snapshots_dir_synced;
+        try std.testing.expectError(error.SnapshotNotSetAside, salvageTo(&t, at[1] - 1));
+        try std.testing.expectEqual(@as(?files_mod.Step, null), files_mod.test_sync_fails);
+        try std.testing.expect(try t.exists("/{d:0>20}.aside/root", .{at[1]}));
+        try uncut(dir, last);
+    }
+    var steps: std.ArrayListUnmanaged(files_mod.Step) = .empty;
+    defer steps.deinit(std.testing.allocator);
+    files_mod.test_steps = &steps;
+    defer files_mod.test_steps = null;
+    try std.testing.expectEqual(@as(usize, 0), try salvageTo(&t, at[1] - 1));
+    try std.testing.expectEqualSlices(files_mod.Step, &.{.snapshots_dir_synced}, steps.items);
+    try uncut(dir, at[1] - 1);
+}
+
+test "Shard: a salvage that undoes a repair sets every snapshot aside, so a start with them on ends where a replay does" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const at = try snapshotBetweenHaltAndRepair(&t);
+    var from: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, null), (try Started.of(&t, .off, &from)).halted);
+    // Keeps the halted entry and the snapshot past it, and drops the repair.
+    try std.testing.expectEqual(@as(usize, 2), try salvageTo(&t, at.between));
+    for ([_]u64{ at.older, at.between }) |s| try std.testing.expect(try t.exists("/{d:0>20}.aside/root", .{s}));
+    const loaded = try Started.of(&t, .on, &from);
+    try std.testing.expectEqual(@as(u64, 0), from);
+    try std.testing.expectEqual(@as(?u64, at.halt), loaded.halted);
+    try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
+}
+
+test "Shard: a salvage killed once its cut is recorded is finished by a start, and a lower one after that sets aside and cuts again" {
+    const fs = @import("stdx").fs;
+    const a = std.testing.allocator;
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const at = try twoSnapshots(&t, .sync);
+    {
+        // As the kill leaves it: the snapshot aside, the cut recorded.
+        const files_mod = @import("../storage/snapshot_files.zig");
+        var db: [std.fs.max_path_bytes]u8 = undefined;
+        var name: [files_mod.ASIDE_NAME_LEN + 1]u8 = undefined;
+        _ = try files_mod.setAside(try offline_mod.shardDir(&db, t.data_dir, 0), at[1], &name);
+        const intent = try std.fmt.allocPrint(a, "{s}/00000/segs/{s}", .{ t.data_dir, durable_log_mod.INTENT_FILENAME });
+        defer a.free(intent);
+        const f = try fs.createFile(intent, .{});
+        defer fs.closeFile(f);
+        var line: [24]u8 = undefined;
+        try fs.writeAll(f, try std.fmt.bufPrint(&line, "{d}\n", .{at[1] - 1}));
+    }
+    {
+        var sh = try t.open(.sync, .on);
+        defer sh.deinit();
+        try std.testing.expect(sh.offline == null);
+        try std.testing.expectEqual(at[0], sh.raft_node.log.snapshot_index);
+        _ = sh.applyCommitted();
+        try sh.flushSegmentToDisk();
+    }
+    var from: u64 = 0;
+    try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), try Started.of(&t, .on, &from));
+    try std.testing.expectEqual(at[0], from);
+    try std.testing.expectEqual(@as(usize, 1), try salvageTo(&t, at[0] - 1));
+    const loaded = try Started.of(&t, .on, &from);
+    try std.testing.expectEqual(@as(u64, 0), from);
+    try std.testing.expectEqual(@as(?silent_loss.Path, null), loaded.offline);
+    try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
+}
+
 test "Shard: where only snapshots keep a shard offline, a salvage sets them aside and cuts nothing: past the log's end, or no log at all" {
     for ([_]bool{ false, true }) |no_log| {
         var t: SnapTest = undefined;
@@ -45430,7 +45584,10 @@ test "Shard: where only snapshots keep a shard offline, a salvage sets them asid
         var r = try offline_mod.readable(std.testing.allocator, try offline_mod.shardDir(&db, t.data_dir, 0));
         defer r.deinit(std.testing.allocator);
         try std.testing.expectEqual(no_log, r.last_index == 0);
-        if (no_log) try std.testing.expectError(error.NoLogButSnapshots, salvageTo(&t, 1));
+        // Named past the log's end, below the snapshot or above it, it says
+        // where to cut instead of that there is nothing to do.
+        for ([_]u64{ r.last_index + 1, at[1] + 2_000_000 }) |past|
+            try std.testing.expectError(if (no_log) error.NoLogButSnapshots else error.EndsBelowSnapshots, salvageTo(&t, past));
         try std.testing.expectEqual(@as(usize, if (no_log) 2 else 1), try salvageTo(&t, r.last_index));
         const got = try Started.of(&t, .on, &from);
         try std.testing.expectEqual(@as(?silent_loss.Path, null), got.offline);
@@ -45490,7 +45647,7 @@ test "Shard: a salvage whose cut a damaged segment refuses renames nothing" {
     const dir = try offline_mod.shardDir(&db, t.data_dir, 0);
     var r = try offline_mod.readable(a, dir);
     defer r.deinit(a);
-    const asides = (try offline_mod.snapshotsToSetAside(a, dir, 0, at[1] - 1)).list;
+    const asides = (try offline_mod.snapshotsToSetAside(a, dir, 0, &r, at[1] - 1)).list;
     defer a.free(asides);
     try std.testing.expectEqual(@as(usize, 1), asides.len);
     // Spoiled after it was read: the cut would have to rewrite it.
@@ -45587,10 +45744,10 @@ test "Shard: a snapshot taken at an entry over 64 KiB is started from: the log's
     try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
 }
 
-test "Shard: a snapshot taken between a halted entry and its repair is passed over for the one before both, and the node that went past the halt stays online" {
-    var t: SnapTest = undefined;
-    try t.init();
-    defer t.deinit();
+/// A log whose entry `halt` this node halted at and then skipped, for a
+/// repair logged above `between`: a snapshot taken with it skipped.
+fn snapshotBetweenHaltAndRepair(t: *SnapTest) !struct { older: u64, halt: u64, between: u64 } {
+    var halt: u64 = 0;
     var older: u64 = 0;
     var between: u64 = 0;
     {
@@ -45601,6 +45758,7 @@ test "Shard: a snapshot taken between a halted entry and its repair is passed ov
         // Entries behind the halt, enough to bring the next bar, are in the
         // log before the repair is.
         const h = try HaltCase.kv_malformed.propose(&sh);
+        halt = h;
         const payload: [400]u8 = @splat('p');
         for (0..12) |_| _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "behind", &payload);
         try std.testing.expect(!sh.applyCommitted());
@@ -45618,11 +45776,19 @@ test "Shard: a snapshot taken between a halted entry and its repair is passed ov
         try std.testing.expect(sh.offline == null and sh.halted == null);
         try sh.flushSegmentToDisk();
     }
+    return .{ .older = older, .halt = halt, .between = between };
+}
+
+test "Shard: a snapshot taken between a halted entry and its repair is passed over for the one before both, and the node that went past the halt stays online" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const at = try snapshotBetweenHaltAndRepair(&t);
     var from: u64 = 0;
     const loaded = try Started.of(&t, .on, &from);
     try std.testing.expectEqual(@as(?silent_loss.Path, null), loaded.offline);
-    try std.testing.expectEqual(older, from);
-    try std.testing.expectEqual(snapshot_boot.Bad{ .s = between, .why = .repaired_since }, Started.said.no_good[0].?);
+    try std.testing.expectEqual(at.older, from);
+    try std.testing.expectEqual(snapshot_boot.Bad{ .s = at.between, .why = .repaired_since }, Started.said.no_good[0].?);
     try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), loaded);
 }
 
@@ -45812,6 +45978,47 @@ test "Shard: a data directory whose only record of its group is in a snapshot do
     try std.testing.expectError(error.DataDirWasClustered, t.open(.sync, .on));
 }
 
+test "Shard: a snapshot that says the node is alone, and a log after it that adds a member, doesn't lead alone" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |adds| {
+        var t: SnapTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const at = try twoSnapshots(&t, .sync);
+        const segs = try std.fmt.allocPrint(a, "{s}/00000/segs", .{t.data_dir});
+        defer a.free(segs);
+        // The same log in one segment, with and without the member.
+        var w = SegmentWriter.init(a, 0);
+        defer w.deinit();
+        {
+            var sh = try t.open(.sync, .off);
+            defer sh.deinit();
+            var buf: [4096]u8 = undefined;
+            const last = sh.raft_node.log.lastIndex();
+            for (1..last + 1) |i| try w.addEntry(&sh.raft_node.log.getEntryCopy(i, &buf).?);
+            w.commit_index_at_seal = last;
+            if (adds) {
+                const end = sh.raft_node.log.getEntryCopy(last, &buf).?.header;
+                var cfg_buf: [membership.MAX_SIZE]u8 = undefined;
+                var cfg = entry_mod.buildEntry(.raft_config, entry_mod.Flags.NONE, end.term, last + 1, end.timestamp_ns + 1, membership.encode(&membership.Config.ofVoters(&.{ 1, 2 }), &cfg_buf));
+                cfg.header.crc32c = cfg.computeCrc();
+                try w.addEntry(&cfg);
+                w.commit_index_at_seal = last + 1;
+            }
+        }
+        try deleteSegments(&t);
+        try @import("stdx").fs.makePath(segs);
+        try w.writeToFile(segs);
+        if (adds) {
+            try std.testing.expectError(error.DataDirWasClustered, t.open(.sync, .on));
+            continue;
+        }
+        var from: u64 = 0;
+        try std.testing.expectEqual(@as(?silent_loss.Path, null), (try Started.of(&t, .on, &from)).offline);
+        try std.testing.expectEqual(at[1], from);
+    }
+}
+
 test "Shard: a crash recorded at or below the snapshot started from is cleared; one above it halts the shard there" {
     var t: SnapTest = undefined;
     try t.init();
@@ -45929,7 +46136,91 @@ test "Shard: a segment missing below the snapshot takes the shard offline as it 
         var sh = try t.open(.sync, how);
         defer sh.deinit();
         try std.testing.expectEqual(silent_loss.Path.index_hole, sh.offline.?.path);
+        try std.testing.expect(!sh.offline.?.unsalvageable);
     }
+}
+
+test "Shard: a log whose first segment is missing is offline and says no salvage can help, with a snapshot above it, with none, and with one damaged, as a replay says" {
+    const fs = @import("stdx").fs;
+    for ([_]enum { good, none, damaged }{ .good, .none, .damaged }) |snap| {
+        var t: SnapTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const s = try sealedBelowSnapshot(&t);
+        const path = try nthSegment(&t, 0);
+        defer std.testing.allocator.free(path);
+        try fs.deleteFile(path);
+        var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        switch (snap) {
+            .good => {},
+            .none => try fs.deleteTree(try t.path(&buf, "", .{})),
+            .damaged => try breakPiece(&t, s),
+        }
+        for ([_]@import("../config/server.zig").Snapshots{ .on, .off }) |how| {
+            errdefer std.debug.print("{t} snapshot, {t}\n", .{ snap, how });
+            var sh = try t.open(.sync, how);
+            defer sh.deinit();
+            try std.testing.expectEqual(silent_loss.Path.index_hole, sh.offline.?.path);
+            try std.testing.expect(std.mem.startsWith(u8, sh.offline.?.remedy(), "no salvage can repair it"));
+        }
+        // Which is so.
+        var db: [std.fs.max_path_bytes]u8 = undefined;
+        try std.testing.expectError(error.LogStartsAfterOne, offline_mod.readable(std.testing.allocator, try offline_mod.shardDir(&db, t.data_dir, 0)));
+    }
+}
+
+/// Flips the last byte of the first piece of the snapshot at `s`.
+fn breakPiece(t: *SnapTest, s: u64) !void {
+    const fs = @import("stdx").fs;
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const path = try t.path(&buf, "/{d:0>20}/0000000000.piece", .{s});
+    const bytes = try fs.readFileAlloc(std.testing.allocator, path, 1 << 24);
+    defer std.testing.allocator.free(bytes);
+    bytes[bytes.len - 1] ^= 1;
+    const f = try fs.createFile(path, .{});
+    defer fs.closeFile(f);
+    try fs.writeAll(f, bytes);
+}
+
+test "Shard: another shard's or node's snapshot refuses the start, the newest or one fallen back to" {
+    const snapshot = @import("../storage/snapshot.zig");
+    const fs = @import("stdx").fs;
+    for ([_]enum { shard, node }{ .shard, .node }) |whose| for ([_]usize{ 1, 0 }) |which| {
+        var t: SnapTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const at = try twoSnapshots(&t, .sync);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        const path = try t.path(&buf, "/{d:0>20}/root", .{at[which]});
+        var root = try snapshot.decodeRoot(arena.allocator(), try fs.readFileAlloc(arena.allocator(), path, 1 << 20));
+        switch (whose) {
+            .shard => root.shard_id += 1,
+            .node => root.node_id += 1,
+        }
+        {
+            const f = try fs.createFile(path, .{});
+            defer fs.closeFile(f);
+            try fs.writeAll(f, try snapshot.encodeRoot(arena.allocator(), &root));
+        }
+        if (which == 0) try breakPiece(&t, at[1]);
+        try std.testing.expectError(error.SnapshotNotOurs, t.open(.sync, .on));
+        // Nothing is deleted.
+        for (at) |s| try std.testing.expect(try t.exists("/{d:0>20}/root", .{s}));
+    };
+}
+
+test "Shard: while a snapshot is checked and loaded, the node's health already says how long the log is" {
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const at = try twoSnapshots(&t, .sync);
+    var slot: health_mod.ShardSlot = .{};
+    snapshot_load.test_fill_fails = true;
+    defer snapshot_load.test_fill_fails = false;
+    try std.testing.expectError(error.SnapshotLoadFailed, Shard.init(std.testing.allocator, 0, 1, t.pipe_fds[0], t.data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .sync, 1, .single, .{}, .{ .snapshots = .on, .health = &slot }));
+    try std.testing.expect(slot.replay_last.load(.monotonic) > at[1]);
 }
 
 test "Shard: a stream's records below the snapshot read back from the log on disk; a damaged segment there doesn't stop the start, and the read that finds it takes the shard offline" {

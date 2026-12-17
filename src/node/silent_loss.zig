@@ -111,7 +111,7 @@ pub const Damage = struct {
     /// What an operator can do about it.
     pub fn remedy(self: *const Damage) []const u8 {
         if (self.out_of_memory) return "its log is intact: restart the node once memory is free";
-        if (self.unsalvageable) return "no salvage can repair it: copy out what the other shards hold, then move the data directory aside";
+        if (self.unsalvageable) return "no salvage can repair it: copy out what the other shards hold, then move the data directory aside and keep it: this shard's snapshots, if it has any, may still hold its state";
         return "the data directory needs repair";
     }
 };

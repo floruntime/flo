@@ -531,16 +531,21 @@ fn metaAt(at: [*:0]const u8, nofollow: bool) error{Unexpected}!?Meta {
 
 /// An open descriptor's Meta: of the file itself, whatever its name points
 /// at by now.
-pub fn fdMeta(fd: std.c.fd_t) error{Unexpected}!Meta {
+pub fn fdMeta(fd: std.c.fd_t) error{ SystemResources, Unexpected }!Meta {
     const builtin = @import("builtin");
     if (builtin.os.tag == .linux) {
         var buf: std.os.linux.Statx = undefined;
-        if (std.c.statx(fd, "", std.c.AT.EMPTY_PATH, STATX_WANT, &buf) != 0) return error.Unexpected;
+        if (std.c.statx(fd, "", std.c.AT.EMPTY_PATH, STATX_WANT, &buf) != 0) return fdMetaFailed();
         return ofStatx(&buf);
     }
     var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0) return error.Unexpected;
+    if (std.c.fstat(fd, &st) != 0) return fdMetaFailed();
     return ofStat(&st);
+}
+
+/// Out of memory says nothing about the file; a caller may try again.
+fn fdMetaFailed() error{ SystemResources, Unexpected } {
+    return if (std.posix.errno(@as(c_int, -1)) == .NOMEM) error.SystemResources else error.Unexpected;
 }
 
 const STATX_WANT: std.os.linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .CTIME = true, .SIZE = true };

@@ -94,7 +94,14 @@ fn did(step: Step) void {
     steps.append(std.testing.allocator, step) catch @panic("out of memory noting a step");
 }
 
+/// Tests only: the next sync of this step fails, once.
+pub var test_sync_fails: ?Step = null;
+
 fn sync(fd: c.fd_t, what: Step) Error!void {
+    if (@import("builtin").is_test and test_sync_fails == what) {
+        test_sync_fails = null;
+        return error.Unexpected;
+    }
     while (c.fsync(fd) != 0) {
         if (std.posix.errno(@as(c_int, -1)) != .INTR) return failed();
     }
@@ -513,6 +520,15 @@ pub fn setAside(shard_dir: []const u8, s: u64, out: *[ASIDE_NAME_LEN + 1]u8) Err
     }
 }
 
+/// Puts the names in `snapshots/` on disk: an earlier `setAside` may have
+/// renamed one and then failed, or been killed, before its sync. No
+/// `snapshots/` is nothing to do.
+pub fn syncNames(shard_dir: []const u8) Error!void {
+    const o = Open.init(shard_dir, false) catch |err| return if (err == error.NotFound) {} else err;
+    defer o.deinit();
+    try sync(o.snaps, .snapshots_dir_synced);
+}
+
 /// Deletes the directory at `s` if it has no root: what a snapshot that
 /// got none leaves. One with a root is left, whoever asks. The caller
 /// can't know the root isn't another's: its own begin may never have run,
@@ -637,9 +653,22 @@ pub const Reader = struct {
         const fd = c.openat(parent, path, c.O{ .ACCMODE = .RDONLY, .DIRECTORY = kind == .dir, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true });
         if (fd < 0) return self.refused(std.posix.errno(@as(c_int, -1)), kind, s, name);
         errdefer _ = c.close(fd);
-        const meta = stdx.fs.fdMeta(fd) catch return error.Unreadable;
+        const meta = try metaOf(fd);
         if (judge(&meta, c.geteuid(), kind)) |why| return self.notOurs(why, s, name);
         return fd;
+    }
+
+    /// Tests only: every look at a descriptor fails so.
+    pub var test_meta_fails: ?error{ SystemResources, Unexpected } = null;
+
+    /// Out of memory is no fault of the file's: taken for one, a start
+    /// would pass over a good snapshot.
+    fn metaOf(fd: c.fd_t) Reader.Error!stdx.fs.Meta {
+        const got: error{ SystemResources, Unexpected }!stdx.fs.Meta = if (@import("builtin").is_test and test_meta_fails != null) test_meta_fails.? else stdx.fs.fdMeta(fd);
+        return got catch |err| switch (err) {
+            error.SystemResources => error.Blocked,
+            error.Unexpected => error.Unreadable,
+        };
     }
 
     fn judge(meta: *const stdx.fs.Meta, euid: u32, kind: Kind) ?Why {
@@ -748,7 +777,7 @@ pub const Reader = struct {
         pub fn rootBytes(self: *At, a: Allocator) Reader.Error!?[]u8 {
             const fd = try self.reader.openChecked(self.dir, snapshot.ROOT, .file, self.s, snapshot.ROOT);
             defer _ = c.close(fd);
-            const meta = stdx.fs.fdMeta(fd) catch return error.Unreadable;
+            const meta = try metaOf(fd);
             if (meta.size > MAX_ROOT) return null;
             const buf = try a.alloc(u8, @intCast(meta.size));
             errdefer a.free(buf);
@@ -763,7 +792,7 @@ pub const Reader = struct {
             const name = snapshot.pieceName(&pb, number);
             const fd = try self.reader.openChecked(self.dir, name, .file, self.s, name);
             defer _ = c.close(fd);
-            const meta = stdx.fs.fdMeta(fd) catch return error.Unreadable;
+            const meta = try metaOf(fd);
             const want = out[0..@intCast(@min(out.len, meta.size))];
             if (try readInto(fd, want) != want.len) return error.Unreadable;
             return meta.size;
@@ -1301,6 +1330,26 @@ test "snapshot reader: lists what is there without passing over anything, and re
     defer a.free(piece);
     try testing.expectEqual(len, try at.readPiece(0, piece));
     try testing.expectError(error.NotFound, at.readPiece(9999, &.{}));
+}
+
+test "snapshot reader: out of memory looking at a file says nothing about it; a look that fails otherwise is the disk's" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    const a = testing.allocator;
+    a.free(try testSnapshot(&td, 100, 1, .never));
+    var wrong: Reader.Wrong = .{};
+    var r = try Reader.open(td.path, &wrong);
+    defer r.close();
+    var at = try r.at(100);
+    defer at.close();
+    defer Reader.test_meta_fails = null;
+    for ([_]error{ SystemResources, Unexpected }{ error.SystemResources, error.Unexpected }, [_]Reader.Error{ error.Blocked, error.Unreadable }, [_]Reader.Look{ .blocked, .unreadable }) |fails, want, look| {
+        Reader.test_meta_fails = fails;
+        try testing.expectError(want, Reader.open(td.path, &wrong));
+        try testing.expectError(want, at.rootBytes(a));
+        try testing.expectError(want, at.readPiece(0, &.{}));
+        try testing.expectEqual(look, r.look(100));
+    }
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;

@@ -226,7 +226,8 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\
                     \\A repair after the cut that skips an entry before it would be dropped
                     \\too, and that entry would run again: salvage refuses, unless
-                    \\--undo-repairs says to.
+                    \\--undo-repairs says to. A cut that undoes a repair, or may, also sets
+                    \\every snapshot of the shard aside: one may hold the repair's effect.
                     \\
                     \\A snapshot of entries the log won't hold, or holds otherwise, keeps the
                     \\shard offline too. Those are renamed to end in .aside, never deleted.
@@ -1088,7 +1089,7 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     ctx.print("committed:   through {d} (as last flushed)\n", .{r.commit});
     if (r.pending_cut) |j| ctx.print("note:        a cut after {d} is pending\n", .{j});
 
-    const asides: []const offline.Aside = switch (offline.snapshotsToSetAside(ctx.allocator, dir, shard, after) catch |err|
+    const asides: []const offline.Aside = switch (offline.snapshotsToSetAside(ctx.allocator, dir, shard, &r, after) catch |err|
         return outcome.localRefusal(ctx, "cannot look for shard {d}'s snapshots: {}; nothing was cut", .{ shard, err })) {
         .list => |l| l,
         .refuse => |why| return if (why == .blocked)
@@ -1100,6 +1101,7 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     const what = offline.checkSalvage(&r, after, asides.len > 0) catch |err| return switch (err) {
         error.NoLog => outcome.localRefusal(ctx, "shard {d} has no log; there is nothing to salvage", .{shard}),
         error.NoLogButSnapshots => outcome.localRefusal(ctx, "shard {d} has no log, and snapshots that say it had one: they keep it offline. Run again with --truncate-after 0 to set them aside and start it empty", .{shard}),
+        error.EndsBelowSnapshots => outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}, below {d}, and snapshots that don't fit it keep the shard offline. Run again with --truncate-after {d} to set them aside", .{ shard, r.last_index, after, r.last_index }),
         error.KeepsNothing => outcome.localRefusal(ctx, "--truncate-after 0 keeps nothing; salvage keeps entry 1 at least. With nothing worth keeping, move the data directory aside instead", .{}),
         error.PendingCutLower => outcome.localRefusal(ctx, "a cut after entry {d} is already pending on shard {d}, and it drops more than this would: run salvage with --truncate-after {d} or lower, or start and stop the server once to finish it", .{ r.pending_cut.?, shard, r.pending_cut.? }),
         error.PastReadable => if (r.damage() != null)
@@ -1120,6 +1122,7 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     for (asides) |x| switch (x.why) {
         .past_cut => ctx.print("snapshot:    the one at entry {d} holds the state through it, which the log won't: set aside, not deleted\n", .{x.s}),
         .changed => ctx.print("snapshot:    the one at entry {d} was taken of another entry than the log holds there: set aside, not deleted\n", .{x.s}),
+        .repair_undone => ctx.print("snapshot:    the one at entry {d} may hold the effect of a repair the cut drops: set aside, not deleted\n", .{x.s}),
     };
     var loss_buf: [400]u8 = undefined;
     if (what == .cut) ctx.print("\nWARNING: {s}\n", .{offline.lossText(&loss_buf, &r, after, shard)});
@@ -1136,9 +1139,9 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
         error.SegmentUnreadable => outcome.localRefusal(ctx, "a segment of shard {d} that holds entries at or below {d} won't read, so nothing was cut; run salvage again with a lower --truncate-after", .{ shard, after }),
         error.ReadBlocked => outcome.localRetryable(ctx, "a segment of shard {d} can't be read right now (a resource failure); nothing was cut. Run salvage again", .{shard}),
         error.DiskFailing => outcome.localRetryable(ctx, "a segment of shard {d} can't be read; nothing was cut: the disk may be failing; run again once it reads, or replace the disk", .{shard}),
-        error.SnapshotNotSetAside => outcome.localRefusal(ctx, "a snapshot of shard {d} could not be renamed, so nothing was cut; look at the snapshots directory of the shard, then run salvage again", .{shard}),
+        error.SnapshotNotSetAside => outcome.localRefusal(ctx, "a snapshot of shard {d} could not be renamed, or the rename put on disk, so nothing was cut; look at the snapshots directory of the shard, then run salvage again", .{shard}),
         error.SalvageIncomplete => outcome.localRefusal(ctx, "shard {d}'s log still holds entries after {d} once cut; leave the data directory as it is and report this", .{ shard, after }),
-        else => outcome.localRefusal(ctx, "cannot cut shard {d}'s log: {}. The cut is recorded; run salvage again to finish it", .{ shard, err }),
+        else => outcome.localRefusal(ctx, "cannot cut shard {d}'s log: {}. Run salvage again: it finishes a cut this one began", .{ shard, err }),
     };
     if (cleared.crash) |c| ctx.print("Cleared the crash on entry {d}, which the cut dropped.\n", .{c.index});
     if (cleared.halt) |h| ctx.print("Cleared the halt at entry {d}, which the cut dropped.\n", .{h.index});

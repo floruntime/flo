@@ -110,8 +110,7 @@ fn listing(a: Allocator, shard_dir: []const u8) Census {
     return .{ .found = .{ .reader = reader, .list = list } };
 }
 
-/// A snapshot that would keep the shard offline once its log ends at the
-/// cut.
+/// A snapshot that can't stay once the log ends at the cut.
 pub const Aside = struct {
     s: u64,
     why: enum {
@@ -119,6 +118,8 @@ pub const Aside = struct {
         past_cut,
         /// The log holds another entry at its index.
         changed,
+        /// The cut drops a repair, and this may hold its effect.
+        repair_undone,
     },
 };
 
@@ -131,7 +132,13 @@ pub const Asides = union(enum) {
 /// The snapshots a salvage that ends the log at `after` must set aside, by
 /// what a start would find. Changes nothing. Every root at or below the cut
 /// is held to the log, where a start stops at the first it can use.
-pub fn toSetAside(a: Allocator, shard_dir: []const u8, shard_id: u16, format: u32, after: u64, log: Log) Allocator.Error!Asides {
+///
+/// `all`: the cut undoes a repair. A snapshot taken after the repair was
+/// made known, and below where it is logged, was taken with the entry
+/// skipped: started from, it would leave out what a replay applies. Which
+/// ones were can't be told from their roots, so every one goes. They only
+/// save time.
+pub fn toSetAside(a: Allocator, shard_dir: []const u8, shard_id: u16, format: u32, after: u64, all: bool, log: Log) Allocator.Error!Asides {
     const listed = listing(a, shard_dir);
     var open = switch (listed) {
         .found => |o| o,
@@ -147,10 +154,11 @@ pub fn toSetAside(a: Allocator, shard_dir: []const u8, shard_id: u16, format: u3
             .none => continue,
             .not_ours => return .{ .refuse = .{ .not_ours = open.reader.wrong } },
             .blocked => return .{ .refuse = .{ .blocked = .{ .s = f.s } } },
-            .unreadable => if (f.s > after) return .{ .refuse = .{ .unreadable = .{ .s = f.s } } } else continue,
+            // Unreadable now, it may read at a later start.
+            .unreadable => if (f.s > after) return .{ .refuse = .{ .unreadable = .{ .s = f.s } } } else if (!all) continue,
         }
-        if (f.s > after) {
-            try out.append(a, .{ .s = f.s, .why = .past_cut });
+        if (f.s > after or all) {
+            try out.append(a, .{ .s = f.s, .why = if (f.s > after) .past_cut else .repair_undone });
             continue;
         }
         var arena = std.heap.ArenaAllocator.init(a);

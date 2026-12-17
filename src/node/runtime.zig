@@ -2204,8 +2204,10 @@ test "runtime: the per-address connection cap reaches the shared table, and 0 le
 }
 
 test "Runtime: a cluster member, first or joining, is refused snapshots; a server alone takes them, and any role takes off" {
-    try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.bootstrap, .write));
-    try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.join, .write));
-    try Runtime.snapshotsFit(.single, .write);
+    for ([_]@import("../config/server.zig").Snapshots{ .write, .on }) |how| {
+        try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.bootstrap, how));
+        try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.join, how));
+        try Runtime.snapshotsFit(.single, how);
+    }
     for ([_]shard_mod.ClusterRole{ .single, .bootstrap, .join }) |role| try Runtime.snapshotsFit(role, .off);
 }
