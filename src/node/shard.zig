@@ -23383,10 +23383,14 @@ const ColdStream = struct {
     value: []u8,
 
     fn init(self: *ColdStream, durability: Durability, appends: usize, filler: usize, flush_every: usize) !void {
+        return self.initRing(64 * 1024, durability, appends, filler, flush_every);
+    }
+
+    fn initRing(self: *ColdStream, ring: usize, durability: Durability, appends: usize, filler: usize, flush_every: usize) !void {
         self.tmp = std.testing.tmpDir(.{});
         self.data_dir = try testDataDir(&self.tmp);
         self.pipe_fds = try @import("stdx").io.pipe();
-        self.shard = try Shard.init(std.testing.allocator, 0, 1, self.pipe_fds[0], self.data_dir, 64 * 1024, 0, 0, durability, 1, .single, .{}, .{});
+        self.shard = try Shard.init(std.testing.allocator, 0, 1, self.pipe_fds[0], self.data_dir, ring, 0, 0, durability, 1, .single, .{}, .{});
         // Each flush its own sealed segment, as the bulk thread reads them.
         self.shard.durable_log.?.max_segment_bytes = 1;
         self.shard.wireHandlerShardPtrs();
@@ -23560,7 +23564,7 @@ test "Shard: a cold group read delivers only what its reply carries" {
     const d = c.shard.stream_disk.?;
     // Small, so a landing holds a few records: replies are true prefixes,
     // and served ones are evicted.
-    d.cache_budget = 4096;
+    d.cache.budget = 4096;
     var all: [60]stream_mod.StreamRecord = undefined;
     const name_hash = stream_mod.streamKey(.default, "s");
     try std.testing.expectEqual(@as(usize, 60), c.shard.stream_handler.stream.readStreamAfter(name_hash, StreamID.MIN, null, &all));
@@ -23594,7 +23598,7 @@ test "Shard: a cold group read delivers only what its reply carries" {
         try std.testing.expectEqual(all[delivered].id.timestamp_ms, std.mem.readInt(u64, r.data[36..44], .little));
         delivered += n;
     }
-    try std.testing.expect(!d.cache.contains(all[0].ual_index));
+    try std.testing.expect(!d.cache.map.contains(all[0].ual_index));
     // What was delivered is exactly what replies carried: leased, no more.
     var mk: [4 + 16]u8 = undefined;
     const scope = @import("../stream/group_machine.zig").scopeOf(.default, "s", "g");
@@ -23677,46 +23681,813 @@ test "Shard: a stream read whose disk read is blocked is refused at once, not he
     try std.testing.expect(again == .pending and c.shard.stream_handler.held == .blocked);
 }
 
-test "Shard: a run's history read that meets a blocked disk read stops, answered retryable, never as lost" {
+/// Runs of action "act" on a `ColdStream`'s shard, their histories sent as
+/// chunks of `PER` events numbered from 0, then pushed onto disk.
+const ColdHistory = struct {
+    const he = @import("../protocol/history_entries.zig");
+    const hp = @import("../stream/history_producer.zig");
+    const PER = 3;
+    const ENDED: u64 = 4242;
+
+    /// What fills an entry around a message: chunks of other runs, few
+    /// enough of each that none folds.
+    const FILLER_BYTES = 4000;
+
+    c: ColdStream,
+    arena: std.heap.ArenaAllocator,
+    fillers: u64 = 0,
+    entries: u64 = 0,
+
+    fn init(self: *ColdHistory) !void {
+        return self.initRing(64 * 1024);
+    }
+
+    fn initRing(self: *ColdHistory, ring: usize) !void {
+        try self.c.initRing(ring, .async_flush, 0, 0, 0);
+        self.arena = .init(std.testing.allocator);
+        self.fillers = 0;
+        self.entries = 0;
+    }
+
+    fn deinit(self: *ColdHistory) void {
+        self.arena.deinit();
+        self.c.deinit();
+    }
+
+    fn encoded(a: std.mem.Allocator, first: u64, n: u64) ![]const u8 {
+        const detail: [40]u8 = @splat('d');
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        for (first..first + n) |seq| {
+            const rec: hp.HistRec.Value = .{ .seq = seq, .event = "e", .detail = &detail, .extra = "", .at_ms = 1 };
+            const b = try a.alloc(u8, try hp.HistRec.encodedSize(rec));
+            var w: schema.Writer = .{ .buf = b };
+            try hp.HistRec.encode(&w, rec);
+            try out.appendSlice(a, w.written());
+        }
+        return out.items;
+    }
+
+    /// `run`'s chunk `i`, holding `records`, or its own events if null.
+    fn send(self: *ColdHistory, run: []const u8, i: u64, final: bool, records: ?[]const u8) !void {
+        const a = self.arena.allocator();
+        const s = &self.c.shard;
+        const buf = try a.alloc(u8, he.Chunk.max_size);
+        const p = try he.Chunk.encodeInto(buf, .{ .ns = ns_table.DEFAULT.int(), .family = @backingInt(he.Family.action), .owner = "act", .run = run, .created_ns = 3, .first_seq = i * PER, .last_seq = i * PER + PER - 1, .final = final, .completed_ms = ENDED, .records = records orelse try encoded(a, i * PER, PER) });
+        try sendFromApplyFlagged(s, @intCast(node_router.nsKeySlot(.default, "act")), .history_chunk, entry_mod.Flags.HISTORY, p);
+        self.settle();
+    }
+
+    fn sendRun(self: *ColdHistory, run: []const u8, chunks: u64, ended: bool) !void {
+        for (0..chunks) |i| try self.send(run, i, ended and i + 1 == chunks, null);
+    }
+
+    /// `run`'s chunks, each of them and each of its folds alone among 63
+    /// messages of other runs in an entry of about 256 KiB, taken in by hand:
+    /// the channel's own pace would take minutes.
+    fn sendRunPadded(self: *ColdHistory, run: []const u8, chunks: u64) !void {
+        for (0..chunks) |i| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const buf = try a.alloc(u8, he.Chunk.max_size);
+            const p = try he.Chunk.encodeInto(buf, .{ .ns = ns_table.DEFAULT.int(), .family = @backingInt(he.Family.action), .owner = "act", .run = run, .created_ns = 3, .first_seq = i * PER, .last_seq = i * PER + PER - 1, .final = i + 1 == chunks, .completed_ms = ENDED, .records = try encoded(a, i * PER, PER) });
+            try self.takeIn(p);
+            // The fold it made due, if any, and those that one does.
+            while (self.unsent() > 0) try self.takeIn(null);
+        }
+        // Out of the ring.
+        for (0..10) |_| try self.takeIn(null);
+        try self.c.shard.flushSegmentToDisk();
+    }
+
+    fn unsent(self: *ColdHistory) u64 {
+        const read: contract_view.ReadView = .{ .store = &self.c.shard.defaultPartition().store };
+        const taken = if (channels_mod.inOf(read, 0, .history)) |in| in.applied else 0;
+        return channels_mod.metaOf(read, 0, .history).next_seq - 1 - taken;
+    }
+
+    /// One entry of 64 messages: what the outbox holds, `chunk`, and others'.
+    fn takeIn(self: *ColdHistory, chunk: ?[]const u8) !void {
+        const ce = @import("../protocol/channel_entries.zig");
+        const s = &self.c.shard;
+        const part = s.defaultPartition();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const slot: u16 = @intCast(node_router.nsKeySlot(.default, "act"));
+        const read: contract_view.ReadView = .{ .store = &part.store };
+        {
+            const held = self.unsent();
+            var keys = contract_view.KeySet.init(a);
+            var view = contract_view.View.init(&part.store, a, &keys);
+            if (chunk) |p| try view.sendFlagged(.user(.default), slot, @backingInt(entry_mod.EntryType.history_chunk), entry_mod.Flags.HISTORY, p);
+            const records = try a.alloc(u8, FILLER_BYTES);
+            @memset(records, 'x');
+            for (held + @intFromBool(chunk != null)..ce.MAX_BATCH) |_| {
+                const n = self.fillers;
+                self.fillers += 1;
+                const buf = try a.alloc(u8, FILLER_BYTES + 256);
+                const p = try he.Chunk.encodeInto(buf, .{ .ns = ns_table.DEFAULT.int(), .family = @backingInt(he.Family.action), .owner = "act", .run = try std.fmt.allocPrint(a, "x{d}", .{n / (he.INDEX_FANOUT - 1)}), .created_ns = 3, .first_seq = n, .last_seq = n, .final = false, .completed_ms = 0, .records = records });
+                try view.sendFlagged(.user(.default), slot, @backingInt(entry_mod.EntryType.history_chunk), entry_mod.Flags.HISTORY, p);
+            }
+            try channels_mod.writeSends(&view, s.raft_node.last_applied);
+            try view.commit();
+        }
+        const first = channels_mod.metaOf(read, 0, .history).next_seq - self.unsent();
+        const n: u32 = @intCast(self.unsent());
+        try std.testing.expectEqual(@as(u32, ce.MAX_BATCH), n);
+        const mb = try a.alloc(u8, 512 * 1024);
+        var w: schema.Writer = .{ .buf = mb };
+        for (first..first + n) |seq| {
+            var kb: [channels_mod.OUT_KEY]u8 = undefined;
+            const o = (try read.get(channels_mod.OutFam, channels_mod.outKey(&kb, 0, .history, seq))).?.v;
+            try ce.Message.encode(&w, .{ .slot = o.slot, .entry_type = o.entry_type, .layout_epoch = o.layout_epoch, .flags = o.flags, .origin_kind = o.origin_kind, .origin_ns = o.origin_ns, .payload = o.payload });
+        }
+        const ib = try a.alloc(u8, w.written().len + 64);
+        const inbound = try ce.Inbound.encodeInto(ib, .{ .from = 0, .lane = @backingInt(channels_mod.Lane.history), .first_seq = first, .messages = .{ .bytes = w.written(), .count = n } });
+        _ = try s.raft_node.propose(.channel_inbound, entry_mod.Flags.NONE, inbound);
+        try std.testing.expect(s.applyCommitted());
+        // Delivered: trimmed, as the channel's ack trims it.
+        var tb: [ce.Trim.max_size]u8 = undefined;
+        const trim = try ce.Trim.encodeInto(&tb, .{ .to = 0, .lane = @backingInt(channels_mod.Lane.history), .first = first, .through = first + n - 1 });
+        _ = try s.raft_node.propose(.channel_trim, entry_mod.Flags.NONE, trim);
+        try std.testing.expect(s.applyCommitted());
+        self.entries += 1;
+        if (self.entries % 16 == 0) try s.flushSegmentToDisk();
+    }
+
+    /// Its frames to itself come through its own inbox.
+    fn settle(self: *ColdHistory) void {
+        const s = &self.c.shard;
+        for (0..4) |_| {
+            s.tickChannels();
+            _ = s.drainInbox();
+            _ = s.applyCommitted();
+        }
+    }
+
+    /// Everything so far out of the ring and the warm store.
+    fn chill(self: *ColdHistory, flush: bool) !void {
+        const s = &self.c.shard;
+        for (0..80) |_| {
+            _ = try persistence_mod.proposeEntry(s, .stream_append, entry_mod.Flags.NONE, "", "f", self.c.value);
+            try std.testing.expect(s.applyCommitted());
+        }
+        if (flush) try s.flushSegmentToDisk();
+    }
+
+    fn ask(self: *ColdHistory, run: []const u8, q: history_read.Query, of: struct { flushed: u64, ended: bool = true, pending: []const u8 = "", final: bool = false }) !history_read.Answer {
+        const s = &self.c.shard;
+        const rv: contract_view.ReadView = .{ .store = &s.defaultPartition().store };
+        return history_read.read(self.arena.allocator(), s.stream_handler, rv, .{ .family = .action, .ns = .default, .owner = "act", .run = run, .created_ns = 3, .ended_ms = if (of.ended) ENDED else null, .flushed = of.flushed, .pending = of.pending }, q.window(), q.limit, of.final);
+    }
+
+    /// One page, its disk reads landed as the shard's tick lands them.
+    fn page(self: *ColdHistory, run: []const u8, q: history_read.Query, flushed: u64, ended: bool, pending: []const u8) !history_read.Page {
+        for (0..200) |_| {
+            switch (try self.ask(run, q, .{ .flushed = flushed, .ended = ended, .pending = pending })) {
+                .page => |p| {
+                    // Every answer moves: events, and a cursor past them.
+                    try std.testing.expect(p.events.len > 0);
+                    if (p.more) |next| if (q.cursor) |was| try std.testing.expect(if (q.newest_first) next < was else next > was);
+                    return p;
+                },
+                .wait => try self.land(),
+                else => return error.Refused,
+            }
+        }
+        return error.NeverServed;
+    }
+
+    fn land(self: *ColdHistory) !void {
+        var waited: usize = 0;
+        while (!self.c.shard.stream_disk.?.drain()) : (waited += 1) {
+            if (waited == 2_000) return error.NeverLanded;
+            @import("stdx").time.sleep(std.time.ns_per_ms);
+        }
+    }
+
+    /// `run`'s whole history by its cursor: every event once, in order.
+    fn walk(self: *ColdHistory, run: []const u8, events: u64, limit: u32, newest_first: bool) !usize {
+        var cursor: ?u64 = null;
+        var seen: u64 = 0;
+        var pages: usize = 0;
+        while (true) {
+            const p = try self.page(run, .{ .limit = limit, .cursor = cursor, .newest_first = newest_first }, events, true, "");
+            pages += 1;
+            for (p.events) |e| {
+                try std.testing.expectEqualStrings("e", e.event_type);
+                try std.testing.expectEqual(if (newest_first) events - 1 - seen else seen, e.seq);
+                seen += 1;
+            }
+            cursor = p.more orelse break;
+        }
+        try std.testing.expectEqual(events, seen);
+        return pages;
+    }
+};
+
+test "Shard: a run's history on disk is refused at once, never as lost, while the disk can't be read, and read once it can" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    const s = &h.c.shard;
+    try h.sendRun("r1", 1, true);
+    try h.chill(true);
+    s.durable_log.?.test_open_error = error.SystemResources;
+    // Asked for, its read fails; asked again, it is refused, not held: no
+    // read is in flight to wake it.
+    try std.testing.expect(try h.ask("r1", .{}, .{ .flushed = 3 }) == .wait);
+    try h.land();
+    try std.testing.expect(try h.ask("r1", .{}, .{ .flushed = 3 }) == .disk_blocked);
+    s.durable_log.?.test_open_error = null;
+    s.stream_disk.?.blocked_until_ms = 0;
+    _ = try h.walk("r1", 3, 100, false);
+}
+
+/// A history of `chunks`, each in an entry of 256 KiB, read to its end both
+/// ways while a stream's cold records are read through a cache too small to
+/// keep any, and no more kept for it than its own messages.
+fn expectLongHistoryReads(chunks: u64, budget: usize) !void {
+    var h: ColdHistory = undefined;
+    try h.initRing(1024 * 1024);
+    defer h.deinit();
+    const s = &h.c.shard;
+    for (0..40) |_| {
+        _ = try persistence_mod.proposeEntry(s, .stream_append, entry_mod.Flags.NONE, "", "s", h.c.value);
+        try std.testing.expect(s.applyCommitted());
+    }
+    try h.sendRunPadded("r1", chunks);
+    const d = s.stream_disk.?;
+    d.messages.budget = budget;
+    d.cache.budget = 4096;
+    var bulk = try BulkIo.init(std.testing.allocator);
+    defer bulk.deinit();
+    try bulk.start();
+    defer bulk.stop();
+    s.attachBulkIo(&bulk);
+    d.setOwner();
+    const total = chunks * ColdHistory.PER;
+    var stream_reads: usize = 0;
+    for ([_]bool{ false, true }) |newest_first| {
+        const before = d.reads_made;
+        var cursor: ?u64 = null;
+        var seen: u64 = 0;
+        var w = ColdStream.window(2);
+        while (true) {
+            const p = try h.page("r1", .{ .limit = history_read.MAX_PAGE, .cursor = cursor, .newest_first = newest_first }, total, true, "");
+            for (p.events) |e| {
+                try std.testing.expectEqual(if (newest_first) total - 1 - seen else seen, e.seq);
+                seen += 1;
+            }
+            try std.testing.expect(d.messages.bytes <= budget);
+            cursor = p.more orelse break;
+            // The stream reader, from its first record again each time round.
+            var buf: [StreamHandler.MAX_READ_BATCH]stream_mod.StreamRecord = undefined;
+            const records, const result = s.stream_handler.readReadable(&w, &buf);
+            defer s.stream_handler.freeResult(result);
+            if (result != .pending) {
+                stream_reads += 1;
+                w = if (records.len == 0) ColdStream.window(2) else blk: {
+                    w.after = stream_mod.lastRecordOf(records[records.len - 1]);
+                    break :blk w;
+                };
+            }
+        }
+        try std.testing.expectEqual(total, seen);
+        // Each chunk and index was read about once: the indexes stayed.
+        try std.testing.expect(d.reads_made - before < 2 * chunks + stream_reads + 100);
+    }
+    try std.testing.expect(stream_reads > 10);
+    try std.testing.expectEqual(@as(u64, 0), d.damaged);
+    try std.testing.expect(s.offline == null);
+}
+
+test "Shard: many histories read from disk at once hold at most four times their cache's budget; those with no room are refused at once, and all are read in the end" {
+    const DR = @import("../stream/disk_reads.zig");
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    const s = &h.c.shard;
+    const RUNS = 40;
+    var names: [RUNS][4]u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        _ = try std.fmt.bufPrint(n, "r{d:0>3}", .{i});
+        try h.sendRun(n, 1, true);
+    }
+    try h.chill(true);
+    const d = s.stream_disk.?;
+    // Room for two or three chunks pinned and unserved, of the sixteen a
+    // drain reads.
+    d.messages.budget = 200;
+    const cap = d.messages.budget * DR.PINNED_BUDGET_TIMES;
+    for (&names) |*n| try std.testing.expect(try h.ask(n, .{}, .{ .flushed = 3 }) == .wait);
+    try std.testing.expect(d.drain());
+    try std.testing.expect(d.messages.bytes <= cap and d.messages.bytes > d.messages.budget);
+    try std.testing.expect(d.over_budget > 0);
+    // Made again, as a drain makes them: served, or refused, none held.
+    var served: [RUNS]bool = @splat(false);
+    var left: usize = RUNS;
+    for (&names, &served) |*n, *ok| switch (try h.ask(n, .{}, .{ .flushed = 3 })) {
+        .page => {
+            ok.* = true;
+            left -= 1;
+        },
+        .disk_blocked => try std.testing.expectEqual(DR.BlockReason.full, d.want_block),
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(left > 0 and left < RUNS);
+    var rounds: usize = 0;
+    while (left > 0) : (rounds += 1) {
+        try std.testing.expect(rounds < RUNS * 2);
+        // The back-off over, each refused asks again.
+        d.messages.full_until_ms = 0;
+        for (&names, &served) |*n, *ok| if (!ok.*) {
+            if (try h.ask(n, .{}, .{ .flushed = 3 }) == .page) {
+                ok.* = true;
+                left -= 1;
+            }
+        };
+        _ = d.drain();
+        try std.testing.expect(d.messages.bytes <= cap);
+    }
+}
+
+test "Shard: a held history request whose chunk finds no room, or a disk that can't be read, is answered retryable as the read comes back, not at its deadline" {
     var c: ColdStream = undefined;
     try c.init(.async_flush, 0, 0, 0);
     defer c.deinit();
-    const he = @import("../protocol/history_entries.zig");
     const s = &c.shard;
-    var buf: [he.Chunk.max_size]u8 = undefined;
-    const p = try he.Chunk.encodeInto(&buf, .{ .ns = ns_table.DEFAULT.int(), .family = @backingInt(he.Family.action), .owner = "act", .run = "r1", .created_ns = 3, .first_seq = 1, .last_seq = 2, .final = true, .completed_ms = 77, .records = "events" });
-    try sendFromApplyFlagged(s, @intCast(node_router.nsKeySlot(.default, "act")), .history_chunk, entry_mod.Flags.HISTORY, p);
-    // Its frames to itself come through its own inbox.
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    const conn = try s.addConnection(pair[0]);
+    var buf: [16 * 1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    const def =
+        \\{"kind":"Workflow","name":"gate","version":"1.0.0",
+        \\"start":{"wait_for_signal":{"type":"go"},"transitions":{"success":"flo.Completed"}}}
+    ;
+    const Send = struct {
+        fn ok(sh: *Shard, cn: *Connection, fd: std.posix.fd_t, b: []u8, out: *[1]proto.Response, op: proto.OpCode, id: u64, key: []const u8, value: []const u8) !void {
+            try ParkTest.send(sh, cn, op, id, key, value);
+            try std.testing.expect(sh.applyCommitted());
+            try ParkTest.responses(sh, cn, fd, b, out);
+            try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), out[0].header.status);
+        }
+    };
+    try Send.ok(s, conn, pair[1], &buf, &one, .workflow_create, 1, "gate", def);
+    const named = [_]u8{ 0, 0, 0, 1, 2, 0, 'r', '1' };
+    try Send.ok(s, conn, pair[1], &buf, &one, .workflow_start, 2, "gate", &named);
+    var sig: [2 + 1000]u8 = undefined;
+    std.mem.writeInt(u16, sig[0..2], 1000, .little);
+    @memset(sig[2..], 'x');
+    for (0..10) |i| try Send.ok(s, conn, pair[1], &buf, &one, .workflow_signal, 3 + i, "r1", &sig);
     for (0..8) |_| {
         s.tickChannels();
         _ = s.drainInbox();
         _ = s.applyCommitted();
     }
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const landed = try s.stream_handler.readHistory(arena.allocator(), .action, .default, "act", "r1", 3, 77, .{}, 10, std.math.maxInt(usize));
-    try std.testing.expectEqual(@as(usize, 1), landed.pieces.len);
-    // Pushed out of the ring and the warm store, onto disk only.
     for (0..80) |_| {
         _ = try persistence_mod.proposeEntry(s, .stream_append, entry_mod.Flags.NONE, "", "f", c.value);
         try std.testing.expect(s.applyCommitted());
     }
     try s.flushSegmentToDisk();
-    // The disk can't be read now: the read stops before the chunk, to be
-    // tried again, and says nothing of it as lost.
-    s.durable_log.?.test_open_error = error.SystemResources;
-    // Asked for, its read fails; asked again, it is held back.
-    var held = try s.stream_handler.readHistory(arena.allocator(), .action, .default, "act", "r1", 3, 77, .{}, 10, std.math.maxInt(usize));
-    var tries: usize = 0;
-    while (s.stream_handler.held != .blocked and tries < 2_000) : (tries += 1) {
-        try std.testing.expect(held.pending);
-        _ = s.stream_disk.?.drain();
-        @import("stdx").time.sleep(std.time.ns_per_ms);
-        held = try s.stream_handler.readHistory(arena.allocator(), .action, .default, "act", "r1", 3, 77, .{}, 10, std.math.maxInt(usize));
+
+    const d = s.stream_disk.?;
+    const budget = d.messages.budget;
+    var lb: [history_read.Request.max_size]u8 = undefined;
+    const all = try history_read.Request.encodeInto(&lb, .{ .limit = 100, .cursor = null, .newest_first = false });
+    // Unreadable first: a segment once opened stays open.
+    inline for (.{ .unreadable, .full, .well }) |how| {
+        d.messages.full_until_ms = 0;
+        d.blocked_until_ms = 0;
+        d.messages.budget = if (how == .full) 1 else budget;
+        s.durable_log.?.test_open_error = if (how == .unreadable) error.SystemResources else null;
+        try ParkTest.send(s, conn, .workflow_history, 20, "r1", all);
+        try std.testing.expectEqual(@as(u16, 1), s.waiter_pool.countByKind(.history_read));
+        s.streamDiskReadsBack();
+        try std.testing.expectEqual(@as(u16, 0), s.waiter_pool.countByKind(.history_read));
+        try ParkTest.responses(s, conn, pair[1], &buf, &one);
+        if (how == .well) {
+            try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+            var hd: schema.Diagnostic = .{};
+            const page = try history_read.Response.decodeAll(one[0].data, &hd);
+            try std.testing.expect(page.events.count > 0);
+            try std.testing.expect(page.has_more and page.cursor != null);
+        } else {
+            try std.testing.expectEqual(@backingInt(proto.StatusCode.unavailable), one[0].header.status);
+            try std.testing.expectEqualStrings(if (how == .full) DISK_READ_CACHE_FULL else DISK_READ_BLOCKED, (try one[0].refused()).message);
+        }
     }
-    try std.testing.expect(s.stream_handler.held == .blocked);
-    try std.testing.expect(held.pending);
-    try std.testing.expectEqual(@as(usize, 0), held.pieces.len);
+}
+
+/// Ten clients each reading a long history of their own, oldest first, from
+/// a cold disk, each asking again at once when refused.
+const DeepReaders = struct {
+    const RUNS = 10;
+    const CHUNKS = 120;
+    const EVENTS = CHUNKS * ColdHistory.PER;
+    var now: u64 = 0;
+
+    names: [RUNS][3]u8 = undefined,
+    cursor: [RUNS]?u64 = @splat(null),
+    seen: [RUNS]u64 = @splat(0),
+    done: [RUNS]bool = @splat(false),
+    /// Drains since each was last answered.
+    held: [RUNS]usize = @splat(0),
+    longest: usize = 0,
+    refused: usize = 0,
+
+    fn clock() u64 {
+        return now;
+    }
+
+    fn init(self: *DeepReaders, h: *ColdHistory) !void {
+        self.* = .{};
+        now = 1_000_000;
+        for (&self.names, 0..) |*n, i| {
+            _ = try std.fmt.bufPrint(n, "r{d:0>2}", .{i});
+            try h.sendRun(n, CHUNKS, true);
+        }
+        try h.chill(true);
+        h.c.shard.stream_disk.?.now_fn = clock;
+    }
+
+    fn left(self: *const DeepReaders) usize {
+        return std.mem.countScalar(bool, &self.done, false);
+    }
+
+    /// Each asks once, then what they asked for comes back, 10 ms on.
+    fn round(self: *DeepReaders, h: *ColdHistory) !void {
+        for (&self.names, 0..) |*n, i| {
+            if (self.done[i]) continue;
+            switch (try h.ask(n, .{ .cursor = self.cursor[i] }, .{ .flushed = EVENTS })) {
+                .page => |p| {
+                    for (p.events) |e| {
+                        try std.testing.expectEqual(self.seen[i], e.seq);
+                        self.seen[i] += 1;
+                    }
+                    self.held[i] = 0;
+                    if (p.more) |next| self.cursor[i] = next else {
+                        try std.testing.expectEqual(@as(u64, EVENTS), self.seen[i]);
+                        self.done[i] = true;
+                    }
+                },
+                .wait => {
+                    self.held[i] += 1;
+                    self.longest = @max(self.longest, self.held[i]);
+                },
+                .disk_blocked => {
+                    try std.testing.expectEqual(@import("../stream/disk_reads.zig").BlockReason.full, h.c.shard.stream_disk.?.want_block);
+                    self.refused += 1;
+                    self.held[i] = 0;
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        _ = h.c.shard.stream_disk.?.drain();
+        now += 10;
+    }
+};
+
+test "Shard: ten long histories read at once, whose indexes come to more than their cache's budget but fit in what it may hold pinned, are all read with none refused" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    var r: DeepReaders = undefined;
+    try r.init(&h);
+    const d = h.c.shard.stream_disk.?;
+    d.messages.budget = 16 * 1024;
+    var rounds: usize = 0;
+    var most: usize = 0;
+    while (r.left() > 0) : (rounds += 1) {
+        try std.testing.expect(rounds < 4_000);
+        try r.round(&h);
+        most = @max(most, d.messages.bytes);
+    }
+    try std.testing.expectEqual(@as(usize, 0), r.refused);
+    // Each needs seven or so indexes one after another, the ten sharing
+    // sixteen reads a drain.
+    try std.testing.expect(r.longest < 40);
+    try std.testing.expect(most > 2 * d.messages.budget);
+}
+
+test "Shard: of ten long histories read at once, whose indexes don't fit in what their cache may hold pinned, some are refused at once, and one after another all are read" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    var r: DeepReaders = undefined;
+    try r.init(&h);
+    const DR = @import("../stream/disk_reads.zig");
+    const d = h.c.shard.stream_disk.?;
+    d.messages.budget = 4 * 1024;
+    var rounds: usize = 0;
+    var since: usize = 0;
+    while (r.left() > 0) : (rounds += 1) {
+        const before = r.left();
+        try r.round(&h);
+        try std.testing.expect(d.messages.bytes <= d.messages.budget * DR.PINNED_BUDGET_TIMES);
+        since = if (r.left() < before) 0 else since + 1;
+        // One always finishes: its turn, and what a last one holds until
+        // its pins run out, are each under 10 s.
+        try std.testing.expect(since < 2_000);
+    }
+    try std.testing.expect(r.refused > 0);
+    try std.testing.expect(r.longest < 40);
+}
+
+/// Two long histories, one asked for its oldest page over and over, the
+/// other read to its end, with short ones beside them: no short one is
+/// refused, or held for more than a few drains. `deep` is the long ones'
+/// room; `fits`, whether one's indexes fit in what it may hold pinned.
+fn expectShortBesideLong(deep: usize, fits: bool) !void {
+    const DR = @import("../stream/disk_reads.zig");
+    const CHUNKS = 240;
+    const SHORT = 40;
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.sendRun("polled", CHUNKS, true);
+    try h.sendRun("other", CHUNKS, true);
+    var names: [20][3]u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        _ = try std.fmt.bufPrint(n, "s{d:0>2}", .{i});
+        try h.sendRun(n, SHORT, true);
+    }
+    try h.chill(true);
+    const d = h.c.shard.stream_disk.?;
+    d.now_fn = DeepReaders.clock;
+    DeepReaders.now = 1_000_000;
+    d.short_indexes = 3;
+    d.messages.budget = 8 * 1024;
+    d.deep.budget = deep;
+    var polled: usize = 0;
+    var refused: usize = 0;
+    var cursor: ?u64 = null;
+    var other: bool = false;
+    var at: usize = 0;
+    var from: ?u64 = null;
+    var held: usize = 0;
+    var rounds: usize = 0;
+    while (at < names.len or rounds < 400 or (fits and !other)) : (rounds += 1) {
+        // Two minutes: the two long ones have the turn 15 s each.
+        try std.testing.expect(rounds < 1_200);
+        switch (try h.ask("polled", .{}, .{ .flushed = CHUNKS * ColdHistory.PER })) {
+            .page => polled += 1,
+            .disk_blocked => refused += 1,
+            .wait => {},
+            else => return error.TestUnexpectedResult,
+        }
+        if (!other) switch (try h.ask("other", .{ .cursor = cursor }, .{ .flushed = CHUNKS * ColdHistory.PER })) {
+            .page => |p| if (p.more) |next| {
+                cursor = next;
+            } else {
+                other = true;
+            },
+            .disk_blocked, .wait => {},
+            else => return error.TestUnexpectedResult,
+        };
+        if (at < names.len) switch (try h.ask(&names[at], .{ .cursor = from }, .{ .flushed = SHORT * ColdHistory.PER })) {
+            .page => |p| {
+                held = 0;
+                from = p.more;
+                if (p.more == null) at += 1;
+            },
+            .wait => {
+                held += 1;
+                try std.testing.expect(held < 10);
+            },
+            else => return error.ShortRefused,
+        };
+        _ = d.drain();
+        try std.testing.expect(d.deep.bytes <= deep * DR.PINNED_BUDGET_TIMES);
+        DeepReaders.now += 100;
+    }
+    try std.testing.expect(refused > 0);
+    try std.testing.expectEqual(fits, polled > 0);
+    try std.testing.expectEqual(fits, other);
+}
+
+test "Shard: a history too long for its indexes to fit, asked for over and over, keeps no short one from being read" {
+    try expectShortBesideLong(1024, false);
+}
+
+test "Shard: a history whose indexes just fit, its oldest page asked for over and over, keeps neither a short one nor another long one from being read" {
+    try expectShortBesideLong(1800, true);
+}
+
+test "Shard: a long history, each chunk and index in a 256 KiB entry on disk, is read to its end both ways in less room than one entry, beside a stream's cold reader" {
+    try expectLongHistoryReads(100, 48 * 1024);
+}
+
+test "Shard: a history on disk is read to its end past its cache's budget by its indexes alone, each read once" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    const s = &h.c.shard;
+    // Each index lists the one before it and 15 chunks, so reaching the
+    // oldest chunk takes them all, about seven.
+    const CHUNKS = 100;
+    try h.sendRun("r1", CHUNKS, true);
+    try h.chill(true);
+    const d = s.stream_disk.?;
+    d.messages.budget = 600 * 3;
+    var bulk = try BulkIo.init(std.testing.allocator);
+    defer bulk.deinit();
+    try bulk.start();
+    defer bulk.stop();
+    s.attachBulkIo(&bulk);
+    d.setOwner();
+    const total = CHUNKS * ColdHistory.PER;
+    _ = try h.walk("r1", total, history_read.MAX_PAGE, false);
+    try std.testing.expect(d.reads_made < CHUNKS + 10);
+    _ = try h.walk("r1", total, history_read.MAX_PAGE, true);
+    _ = try h.walk("r1", total, 2, false);
+    try std.testing.expectEqual(@as(u64, 0), d.damaged);
+}
+
+test "Shard: the first event and the last of a run's history on disk are each a page of one" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.sendRun("r1", 40, true);
+    try h.chill(true);
+    const first = try h.page("r1", .{ .limit = 1 }, 120, true, "");
+    try std.testing.expectEqual(@as(u64, 0), first.events[0].seq);
+    const last = try h.page("r1", .{ .limit = 1, .newest_first = true }, 120, true, "");
+    try std.testing.expectEqual(@as(u64, 119), last.events[0].seq);
+    try std.testing.expect(first.more != null and last.more != null);
+}
+
+test "Shard: many runs' histories read at once, all in the writer's buffer, are each answered, past the reads one drain makes" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    const s = &h.c.shard;
+    const RUNS = @import("../stream/disk_reads.zig").MAX_WANTS * 2 + 3;
+    var names: [RUNS][4]u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        _ = try std.fmt.bufPrint(n, "r{d:0>3}", .{i});
+        try h.sendRun(n, 1, true);
+    }
+    try h.chill(false);
+    // What another stream's read last asked for has no say in it.
+    s.stream_handler.disk_window = .{ .stream = stream_mod.streamKey(.default, "f"), .from = 1, .limit = 1 };
+    const d = s.stream_disk.?;
+    var left: usize = RUNS;
+    var done: [RUNS]bool = @splat(false);
+    var drains: usize = 0;
+    while (left > 0) : (drains += 1) {
+        try std.testing.expect(drains < 5);
+        for (&names, &done) |*n, *ok| if (!ok.*) switch (try h.ask(n, .{}, .{ .flushed = 3 })) {
+            .page => |p| {
+                try std.testing.expectEqual(@as(usize, 3), p.events.len);
+                ok.* = true;
+                left -= 1;
+            },
+            .wait => {},
+            else => return error.Refused,
+        };
+        // True whenever it read any, which wakes every held read.
+        if (left > 0) try std.testing.expect(d.drain());
+    }
+}
+
+test "Shard: two runs' histories whose chunks share an entry on disk, read at once, are each answered" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    const s = &h.c.shard;
+    const a = h.arena.allocator();
+    // Both sent before the channel ticks: one inbound.
+    for ([_][]const u8{ "r1", "r2" }) |run| {
+        const buf = try a.alloc(u8, ColdHistory.he.Chunk.max_size);
+        const p = try ColdHistory.he.Chunk.encodeInto(buf, .{ .ns = ns_table.DEFAULT.int(), .family = @backingInt(ColdHistory.he.Family.action), .owner = "act", .run = run, .created_ns = 3, .first_seq = 0, .last_seq = 2, .final = true, .completed_ms = ColdHistory.ENDED, .records = try ColdHistory.encoded(a, 0, 3) });
+        try sendFromApplyFlagged(s, @intCast(node_router.nsKeySlot(.default, "act")), .history_chunk, entry_mod.Flags.HISTORY, p);
+    }
+    h.settle();
+    try h.chill(true);
+    var bulk = try BulkIo.init(std.testing.allocator);
+    defer bulk.deinit();
+    s.attachBulkIo(&bulk);
+    s.stream_disk.?.setOwner();
+    // Both asked before the read is made: it is one, and lands both.
+    for ([_][]const u8{ "r1", "r2" }) |run| try std.testing.expect(try h.ask(run, .{}, .{ .flushed = 3 }) == .wait);
+    try std.testing.expectEqual(@as(u64, 1), s.stream_disk.?.reads_made);
+    try bulk.start();
+    defer bulk.stop();
+    try h.land();
+    for ([_][]const u8{ "r1", "r2" }) |run| {
+        const got = try h.ask(run, .{}, .{ .flushed = 3 });
+        try std.testing.expectEqual(@as(usize, 3), got.page.events.len);
+    }
+}
+
+test "Shard: a live run's history on disk reads newest first, no event skipped or repeated as the run grows between pages" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const PER = ColdHistory.PER;
+    var sent: u64 = 20;
+    try h.sendRun("r1", sent, false);
+    try h.chill(true);
+    // Its newest two events still in its row.
+    const top = sent * PER + 2;
+    var cursor: ?u64 = null;
+    var next: u64 = top;
+    var pages: usize = 0;
+    while (true) : (pages += 1) {
+        const flushed = sent * PER;
+        const p = try h.page("r1", .{ .limit = 1000, .cursor = cursor, .newest_first = true }, flushed, false, try ColdHistory.encoded(a, flushed, 2));
+        // Nothing past the first chunk on disk: its own events are the next page's.
+        if (pages == 0) try std.testing.expectEqual(@as(usize, 2), p.events.len);
+        for (p.events) |e| {
+            next -= 1;
+            try std.testing.expectEqual(next, e.seq);
+        }
+        cursor = p.more orelse break;
+        try h.send("r1", sent, false, null);
+        sent += 1;
+    }
+    try std.testing.expectEqual(@as(u64, 0), next);
+    // Oldest first, what its row still holds comes last, once.
+    const flushed = sent * PER;
+    cursor = null;
+    while (true) {
+        const p = try h.page("r1", .{ .limit = 1000, .cursor = cursor }, flushed, false, try ColdHistory.encoded(a, flushed, 2));
+        for (p.events) |e| {
+            try std.testing.expectEqual(next, e.seq);
+            next += 1;
+        }
+        cursor = p.more orelse break;
+    }
+    try std.testing.expectEqual(flushed + 2, next);
+}
+
+test "Shard: a history chunk or index the log no longer holds reads as lost, and the cursor passes it" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    const s = &h.c.shard;
+    const PER = ColdHistory.PER;
+    const CHUNKS = 2 * @import("../protocol/history_entries.zig").INDEX_FANOUT + 4;
+    try h.sendRun("r1", CHUNKS, false);
+    try h.chill(true);
+    const total = CHUNKS * PER;
+    // Its rows: folds first, then chunks. One of each is gone.
+    const rv: contract_view.ReadView = .{ .store = &s.defaultPartition().store };
+    var rows = try @import("../stream/history_machine.zig").rowsOf(rv, h.arena.allocator(), .action, .default, "act", "r1", 3, null);
+    var gone: [2]?ColdHistory.he.Locator.Value = @splat(null);
+    while (rows.next()) |l| {
+        const at: usize = if (l.kind == @backingInt(ColdHistory.he.Kind.index)) 0 else 1;
+        if (gone[at] == null) gone[at] = l;
+    }
+    for (gone) |g| try s.stream_disk.?.gone_messages.put(std.testing.allocator, .{ .index = g.?.ual_index, .part = g.?.part }, {});
+    for ([_]bool{ false, true }) |newest_first| {
+        var cursor: ?u64 = null;
+        var covered: u64 = 0;
+        var lost: u64 = 0;
+        while (true) {
+            const p = try h.page("r1", .{ .limit = 1000, .cursor = cursor, .newest_first = newest_first }, total, false, "");
+            for (p.events) |e| {
+                covered += e.last - e.seq + 1;
+                if (std.mem.eql(u8, e.event_type, history_read.LOST)) lost += e.last - e.seq + 1;
+            }
+            cursor = p.more orelse break;
+        }
+        try std.testing.expectEqual(@as(u64, total), covered);
+        try std.testing.expectEqual(gone[0].?.last_seq - gone[0].?.first_seq + 1 + PER, lost);
+    }
+}
+
+test "Shard: a history page whose chunk in hand holds nothing asked for waits for the next, never answered empty with more to come" {
+    var h: ColdHistory = undefined;
+    try h.init();
+    defer h.deinit();
+    const s = &h.c.shard;
+    // Its first chunk's records don't decode: nothing in it is an event.
+    try h.send("r1", 0, false, "x");
+    try h.send("r1", 1, true, null);
+    try h.chill(true);
+    var rounds: usize = 0;
+    var first_in_hand = false;
+    const p = while (true) : (rounds += 1) {
+        try std.testing.expect(rounds < 20);
+        const got = try h.ask("r1", .{}, .{ .flushed = 6 });
+        if (got == .page) break got.page;
+        try std.testing.expect(got == .wait);
+        if (s.stream_disk.?.messages.map.count() == 1) {
+            first_in_hand = true;
+            // At its deadline so: retryable, not an empty history.
+            try std.testing.expect(try h.ask("r1", .{}, .{ .flushed = 6, .final = true }) == .disk_late);
+        }
+        try h.land();
+    };
+    try std.testing.expect(first_in_hand);
+    try std.testing.expectEqual(@as(u64, 3), p.events[0].seq);
+    try std.testing.expect(p.more == null);
 }
 
 test "Shard: an internal op from a client is answered as an unknown one, and nothing is proposed" {

@@ -20,6 +20,7 @@ const he = @import("../protocol/history_entries.zig");
 const start_verdict = @import("../budget/start_verdict.zig");
 const hp = @import("../stream/history_producer.zig");
 const hm = @import("../stream/history_machine.zig");
+const disk_reads = @import("../stream/disk_reads.zig");
 const action_machine = @import("../actions/machine.zig");
 const runs_machine = @import("../workflow/runs_machine.zig");
 const WorkflowHandler = @import("../workflow/handler.zig").WorkflowHandler;
@@ -39,6 +40,11 @@ pub fn ringBytesPerShard(hot_buffer_capacity: u64) u64 {
     const raft = std.math.clamp(hot_buffer_capacity / 4, 2 * 1024 * 1024, 16 * 1024 * 1024);
     return hot_buffer_capacity +| raft;
 }
+
+/// What a shard keeps of run histories read back from disk. Held for reads
+/// under way it may take four times this, as the stream entries read back
+/// beside it may, and neither excess, nor that cache itself, is counted.
+pub const HISTORY_CACHE_BYTES: u64 = disk_reads.MESSAGE_CACHE_BYTES + disk_reads.DEEP_CACHE_BYTES;
 
 /// What one workflow's call of an action adds to the action's shard beyond
 /// the bytes the call carries, and a second copy of its input, which its
@@ -131,16 +137,16 @@ comptime {
     std.debug.assert(start_verdict.WAKE_SLACK_BYTES >= MAX_WAKE_BYTES);
 }
 
-/// A node's reserve: per shard, its floor, its configured ring sizes, the
-/// one inbound it may take past its share, one start's sends and the wake
-/// slack; plus a margin. Held back before
+/// A node's reserve: per shard, its floor, its configured ring sizes, its
+/// cache of histories read from disk, the one inbound it may take past its
+/// share, one start's sends and the wake slack; plus a margin. Held back before
 /// the pool's share of RAM is taken, so a shard's overshoot fits whatever
 /// share an admin sets, up to all of it. A node computes this from its own
 /// config and reports it in its settings row; the cluster takes it as given.
 /// The margin covers the ~10 MiB a node carries once at low shard counts, so
 /// the linear `floor × shards` holds there too.
 pub fn reserve(shard_count: u32, ring_bytes_per_shard: u64, margin: u64) u64 {
-    return @as(u64, shard_count) * (PER_SHARD_FLOOR_BYTES +| ring_bytes_per_shard +| INBOUND_OVERSHOOT_BYTES +| OWN_SENDS_BYTES +| start_verdict.WAKE_SLACK_BYTES) +| margin;
+    return @as(u64, shard_count) * (PER_SHARD_FLOOR_BYTES +| ring_bytes_per_shard +| HISTORY_CACHE_BYTES +| INBOUND_OVERSHOOT_BYTES +| OWN_SENDS_BYTES +| start_verdict.WAKE_SLACK_BYTES) +| margin;
 }
 
 /// One data-holding member, for the derivation. `mem` is null when the node
@@ -321,7 +327,7 @@ test "derive: reserve ≥ ram contributes 0" {
 test "reserve: floor + rings over shards + margin" {
     // 4 shards, 80 MiB rings each, 256 MiB margin.
     const r = reserve(4, ringBytesPerShard(64 * 1024 * 1024), 256 * 1024 * 1024);
-    try testing.expectEqual(@as(u64, 4) * (PER_SHARD_FLOOR_BYTES + 80 * 1024 * 1024 + INBOUND_OVERSHOOT_BYTES + OWN_SENDS_BYTES + start_verdict.WAKE_SLACK_BYTES) + 256 * 1024 * 1024, r);
+    try testing.expectEqual(@as(u64, 4) * (PER_SHARD_FLOOR_BYTES + 80 * 1024 * 1024 + HISTORY_CACHE_BYTES + INBOUND_OVERSHOOT_BYTES + OWN_SENDS_BYTES + start_verdict.WAKE_SLACK_BYTES) + 256 * 1024 * 1024, r);
 }
 
 test "reserve: one inbound's overshoot is twice its payload bound, its calls' rows and the history rows beside it, within 768 KiB over that" {

@@ -1543,15 +1543,16 @@ pub const StreamHandler = struct {
         return null;
     }
 
-    /// The raw payload of log entry `index`, hot, warm or read back from
-    /// disk; null when it isn't in hand, `held` then saying whether a disk
-    /// read for it is coming or can't be made now.
-    fn entryPayload(self: *StreamHandler, index: u64) ?[]const u8 {
-        if (self.partition.ual.read(index)) |e| return e.payload;
-        if (self.partition.readPayloadWarm(index)) |raw| return raw;
+    /// Message `part` of the inbound at log entry `index`, from the ring,
+    /// the warm store or the disk cache; null when it isn't in hand, `held`
+    /// then saying whether a disk read for it is coming or can't be made
+    /// now, or when there is no such message.
+    fn messagePayload(self: *StreamHandler, index: u64, part: u8, kind: disk_reads.MessageKind) ?[]const u8 {
+        if (self.partition.ual.read(index)) |e| return messageAt(e.payload, part);
+        if (self.partition.readPayloadWarm(index)) |raw| return messageAt(raw, part);
         if (self.disk) |d| {
-            if (d.get(index)) |raw| return raw;
-            switch (d.want(index, self.disk_window)) {
+            if (d.getMessage(index, part, kind)) |m| return m;
+            switch (d.wantMessage(index, part, kind)) {
                 .pending => self.held = .pending,
                 .blocked => if (self.held == .no) {
                     self.held = .blocked;
@@ -1570,8 +1571,8 @@ pub const StreamHandler = struct {
     pub const HistoryRead = struct {
         pieces: []const HistoryPiece,
         /// A piece isn't in hand now (being read back from disk, or the
-        /// disk read held back for now): the read stopped before it, and is
-        /// answered retryable, never as lost.
+        /// disk read held back for now, as `held` says): the read stopped
+        /// before it, and `pieces` are those ahead of it. Never said lost.
         pending: bool,
     };
 
@@ -1597,6 +1598,13 @@ pub const StreamHandler = struct {
     /// reading it. Copies into `a`.
     pub fn readHistory(self: *StreamHandler, a: Allocator, family: history_entries.Family, ns: router.NamespaceId, owner: []const u8, run: []const u8, created_ns: u64, completed_ms: ?u64, window: HistoryWindow, limit: usize, max_bytes: usize) error{OutOfMemory}!HistoryRead {
         self.beginRead();
+        if (self.disk) |d| {
+            var h: std.hash.Wyhash = .init(created_ns);
+            h.update(std.mem.asBytes(&ns));
+            h.update(&.{@backingInt(family)});
+            h.update(run);
+            d.beginWalk(h.final());
+        }
         var rows = try history_machine.rowsOf(self.readView(), a, family, ns, owner, run, created_ns, completed_ms);
         // A stack popped in the order walked: an index's rows are walked in
         // its place.
@@ -1615,15 +1623,11 @@ pub const StreamHandler = struct {
                 try pieces.append(a, .{ .first_seq = l.first_seq, .last_seq = l.last_seq, .records = "", .lost = true });
                 continue;
             }
-            const raw = self.entryPayload(l.ual_index) orelse {
+            const msg = self.messagePayload(l.ual_index, l.part, if (kind == .index) .index else .chunk) orelse {
                 if (self.held != .no) {
                     pending = true;
                     break;
                 }
-                try pieces.append(a, .{ .first_seq = l.first_seq, .last_seq = l.last_seq, .records = "", .lost = true });
-                continue;
-            };
-            const msg = messageAt(raw, l.part) orelse {
                 try pieces.append(a, .{ .first_seq = l.first_seq, .last_seq = l.last_seq, .records = "", .lost = true });
                 continue;
             };
