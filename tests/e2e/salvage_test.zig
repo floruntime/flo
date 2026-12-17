@@ -20,14 +20,10 @@ fn shardState(port: u16, buf: []u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}", .{state});
 }
 
-fn salvage(ctx: *stdx.testing.TestContext, after: []const u8, yes: bool) !stdx.testing.CommandResult {
+fn salvage(ctx: *stdx.testing.TestContext, after: []const u8, comptime flags: []const []const u8) !stdx.testing.CommandResult {
     const offline = try CliRunner.init(testing.allocator, ctx.server.flo_binary, "127.0.0.1:1");
     defer offline.deinit();
-    const base = [_][]const u8{ "server", "salvage", "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0", "--truncate-after", after };
-    var args: [base.len + 1][]const u8 = undefined;
-    @memcpy(args[0..base.len], &base);
-    args[base.len] = "--yes";
-    return offline.runRaw(if (yes) &args else &base);
+    return offline.runRaw(&([_][]const u8{ "server", "salvage", "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0", "--truncate-after", after } ++ flags[0..flags.len].*));
 }
 
 /// From here on each sync write seals its own segment, so a test can
@@ -96,7 +92,7 @@ test "e2e/salvage: a shard offline on a segment that won't read comes up with th
     try testing.expectEqualStrings("offline", try shardState(ctx.server.metrics_port, &state_buf));
     // Refused while the server runs.
     {
-        var refused = try salvage(ctx, keep, true);
+        var refused = try salvage(ctx, keep, &.{"--yes"});
         defer refused.deinit();
         try testing.expect(refused.contains("in use by a running flo server"));
     }
@@ -104,16 +100,27 @@ test "e2e/salvage: a shard offline on a segment that won't read comes up with th
 
     // At the damage: refused, naming the highest entry it can keep.
     {
-        var refused = try salvage(ctx, past, false);
+        var refused = try salvage(ctx, past, &.{});
         defer refused.deinit();
         try testing.expect(refused.exit_code != 0);
         const want = try std.fmt.allocPrint(testing.allocator, "the highest entry shard 0 can keep is {s}", .{keep});
         defer testing.allocator.free(want);
         try testing.expect(refused.contains(want));
     }
+    // What the header hides may be a repair: refused unless told to undo
+    // it, and no higher cut would keep it.
+    {
+        var refused = try salvage(ctx, keep, &.{"--yes"});
+        defer refused.deinit();
+        try testing.expect(refused.exit_code != 0);
+        try testing.expect(refused.stdoutContains("header won't read and it may hold a repair"));
+        try testing.expect(refused.contains("--undo-repairs"));
+        try testing.expect(!refused.contains("higher --truncate-after"));
+        try testing.expect(!refused.stdoutContains("now ends at entry"));
+    }
     // Without --yes it warns and changes nothing.
     {
-        var dry = try salvage(ctx, keep, false);
+        var dry = try salvage(ctx, keep, &.{"--undo-repairs"});
         defer dry.deinit();
         try testing.expectEqual(@as(u8, 0), dry.exit_code);
         const range = try std.fmt.allocPrint(testing.allocator, "an unknown number of entries from index {d} on are lost", .{first_lost});
@@ -125,7 +132,7 @@ test "e2e/salvage: a shard offline on a segment that won't read comes up with th
     }
     stdx.fs.closeFile(try stdx.fs.openFile(path, .{}));
     {
-        var done = try salvage(ctx, keep, true);
+        var done = try salvage(ctx, keep, &.{ "--undo-repairs", "--yes" });
         defer done.deinit();
         try testing.expectEqual(@as(u8, 0), done.exit_code);
         try testing.expect(done.stdoutContains("now ends at entry"));
@@ -182,19 +189,18 @@ test "e2e/salvage: a cut that drops a repair of an entry it keeps is refused unl
 
     // Kept: the halting entry. Dropped: the repair, and the write after it.
     {
-        var refused = try salvage(ctx, index, true);
+        var refused = try salvage(ctx, index, &.{"--yes"});
         defer refused.deinit();
         try testing.expect(refused.exit_code != 0);
         try testing.expect(refused.stdoutContains("drops the repair at entry"));
         try testing.expect(refused.contains("--undo-repairs"));
+        try testing.expect(refused.contains("higher --truncate-after"));
     }
     try ctx.restartServer();
     try testing.expectEqualStrings("ok", try shardState(ctx.server.metrics_port, &state_buf));
     ctx.server.stop();
     {
-        const offline = try CliRunner.init(testing.allocator, ctx.server.flo_binary, "127.0.0.1:1");
-        defer offline.deinit();
-        var done = try offline.runRaw(&.{ "server", "salvage", "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0", "--truncate-after", index, "--undo-repairs", "--yes" });
+        var done = try salvage(ctx, index, &.{ "--undo-repairs", "--yes" });
         defer done.deinit();
         try testing.expectEqual(@as(u8, 0), done.exit_code);
     }
@@ -225,17 +231,16 @@ test "e2e/salvage: a cut below a missing segment is refused unless told to undo 
     var keep_buf: [24]u8 = undefined;
     const keep = try std.fmt.bufPrint(&keep_buf, "{d}", .{try std.fmt.parseInt(u64, gone[0 .. gone.len - ".flseg".len], 10) - 1});
     {
-        var refused = try salvage(ctx, keep, true);
+        var refused = try salvage(ctx, keep, &.{"--yes"});
         defer refused.deinit();
         try testing.expect(refused.exit_code != 0);
         try testing.expect(refused.stdoutContains("a segment is missing and may have held a repair"));
         try testing.expect(refused.contains("--undo-repairs"));
+        try testing.expect(!refused.contains("higher --truncate-after"));
         try testing.expect(!refused.stdoutContains("now ends at entry"));
     }
     {
-        const offline = try CliRunner.init(testing.allocator, ctx.server.flo_binary, "127.0.0.1:1");
-        defer offline.deinit();
-        var done = try offline.runRaw(&.{ "server", "salvage", "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0", "--truncate-after", keep, "--undo-repairs", "--yes" });
+        var done = try salvage(ctx, keep, &.{ "--undo-repairs", "--yes" });
         defer done.deinit();
         try testing.expectEqual(@as(u8, 0), done.exit_code);
         try testing.expect(done.stdoutContains("now ends at entry"));
@@ -281,7 +286,7 @@ test "e2e/salvage: a cluster founder's data directory is refused, whatever its d
     ctx.server.stop();
     const first_lost = try spoilSecondLast(ctx);
     var keep_buf: [24]u8 = undefined;
-    var refused = try salvage(ctx, try std.fmt.bufPrint(&keep_buf, "{d}", .{first_lost - 1}), true);
+    var refused = try salvage(ctx, try std.fmt.bufPrint(&keep_buf, "{d}", .{first_lost - 1}), &.{"--yes"});
     defer refused.deinit();
     try testing.expect(refused.exit_code != 0);
     try testing.expect(refused.contains("belonged to a cluster"));

@@ -226,10 +226,11 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\
                     \\A repair after the cut that skips an entry before it would be dropped
                     \\too, and that entry would run again: salvage refuses, unless
-                    \\--undo-repairs says to. So it does where a segment is missing, since
-                    \\it may have held one. A cut that undoes a repair, or may, also sets
-                    \\every snapshot of the shard aside: one may hold the repair's effect. A
-                    \\log that lost its end, as a snapshot past it shows, has that done too.
+                    \\--undo-repairs says to. So it does where a segment is missing, or
+                    \\its header won't read, since it may have held one. A cut that undoes a
+                    \\repair, or may, also sets every snapshot of the shard aside: one may
+                    \\hold the repair's effect. A log that lost its end, as a snapshot past
+                    \\it shows, has that done too.
                     \\
                     \\A snapshot of entries the log won't hold, or holds otherwise, keeps the
                     \\shard offline too. Those are renamed to end in .aside, never deleted.
@@ -1121,9 +1122,10 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     for (undone) |sk| ctx.print("repair:      the cut drops the repair at entry {d}, which skips entry {d}: entry {d} applies again at the next start, or the shard halts on it\n", .{ sk.at, sk.skipped, sk.skipped });
     if (r.skips_unread) ctx.print("repair:      past the damage, a segment that holds a repair won't read: the cut drops it, and the entry it skips may apply again\n", .{});
     if (r.hole) ctx.print("repair:      past the damage, a segment is missing and may have held a repair: an entry it skipped may apply again\n", .{});
-    if (r.unreadable_headers > 0 and !r.skips_unread) ctx.print("note:        a segment whose header won't read may hold a repair this can't name\n", .{});
-    if ((undone.len > 0 or r.skips_unread or r.hole) and !ctx.getBool("undo-repairs")) {
-        return outcome.localRefusal(ctx, "the cut would undo a repair, or may (above); run again with --undo-repairs to cut anyway, or keep more with a higher --truncate-after", .{});
+    if (r.unreadable_headers > 0) ctx.print("repair:      past the damage, a segment's header won't read and it may hold a repair: an entry it skipped may apply again\n", .{});
+    if (r.mayUndo(after) and !ctx.getBool("undo-repairs")) {
+        // Where even the highest cut may undo one, keeping more is no way out.
+        return outcome.localRefusal(ctx, "the cut would undo a repair, or may (above); run again with --undo-repairs to cut anyway{s}", .{if (r.mayUndo(r.through)) "" else ", or keep more with a higher --truncate-after"});
     }
     for (asides) |x| switch (x.why) {
         .past_cut => ctx.print("snapshot:    the one at entry {d} holds the state through it, which the log won't: set aside, not deleted\n", .{x.s}),
