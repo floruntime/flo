@@ -59,9 +59,10 @@ pub const State = enum(u8) {
     /// Its action's shard was at its memory share when the start arrived:
     /// no run yet, and its start is sent again once memory may have freed.
     over_budget = 6,
-    /// Its callee's namespace was at its run-history quota on its shard: no
-    /// run yet, and its start is sent again later. It always waits, so a
-    /// step never fails for it.
+    /// Its callee's namespace was at its run-history quota or its run limit
+    /// on its shard, or the shard's run budget was full: no run yet, and its
+    /// start is sent again later. Its step gives up once it has waited long
+    /// enough for room (`WorkflowHandler.ROOM_WAIT_MS`).
     over_quota = 7,
 };
 
@@ -78,7 +79,8 @@ pub const Call = Record(&.{
     .{ .name = "input", .T = Bytes(ae.MAX_INPUT) },
     .{ .name = "can_wait", .T = schema.Bool },
     .{ .name = "state", .T = schema.Enum(State) },
-    // Starts sent, the first one's time, and the latest one's.
+    // Starts sent, the first one's time (the latest's, once one is sent
+    // again after a refusal for room), and the latest one's or its answer's.
     .{ .name = "attempts", .T = Int(u32) },
     .{ .name = "first_ns", .T = Int(u64) },
     .{ .name = "last_ns", .T = Int(u64) },
@@ -317,6 +319,9 @@ pub fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             }
             c.attempts +|= 1;
             c.last_ns = stamp;
+            // The wait for a missing action runs from its first start: what
+            // was spent waiting for room isn't part of it.
+            if (c.state == .over_budget or c.state == .over_quota) c.first_ns = stamp;
             if (unstartable(c)) |why| {
                 c.state = .refused;
                 c.outcome = why;
@@ -385,8 +390,8 @@ pub fn skipped(view: *View, e: *const Entry, why: []const u8) ApplyError!void {
     var kb: KeyBuf = undefined;
     const k = callKey(&kb, n.ns, n.slot, n.run) orelse return;
     var c = ((try view.get(Calls, k)) orelse return).v;
-    // An over-quota call waits for room, whatever a repair skipped: it asks
-    // again, and is never failed for it.
+    // A call refused for room has no start out: whatever a repair skipped,
+    // it asks again, or its step gives up, on its own clock.
     if (c.state == .done or c.state == .refused or c.state == .no_action or c.state == .over_budget or c.state == .over_quota) return;
     c.state = .refused;
     c.outcome = why;

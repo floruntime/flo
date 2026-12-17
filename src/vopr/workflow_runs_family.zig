@@ -645,8 +645,8 @@ pub const WorkflowRuns = struct {
                             if (st.caller_slot != slotOf(NAMES[run.wf])) return null;
                             const c = indexOf(&CALLEES, st.settles) orelse return null;
                             if (l.calls[so][c]) |call| switch (call.state) {
-                                .sent, .started, .over_quota => return refuse(.step, "it takes its run's call's end before the call has one"),
-                                .done, .refused, .no_action, .over_budget => {},
+                                .sent, .started => return refuse(.step, "it takes its run's call's end before the call has one"),
+                                .done, .refused, .no_action, .over_budget, .over_quota => {},
                             };
                             settled = c;
                         }
@@ -794,7 +794,7 @@ pub const WorkflowRuns = struct {
                         // the same, answered over_quota too. From the
                         // figures, not the verdict, so a verdict that
                         // admits past them is caught.
-                        if (@import("../budget/run_share.zig").wouldRefuse(.{ .store = store }, NS, rm.startReserve(NS, RUNS[r], s.workflow, s.version, s.idem orelse "")) != null) {
+                        if (@import("../budget/run_share.zig").wouldRefuse(.{ .store = store }, NS, rm.startReserve(NS, RUNS[r], s.workflow, s.version, s.idem orelse ""), if (ev == CHILD) .call else .start) != null) {
                             if (ev != CHILD) return refuse(.start, "its namespace's runs at their limit, or the shard's run budget full");
                             const f = l.parents[r].?;
                             want.sends[0] = .{ .entry_type = .call_reply, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .answer = .over_quota };
@@ -1001,7 +1001,10 @@ pub const WorkflowRuns = struct {
             },
             .retry => {
                 if (c.state != .no_action and c.state != .over_budget and c.state != .over_quota) return want;
-                if (c.state == .over_budget or c.state == .over_quota) want.classes.insert(.held_call_retried);
+                if (c.state == .over_budget or c.state == .over_quota) {
+                    want.classes.insert(.held_call_retried);
+                    c.first_ns = stamp;
+                }
                 c.state = .sent;
                 c.attempts += 1;
                 want.sends[0] = startOf(c.*, at.at.?.c);

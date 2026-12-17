@@ -40465,11 +40465,12 @@ test "Shard: a trigger with room in its namespace's runs for three starts reads 
     const store = &a.defaultPartition().store;
     try settings.bindForTest(store, 64 << 20);
     const read: @import("../contract/view.zig").ReadView = .{ .store = store };
-    // The namespace's runs held to its limit less three and a half starts.
+    // The namespace's runs held to what starts may fill of its limit, less
+    // three and a half of them.
     const r = WorkflowHandler.sourceReserve(.default, t.wf);
     const l = run_share.limits(read).?;
-    try run_share.setForTest(store, .default, l.limit - 3 * r - r / 2);
-    try std.testing.expectEqual(@as(?u64, 3), run_share.roomFor(read, .default, r));
+    try run_share.setForTest(store, .default, run_share.startBound(l, .own) - 3 * r - r / 2);
+    try std.testing.expectEqual(@as(?u64, 3), run_share.roomFor(read, .default, r, .start));
     const refused = store.share_refusals_own + store.share_refusals_full;
     try t.append(10);
     t.round();

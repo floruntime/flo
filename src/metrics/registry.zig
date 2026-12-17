@@ -193,6 +193,11 @@ pub const WorkflowMetrics = struct {
     steps_executed_total: Atomic(u64) = Atomic(u64).init(0),
     /// A step's call of an action not registered yet, asked for again.
     action_call_retries_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Workflow steps' calls given up, refused for room: by runs, at the
+    /// namespace's run limit, its run-history quota or the shard's run
+    /// budget; by memory, at the shard's memory share.
+    calls_gave_up_runs_total: Atomic(u64) = Atomic(u64).init(0),
+    calls_gave_up_memory_total: Atomic(u64) = Atomic(u64).init(0),
     /// An action's answer or end for a call already gone: its workflow
     /// cancelled or ended, or its step resolved.
     action_answers_without_call_total: Atomic(u64) = Atomic(u64).init(0),
@@ -265,6 +270,13 @@ pub const WorkflowMetrics = struct {
         _ = self.steps_executed_total.fetchAdd(1, .monotonic);
     }
 
+    pub fn recordCallGaveUp(self: *WorkflowMetrics, by: enum { runs, memory }) void {
+        _ = switch (by) {
+            .runs => &self.calls_gave_up_runs_total,
+            .memory => &self.calls_gave_up_memory_total,
+        }.fetchAdd(1, .monotonic);
+    }
+
     pub fn recordActionCallRetry(self: *WorkflowMetrics) void {
         _ = self.action_call_retries_total.fetchAdd(1, .monotonic);
     }
@@ -294,6 +306,8 @@ pub const WorkflowMetrics = struct {
         step_deadline_wakes_total: u64,
         steps_executed_total: u64,
         action_call_retries_total: u64,
+        calls_gave_up_runs_total: u64,
+        calls_gave_up_memory_total: u64,
         action_answers_without_call_total: u64,
         active_schedules: u64,
         action_expires_held: u64,
@@ -317,6 +331,8 @@ pub const WorkflowMetrics = struct {
             .step_deadline_wakes_total = self.step_deadline_wakes_total.load(.monotonic),
             .steps_executed_total = self.steps_executed_total.load(.monotonic),
             .action_call_retries_total = self.action_call_retries_total.load(.monotonic),
+            .calls_gave_up_runs_total = self.calls_gave_up_runs_total.load(.monotonic),
+            .calls_gave_up_memory_total = self.calls_gave_up_memory_total.load(.monotonic),
             .action_answers_without_call_total = self.action_answers_without_call_total.load(.monotonic),
             .active_schedules = self.active_schedules.load(.monotonic),
             .action_expires_held = self.action_expires_held.load(.monotonic),
@@ -2195,6 +2211,10 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_action_call_retries_total Calls of an action not registered yet, asked for again\n", .{});
     try writer.print("# TYPE flo_workflow_action_call_retries_total counter\n", .{});
     try writer.print("flo_workflow_action_call_retries_total {d}\n", .{snapshot.action_call_retries_total});
+    try writer.print("# HELP flo_workflow_calls_gave_up_total Workflow steps' calls given up, refused for room: by runs, at the namespace's run limit or run-history quota or the shard's run budget; by memory, at the shard's memory share\n", .{});
+    try writer.print("# TYPE flo_workflow_calls_gave_up_total counter\n", .{});
+    try writer.print("flo_workflow_calls_gave_up_total{{by=\"runs\"}} {d}\n", .{snapshot.calls_gave_up_runs_total});
+    try writer.print("flo_workflow_calls_gave_up_total{{by=\"memory\"}} {d}\n", .{snapshot.calls_gave_up_memory_total});
     try writer.print("# HELP flo_workflow_action_answers_without_call_total A call's answers or ends (an action run's or a child workflow's) for a call already gone\n", .{});
     try writer.print("# TYPE flo_workflow_action_answers_without_call_total counter\n", .{});
     try writer.print("flo_workflow_action_answers_without_call_total {d}\n", .{snapshot.action_answers_without_call_total});
