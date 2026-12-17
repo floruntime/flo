@@ -11823,8 +11823,8 @@ const REPLAY_PROGRESS_MS: u64 = 5_000;
 
 /// The committed repair skips in the log: those at or below `watermark`,
 /// the one index boot knows committed, in the segments whose header says
-/// they hold one. Every flush seals a whole segment, so there is no open
-/// tail on disk to miss. A skip above the watermark, or not yet in this
+/// they hold one. The newest may be unsealed: each flush's mark says it
+/// too, so none is missed there. A skip above the watermark, or not yet in this
 /// replica's log (a follower behind the majority that committed it), is
 /// honoured once it arrives. Until then a build that halts at the entry
 /// halts and waits, and one that doesn't applies it first and then
