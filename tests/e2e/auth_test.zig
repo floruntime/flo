@@ -269,9 +269,61 @@ test "e2e/auth: a key the operator sets is the first admin's, and one that isn't
 
 extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
+/// The admin socket, asked by another user for a ping's answer. Becoming
+/// that user takes root: this process's own, or sudo's.
+const OtherUser = struct {
+    const CLOSED = 10;
+    const ANSWERED = 11;
+
+    /// Becomes the user, connects, sends the request; its exit code says what
+    /// came back. Any other code, or a signal, is this script failing.
+    const SCRIPT =
+        \\use IO::Socket::UNIX;
+        \\my ($uid, $path, $hex) = @ARGV;
+        \\alarm 10; $SIG{PIPE} = "IGNORE";
+        \\($<, $>) = ($uid, $uid);
+        \\die "still user $</$>, not $uid\n" unless $< == $uid && $> == $uid;
+        \\my $s = IO::Socket::UNIX->new(Peer => $path) or die "connect $path: $!\n";
+        \\syswrite($s, pack("H*", $hex));
+        \\exit(sysread($s, my $b, 1) ? 11 : 10);
+    ;
+
+    fn run(argv: []const []const u8, stderr: stdx.process.StdIoBehavior) !stdx.process.Term {
+        var child = stdx.process.Child.init(argv, testing.allocator);
+        child.stdin_behavior = .Ignore;
+        // The runner's own channel to the build.
+        child.stdout_behavior = .Ignore;
+        child.stderr_behavior = stderr;
+        try child.spawn();
+        return child.wait();
+    }
+
+    /// Whether this process can become another user. Sudo is tried on Linux
+    /// alone, where CI gives it without a password: a run on someone's Mac
+    /// doesn't reach for it.
+    fn possible() bool {
+        if (std.c.geteuid() == 0) return true;
+        if (@import("builtin").os.tag != .linux) return false;
+        const term = run(&.{ "sudo", "-n", "true" }, .Ignore) catch return false;
+        return term == .Exited and term.Exited == 0;
+    }
+
+    fn ask(uid: std.c.uid_t, path: []const u8) !u8 {
+        const ping = proto.RequestHeader.init(.ping, 1);
+        const hex = std.fmt.bytesToHex(std.mem.asBytes(&ping)[0..@sizeOf(proto.RequestHeader)].*, .lower);
+        var uid_buf: [16]u8 = undefined;
+        const uid_arg = try std.fmt.bufPrint(&uid_buf, "{d}", .{uid});
+        const argv = [_][]const u8{ "sudo", "-n", "perl", "-e", SCRIPT, uid_arg, path, &hex };
+        const me = std.c.geteuid();
+        const term = try run(if (me == 0 or me == uid) argv[2..] else &argv, .Inherit);
+        if (term != .Exited) return error.TestOtherUserKilled;
+        return term.Exited;
+    }
+};
+
 test "e2e/auth: another user who can reach the admin socket is closed without an answer" {
-    // Being another user takes root.
-    if (std.c.geteuid() != 0) return error.SkipZigTest;
+    // CI counts skips and allows none, so there this fails rather than skips.
+    if (!OtherUser.possible()) return error.SkipZigTest;
     var ctx = try TestContext.init(testing.allocator);
     defer ctx.deinit();
     // As on a file system that keeps no modes.
@@ -279,29 +331,7 @@ test "e2e/auth: another user who can reach the admin socket is closed without an
     defer testing.allocator.free(path);
     try testing.expectEqual(@as(c_int, 0), chmod(path, 0o666));
 
-    const Code = struct {
-        const closed = 10;
-        const answered = 11;
-        const not_reached = 12;
-    };
-    const ask = struct {
-        fn asUser(uid: std.c.uid_t, at: []const u8) !u8 {
-            const pid = std.c.fork();
-            if (pid < 0) return error.ForkFailed;
-            if (pid == 0) {
-                if (std.c.setuid(uid) != 0) std.c._exit(Code.not_reached);
-                const s = stdx.net.unixConnect(at) catch std.c._exit(Code.not_reached);
-                const h = proto.RequestHeader.init(.ping, 1);
-                _ = std.c.write(s.handle, std.mem.asBytes(&h), @sizeOf(proto.RequestHeader));
-                var b: [1]u8 = undefined;
-                std.c._exit(if (std.c.read(s.handle, &b, 1) == 1) Code.answered else Code.closed);
-            }
-            var status: c_int = 0;
-            while (std.c.waitpid(pid, &status, 0) != pid) {}
-            return @intCast((status >> 8) & 0xff);
-        }
-    };
-    try testing.expectEqual(@as(u8, Code.answered), try ask.asUser(0, path));
-    try testing.expectEqual(@as(u8, Code.closed), try ask.asUser(65534, path));
+    try testing.expectEqual(@as(u8, OtherUser.ANSWERED), try OtherUser.ask(std.c.geteuid(), path));
+    try testing.expectEqual(@as(u8, OtherUser.CLOSED), try OtherUser.ask(65534, path));
     try testing.expect(try ctx.serverLogsContain("closed a connection from user 65534"));
 }
