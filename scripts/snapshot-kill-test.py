@@ -9,7 +9,7 @@ server's stack with `sample`.
 A kill counts for a step only if it landed there: the server is frozen
 (SIGSTOP), the step is read from its snapshot files or its stack, and only then
 is it killed, still frozen. Found elsewhere, it runs on or is started again. A
-step no kill landed at fails the run.
+step short of --rounds kills fails the run.
 
 After each kill the server starts with snapshots = "on", must say it started from
 the newest snapshot that has a root (or, with none, replayed the whole log), and
@@ -387,9 +387,9 @@ def main():
         print(f"\n{'step':<50}{'landed':>7}{'elsewhere':>11}{'checked':>9}{'missing':>9}{'oldest ms':>11}")
         for s, (landed, missed, checked, lost, oldest) in tally.items():
             print(f"{s:<50}{landed:>7}{missed:>11}{checked:>9}{lost:>9}{oldest * 1000:>11.0f}")
-        bare = [s for s, t in tally.items() if not t[0]]
-        if bare:
-            raise Failed(f"no kill landed at: {', '.join(bare)}")
+        short = [f"{s} ({t[0]})" for s, t in tally.items() if t[0] < args.rounds]
+        if short:
+            raise Failed(f"fewer than {args.rounds} kills landed at: {', '.join(short)}")
         print(f"RESULT: ok; on and off the same after a kill at {len(compared)} of {len(STEPS)} steps")
     except Failed as e:
         print(f"RESULT: FAILED: {e}")

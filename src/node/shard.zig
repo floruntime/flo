@@ -45384,6 +45384,59 @@ test "Shard: a segment below the snapshot that holds a repair and won't read tak
     }
 }
 
+test "Shard: a repair that fails its check in a segment never sealed is damage, and the entry its bytes name costs no snapshot" {
+    const fs = @import("stdx").fs;
+    const a = std.testing.allocator;
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const at = try twoSnapshots(&t, .sync);
+    // One bit of a repair's index: with it, an entry past the log's end, so
+    // it skips nothing; without it, one the newest snapshot covers.
+    const BIT = 40;
+    var path: []u8 = undefined;
+    var repaired: u64 = 0;
+    {
+        var sh = try t.open(.sync, .on);
+        defer sh.deinit();
+        var buf: [4096]u8 = undefined;
+        const covered = sh.raft_node.log.getEntryCopy(at[1] - 1, &buf).?;
+        var skip = repair.Skip.of(&covered, "test");
+        skip.index |= 1 << BIT;
+        var sb: [repair.Skip.MAX_PAYLOAD]u8 = undefined;
+        repaired = (try sh.raft_node.propose(.repair_skip, entry_mod.Flags.NONE, skip.encode(&sb))).index;
+        // Flushed and never applied, as a crash between the two leaves it:
+        // applying it would seal its segment.
+        try sh.flushSegmentToDisk();
+        const files = try sh.durable_log.?.segments();
+        const last = files[files.len - 1];
+        try std.testing.expect(last.holds_skip and !last.sealed and last.last_index >= repaired);
+        path = try a.dupe(u8, last.path);
+    }
+    defer a.free(path);
+    var from: u64 = 0;
+    try std.testing.expectEqual(@as(?silent_loss.Path, null), (try Started.of(&t, .on, &from)).offline);
+    try std.testing.expectEqual(at[1], from);
+
+    {
+        const opened = try SegmentReader.initFromFile(a, path);
+        defer a.free(opened.buf);
+        const pos = @import("../storage/ual/segment.zig").HEADER_SIZE + opened.reader.findOffset(repaired).? + entry_mod.HEADER_SIZE;
+        opened.buf[pos + BIT / 8] ^= 1 << (BIT % 8);
+        const f = try fs.createFile(path, .{});
+        defer fs.closeFile(f);
+        try fs.writeAll(f, opened.buf);
+    }
+    for ([_]@import("../config/server.zig").Snapshots{ .on, .off }) |how| {
+        var sh = try t.open(.sync, how);
+        defer sh.deinit();
+        try std.testing.expectEqual(silent_loss.Path.segment_bad_entry, sh.offline.?.path);
+        // Found before a snapshot was chosen: none is said to be no good.
+        try std.testing.expectEqual(@as(u32, 0), sh.start.no_good_total);
+        if (how == .on) try std.testing.expect(std.mem.endsWith(u8, sh.offline.?.reason(), "a replay of the whole log would stop there too"));
+    }
+}
+
 /// Flips a byte in the body of the oldest segment, which holds a repair.
 /// Its file's name, owned by the caller.
 fn damageFirstSkipSegment(segs: []const u8) ![]u8 {
