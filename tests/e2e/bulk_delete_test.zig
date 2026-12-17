@@ -58,9 +58,10 @@ fn deletedOf(out: []const u8) ?u64 {
     return std.fmt.parseInt(u64, out[start..end], 10) catch null;
 }
 
-/// The first shard row's log bytes in `namespace info -o json`.
-fn logBytesOf(out: []const u8) ?u64 {
-    const start = (std.mem.indexOf(u8, out, "\"log_bytes\":") orelse return null) + "\"log_bytes\":".len;
+/// The first shard row's `field` in `namespace info -o json`, a count.
+fn countOf(out: []const u8, comptime field: []const u8) ?u64 {
+    const k = "\"" ++ field ++ "\":";
+    const start = (std.mem.indexOf(u8, out, k) orelse return null) + k.len;
     var end = start;
     while (end < out.len and std.ascii.isDigit(out[end])) end += 1;
     return std.fmt.parseInt(u64, out[start..end], 10) catch null;
@@ -81,10 +82,26 @@ fn endRuns(cluster: *ClusterContext, node: usize, ns: []const u8, action: []cons
     }
 }
 
+/// `ns`'s log bytes on `node`, once no history of its runs is on its way. A
+/// delete answers before the drops of its runs' history apply, and a drop
+/// applied after the reading would count in the next phase. One answer
+/// gives all three counts, so they are from one moment.
 fn logBytes(cluster: *ClusterContext, node: usize, ns: []const u8) !u64 {
-    const out = try cluster.execCaptureOn(node, &.{ "namespace", "info", ns, "-o", "json" });
-    defer cluster.allocator.free(out);
-    return logBytesOf(out) orelse error.NoLogBytes;
+    for (0..300) |_| {
+        const out = try cluster.execCaptureOn(node, &.{ "namespace", "info", ns, "-o", "json" });
+        defer cluster.allocator.free(out);
+        if (try settledLogBytes(out)) |n| return n;
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    return error.HistoryStillOnItsWay;
+}
+
+/// The log bytes an info's answer gives, or null with history on its way.
+fn settledLogBytes(out: []const u8) !?u64 {
+    const landed = countOf(out, "usage_bytes") orelse return error.NoUsage;
+    const in_flight = countOf(out, "in_flight_bytes") orelse return error.NoInFlight;
+    if (in_flight != landed) return null;
+    return countOf(out, "log_bytes") orelse error.NoLogBytes;
 }
 
 /// What `clients` concurrent runs-deletes did: deleted in all, whether any
@@ -319,6 +336,14 @@ test "e2e/action/runs-delete: on 12 shards, in a namespace of its own, four conc
     var info = try ctx.cli.run(&.{ "action", "info", action, "-n", ns });
     defer info.deinit();
     try stdx.testing.assertContains(info, "completed: 0");
+}
+
+test "e2e/bulk-delete: a namespace's log bytes are read only once none of its history is on its way" {
+    const row = "{{\"shards\":[{{\"shard\":0,\"usage_bytes\":{d},\"in_flight_bytes\":{d},\"log_bytes\":900}}]}}";
+    var b: [128]u8 = undefined;
+    try testing.expectEqual(@as(?u64, null), try settledLogBytes(try std.fmt.bufPrint(&b, row, .{ 40, 45 })));
+    try testing.expectEqual(@as(?u64, 900), try settledLogBytes(try std.fmt.bufPrint(&b, row, .{ 40, 40 })));
+    try testing.expectError(error.NoUsage, settledLogBytes("{}"));
 }
 
 test "e2e/bulk-delete: a client's refusal counts as leadership moving only when it says leadership changed; any other fails at once" {
