@@ -24,6 +24,8 @@ pub const Path = enum {
     segment_bad_entry,
     /// An index no segment holds, below entries that are held.
     index_hole,
+    /// The log holds another entry than the one a snapshot was taken at.
+    log_changed,
     /// An entry this node applied, which a committed repair skips on every
     /// replica.
     applied_skipped,

@@ -1520,7 +1520,7 @@ const ShardBoot = struct {
                     .access = self.access,
                     .async_flush_bound_ms = @as(u64, rt.config.async_flush_bound_seconds) * 1000,
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
-                    .snapshots = rt.config.snapshots == .write,
+                    .snapshots = rt.config.snapshots,
                     .request_receive_timeout_ms = rt.config.request_receive_timeout_ms,
                     .mint = .{ .allowed = i == 0 and self.shard0_role != .join, .node_id = self.cluster_node_id, .seed = if (i == 0) rt.config.admin_seed else null },
                 },

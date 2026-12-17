@@ -6,6 +6,8 @@
 //! Each shard writes only its own slot; HTTP threads read them all.
 
 const std = @import("std");
+const snapshot_boot = @import("snapshot_boot.zig");
+const snapshot_load = @import("snapshot_load.zig");
 const contract_store = @import("../contract/store.zig");
 const Atomic = std.atomic.Value;
 const Role = @import("../raft/node.zig").Role;
@@ -151,9 +153,55 @@ pub const Snapshots = struct {
     skip_store_bytes: Atomic(u64) = .init(0),
     skip_ceiling_bytes: Atomic(u64) = .init(0),
     skip_top_ns: Atomic(u64) = .init(0),
+    start: Start = .{},
+
+    /// How the shard started (`snapshot_boot.Start`).
+    pub const Start = struct {
+        from: Atomic(u8) = .init(@backingInt(snapshot_boot.Start.From.whole_log)),
+        index: Atomic(u64) = .init(0),
+        entries_after: Atomic(u64) = .init(0),
+        no_good_total: Atomic(u64) = .init(0),
+        no_good_index: [snapshot_boot.Start.LISTED]Atomic(u64) = @splat(.init(0)),
+        no_good_why: [snapshot_boot.Start.LISTED]Atomic(u8) = @splat(.init(0)),
+        set_aside: Atomic(u64) = .init(0),
+        unread: Atomic(bool) = .init(false),
+
+        pub fn publish(self: *Start, from: *const snapshot_boot.Start) void {
+            self.from.store(@backingInt(from.from), .monotonic);
+            self.index.store(from.index, .monotonic);
+            self.entries_after.store(from.entries_after, .monotonic);
+            self.set_aside.store(from.set_aside, .monotonic);
+            self.unread.store(from.unread, .monotonic);
+            for (from.no_good, &self.no_good_index, &self.no_good_why) |b, *index, *why| if (b) |x| {
+                index.store(x.s, .monotonic);
+                why.store(@backingInt(x.why), .monotonic);
+            };
+            self.no_good_total.store(from.no_good_total, .monotonic);
+        }
+
+        fn write(self: *const Start, w: anytype) !void {
+            const from = std.enums.fromInt(snapshot_boot.Start.From, self.from.load(.monotonic)) orelse .none;
+            const total = self.no_good_total.load(.monotonic);
+            try w.print("\"start\":{{\"from\":\"{t}\",\"index\":{d},\"entries_after\":{d},\"set_aside\":{d},\"no_good_total\":{d},\"no_good\":[", .{
+                from,
+                self.index.load(.monotonic),
+                self.entries_after.load(.monotonic),
+                self.set_aside.load(.monotonic),
+                total,
+            });
+            for (self.no_good_index[0..@min(total, self.no_good_index.len)], 0..) |*index, i| {
+                const why = std.enums.fromInt(snapshot_load.Refusal, self.no_good_why[i].load(.monotonic)) orelse continue;
+                try w.print("{s}{{\"index\":{d},\"reason\":\"{t}\"}}", .{ if (i > 0) "," else "", index.load(.monotonic), why });
+            }
+            try w.writeAll("]}");
+        }
+    };
 
     fn write(self: *const Snapshots, w: anytype) !void {
-        if (!self.on.load(.monotonic)) return;
+        if (!self.on.load(.monotonic)) {
+            if (self.start.unread.load(.monotonic)) try w.writeAll(",\"snapshots\":{\"unread\":true}");
+            return;
+        }
         try w.print(",\"snapshots\":{{\"last_root\":{d},\"root_age_ms\":{d},\"bars_since_root\":{d},\"written\":{d},\"abandoned\":{d},\"failed\":{d},\"dropped\":{d},\"skipped\":{{\"busy\":{d},\"too_large\":{d},\"memory\":{d},\"backing_off\":{d},\"backlog\":{d},\"cooling\":{d}}},\"above_log\":{d},\"already_written\":{d}", .{
             self.last_root.load(.monotonic),
             self.root_age_ms.load(.monotonic),
@@ -179,6 +227,8 @@ pub const Snapshots = struct {
             self.skip_ceiling_bytes.load(.monotonic),
             self.skip_top_ns.load(.monotonic),
         });
+        try w.writeAll(",");
+        try self.start.write(w);
         try w.writeAll("}");
     }
 };
@@ -840,6 +890,10 @@ test "health: /status shows a shard's snapshots when it writes them, the last ba
     sn.skip_store_bytes.store(5 << 30, .monotonic);
     sn.skip_ceiling_bytes.store(1 << 30, .monotonic);
     sn.skip_top_ns.store(7, .monotonic);
+    var start: snapshot_boot.Start = .{ .from = .older_snapshot, .index = 800, .entries_after = 340, .set_aside = 1 };
+    start.note(&.{ .{ .s = 900, .why = .piece_corrupt }, .{ .s = 850, .why = .root_corrupt } });
+    sn.start.publish(&start);
+    h.shards[1].snapshots.start.publish(&.{ .unread = true });
     h.shards[0].publish(.ok, .leader, 10, 10);
     h.shards[1].publish(.ok, .leader, 10, 10);
 
@@ -870,5 +924,25 @@ test "health: /status shows a shard's snapshots when it writes them, the last ba
     out.clearRetainingCapacity();
     try h.writeStatus(&out.writer, null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "\"reason\":\"memory\"") != null);
-    try testing.expect(parsed.value.object.get("shards").?.array.items[1].object.get("snapshots") == null);
+    const began = s.get("start").?.object;
+    try testing.expectEqualStrings("older_snapshot", began.get("from").?.string);
+    try testing.expectEqual(@as(i64, 800), began.get("index").?.integer);
+    try testing.expectEqual(@as(i64, 340), began.get("entries_after").?.integer);
+    try testing.expectEqual(@as(i64, 1), began.get("set_aside").?.integer);
+    try testing.expectEqual(@as(i64, 2), began.get("no_good_total").?.integer);
+    const no_good = began.get("no_good").?.array.items;
+    try testing.expectEqual(@as(usize, 2), no_good.len);
+    try testing.expectEqual(@as(i64, 900), no_good[0].object.get("index").?.integer);
+    try testing.expectEqualStrings("piece_corrupt", no_good[0].object.get("reason").?.string);
+    try testing.expectEqualStrings("root_corrupt", no_good[1].object.get("reason").?.string);
+    // One that writes none says only that it couldn't look at them.
+    const off = parsed.value.object.get("shards").?.array.items[1].object.get("snapshots").?.object;
+    try testing.expectEqual(@as(usize, 1), off.count());
+    try testing.expect(off.get("unread").?.bool);
+    h.shards[1].snapshots.start.unread.store(false, .monotonic);
+    out.clearRetainingCapacity();
+    try h.writeStatus(&out.writer, null);
+    const again = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer again.deinit();
+    try testing.expect(again.value.object.get("shards").?.array.items[1].object.get("snapshots") == null);
 }
