@@ -46365,6 +46365,48 @@ test "Shard: a stream's records below the snapshot read back from the log on dis
     }
 }
 
+test "Shard: a run's history below the snapshot reads back from the log on disk, every event once, either way" {
+    const CHUNKS = 20;
+    const EVENTS = CHUNKS * ColdHistory.PER;
+    var t: SnapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var h: ColdHistory = undefined;
+    h.arena = .init(std.testing.allocator);
+    defer h.arena.deinit();
+    const s = s: {
+        h.c.shard = try t.open(.sync, .write);
+        const sh = &h.c.shard;
+        defer sh.deinit();
+        sh.wireHandlerShardPtrs();
+        // No bar before the history is in.
+        Partition.test_bar_min_bytes = 1 << 30;
+        try h.sendRun("r1", CHUNKS, true);
+        try std.testing.expectEqual(@as(u64, 0), h.unsent());
+        _ = try h.walk("r1", EVENTS, 100, true);
+        const through = sh.raft_node.last_applied;
+        Partition.test_bar_min_bytes = 500;
+        const s = (try t.writeToBar(sh, 60)).?;
+        try std.testing.expect(s > through);
+        try SnapTest.finish(sh);
+        try sh.flushSegmentToDisk();
+        break :s s;
+    };
+    // No replay to compare with: `sendRun` puts its sends in the state, not
+    // in the log.
+    h.c.shard = try t.open(.sync, .on);
+    const sh = &h.c.shard;
+    defer sh.deinit();
+    sh.wireHandlerShardPtrs();
+    _ = sh.applyCommitted();
+    try std.testing.expectEqual(s, sh.raft_node.log.snapshot_index);
+    // From disk: not in hand at first.
+    try std.testing.expect(try h.ask("r1", .{}, .{ .flushed = EVENTS }) == .wait);
+    try h.land();
+    for ([_]bool{ true, false }) |newest_first| _ = try h.walk("r1", EVENTS, 7, newest_first);
+    try std.testing.expect(sh.offline == null and sh.halted == null);
+}
+
 test "Shard: a start with snapshots off or only written reads no root and opens no piece" {
     var t: SnapTest = undefined;
     try t.init();
