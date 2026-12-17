@@ -134,6 +134,9 @@ pub const Mutant = enum {
     /// A revoke leaves its key live, on every replica: only the rule and
     /// the copy check see it.
     access_revoke_kept,
+    /// A second node's first admin is refused, but its key is recorded as
+    /// the first admin's: the node that won would delete its operator's key.
+    access_init_twice,
     // Bugs in the queue machine, planted as the actions ones are: by
     // rewriting the entry it applies, or the state just before it.
     /// A settle completes the message whatever delivery it names.
@@ -217,7 +220,7 @@ pub const Mutant = enum {
     /// entries never reaches it.
     pub fn inActions(m: Mutant) bool {
         return switch (m) {
-            .none, .node_clock, .local_refusal, .map_order, .live_only_effect, .kv_replay_skips_batches, .kv_refused_commits, .kv_condition_local, .kv_if_absent_holds, .kv_batch_conditions_ignored, .kv_refuses_over_own_limit, .leader_ignores_limit, .kv_refuses_large, .kv_stops_batch_short, .ns_ungated, .ns_ready_on_commit, .ns_keeps_alloc, .ns_stale_accepted, .ns_live_unraised, .access_revoke_kept => false,
+            .none, .node_clock, .local_refusal, .map_order, .live_only_effect, .kv_replay_skips_batches, .kv_refused_commits, .kv_condition_local, .kv_if_absent_holds, .kv_batch_conditions_ignored, .kv_refuses_over_own_limit, .leader_ignores_limit, .kv_refuses_large, .kv_stops_batch_short, .ns_ungated, .ns_ready_on_commit, .ns_keeps_alloc, .ns_stale_accepted, .ns_live_unraised, .access_revoke_kept, .access_init_twice => false,
             .deliver_ignores_due, .expire_ignores_deadline, .expire_matches_delivery, .settle_ignores_token, .release_counts_nothing, .settle_keeps_request, .extend_ignores_held_since, .action_node_clock => true,
             .queue_settle_ignores_token, .queue_release_removes, .queue_expire_ignores_deadline, .queue_deliver_wrong_order, .queue_deliver_short, .queue_expire_first_only, .queue_report_changes_unnamed, .queue_node_clock, .queue_cap_unchecked, .queue_cap_tightened, .queue_settle_keeps_bytes, .queue_requeue_keeps_failures, .queue_drop_keeps_bytes => false,
             .group_deliver_cursor_first, .group_abandon_counts_failure, .group_expire_ignores_deadline, .group_settle_keeps_bytes, .stream_trim_leaves_floor, .group_delete_keeps_count, .group_extend_clock_ahead, .group_steal_ignores_idle, .group_requeue_keeps_failures, .group_drop_keeps_bytes, .stream_append_reuses_id, .stream_forget_ignores_groups, .stream_clean_crosses_floor, .stream_recreate_restarts_ids, .stream_alter_drops_retained => false,
@@ -228,7 +231,7 @@ pub const Mutant = enum {
     /// Whether the bug is in the access machine: a run with no access
     /// entries never reaches it.
     pub fn inAccess(m: Mutant) bool {
-        return m == .access_revoke_kept;
+        return m == .access_revoke_kept or m == .access_init_twice;
     }
 
     /// Whether the bug is in the processing machine's jobs: a run with no
@@ -1652,9 +1655,11 @@ pub const Access = struct {
     store: store_mod.Store,
     scratch: std.heap.ArenaAllocator,
     allocator: Allocator,
+    /// The first rule on the first admin an entry broke.
+    init_broke: ?[]const u8 = null,
 
-    pub const FAMILIES = [_]u16{ access_machine.PrincipalFam.ID, access_machine.NameFam.ID, access_machine.KeyFam.ID, access_machine.GrantFam.ID, access_machine.MetaFam.ID };
-    pub const NAMES = [_][]const u8{ "access.principal", "access.name", "access.key", "access.grant", "access.meta" };
+    pub const FAMILIES = [_]u16{ access_machine.PrincipalFam.ID, access_machine.NameFam.ID, access_machine.KeyFam.ID, access_machine.GrantFam.ID, access_machine.MetaFam.ID, access_machine.HashFam.ID };
+    pub const NAMES = [_][]const u8{ "access.principal", "access.name", "access.key", "access.grant", "access.meta", "access.hash" };
     /// The patterns the workload grants and the namespaces the copy check
     /// asks about: each pattern matches some of them and misses others.
     pub const PATTERNS = [_][]const u8{ "*", "team-a-*", "orders", "team-b-x" };
@@ -1667,6 +1672,8 @@ pub const Access = struct {
         refused: u64 = 0,
         revokes: u64 = 0,
         principal_deletes: u64 = 0,
+        inits: u64 = 0,
+        inits_refused: u64 = 0,
     };
 
     pub fn init(allocator: Allocator) Access {
@@ -1686,7 +1693,7 @@ pub const Access = struct {
     }
 
     pub fn owns(entry_type: u8) bool {
-        return entry_type >= @backingInt(entry_mod.EntryType.access_principal_create) and entry_type <= @backingInt(entry_mod.EntryType.access_principal_delete);
+        return entry_type >= @backingInt(entry_mod.EntryType.access_principal_create) and entry_type <= @backingInt(entry_mod.EntryType.access_auth_init);
     }
 
     pub fn read(self: *const Access) view_mod.ReadView {
@@ -1704,10 +1711,22 @@ pub const Access = struct {
     /// Apply `e` as shard 0 does, with `mutant` planted. An error is one a
     /// workload entry must never meet: every bad one is a named no-op.
     pub fn apply(self: *Access, e: *const entry_mod.Entry, mutant: Mutant) persistence.ApplyError!Effect {
+        const before = access_machine.meta(self.read());
         var out: persistence.Result = .{};
         out.reset(e);
+        const init_entry = e.header.entry_type == @backingInt(entry_mod.EntryType.access_auth_init);
+        var diag0: schema.Diagnostic = .{};
+        const first = if (init_entry) access_entries.AuthInit.decodeAll(e.payload, &diag0) catch return error.Halt else null;
+        const had_key = if (first) |c| access_machine.key(self.read(), c.key_id) != null else false;
         try machine_mod.applyEntry(&access_machine.machine, &self.store, &self.scratch, e, &out);
-        if (out.refused() != null) return .refused;
+        const refused = out.refused() != null;
+        if (mutant == .access_init_twice and init_entry and refused) {
+            var m = access_machine.meta(self.read());
+            m.admin_key_id = first.?.key_id;
+            try self.putMeta(m);
+        }
+        if (self.init_broke == null) self.init_broke = self.initRule(before, first, had_key, refused);
+        if (refused) return .refused;
         if (mutant == .access_revoke_kept and e.header.entry_type == @backingInt(entry_mod.EntryType.access_key_revoke)) {
             var diag: schema.Diagnostic = .{};
             const c = access_entries.KeyRevoke.decodeAll(e.payload, &diag) catch return error.Halt;
@@ -1722,9 +1741,38 @@ pub const Access = struct {
         return .applied;
     }
 
+    fn putMeta(self: *Access, m: access_machine.Meta.Value) persistence.ApplyError!void {
+        const held = self.store.find(access_machine.MetaFam.ID, "\x00ids") orelse return;
+        var bytes: [access_machine.Meta.max_size]u8 = undefined;
+        self.store.replace(access_machine.MetaFam.ID, held, try self.store.allocator.dupe(u8, access_machine.Meta.encodeInto(&bytes, m) catch return error.Halt));
+    }
+
+    /// The first admin is made by one entry, whole or not at all, and which
+    /// key was its first never changes: `first` is the entry, if it makes one.
+    fn initRule(self: *const Access, before: access_machine.Meta.Value, first: ?access_entries.AuthInit.Value, had_key: bool, refused: bool) ?[]const u8 {
+        const rd = self.read();
+        const after = access_machine.meta(rd);
+        const c = first orelse return if (after.admin_key_id == before.admin_key_id) null else "an entry that makes no first admin changed which key was its first";
+        if (refused) {
+            if (after.admin_key_id != before.admin_key_id) return "a refused first admin changed which key was its first";
+            if (!std.meta.eql(after, before)) return "a refused first admin moved a count or an id";
+            if (!had_key and access_machine.key(rd, c.key_id) != null) return "a refused first admin left its key";
+            return null;
+        }
+        if (before.admin_key_id != 0) return "a second first admin applied";
+        if (after.admin_key_id != c.key_id) return "the first admin's key isn't the one recorded as its first";
+        if (access_machine.principalByName(rd, access_machine.ADMIN_NAME) != c.principal_id) return "the first admin's name doesn't lead to it";
+        const g = access_machine.grant(rd, c.principal_id, "*") orelse return "the first admin holds no grant on every namespace";
+        if (g.role != .admin) return "the first admin's grant isn't admin";
+        const k = access_machine.key(rd, c.key_id) orelse return "the first admin has no key";
+        if (k.revoked or k.principal_id != c.principal_id or !std.mem.eql(u8, k.sha256, c.sha256)) return "the first admin's key isn't the entry's";
+        return null;
+    }
+
     /// What the rows must keep true: counts that match what is held, ids
     /// given before they are held, none reserved, a name per principal.
     pub fn rule(self: *const Access) ?[]const u8 {
+        if (self.init_broke) |why| return why;
         const rd = self.read();
         const m = access_machine.meta(rd);
         var principals: u32 = 0;
@@ -1747,8 +1795,9 @@ pub const Access = struct {
         var kit = rd.range(access_machine.KeyFam, "");
         while (kit.next() catch return "a key row doesn't decode") |rec| {
             const id = std.mem.readInt(u64, rec.key[1..9], .big);
-            if (id < access_machine.FIRST_ID or id >= m.next_key_id) return "a key holds an id it was never given";
+            if (!access_machine.offServer(id) and (id < access_machine.FIRST_ID or id >= m.next_key_id)) return "a key holds an id it was never given";
             const k = rec.value.v;
+            if (access_machine.keyByHash(rd, k.sha256) != id) return "a key's hash doesn't lead back to it";
             if (!k.revoked) {
                 if (access_machine.principal(rd, k.principal_id) == null) return "a live key's principal is gone";
                 const g = live.getOrPut(self.allocator, k.principal_id) catch @panic("sim OOM");
@@ -1757,6 +1806,11 @@ pub const Access = struct {
             keys += 1;
         }
         if (keys != m.keys) return "the key count isn't the keys held";
+        var hashes: u32 = 0;
+        var hit = rd.range(access_machine.HashFam, "");
+        while (hit.next() catch return "a hash row doesn't decode") |_| hashes += 1;
+        if (hashes != keys) return "a hash row is held for no key";
+        if (m.admin_key_id != 0 and !access_machine.offServer(m.admin_key_id)) return "the first admin's key id isn't an off-server id";
         pit = rd.range(access_machine.PrincipalFam, "");
         while (pit.next() catch unreachable) |rec| {
             const id = std.mem.readInt(u64, rec.key[1..9], .big);

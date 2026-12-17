@@ -5,6 +5,7 @@
 //! `std.posix.system.*` syscalls in the reactor.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const net_io = std.Io.net;
 
@@ -240,6 +241,112 @@ pub fn unixUnlink(path: []const u8, l: @import("fs.zig").Meta) void {
     if (now.same(l)) _ = std.c.unlink(path_z);
 }
 
+/// The user at the other end of the Unix connection `fd`, as the kernel
+/// recorded it when they connected, or null when it can't say. Only for one
+/// `accept` returned: a socket nobody connected to can read as root's. On
+/// Linux a user this one's namespace doesn't map reads as the overflow user
+/// (`sharesUidWithUnmapped`). The pid beside it says nothing here: it is 0
+/// for a process in a pid namespace this one can't see, such as another
+/// container that shares the socket's volume.
+pub fn unixPeerUid(fd: posix.fd_t) ?u32 {
+    if (builtin.os.tag == .linux) {
+        var cred: extern struct { pid: i32, uid: u32, gid: u32 } = undefined;
+        var len: std.c.socklen_t = @sizeOf(@TypeOf(cred));
+        if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.PEERCRED, @ptrCast(&cred), &len) != 0) return null;
+        return if (len == @sizeOf(@TypeOf(cred))) cred.uid else null;
+    }
+    const c = struct {
+        extern "c" fn getpeereid(fd: c_int, uid: *std.c.uid_t, gid: *std.c.gid_t) c_int;
+    };
+    var uid: std.c.uid_t = undefined;
+    var gid: std.c.gid_t = undefined;
+    return if (c.getpeereid(fd, &uid, &gid) == 0) uid else null;
+}
+
+/// Whether another user's connection could read as `euid`'s own. Linux shows
+/// every user this process's user namespace doesn't map as one, the overflow
+/// user; a server running as that user can't tell them from itself, unless
+/// the namespace maps every user and so there are none. `overflow` and `map`
+/// are the texts of /proc/sys/kernel/overflowuid and /proc/self/uid_map, or
+/// null when they couldn't be read: the usual 65534, and not every user,
+/// which is `unknown` rather than `shared`.
+///
+/// A namespace that maps every user of a parent which itself maps only some
+/// passes; the data directory being its owner's alone is what holds there.
+pub fn sharesUidWithUnmapped(euid: u32, overflow: ?[]const u8, map: ?[]const u8) UidShared {
+    const usual = 65534;
+    const unmapped = if (overflow) |t| std.fmt.parseInt(u32, std.mem.trim(u8, t, " \t\n"), 10) catch usual else usual;
+    if (euid != unmapped) return .no;
+    const shared: UidShared = if (overflow == null) .unknown else .shared;
+    var fields = std.mem.tokenizeAny(u8, map orelse return .unknown, " \t\n");
+    for ([_][]const u8{ "0", "0", "4294967295" }) |want| {
+        if (!std.mem.eql(u8, fields.next() orelse return shared, want)) return shared;
+    }
+    return if (fields.next() == null) .no else shared;
+}
+
+/// Whether another user can pass for this process's own: `unknown` where
+/// what would say couldn't be read, and it may be so.
+pub const UidShared = enum { no, shared, unknown };
+
+/// `sharesUidWithUnmapped` for this process. Never off Linux.
+pub fn ownUidShared() UidShared {
+    if (builtin.os.tag != .linux) return .no;
+    const fs = @import("fs.zig");
+    var ob: [32]u8 = undefined;
+    // Longer than any map that is one line for every user.
+    var mb: [256]u8 = undefined;
+    return sharesUidWithUnmapped(
+        std.c.geteuid(),
+        fs.readFile("/proc/sys/kernel/overflowuid", &ob) catch null,
+        fs.readFile("/proc/self/uid_map", &mb) catch null,
+    );
+}
+
+test "sharesUidWithUnmapped: only for the overflow user, where the namespace isn't known to map every user" {
+    const full = "         0          0 4294967295\n";
+    const part = "         0     100000      65536\n";
+    const usual = "65534\n";
+    const is = struct {
+        fn is(want: UidShared, euid: u32, overflow: ?[]const u8, map: ?[]const u8) !void {
+            try std.testing.expectEqual(want, sharesUidWithUnmapped(euid, overflow, map));
+        }
+    }.is;
+    try is(.no, 65534, usual, full);
+    try is(.shared, 65534, usual, part);
+    try is(.no, 1000, usual, part);
+    // An overflow user the system's owner changed.
+    try is(.shared, 1000, "1000\n", part);
+    try is(.no, 65534, "1000\n", part);
+    // Neither file being unreadable refuses anyone but the overflow user.
+    try is(.unknown, 65534, null, part);
+    try is(.unknown, 65534, usual, null);
+    try is(.unknown, 65534, null, null);
+    try is(.no, 65534, null, full);
+    try is(.no, 1000, null, part);
+    try is(.no, 1000, usual, null);
+    try is(.no, 1000, null, null);
+    // Every user, but not each as itself, or in more than the one line.
+    try is(.shared, 65534, usual, "0 1 4294967295\n");
+    try is(.shared, 65534, usual, "0 0 65535\n");
+    try is(.shared, 65534, usual, "0 0 4294967295\n1 1 1\n");
+    try is(.shared, 65534, usual, "");
+}
+
+test "unixPeerUid: a Unix socket's other end is this user, and what isn't one has none" {
+    var pair: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    try std.testing.expectEqual(@as(?u32, std.c.geteuid()), unixPeerUid(pair[0]));
+    const pipe = try @import("io.zig").pipe();
+    defer for (pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    try std.testing.expectEqual(@as(?u32, null), unixPeerUid(pipe[0]));
+}
+
 /// Connect to the Unix stream socket at `path` if this user owns it: one
 /// another user put there could answer as the server would.
 pub fn unixConnectOwned(path: []const u8) (ConnectError || error{ NameTooLong, NotOurs })!Stream {
@@ -449,7 +556,6 @@ pub const SocketError = error{ SocketCreateFailed, BindFailed, ListenFailed, Acc
 pub fn sysSocket(family: u32, sock_type: u32, protocol: u32) SocketError!posix.socket_t {
     // macOS rejects SOCK.NONBLOCK / SOCK.CLOEXEC in the socket() type field
     // (returns EPROTONOSUPPORT). Strip them and apply via fcntl after creation.
-    const builtin = @import("builtin");
     const strip_mask: u32 = if (builtin.target.os.tag == .macos)
         posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC
     else

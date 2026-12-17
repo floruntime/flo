@@ -15,7 +15,9 @@ warm rebuild is free.
 `zig build test` runs the whole suite — unit, stdx, integration and e2e — so
 it is minutes, not a quick check, and loads the machine. On macOS it is not
 total either: the Linux-only cluster e2e tests skip here; they run in CI, or
-locally via `scripts/linux/run.sh`. Locally, prefer `zig build test-unit` plus
+locally via `scripts/linux/run.sh`. One auth test needs a second user, so it
+skips unless it runs as root or, on Linux, `sudo` asks no password. CI allows no
+skips, so there it must run. Locally, prefer `zig build test-unit` plus
 the targeted `test-e2e -Dtest-filter` below.
 
 ## Run only what you touched

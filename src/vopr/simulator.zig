@@ -2427,9 +2427,9 @@ pub const Simulator = struct {
         const m = access_machine.meta(rd);
         // Mostly an id given; now and then 0 or the next, never given.
         const any_p = if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u64, m.next_principal_id + 1) else r.intRangeLessThan(u64, 1, @max(2, m.next_principal_id));
-        const any_k = if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u64, m.next_key_id + 1) else r.intRangeLessThan(u64, 1, @max(2, m.next_key_id));
+        const any_k = if (m.admin_key_id != 0 and r.uintLessThan(u8, 16) == 0) m.admin_key_id else if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u64, m.next_key_id + 1) else r.intRangeLessThan(u64, 1, @max(2, m.next_key_id));
         const buf = self.action_buf;
-        const payload: []const u8, const etype: entry_mod.EntryType = switch (r.uintLessThan(u8, 16)) {
+        const payload: []const u8, const etype: entry_mod.EntryType = switch (r.uintLessThan(u8, 17)) {
             0...2 => blk: {
                 const id: u64 = switch (r.uintLessThan(u8, 10)) {
                     0 => access_machine.SYSTEM,
@@ -2454,9 +2454,20 @@ pub const Simulator = struct {
                 const owner = if (access_machine.key(rd, any_k)) |k| (if (r.uintLessThan(u8, 8) == 0) k.principal_id + 1 else k.principal_id) else any_p;
                 break :blk .{ ae.KeyRevoke.encodeInto(buf, .{ .key_id = any_k, .principal_id = owner }) catch return, .access_key_revoke };
             },
-            8 => .{ ae.KeyId.encodeInto(buf, .{ .key_id = any_k }) catch return, .access_key_delete },
+            8 => blk: {
+                // Mostly its own hash, now and then another key's.
+                const s = A.sha(if (r.uintLessThan(u8, 8) == 0) any_k +% 1 else any_k);
+                break :blk .{ ae.KeyDelete.encodeInto(buf, .{ .key_id = any_k, .sha256 = &s }) catch return, .access_key_delete };
+            },
             9...10 => .{ ae.GrantSet.encodeInto(buf, .{ .principal_id = any_p, .role = @fromBackingInt(@intCast(r.intRangeAtMost(u8, 1, 3))), .pattern = A.PATTERNS[r.uintLessThan(usize, A.PATTERNS.len)] }) catch return, .access_grant },
             11...12 => .{ ae.Ungrant.encodeInto(buf, .{ .principal_id = any_p, .pattern = A.PATTERNS[r.uintLessThan(usize, A.PATTERNS.len)] }) catch return, .access_ungrant },
+            // A node's first admin, its key its own: proposed whether or not
+            // one is made, as leaders that never heard of each other's do.
+            16 => blk: {
+                const key_id = access_machine.OFF_SERVER_FIRST + target.id + 16 * r.uintLessThan(u64, 4);
+                const s = A.sha(key_id);
+                break :blk .{ ae.AuthInit.encodeInto(buf, .{ .principal_id = m.next_principal_id, .key_id = key_id, .sha256 = &s }) catch return, .access_auth_init };
+            },
             13...14 => .{ ae.Enable.encodeInto(buf, .{ .principal_id = any_p, .enabled = r.boolean() }) catch return, .access_principal_enable },
             else => blk: {
                 // Mostly one that can go (no live key, no grant), so
@@ -3102,6 +3113,9 @@ pub const Simulator = struct {
                 }
                 if (effect == .applied and e.header.entry_type == @backingInt(entry_mod.EntryType.access_key_revoke)) self.access_counts.revokes += 1;
                 if (effect == .applied and e.header.entry_type == @backingInt(entry_mod.EntryType.access_principal_delete)) self.access_counts.principal_deletes += 1;
+                if (e.header.entry_type == @backingInt(entry_mod.EntryType.access_auth_init)) {
+                    if (effect == .applied) self.access_counts.inits += 1 else self.access_counts.inits_refused += 1;
+                }
             }
         } else |_| self.checker.fail(.{ .invariant = .applied_integrity, .node = node.id, .index = idx, .tick = self.now, .detail = "the access machine failed an entry it should refuse by name or apply" });
         if (is_op and families.Namespaces.owns(e.header.entry_type)) if (node.ns.apply(e, self.options.family_mutant)) |effect| {
@@ -4863,6 +4877,18 @@ test "vopr sim: access entries under faults: every replica holds the same rows, 
         try testing.expect(s.access.applied >= 20);
         try testing.expect(s.access.refused >= 5);
         try testing.expect(s.access.revokes >= 1);
+        // One first admin, however many nodes tried.
+        try testing.expect(s.access.inits == 1 and s.access.inits_refused >= 1);
+    }
+}
+
+test "vopr sim: a refused first admin recorded as the first fails access_rule" {
+    for (ACCESS_SEEDS) |seed| {
+        var sim = try Simulator.init(testing.allocator, accessScenario(seed), .{ .family_mutant = .access_init_twice });
+        defer sim.deinit();
+        _ = try sim.run();
+        errdefer std.debug.print("seed {d}: not caught\n", .{seed});
+        try testing.expect(hasViolation(&sim, .access_rule));
     }
 }
 

@@ -43,6 +43,7 @@ const manifest = @import("manifest.zig");
 const data_format = @import("data_format.zig");
 const ns_table = @import("../namespace/table.zig");
 const access_hub = @import("../access/hub.zig");
+const mint_mod = @import("../access/mint.zig");
 const DashboardServer = @import("dashboard/mod.zig").DashboardServer;
 const DashboardServerConfig = @import("dashboard/mod.zig").DashboardServerConfig;
 const DashboardContext = @import("dashboard/api.zig").DashboardContext;
@@ -119,6 +120,9 @@ pub const RuntimeConfig = struct {
     cluster_failover_timeout_ms: u32 = 1500,
     /// Where the admin socket listens; null for admin.sock in the data dir.
     admin_socket: ?[]const u8 = null,
+    /// The key the operator set for the first admin. Not this node's to
+    /// keep: wiped once the first admin exists, or can't be made here.
+    admin_seed: ?*@import("../access/key_text.zig").Held = null,
     /// A worker silent this long is unhealthy; this long, removed.
     worker_heartbeat_timeout_ms: u64 = 90_000,
     max_txn_ops: u16 = @import("../protocol/limits.zig").DEFAULT_MAX_OPS_PER_TXN,
@@ -212,6 +216,15 @@ pub fn adminSocketUnsafe(file: stdx.fs.Meta, uid: u32) ?[]const u8 {
     if (!file.isSocket()) return "is not a socket";
     if (file.uid != uid) return "is owned by another user";
     if (file.mode & 0o077 != 0) return "can be opened by its group or by other users";
+    return null;
+}
+
+/// Why the data directory can't be this node's, or null when it can. The
+/// admin socket and the first admin's key live in it, and on some systems a
+/// socket's own mode doesn't keep others out: nobody else may reach them.
+pub fn dataDirUnsafe(dir: stdx.fs.Meta, uid: u32) ?[]const u8 {
+    if (dir.uid != uid) return "is owned by another user";
+    if (dir.mode & 0o077 != 0) return "can be entered or read by its group or by other users";
     return null;
 }
 
@@ -397,6 +410,9 @@ pub const Runtime = struct {
     admin_file: ?stdx.fs.Meta = null,
     /// What a test says the bound admin socket looks like, in place of the
     /// file system's answer: no test can make a file system drop a mode.
+    test_data_dir: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
+    /// What a test says of `stdx.net.ownUidShared`, in place of the system.
+    test_uid_shared: if (builtin.is_test) ?stdx.net.UidShared else void = if (builtin.is_test) null else {},
     test_admin_file: if (builtin.is_test) ?stdx.fs.Meta else void = if (builtin.is_test) null else {},
 
     /// Write-ends of shard pipes (slice into pipes for acceptor).
@@ -680,6 +696,17 @@ pub const Runtime = struct {
     pub fn start(self: *Runtime) !void {
         // A runtime started again counts its shards' stop afresh.
         self.stopping = .{};
+        // A start that fails has no use for the first admin's key.
+        errdefer if (self.config.admin_seed) |s| s.wipe();
+        const uid_shared = if (builtin.is_test) self.test_uid_shared orelse stdx.net.ownUidShared() else stdx.net.ownUidShared();
+        if (uid_shared != .no) {
+            const uid = std.c.geteuid();
+            if (uid_shared == .shared)
+                log.err("the server won't start as user {d}: in this user namespace every user from outside it shows as that one, so on the admin socket another user would pass for the server's own. Run it as a user the container maps (Docker: --user), or without user-namespace remapping", .{uid})
+            else
+                log.err("the server won't start as user {d}: Linux can show other users as that one, and /proc/self/uid_map or /proc/sys/kernel/overflowuid couldn't be read to tell whether it does here. Run the server as another user (Docker: --user), or make both files readable to it", .{uid});
+            return error.ServerUserAmbiguous;
+        }
         // Expand a leading `~` to $HOME at the single point where the configured
         // data dir first becomes real directories. Without this, a default or
         // CLI-bypassing `~/.flo/data` would have `makePath` create a literal `~`
@@ -720,6 +747,17 @@ pub const Runtime = struct {
         // read was made by an older build, or by hand. Said, and counted in
         // /status, not refused.
         self.data_dir_tightened.add(tightenDataDir(data_dir));
+        // Read again, whatever that reported, and through a link: a data
+        // directory that is one is judged by what it names.
+        {
+            const dir_z = std.posix.toPosixPath(data_dir) catch return error.NameTooLong;
+            const on_disk = (try stdx.fs.statMeta(&dir_z)) orelse return error.FileNotFound;
+            const seen = if (builtin.is_test) self.test_data_dir orelse on_disk else on_disk;
+            if (dataDirUnsafe(seen, std.c.geteuid())) |why| {
+                log.err("{s} {s}, so the server won't start: anyone who can reach its admin socket can run admin commands on this node. Run `chmod 700` on it, or `chown` it to the user the server runs as. Where the file system ignores both, as a Docker bind mount on a Mac can, use a named Docker volume", .{ data_dir, why });
+                return error.DataDirUnsafe;
+            }
+        }
         try manifest.ensureTopology(
             self.allocator,
             data_dir,
@@ -912,6 +950,8 @@ pub const Runtime = struct {
         // thread has started: shard 0 reads the others' maps safely.
         try shard_mod.raiseNamespaceIdFloor(shards);
         try shard_mod.installAccessAtBoot(shards);
+        try mint_mod.startRefusal(&shards[0]);
+        mint_mod.unusedSeed(&shards[0].access_handler.mint, .{ .store = &shards[0].defaultPartition().store });
 
         wireWalkContexts(shards);
         for (shards) |*s| {
@@ -1482,6 +1522,7 @@ const ShardBoot = struct {
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
                     .snapshots = rt.config.snapshots == .write,
                     .request_receive_timeout_ms = rt.config.request_receive_timeout_ms,
+                    .mint = .{ .allowed = i == 0 and self.shard0_role != .join, .node_id = self.cluster_node_id, .seed = if (i == 0) rt.config.admin_seed else null },
                 },
             )) |shard| {
                 self.shards[i] = shard;
@@ -1678,6 +1719,39 @@ test "Runtime: boot 2 shards and shutdown" {
 
     runtime.stop();
     try std.testing.expect(!runtime.started);
+}
+
+test "Runtime: a first start leaves the first admin's key in the data directory, and a file there that holds no key refuses one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(data_dir);
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "{s}/{s}", .{ data_dir, mint_mod.FILENAME });
+    const config: RuntimeConfig = .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .metrics_enabled = false, .dashboard_enabled = false };
+
+    try writeFormatFile(data_dir);
+    try stdx.fs.createOwnerNoReplace(path, "dev\n");
+    {
+        var refused = try Runtime.init(std.testing.allocator, config);
+        defer refused.deinit();
+        try std.testing.expectError(error.AdminKeyMalformed, refused.start());
+    }
+    try stdx.fs.deleteFileAbsolute(path);
+
+    var runtime = try Runtime.init(std.testing.allocator, config);
+    defer runtime.deinit();
+    try runtime.start();
+    defer runtime.stop();
+    var buf: [256]u8 = undefined;
+    const text = for (0..500) |_| {
+        switch (try stdx.fs.readOwner(path, &buf)) {
+            .bytes => |b| break b,
+            else => stdx.time.sleep(10 * std.time.ns_per_ms),
+        }
+    } else return error.NoKeyMade;
+    const key_text = @import("../access/key_text.zig");
+    try std.testing.expect(key_text.parseOffServer(key_text.trimmed(text)) != null);
 }
 
 /// A FORMAT in `data_dir`, as a server that ran there wrote it: what a
@@ -1986,6 +2060,47 @@ test "Runtime: an admin socket is unsafe unless it is a socket this user owns th
     file.mode = 0o100000 | 0o600;
     try std.testing.expectEqualStrings("is not a socket", adminSocketUnsafe(file, uid).?);
     try std.testing.expectEqualStrings("is owned by another user", adminSocketUnsafe(ok, uid + 1).?);
+}
+
+test "Runtime: a data directory another user owns or may enter refuses the start, whatever making it owner-only reported" {
+    const mine: stdx.fs.Meta = .{ .dev = 1, .ino = 2, .mode = 0o040700, .uid = 501, .ctime_ns = 0 };
+    try std.testing.expect(dataDirUnsafe(mine, 501) == null);
+    try std.testing.expectEqualStrings("is owned by another user", dataDirUnsafe(mine, 0).?);
+    for ([_]u32{ 0o010, 0o001, 0o040, 0o004, 0o020, 0o002 }) |bits| {
+        var open = mine;
+        open.mode |= bits;
+        try std.testing.expect(dataDirUnsafe(open, 501) != null);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false });
+    defer runtime.deinit();
+    // As a file system that ignored the chmod would leave it.
+    runtime.test_data_dir = .{ .dev = 0, .ino = 0, .mode = 0o040755, .uid = std.c.geteuid(), .ctime_ns = 0 };
+    try std.testing.expectError(error.DataDirUnsafe, runtime.start());
+}
+
+test "Runtime: a server whose user others could pass for refuses the start, makes nothing, and wipes the first admin's key" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(parent);
+    const dir = try std.fs.path.join(std.testing.allocator, &.{ parent, "data" });
+    defer std.testing.allocator.free(dir);
+    const key_text = @import("../access/key_text.zig");
+    var seed: key_text.Held = .{ .set = true };
+    try key_text.generate(&seed.text);
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .admin_seed = &seed });
+    defer runtime.deinit();
+    for ([_]stdx.net.UidShared{ .unknown, .shared }) |shared| {
+        runtime.test_uid_shared = shared;
+        try std.testing.expectError(error.ServerUserAmbiguous, runtime.start());
+    }
+    try std.testing.expectError(error.FileNotFound, stdx.fs.access(dir, .{}));
+    try std.testing.expect(!seed.set and std.mem.allEqual(u8, &seed.text, 0));
 }
 
 /// The sockets below 1024 this process has open, one bit each.

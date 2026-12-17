@@ -207,6 +207,7 @@ pub const EntryType = enum(u8) {
     access_ungrant = 0xB5,
     access_principal_enable = 0xB6,
     access_principal_delete = 0xB7,
+    access_auth_init = 0xB8,
 
     // ── Channels (messages between groups) ──
     channel_inbound = 0xA0,
@@ -220,7 +221,7 @@ pub const EntryType = enum(u8) {
         return switch (self) {
             .kv_put, .kv_delete, .kv_batch, .kv_incr, .kv_expire, .kv_json_patch, .kv_reap => false,
             .namespace_create, .namespace_alter => false,
-            .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete => false,
+            .access_principal_create, .access_key_create, .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete, .access_auth_init => false,
             .action_register, .action_delete, .action_invoke, .action_deliver, .action_settle, .action_release, .action_extend, .action_expire, .action_run_delete, .action_runs_delete => false,
             .step_call_retry, .step_call_clear, .call_reply, .call_done, .action_abandon_send, .action_abandon => false,
             .child_start, .child_refuse, .workflow_runs_delete => false,

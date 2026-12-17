@@ -20,6 +20,7 @@
 //! and registers the fd.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const log = @import("stdx").log;
 const proto = @import("../protocol/proto.zig");
 const Router = @import("router.zig").Router;
@@ -283,6 +284,9 @@ pub const Acceptor = struct {
 
     /// The admin socket's listen fd, or -1 when there is none.
     admin_fd: i32 = -1,
+    /// The user a test says an admin connection comes from; inner null is
+    /// one the system couldn't name.
+    test_admin_peer: if (builtin.is_test) ??u32 else void = if (builtin.is_test) null else {},
 
     /// Per-shard pipe write ends. Index = shard_id.
     shard_pipes: []i32,
@@ -475,17 +479,33 @@ pub const Acceptor = struct {
         _ = std.c.send(fd, frame.ptr, frame.len, std.posix.MSG.DONTWAIT);
     }
 
+    /// Whether the user at the other end of an admin connection may run
+    /// admin commands: the server's own, or root. Not one that can't be named.
+    pub fn adminPeerAllowed(peer: ?u32, euid: u32) bool {
+        const uid = peer orelse return false;
+        return uid == euid or uid == 0;
+    }
+
     /// Accept one connection on the admin socket, if one is waiting, and
     /// hand it to shard 0 tagged as an admin connection: admin ops act on
     /// the node, and every node in a cluster runs one shard.
     pub fn acceptAdmin(self: *Acceptor) !void {
+        const stdx_net = @import("stdx").net;
         if (self.admin_fd < 0) return;
         const rc = std.c.accept(self.admin_fd, null, null);
         if (rc < 0) return;
         const fd: i32 = @intCast(rc);
         errdefer _ = std.c.close(fd);
         std.debug.assert(fd & ADMIN_TAG == 0);
-        @import("stdx").net.sysFcntlSetNonblocking(fd) catch {};
+        // The socket's mode already keeps others out; this holds where a
+        // file system doesn't keep modes, and says who connected.
+        const peer = if (builtin.is_test) self.test_admin_peer orelse stdx_net.unixPeerUid(fd) else stdx_net.unixPeerUid(fd);
+        if (!adminPeerAllowed(peer, std.c.geteuid())) {
+            if (peer) |uid| log.warn("admin socket: closed a connection from user {d}; only the server's own user or root may use it", .{uid}) else log.err("admin socket: closed a connection whose user the system could not name", .{});
+            return error.PeerNotAllowed;
+        }
+        log.info("admin socket: connection from user {d}", .{peer.?});
+        stdx_net.sysFcntlSetNonblocking(fd) catch {};
         try self.handoff(.{ .fd = fd | ADMIN_TAG }, 0);
         self.accepted_total += 1;
     }
@@ -876,6 +896,44 @@ test "Acceptor: with the per-address cap off (0), a connection is handed off unc
     defer _ = c.close(h.fd);
     try std.testing.expectEqual(@as(u32, 0), h.peer);
     try std.testing.expectEqual(@as(u32, 0), pa.addresses());
+}
+
+test "Acceptor: an admin connection from the server's user is handed to shard 0; another user's, or one the system can't name, is closed" {
+    try std.testing.expect(Acceptor.adminPeerAllowed(501, 501) and Acceptor.adminPeerAllowed(0, 501));
+    try std.testing.expect(!Acceptor.adminPeerAllowed(502, 501) and !Acceptor.adminPeerAllowed(501, 0) and !Acceptor.adminPeerAllowed(null, 501));
+
+    const stdx = @import("stdx");
+    const stdx_net = stdx.net;
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/flo-admin-peer-{d}.sock", .{std.c.getpid()});
+    const l = try stdx_net.unixListen(path);
+    defer stdx_net.unixUnlink(path, l.file);
+    defer _ = std.c.close(l.fd);
+    const p = try stdx.io.pipe();
+    defer for (p) |fd| {
+        _ = std.c.close(fd);
+    };
+    stdx_net.sysFcntlSetNonblocking(p[0]) catch {};
+    var pipes = [_]i32{p[1]};
+    var acceptor = Acceptor.init(&pipes, @import("layout.zig").Layout.forTest(1).router(0));
+    acceptor.admin_fd = l.fd;
+
+    // Outer null: ask the system. Inner null: the system couldn't say.
+    for ([_]??u32{ @as(?u32, std.c.geteuid() + 1), @as(?u32, null) }) |peer| {
+        acceptor.test_admin_peer = peer;
+        const c = try stdx_net.unixConnect(path);
+        defer c.close();
+        try std.testing.expectError(error.PeerNotAllowed, acceptor.acceptAdmin());
+        var b: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(isize, 0), std.c.read(c.handle, &b, 1));
+        try std.testing.expect(std.c.read(p[0], &b, 1) < 0);
+    }
+    try std.testing.expectEqual(@as(u64, 0), acceptor.accepted_total);
+    acceptor.test_admin_peer = null;
+    const c = try stdx_net.unixConnect(path);
+    defer c.close();
+    try acceptor.acceptAdmin();
+    try std.testing.expectEqual(@as(u64, 1), acceptor.accepted_total);
 }
 
 test "Acceptor: round-robin routing" {

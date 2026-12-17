@@ -605,9 +605,11 @@ test "CommandResult: count occurrences" {
 }
 
 /// The commands the admin socket serves that also answer on the client
-/// port: the namespace catalog and the cluster's state.
+/// port: the namespace catalog and the cluster's state. And those it alone
+/// serves, on principals and keys.
 fn goesToSocket(args: []const []const u8) bool {
     if (args.len < 2) return false;
+    if (std.mem.eql(u8, args[0], "auth")) return !generatesKey(args);
     if (std.mem.eql(u8, args[0], "cluster"))
         return std.mem.eql(u8, args[1], "status") or std.mem.eql(u8, args[1], "members");
     if (std.mem.eql(u8, args[0], "namespace") or std.mem.eql(u8, args[0], "ns")) {
@@ -615,6 +617,11 @@ fn goesToSocket(args: []const []const u8) bool {
             if (std.mem.eql(u8, args[1], sub)) return true;
     }
     return false;
+}
+
+/// `auth key generate`, which asks no server.
+fn generatesKey(args: []const []const u8) bool {
+    return args.len > 2 and std.mem.eql(u8, args[0], "auth") and std.mem.eql(u8, args[1], "key") and std.mem.eql(u8, args[2], "generate");
 }
 
 /// Whether the test named where the command goes itself.
@@ -633,6 +640,7 @@ fn namesItsNode(args: []const []const u8) bool {
 /// remove and repair, namespace alter) rather than the client port.
 fn takesNoEndpoint(args: []const []const u8) bool {
     if (args.len < 2) return false;
+    if (generatesKey(args)) return true;
     if (std.mem.eql(u8, args[0], "server"))
         return std.mem.eql(u8, args[1], "start") or std.mem.eql(u8, args[1], "metrics");
     if (std.mem.eql(u8, args[0], "cluster"))

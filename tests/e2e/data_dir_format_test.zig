@@ -54,8 +54,21 @@ fn ranOnce(allocator: std.mem.Allocator) !*ServerProcess {
     const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 2 });
     errdefer server.deinit();
     try server.start();
+    try waitForKey(server);
     server.stop();
     return server;
+}
+
+/// Waits until `server` has written its first admin key, which it does just
+/// after it starts: the tests below count what a data directory holds.
+fn waitForKey(server: *ServerProcess) !void {
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/admin.key", .{server.data_dir});
+    defer testing.allocator.free(path);
+    for (0..200) |_| {
+        if (exists(path)) return;
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    }
+    return error.NoAdminKey;
 }
 
 test "e2e/data-dir: a non-empty directory that isn't Flo's refuses to start, exit 78, without suggesting wipe, and is left as it was" {
@@ -160,7 +173,7 @@ test "e2e/data-dir: wipe without --yes lists what it would delete and deletes no
     try testing.expectEqual(@as(u8, 0), dry.exit_code);
     // FORMAT and SYSTEM first, so a wipe cut short can't leave a directory a
     // server starts on.
-    const want = try std.fmt.allocPrint(allocator, "Would delete 4 entries from {s}:\n  FORMAT\n  SYSTEM\n  00000\n  00001\nEverything in them is gone for good. Run again with --yes to do it.\n", .{server.data_dir});
+    const want = try std.fmt.allocPrint(allocator, "Would delete 5 entries from {s}:\n  FORMAT\n  SYSTEM\n  admin.key\n  00000\n  00001\nEverything in them is gone for good. Run again with --yes to do it.\n", .{server.data_dir});
     defer allocator.free(want);
     try testing.expectEqualStrings(want, dry.stdout);
     const after = try listing(allocator, server.data_dir);
@@ -210,7 +223,7 @@ test "e2e/data-dir: wipe deletes the directory's contents, never the directory o
     var wiped = try cli.runRaw(&.{ "server", "wipe", "--data-dir", server.data_dir, "--yes" });
     defer wiped.deinit();
     try testing.expectEqual(@as(u8, 0), wiped.exit_code);
-    const want = try std.fmt.allocPrint(allocator, "Deleted 5 entries from {s}. The next start begins with an empty data directory.\n", .{server.data_dir});
+    const want = try std.fmt.allocPrint(allocator, "Deleted 6 entries from {s}. The next start begins with an empty data directory.\n", .{server.data_dir});
     defer allocator.free(want);
     try testing.expectEqualStrings(want, wiped.stdout);
 
@@ -225,6 +238,39 @@ test "e2e/data-dir: wipe deletes the directory's contents, never the directory o
     // What the links named is untouched.
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("keep me\n", try stdx.fs.readFile(kept_file, &buf));
+}
+
+test "e2e/data-dir: wipe deletes the admin key, the next start makes another, and a file of its name that holds no key is named as not Flo's" {
+    const allocator = testing.allocator;
+    const server = try ranOnce(allocator);
+    defer server.deinit();
+    const path = try std.fmt.allocPrint(allocator, "{s}/admin.key", .{server.data_dir});
+    defer allocator.free(path);
+    var buf: [128]u8 = undefined;
+    const first = try stdx.fs.readFile(path, &buf);
+
+    const cli = try CliRunner.init(allocator, server.flo_binary, "127.0.0.1:1");
+    defer cli.deinit();
+    var wiped = try cli.runRaw(&.{ "server", "wipe", "--data-dir", server.data_dir, "--yes" });
+    defer wiped.deinit();
+    try testing.expectEqual(@as(u8, 0), wiped.exit_code);
+    try testing.expectEqualStrings("", wiped.stderr);
+    try testing.expect(!exists(path));
+
+    try server.start();
+    try waitForKey(server);
+    server.stop();
+    var other_buf: [128]u8 = undefined;
+    const second = try stdx.fs.readFile(path, &other_buf);
+    // Not compared as text: a failure would print a key.
+    try testing.expect(second.len == first.len and !std.mem.eql(u8, first, second));
+
+    try writeFile(path, "my own notes\n");
+    var dry = try cli.runRaw(&.{ "server", "wipe", "--data-dir", server.data_dir });
+    defer dry.deinit();
+    try testing.expectEqual(@as(u8, 0), dry.exit_code);
+    try testing.expect(dry.stdoutContains("1 of them Flo never writes, and would go too:\n  admin.key\n"));
+    try testing.expect(!dry.stdoutContains("my own notes"));
 }
 
 test "e2e/data-dir: wipe --keep-as moves the contents aside, where the next start leaves them" {
@@ -242,7 +288,7 @@ test "e2e/data-dir: wipe --keep-as moves the contents aside, where the next star
     }
     const untouched = try listing(allocator, server.data_dir);
     defer allocator.free(untouched);
-    try testing.expectEqualStrings("00000 00001 FORMAT SYSTEM flo.lock", untouched);
+    try testing.expectEqualStrings("00000 00001 FORMAT SYSTEM admin.key flo.lock", untouched);
 
     var kept = try cli.runRaw(&.{ "server", "wipe", "--data-dir", server.data_dir, "--keep-as", "before", "--yes" });
     defer kept.deinit();
@@ -254,7 +300,7 @@ test "e2e/data-dir: wipe --keep-as moves the contents aside, where the next star
     defer allocator.free(aside_path);
     const aside = try listing(allocator, aside_path);
     defer allocator.free(aside);
-    try testing.expectEqualStrings("00000 00001 FORMAT SYSTEM", aside);
+    try testing.expectEqualStrings("00000 00001 FORMAT SYSTEM admin.key", aside);
 
     // The next start begins afresh beside the kept copy; a second wipe
     // won't reuse the name.
@@ -383,7 +429,7 @@ test "e2e/data-dir: wipe names what Flo never wrote before deleting it, in the d
     var dry = try cli.runRaw(&.{ "server", "wipe", "--data-dir", server.data_dir });
     defer dry.deinit();
     try testing.expectEqual(@as(u8, 0), dry.exit_code);
-    const want = try std.fmt.allocPrint(allocator, "Would delete 5 entries from {s}:\n  FORMAT\n  SYSTEM\n  resume.txt\n  00000\n  00001\n1 of them Flo never writes, and would go too:\n  resume.txt\nEverything in them is gone for good. Run again with --yes to do it.\n", .{server.data_dir});
+    const want = try std.fmt.allocPrint(allocator, "Would delete 6 entries from {s}:\n  FORMAT\n  SYSTEM\n  admin.key\n  resume.txt\n  00000\n  00001\n1 of them Flo never writes, and would go too:\n  resume.txt\nEverything in them is gone for good. Run again with --yes to do it.\n", .{server.data_dir});
     defer allocator.free(want);
     try testing.expectEqualStrings(want, dry.stdout);
     try testing.expect(exists(stray));

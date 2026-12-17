@@ -52,7 +52,7 @@ pub const Response = struct {
 
     /// A refusal's body, or null for an ok answer or one that isn't a
     /// refusal body.
-    fn refused(self: Response) ?proto.Refusal {
+    pub fn refused(self: Response) ?proto.Refusal {
         if (self.status == .ok) return null;
         return proto.Refusal.decode(self.data) catch null;
     }

@@ -57,6 +57,7 @@ means the check stopped catching its bug.
 | `catching-up.json` | `ns_stale_accepted` | `ns_rule` | `two namespaces hold one id` |
 | `catching-up.json` | `ns_live_unraised` | `ns_rule` | `the live namespace count isn't the namespaces held` |
 | `access.json` | `access_revoke_kept` | `access_rule` | `a principal's live-key count isn't its keys not revoked` |
+| `access.json` | `access_init_twice` | `access_rule` | `a refused first admin changed which key was its first` |
 
 Mutants with no row, so CI's check that every mutant is accounted for
 passes:

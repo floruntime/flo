@@ -153,6 +153,7 @@ pub const Family = enum {
     system,
     namespace,
     cluster,
+    auth,
     kv,
     stream,
     queue,
@@ -167,6 +168,7 @@ pub const Family = enum {
             .system => .{ .lo = 0x000, .hi = 0x00F },
             .namespace => .{ .lo = 0x010, .hi = 0x02F },
             .cluster => .{ .lo = 0x030, .hi = 0x04F },
+            .auth => .{ .lo = 0x050, .hi = 0x06F },
             .kv => .{ .lo = 0x100, .hi = 0x12F },
             .stream => .{ .lo = 0x140, .hi = 0x17F },
             .queue => .{ .lo = 0x180, .hi = 0x19F },
@@ -662,7 +664,7 @@ test "ops: the table hash of a fixed table is pinned" {
     // Changing anything the hash covers, the refusal reasons included,
     // changes this value; so does an accidental change to how it's computed.
     // Update it only together with a deliberate change to the hash.
-    try testing.expectEqual(@as(u64, 0x23aa09d6d2da3811), comptime tableHash(&test_table, NoEntries));
+    try testing.expectEqual(@as(u64, 0xf545f32ab1c5e1f7), comptime tableHash(&test_table, NoEntries));
 }
 
 test "ops: the hash covers a wait's default" {

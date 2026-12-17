@@ -92,7 +92,7 @@ pub fn main() !void {
     const hub = try hub_mod.Hub.create(ca, SHARDS);
     var locals: [SHARDS]hub_mod.Local = @splat(.{});
     var b: hub_mod.Builder = .{ .dirty = true };
-    try b.buildAll(hub, &locals[0], f.read(), index, 0);
+    try b.buildAll(hub, &locals[0], f.read(), index, index, 0);
     const c0 = locals[0].copy.?;
     const bytes = c0.keys.len * @sizeOf(table.Key) + c0.principals.len * @sizeOf(table.Principal) + c0.grants.len * @sizeOf(table.Grant);
     std.debug.print("copy at the cap: {d} keys, {d} principals, {d} grants, {d} bytes ({d:.1} MB); shards {d}\n", .{ c0.keys.len, c0.principals.len, c0.grants.len, bytes, @as(f64, @floatFromInt(bytes)) / 1e6, SHARDS });
@@ -112,10 +112,10 @@ pub fn main() !void {
         _ = try f.run(ae.KeyRevoke, .access_key_revoke, index, rv);
         const e = entry_mod.buildEntry(.access_key_revoke, 0, 1, index, index, try ae.KeyRevoke.encodeInto(&buf, rv));
         const t0 = stdx.time.monotonicNs();
-        b.applied(hub, locals[0].copy, &e, false);
+        _ = b.applied(hub, locals[0].copy, &e, false);
         const before = counting.live.load(.monotonic);
         counting.peak.store(before, .monotonic);
-        try b.buildAll(hub, &locals[0], f.read(), index, @intCast(r * 1000 + 1000));
+        try b.buildAll(hub, &locals[0], f.read(), index, index, @intCast(r * 1000 + 1000));
         const t1 = stdx.time.monotonicNs();
         peak_extra = @max(peak_extra, counting.peak.load(.monotonic) - before);
         while (!hub.allInstalled(b.seq)) std.atomic.spinLoopHint();

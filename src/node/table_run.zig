@@ -32,14 +32,23 @@ pub fn Outcome(comptime Response: type) type {
     };
 }
 
-/// `release`, given `ctx`, frees what the write holds however its wait ends.
-pub const Park = struct { proposed: ProposeResult, answer: Shard.AnswerFn, release: ?Shard.ReleaseFn = null, ctx: u64 = 0 };
+/// `refused` answers an entry refused as it applied; without one the client
+/// is told the refusal itself. `release`, given `ctx`, frees what the write
+/// holds however its wait ends.
+///
+/// With `may_defer`, `answer` and `refused` may set `response_deferred`
+/// rather than answer, having given the request to another waiter: that
+/// waiter alone answers it then, once. Either runs only after the write has
+/// left the table, or never entered it, and neither runs when the node stops leading first or the
+/// entry was cut: the table answers those itself.
+pub const Park = struct { proposed: ProposeResult, answer: Shard.AnswerFn, refused: ?Shard.AnswerFn = null, may_defer: bool = false, release: ?Shard.ReleaseFn = null, ctx: u64 = 0 };
 
 /// A refusal and the status it goes with: what a family's `refusal` gives.
 pub const Refused = struct { status: proto.StatusCode, refusal: proto.Refusal };
 
 /// The op in the table named `name`; a name not there fails the build.
 pub fn op(comptime name: []const u8) ops.Op {
+    @setEvalBranchQuota(4000);
     for (table.op_table) |o| if (std.mem.eql(u8, o.name, name)) return o;
     @compileError("no table op named '" ++ name ++ "'");
 }
@@ -77,7 +86,7 @@ pub fn handler(comptime name: []const u8, comptime Family: type, comptime functi
             };
             switch (outcome) {
                 .answer => |v| answer(the_op.response, shard, conn, req.header.request_id, v),
-                .park => |p| shard.parkHolding(conn, req, p.proposed, p.answer, p.release, p.ctx),
+                .park => |p| shard.parkHolding(conn, req, p),
                 .wait => conn.response_deferred = true,
                 .refused => |r| shard.sendRefusal(conn, req.header.request_id, r.status, r.refusal),
             }
@@ -318,6 +327,16 @@ pub const coverage = [_]struct { op: []const u8, field: []const u8, tests: []con
     .{ .op = "kv.txn.rollback", .field = "txn", .tests = &.{"kv ops: rollback drops a transaction's writes, and then neither rollback nor commit finds it"} },
     .{ .op = "worker.list", .field = "limit", .tests = &.{ "worker.list: pages over shards whose ids interleave give every worker once, in id order, whatever the limit", "Shard: worker.list on a node of two shards lists both shards' workers, in id order and paged" } },
     .{ .op = "worker.list", .field = "cursor", .tests = &.{ "worker.list: pages over shards whose ids interleave give every worker once, in id order, whatever the limit", "Shard: worker.list on a node of two shards lists both shards' workers, in id order and paged" } },
+    .{ .op = "auth.principal.create", .field = "grants", .tests = &.{"Shard: auth ops over the admin socket: a key answered works on every shard, a role given or taken holds on every shard, and a revoked key is refused on every shard"} },
+    .{ .op = "auth.key.create", .field = "sha256", .tests = &.{"Shard: auth ops over the admin socket: a key answered works on every shard, a role given or taken holds on every shard, and a revoked key is refused on every shard"} },
+    .{ .op = "auth.key.revoke", .field = "id", .tests = &.{"Shard: auth ops over the admin socket: a key answered works on every shard, a role given or taken holds on every shard, and a revoked key is refused on every shard"} },
+    .{ .op = "auth.key.delete", .field = "id", .tests = &.{"Shard: auth ops over the admin socket: a key answered works on every shard, a role given or taken holds on every shard, and a revoked key is refused on every shard"} },
+    .{ .op = "auth.grant", .field = "role", .tests = &.{"Shard: auth ops over the admin socket: a key answered works on every shard, a role given or taken holds on every shard, and a revoked key is refused on every shard"} },
+    .{ .op = "auth.grant", .field = "pattern", .tests = &.{"Shard: auth ops over the admin socket: a key answered works on every shard, a role given or taken holds on every shard, and a revoked key is refused on every shard"} },
+    .{ .op = "auth.ungrant", .field = "pattern", .tests = &.{"Shard: auth ops over the admin socket: a key answered works on every shard, a role given or taken holds on every shard, and a revoked key is refused on every shard"} },
+    .{ .op = "auth.list", .field = "limit", .tests = &.{"Shard: auth.list pages principals with their grants, and keys, each by its own cursor"} },
+    .{ .op = "auth.list", .field = "principal_cursor", .tests = &.{"Shard: auth.list pages principals with their grants, and keys, each by its own cursor"} },
+    .{ .op = "auth.list", .field = "key_cursor", .tests = &.{"Shard: auth.list pages principals with their grants, and keys, each by its own cursor"} },
     .{ .op = "namespace.alter", .field = "history_quota_mode", .tests = &.{"namespaces machine: an alter sets a namespace's quota with its index, default's too; none and back to the default keep a row; a namespace not there, a quota of 0, below the floor, or bytes with another mode is refused and sets nothing"} },
     .{ .op = "namespace.alter", .field = "history_quota_bytes", .tests = &.{"namespaces machine: an alter sets a namespace's quota with its index, default's too; none and back to the default keep a row; a namespace not there, a quota of 0, below the floor, or bytes with another mode is refused and sets nothing"} },
     .{ .op = "namespace.list", .field = "limit", .tests = &.{"namespace handler: list pages in name order, holding default from the start"} },

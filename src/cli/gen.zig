@@ -4,6 +4,8 @@
 //! key and the fields `cli.args` names are positional, and every other
 //! request field is a flag named after it (`ttl_ms` is `--ttl-ms`). The
 //! command sends one request and prints the answer by its response schema.
+//! An op only the admin socket serves goes there, and takes the flags that
+//! name a node.
 //!
 //! A field's flag reads by its schema: an integer is range-checked, and
 //! one whose name ends in `_ms` also takes a number and a unit (30s, 5m);
@@ -16,8 +18,10 @@ const commander = @import("commander/mod.zig");
 const outcome = @import("outcome.zig");
 const output = @import("output.zig");
 const cli_config = @import("config.zig");
+const admin = @import("admin.zig");
 const client_mod = @import("client/mod.zig");
 const ops = @import("../protocol/ops.zig");
+const op_class = @import("../protocol/op_class.zig");
 const schema = @import("../protocol/schema.zig");
 const time_units = @import("../util/time_units.zig");
 
@@ -66,7 +70,17 @@ pub fn command(allocator: Allocator, comptime op: ops.Op) *Builder {
             _ = b.stringFlag(comptime ops.dashed(f.name), letter, "", comptime help(f));
         }
     }
+    if (comptime onAdminSocket(op)) _ = admin.flags(b);
     return b.action(Run(op).run);
+}
+
+/// Whether `op` runs only for a request from the admin socket.
+fn onAdminSocket(comptime op: ops.Op) bool {
+    const info = op_class.of(op.code) orelse return false;
+    return switch (info.capability orelse return false) {
+        .operator, .node_admin, .access => true,
+        else => false,
+    };
 }
 
 /// A flag's help line: the field's doc, and its default or that it's
@@ -132,12 +146,12 @@ fn Run(comptime op: ops.Op) type {
             var body: op.request.Value = undefined;
             inline for (op.request.field_list) |f| @field(body, f.name) = try read(ctx, arena, op, f);
 
-            const endpoint = cli_config.getEndpoint(ctx);
-            var client = client_mod.Client.init(ctx.allocator, endpoint);
+            const on_admin = comptime onAdminSocket(op);
+            var path_buf: [if (on_admin) std.fs.max_path_bytes else 0]u8 = undefined;
+            var client = if (on_admin) try admin.openSocket(ctx, &path_buf) else try connect(ctx);
             defer client.deinit();
-            client.connect() catch |err| return outcome.connectFailed(ctx, err, endpoint);
 
-            var resp = client.call(op, cli_config.getNamespace(ctx), key, body) catch |err| return outcome.requestFailed(ctx, err);
+            var resp = client.call(op, if (on_admin) "" else cli_config.getNamespace(ctx), key, body) catch |err| return outcome.requestFailed(ctx, err);
             defer resp.deinit();
             try outcome.check(ctx, resp);
             var diag: schema.Diagnostic = .{};
@@ -146,6 +160,16 @@ fn Run(comptime op: ops.Op) type {
             if (op.cli.absent) |name| if (!@field(answer, name)) return error.NotFound;
         }
     };
+}
+
+fn connect(ctx: *Context) Error!client_mod.Client {
+    const endpoint = cli_config.getEndpoint(ctx);
+    var client = client_mod.Client.init(ctx.allocator, endpoint);
+    client.connect() catch |err| {
+        client.deinit();
+        return outcome.connectFailed(ctx, err, endpoint);
+    };
+    return client;
 }
 
 /// The value of request field `f`, from its positional argument or flag.

@@ -43,6 +43,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     @import("client/base.zig").stale_warning_fd = std.posix.STDERR_FILENO;
     // Pass through the args slice provided by main (Juicy Main).
     const result = root.executeSlice(args);
+    // Only a server makes the first admin: to anything else this is a slip
+    // in the environment it shares, not a reason to fail.
+    const seed = @import("../access/seed.zig");
+    if (seed.bad) |why| if (!seed.refused) {
+        var buf: [256]u8 = undefined;
+        _ = @import("stdx").io.writeFd(std.posix.STDERR_FILENO, std.fmt.bufPrint(&buf, "warning: {s}\n", .{why}) catch "");
+    };
     result catch |err| switch (err) {
         // Each of these already said why.
         error.HelpRequested, error.VersionRequested => {},
@@ -57,7 +64,11 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         },
     };
     const code = outcome.exitCode(result);
-    if (code != 0) std.process.exit(code);
+    if (code != 0) {
+        // `main`'s own wipe doesn't run past an exit.
+        seed.held.wipe();
+        std.process.exit(code);
+    }
 }
 
 /// The whole command tree.
@@ -73,6 +84,7 @@ fn buildRoot(allocator: std.mem.Allocator) !*commander.Command {
     const worker = try commands.createWorkerCommand(allocator);
     const repl = try commands.createReplCommand(allocator);
     const namespace = try commands.createNamespaceCommand(allocator);
+    const auth = try commands.createAuthCommand(allocator);
     const workflow = try commands.createWorkflowCommand(allocator);
     const processing = try commands.createProcessingCommand(allocator);
     const ts = try commands.createTsCommand(allocator);
@@ -140,6 +152,7 @@ fn buildRoot(allocator: std.mem.Allocator) !*commander.Command {
 
         // Admin Commands (pre-built)
         .addCommand(namespace)
+        .addCommand(auth)
 
         // Validation (offline)
         .addCommand(validate)
