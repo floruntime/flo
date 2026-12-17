@@ -130,9 +130,9 @@ pub fn preCheck(read: ReadView, ns: NamespaceId, own: u64) ?Over {
     return null;
 }
 
-/// Whether `ns`'s in-flight history has reached its part, as committed: a
-/// non-waking signal's arm, for a model to predict, and what holds a
-/// namespace's runs' steps (the step hold).
+/// Whether `ns`'s in-flight history has reached its part, as committed:
+/// what holds a namespace's runs' steps (the step hold). A signal's arm
+/// isn't this alone: `verdict` adds the chunk the signal itself sends.
 ///
 /// A bare compare, with no hysteresis: a hold at it doesn't flap only
 /// because `inFlight` doesn't move when a chunk lands or is trimmed

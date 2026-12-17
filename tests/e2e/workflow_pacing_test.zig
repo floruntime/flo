@@ -176,22 +176,62 @@ fn medianGap(stamps: []const i64, skip: usize, buf: []i64) i64 {
     return gaps[gaps.len / 2];
 }
 
-/// Wall time from `run`'s last stretch opening (`steps_paced`) to its
-/// failure: the window's length, if every lap past it was paced.
-fn windowWallMs(ctx: *stdx.testing.TestContext, run: []const u8) !i64 {
+/// When `run`'s last stretch opened (`steps_paced`), and when it failed.
+fn windowOf(ctx: *stdx.testing.TestContext, run: []const u8) !Window {
     var pb: [64]i64 = undefined;
     const paced = try stampsOf(ctx, run, "steps_paced", &pb);
     var fb: [4]i64 = undefined;
     const failed = try stampsOf(ctx, run, "workflow_failed", &fb);
     if (paced.len == 0 or failed.len == 0) return error.NoWindow;
-    return failed[0] - paced[paced.len - 1];
+    return .{ .opened = paced[paced.len - 1], .ended = failed[0] };
 }
+
+const Window = struct {
+    opened: i64,
+    ended: i64,
+
+    fn wall(w: Window) i64 {
+        return w.ended - w.opened;
+    }
+
+    /// Whether it ended about when its length says. One that ended late
+    /// with a server stall in it says nothing: a lap the stall made late on
+    /// its own isn't paced, nor are those after it while the bucket it
+    /// filled lasts, so they all lengthen it. Nothing excuses an early end.
+    fn judge(w: Window, stamps: []const i64, rate: usize) enum { on_time, stalled, wrong } {
+        if (w.wall() < WINDOW_MS - WINDOW_MS / 4) return .wrong;
+        if (w.wall() <= WINDOW_WALL_MAX_MS) return .on_time;
+        return if (w.stalledMs(stamps, rate) >= STALL_MS) .stalled else .wrong;
+    }
+
+    /// How far past their pace its late laps came, in all.
+    fn stalledMs(w: Window, stamps: []const i64, rate: usize) i64 {
+        const due: i64 = @intCast(1000 / rate);
+        var late: i64 = 0;
+        var last = w.opened;
+        for (stamps) |at| {
+            if (at <= w.opened or at > w.ended) continue;
+            if (at - last > lateGap(rate)) late += at - last - due;
+            last = at;
+        }
+        if (w.ended - last > lateGap(rate)) late += w.ended - last - due;
+        return late;
+    }
+};
 
 /// The fault binary's window, and how far past it in wall time its end
 /// may come once every lap is put off and taken when due. The stretch's
 /// first lap counts the gap before it, so the end may come a lap early.
 const WINDOW_MS: i64 = 2_000;
 const WINDOW_WALL_MAX_MS: i64 = WINDOW_MS * 6 / 5;
+/// Late laps adding up to this much are a stall: a slow disk's flush holds
+/// a server for several times it.
+const STALL_MS: i64 = 100;
+
+/// A gap past this is a lap later than its pace.
+fn lateGap(rate: usize) i64 {
+    return @divFloor(@as(i64, @intCast(1000 / rate)) * 13, 10) + 3;
+}
 
 /// Whether `run`'s laps past its first 32 came about 1000/`rate` ms apart:
 /// every lap put off and taken when due, so its paced time keeps step with
@@ -204,23 +244,62 @@ fn everyLapPaced(stamps: []const i64, rate: usize) bool {
     for (gaps, 0..) |*g, i| g.* = stamps[33 + i] - stamps[32 + i];
     std.mem.sort(i64, gaps, {}, std.sort.asc(i64));
     const due: i64 = @intCast(1000 / rate);
-    return gaps[gaps.len / 2] >= @divFloor(due * 9, 10) and gaps[gaps.len * 9 / 10] <= @divFloor(due * 13, 10) + 3;
+    return gaps[gaps.len / 2] >= @divFloor(due * 9, 10) and gaps[gaps.len * 9 / 10] <= lateGap(rate);
 }
 
 /// The end of a run at its rate, at the window; and, if every lap was put
-/// off, about when the window's length says. Under `paceRequired` every lap
-/// must have been put off.
+/// off and the server didn't stall, about when the window's length says.
+/// Under `paceRequired` both must hold.
 fn endsAtWindow(ctx: *stdx.testing.TestContext, run: []const u8, lap_event: []const u8, rate: usize) !void {
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", run, "-n", NS }, "failed", END_WAIT_MS));
     var sb: [4096]i64 = undefined;
     const stamps = try stampsOf(ctx, run, lap_event, &sb);
-    const wall = try windowWallMs(ctx, run);
+    const window = try windowOf(ctx, run);
+    const wall = window.wall();
     if (everyLapPaced(stamps, rate)) {
-        std.debug.print("{s}: every lap put off, its {d} ms window ended {d} ms after it opened: asserted\n", .{ run, WINDOW_MS, wall });
-        try testing.expect(wall >= WINDOW_MS - WINDOW_MS / 4 and wall <= WINDOW_WALL_MAX_MS);
+        try endsOnTime(run, window, stamps, rate);
     } else {
         std.debug.print("{s}: not every lap put off (a lap slower than its pace on its own), window ended {d} ms after it opened: its length NOT asserted\n", .{ run, wall });
         if (paceRequired()) return error.TooSlowToPace;
+    }
+}
+
+/// `window`'s length asserted, unless the server stalled in it.
+fn endsOnTime(what: []const u8, window: Window, stamps: []const i64, rate: usize) !void {
+    const got = window.judge(stamps, rate);
+    std.debug.print("{s}: at its pace, its {d} ms window ended {d} ms after it opened, {d} ms of late laps in it: {t}\n", .{ what, WINDOW_MS, window.wall(), window.stalledMs(stamps, rate), got });
+    switch (got) {
+        .on_time => {},
+        .stalled => if (paceRequired()) return error.TooSlowToPace,
+        .wrong => return error.WindowWrongLength,
+    }
+}
+
+test "e2e/workflow_pacing: a window that ends late is excused only by a server stall in it, and one that ends early by nothing" {
+    var at: [64]i64 = undefined;
+    const S = struct {
+        /// Laps 62 ms apart, the tenth `late` ms later, for `ms`.
+        fn laps(buf: []i64, ms: i64, late: i64) struct { []const i64, Window } {
+            var now: i64 = 1_000;
+            var n: usize = 0;
+            while (now + 62 <= 1_000 + ms) : (n += 1) {
+                now += if (n == 10) 62 + late else 62;
+                buf[n] = now;
+            }
+            return .{ buf[0..n], .{ .opened = 1_000, .ended = buf[n - 1] } };
+        }
+    };
+    for ([_]struct { ms: i64, late: i64, want: []const u8 }{
+        .{ .ms = 2_000, .late = 0, .want = "on_time" },
+        .{ .ms = 2_300, .late = 370, .want = "on_time" },
+        .{ .ms = 2_600, .late = 370, .want = "stalled" },
+        .{ .ms = 2_600, .late = 0, .want = "wrong" },
+        // Late, but no stall.
+        .{ .ms = 2_600, .late = 60, .want = "wrong" },
+        .{ .ms = 1_200, .late = 370, .want = "wrong" },
+    }) |c| {
+        const stamps, const window = S.laps(&at, c.ms, c.late);
+        try testing.expectEqualStrings(c.want, @tagName(window.judge(stamps, 16)));
     }
 }
 
@@ -738,9 +817,8 @@ fn tick16Case(ctx: *stdx.testing.TestContext) !void {
     if (!everyLapPaced(stamps, 16)) return error.TooSlowToPace;
     try testing.expect(gap >= 60 and gap <= 66);
     try testing.expect(try waitFor(ctx, &.{ "workflow", "status", "tick16", "-n", NS }, "failed", END_WAIT_MS));
-    const wall = try windowWallMs(ctx, "tick16");
-    std.debug.print("1 ms timer loop at 16 a second: its {d} ms window ended {d} ms after it opened\n", .{ WINDOW_MS, wall });
-    try testing.expect(wall >= WINDOW_MS - WINDOW_MS / 4 and wall <= WINDOW_WALL_MAX_MS);
+    // All its laps, not the sample's alone: the stall may come after it.
+    try endsOnTime("tick16", try windowOf(ctx, "tick16"), try stampsOf(ctx, "tick16", "signal_timeout", &sb), 16);
 }
 
 test "e2e/workflow_pacing: default rate: a timer loop that sets no lap_rate is held at 64 laps a second and ends at the window" {

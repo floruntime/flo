@@ -497,6 +497,17 @@ pub const WorkflowRuns = struct {
         };
     }
 
+    /// The history a signal of type `ty` to run `r` sends as it applies: the
+    /// run's pending events, when its own event no longer fits their chunk.
+    /// Those are the ledger's: `runRule` checks them at each entry of the run.
+    fn signalChunk(rv: view_mod.ReadView, r: usize, ty: usize) ?u64 {
+        var kb: [64]u8 = undefined;
+        const g = ((rv.get(rm.RunFam, view_mod.idKey(&kb, NS, RUNS[r]) catch return null) catch return null) orelse return null).v;
+        const event = rm.HistRec.encodedSize(.{ .seq = g.hist_next, .event = "signal_received", .detail = SIG_TYPES[ty], .extra = "", .at_ms = 0 }) catch return null;
+        if (g.hist_pending.len == 0 or g.hist_pending.len + event <= rm.HIST_CHUNK) return 0;
+        return he.Chunk.encodedSize(.{ .ns = NS.int(), .family = @backingInt(he.Family.workflow), .owner = g.workflow, .run = RUNS[r], .created_ns = g.created_ns, .first_seq = g.hist_flushed, .last_seq = g.hist_next - 1, .final = false, .completed_ms = 0, .records = g.hist_pending }) catch null;
+    }
+
     /// The start a call sends to its target's slot.
     fn startOf(c: CallL, callee: usize) Send {
         return .{
@@ -868,9 +879,11 @@ pub const WorkflowRuns = struct {
                         // writes but its sends: refused, unless it wakes its
                         // run and the slack holds it.
                         const wakes = run.wait.wait == .signal and std.mem.eql(u8, run.wait.on, SIG_TYPES[ty]);
-                        // At its namespace's quota's usage, one that doesn't
-                        // wake its run is refused, before memory.
-                        if (!wakes and hq.atUsage(.{ .store = store }, NS)) return refuse(.signal, "at its namespace's quota");
+                        // At its namespace's quota's usage, the chunk it
+                        // sends counted, one that doesn't wake its run is
+                        // refused, before memory.
+                        const rv: view_mod.ReadView = .{ .store = store };
+                        if (!wakes) if (settings.heldPart(rv, NS)) |part| if (hq.inFlight(rv, NS) +| (signalChunk(rv, r, ty) orelse return null) >= part) return refuse(.signal, "at its namespace's quota");
                         if (settings.boundShare(.{ .store = store })) |b| {
                             const add = memory_gate.wouldAddData(&rm.machine, store, e) orelse return null;
                             const use = pool.useOf(store);
