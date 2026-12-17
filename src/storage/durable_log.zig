@@ -8,6 +8,7 @@
 //! in a newer file that replay would then apply instead of the right one.
 
 const std = @import("std");
+const limits = @import("../protocol/limits.zig");
 const stdx = @import("stdx");
 const segment = @import("ual/segment.zig");
 const entry_mod = @import("ual/entry.zig");
@@ -617,6 +618,32 @@ pub const DurableLog = struct {
         return .{ .count = read.count };
     }
 
+    pub const EntryLook = union(enum) {
+        found: struct { term: u64, crc: u32 },
+        /// No segment covers the index.
+        absent,
+        /// A segment covers it and won't give it.
+        unreadable,
+        /// No descriptors or memory left: it may read later.
+        blocked: anyerror,
+    };
+
+    /// What the files hold at `index`. Unlike `readRange` it tells an entry
+    /// that isn't there from one in a damaged segment. `arena` must
+    /// hold the largest entry's payload: one that didn't fit would read as
+    /// damage.
+    pub fn entryAt(self: *DurableLog, index: u64, arena: []u8) EntryLook {
+        std.debug.assert(arena.len >= limits.MAX_LOG_ENTRY_PAYLOAD);
+        var one: [1]Entry = undefined;
+        const read = self.readSealed(index, &one, arena) catch |err|
+            return if (readBlockClass(err) == .resource) .{ .blocked = err } else .unreadable;
+        const got = read orelse return .absent;
+        if (got.missing or got.count == 0) return .unreadable;
+        if (one[0].header.index != index) return .unreadable;
+        one[0].validate() catch return .unreadable;
+        return .{ .found = .{ .term = one[0].header.term, .crc = one[0].header.crc32c } };
+    }
+
     fn readSealed(self: *DurableLog, start: u64, buf: []Entry, arena: []u8) !?PositionedSegment.Read {
         if (self.scratch.len == 0) self.scratch = try self.allocator.alloc(u8, SCRATCH_SIZE);
         if (try self.activeHolding(start)) |a| return try a.view().read(start, buf, arena, self.scratch);
@@ -734,28 +761,32 @@ pub const DurableLog = struct {
     /// before recording anything, when a damaged file holds entries at or
     /// below the cut: a cut recorded there would stop every boot after.
     pub fn salvageAfter(self: *DurableLog, after_index: u64) !void {
+        try self.writeIntent(try self.salvageCut(after_index));
+        try self.recoverTruncation();
+    }
+
+    /// Where `salvageAfter` would cut, or why it would refuse. Writes
+    /// nothing.
+    pub fn salvageCut(self: *DurableLog, after_index: u64) !u64 {
         std.debug.assert(self.writer.entry_count == 0);
         const pending = try self.readIntent();
         const cut = @min(after_index, pending orelse after_index);
-        {
-            const files = try self.listSegments(false);
-            defer self.freeSegments(files);
-            for (files) |f| {
-                if (f.first_index > cut or f.last_index <= cut) continue;
-                if (f.unreadable) return error.SegmentUnreadable;
-                // The one file the cut rewrites must read whole.
-                const opened = SegmentReader.initFromFile(self.allocator, f.path) catch |err| {
-                    return switch (readBlockClass(err)) {
-                        .resource => error.ReadBlocked,
-                        .disk => error.DiskFailing,
-                        .fault => error.SegmentUnreadable,
-                    };
+        const files = try self.listSegments(false);
+        defer self.freeSegments(files);
+        for (files) |f| {
+            if (f.first_index > cut or f.last_index <= cut) continue;
+            if (f.unreadable) return error.SegmentUnreadable;
+            // The one file the cut rewrites must read whole.
+            const opened = SegmentReader.initFromFile(self.allocator, f.path) catch |err| {
+                return switch (readBlockClass(err)) {
+                    .resource => error.ReadBlocked,
+                    .disk => error.DiskFailing,
+                    .fault => error.SegmentUnreadable,
                 };
-                self.allocator.free(opened.buf);
-            }
+            };
+            self.allocator.free(opened.buf);
         }
-        try self.writeIntent(cut);
-        try self.recoverTruncation();
+        return cut;
     }
 
     /// Finish a truncation that did not complete: one a previous run

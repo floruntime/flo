@@ -116,7 +116,10 @@ test "e2e/salvage: a shard offline on a segment that won't read comes up with th
         var dry = try salvage(ctx, keep, false);
         defer dry.deinit();
         try testing.expectEqual(@as(u8, 0), dry.exit_code);
-        try testing.expect(dry.stdoutContains("WARNING: this drops at least 2 entries"));
+        const range = try std.fmt.allocPrint(testing.allocator, "an unknown number of entries from index {d} on are lost", .{first_lost});
+        defer testing.allocator.free(range);
+        try testing.expect(dry.stdoutContains(range));
+        try testing.expect(dry.stdoutContains("at 2 or more"));
         try testing.expect(dry.stdoutContains("told succeeded"));
         try testing.expect(dry.stdoutContains("Run again with --yes"));
     }

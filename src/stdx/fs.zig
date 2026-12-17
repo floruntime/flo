@@ -485,10 +485,12 @@ pub const Meta = struct {
     /// file a deleted one's inode number (tmpfs does), so the number alone
     /// doesn't say a file is still the one seen.
     ctime_ns: i128,
+    size: u64 = 0,
 
     pub const IFMT: u32 = 0o170000;
-    pub const IFSOCK: u32 = 0o140000;
     pub const IFREG: u32 = 0o100000;
+    pub const IFDIR: u32 = 0o040000;
+    pub const IFSOCK: u32 = 0o140000;
     pub const ISVTX: u32 = 0o1000;
 
     pub fn isSocket(self: Meta) bool {
@@ -515,32 +517,41 @@ fn metaAt(at: [*:0]const u8, nofollow: bool) error{Unexpected}!?Meta {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var buf: linux.Statx = undefined;
-        if (std.c.statx(std.c.AT.FDCWD, at, if (nofollow) std.c.AT.SYMLINK_NOFOLLOW else 0, .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .CTIME = true }, &buf) != 0) {
+        if (std.c.statx(std.c.AT.FDCWD, at, if (nofollow) std.c.AT.SYMLINK_NOFOLLOW else 0, STATX_WANT, &buf) != 0) {
             return if (std.posix.errno(@as(c_int, -1)) == .NOENT) null else error.Unexpected;
         }
-        return .{ .dev = (@as(u64, buf.dev_major) << 32) | buf.dev_minor, .ino = buf.ino, .mode = buf.mode, .uid = buf.uid, .ctime_ns = @as(i128, buf.ctime.sec) * std.time.ns_per_s + buf.ctime.nsec };
+        return ofStatx(&buf);
     }
     var st: std.c.Stat = undefined;
     if (std.c.fstatat(std.c.AT.FDCWD, at, &st, if (nofollow) std.c.AT.SYMLINK_NOFOLLOW else 0) != 0) {
         return if (std.posix.errno(@as(c_int, -1)) == .NOENT) null else error.Unexpected;
     }
-    const ct = st.ctime();
-    return .{ .dev = @intCast(st.dev), .ino = @intCast(st.ino), .mode = @intCast(st.mode), .uid = @intCast(st.uid), .ctime_ns = @as(i128, ct.sec) * std.time.ns_per_s + ct.nsec };
+    return ofStat(&st);
 }
 
-/// The Meta of the file open as `fd`: what a path names may change under a
-/// check, what is open doesn't.
-fn fdMeta(fd: std.posix.fd_t) error{Unexpected}!Meta {
-    if (@import("builtin").os.tag == .linux) {
-        const linux = std.os.linux;
-        var buf: linux.Statx = undefined;
-        if (std.c.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .CTIME = true }, &buf) != 0) return error.Unexpected;
-        return .{ .dev = (@as(u64, buf.dev_major) << 32) | buf.dev_minor, .ino = buf.ino, .mode = buf.mode, .uid = buf.uid, .ctime_ns = @as(i128, buf.ctime.sec) * std.time.ns_per_s + buf.ctime.nsec };
+/// An open descriptor's Meta: of the file itself, whatever its name points
+/// at by now.
+pub fn fdMeta(fd: std.c.fd_t) error{Unexpected}!Meta {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux) {
+        var buf: std.os.linux.Statx = undefined;
+        if (std.c.statx(fd, "", std.c.AT.EMPTY_PATH, STATX_WANT, &buf) != 0) return error.Unexpected;
+        return ofStatx(&buf);
     }
     var st: std.c.Stat = undefined;
     if (std.c.fstat(fd, &st) != 0) return error.Unexpected;
+    return ofStat(&st);
+}
+
+const STATX_WANT: std.os.linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .CTIME = true, .SIZE = true };
+
+fn ofStatx(buf: *const std.os.linux.Statx) Meta {
+    return .{ .dev = (@as(u64, buf.dev_major) << 32) | buf.dev_minor, .ino = buf.ino, .mode = buf.mode, .uid = buf.uid, .ctime_ns = @as(i128, buf.ctime.sec) * std.time.ns_per_s + buf.ctime.nsec, .size = buf.size };
+}
+
+fn ofStat(st: *const std.c.Stat) Meta {
     const ct = st.ctime();
-    return .{ .dev = @intCast(st.dev), .ino = @intCast(st.ino), .mode = @intCast(st.mode), .uid = @intCast(st.uid), .ctime_ns = @as(i128, ct.sec) * std.time.ns_per_s + ct.nsec };
+    return .{ .dev = @intCast(st.dev), .ino = @intCast(st.ino), .mode = @intCast(st.mode), .uid = @intCast(st.uid), .ctime_ns = @as(i128, ct.sec) * std.time.ns_per_s + ct.nsec, .size = @intCast(st.size) };
 }
 
 /// Why a file holding a secret can't be trusted, or null when it can: a

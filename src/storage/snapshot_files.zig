@@ -336,6 +336,9 @@ pub const Check = struct {
     /// Set by `putRoot`: the snapshots with a root above this one's index,
     /// which it left as they were.
     above: u32 = 0,
+    /// The snapshots a start found no good, by index: `putRoot` doesn't
+    /// count them among the two it keeps.
+    no_good: []const u64 = &.{},
 
     pub fn create(a: Allocator, root_bytes: []const u8) Error!*Check {
         const self = try a.create(Check);
@@ -346,6 +349,7 @@ pub const Check = struct {
         self.verifier = .{ .root = &self.root };
         self.next = 0;
         self.above = 0;
+        self.no_good = &.{};
         return self;
     }
 
@@ -417,11 +421,19 @@ pub fn putRoot(a: Allocator, shard_dir: []const u8, check: *Check, root_bytes: [
     if (stop == .before_retire) return;
 
     // The two newest with a root stay: this one and the one before it.
-    // After this one's root is on disk, never before.
+    // After this one's root is on disk, never before. One that can't be
+    // started from takes neither place, so it never costs a good one its
+    // own; it stays to be looked at until two good ones newer than it do,
+    // the two newest such at most, so a disk that damages every snapshot
+    // doesn't gather them.
+    //
+    // Any snapshot deleted here can be made again from the log, which is
+    // kept below it. Whatever comes to drop that log must revisit this.
     const listed = try list(a, o.snaps);
     defer a.free(listed);
     var kept: u32 = 0;
     var above: u32 = 0;
+    var no_good_kept: u32 = 0;
     var i = listed.len;
     while (i > 0) {
         i -= 1;
@@ -435,8 +447,11 @@ pub fn putRoot(a: Allocator, shard_dir: []const u8, check: *Check, root_bytes: [
             continue;
         }
         if (l.rooted and kept < 2) {
-            kept += 1;
-            continue;
+            const kind = if (std.mem.indexOfScalar(u64, check.no_good, l.s) != null) &no_good_kept else &kept;
+            if (kind.* < 2) {
+                kind.* += 1;
+                continue;
+            }
         }
         var ob: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
         if (removeAt(o.snaps, snapshot.dirName(&ob, l.s))) {
@@ -467,6 +482,35 @@ pub fn sweep(a: Allocator, shard_dir: []const u8) Error!void {
         any = true;
     }
     if (any) try sync(o.snaps, .snapshots_dir_synced);
+}
+
+/// What a snapshot's directory is called once set aside.
+pub const ASIDE_NAME_LEN = snapshot.DIR_NAME_LEN + ".aside.4294967295".len;
+
+fn isAside(name: []const u8) bool {
+    return name.len > snapshot.DIR_NAME_LEN and snapshot.parseDirName(name[0..snapshot.DIR_NAME_LEN]) != null and
+        std.mem.startsWith(u8, name[snapshot.DIR_NAME_LEN..], ".aside");
+}
+
+/// Renames the snapshot at `s` to `<s>.aside`, or the first free
+/// `<s>.aside.<n>` from 2: not a snapshot's name, so nothing lists it,
+/// starts from it or deletes it. On disk when this returns; the new name
+/// is in `out`.
+pub fn setAside(shard_dir: []const u8, s: u64, out: *[ASIDE_NAME_LEN + 1]u8) Error![]const u8 {
+    const o = try Open.init(shard_dir, false);
+    defer o.deinit();
+    var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
+    const name = snapshot.dirName(&nb, s);
+    var n: u32 = 1;
+    while (true) : (n += 1) {
+        const to = (if (n == 1) std.fmt.bufPrintSentinel(out, "{s}.aside", .{name}, 0) else std.fmt.bufPrintSentinel(out, "{s}.aside.{d}", .{ name, n }, 0)) catch unreachable;
+        // Looked for first: a rename takes the place of an empty directory.
+        if (c.faccessat(o.snaps, to, c.F_OK, c.AT.SYMLINK_NOFOLLOW) == 0) continue;
+        if (std.posix.errno(@as(c_int, -1)) != .NOENT) return failed();
+        if (c.renameat(o.snaps, name, o.snaps, to) != 0) return failed();
+        try sync(o.snaps, .snapshots_dir_synced);
+        return to;
+    }
 }
 
 /// Deletes the directory at `s` if it has no root: what a snapshot that
@@ -503,6 +547,248 @@ pub fn drop(a: Allocator, shard_dir: []const u8, from: u64, through: u64) Error!
     }
     try sync(o.snaps, .snapshots_dir_synced);
 }
+
+/// Reads a shard's snapshots at boot. Every descriptor, a directory's
+/// included, is checked before anything is read from it, and what is read
+/// comes from that descriptor: an owner and mode looked up by name could be
+/// another file's by the time it is opened.
+///
+/// What keeps others out is the owner-only data directory, held to here. The
+/// checksums have no key: they find damage, and tell one snapshot's piece
+/// from another's, but prove nothing against someone who can write here as
+/// this user.
+pub const Reader = struct {
+    shard: c.fd_t,
+    snaps: c.fd_t,
+    /// What the last `NotOurs` was about.
+    wrong: Wrong = .{},
+    /// Directories a salvage set aside, as `list` last counted them.
+    set_aside: u32 = 0,
+
+    pub const Error = error{
+        NotFound,
+        /// Not what this module makes: boot doesn't go on past it.
+        NotOurs,
+        /// No descriptors or memory left. It says nothing about the file.
+        Blocked,
+        /// The disk wouldn't give it.
+        Unreadable,
+        OutOfMemory,
+    };
+
+    pub const Why = enum {
+        not_a_directory,
+        not_a_file,
+        another_owner,
+        open_to_others,
+        no_access,
+
+        pub fn text(self: Why) []const u8 {
+            return switch (self) {
+                .not_a_directory => "is not a directory, or is a link",
+                .not_a_file => "is not a regular file, or is a link",
+                .another_owner => "belongs to another user",
+                .open_to_others => "can be read or written by other users",
+                .no_access => "can't be opened by this user",
+            };
+        }
+    };
+
+    pub const Wrong = struct {
+        why: Why = .no_access,
+        /// The snapshot it is in; 0 for `snapshots/` itself.
+        s: u64 = 0,
+        name_buf: [snapshot.DIR_NAME_LEN + 1]u8 = undefined,
+        name_len: u8 = 0,
+
+        /// The file within the snapshot; empty for its directory.
+        pub fn name(self: *const Wrong) []const u8 {
+            return self.name_buf[0..self.name_len];
+        }
+    };
+
+    const Kind = enum { dir, file };
+
+    /// `error.NotFound` when there is no `snapshots/`.
+    pub fn open(shard_dir: []const u8, wrong: *Wrong) Reader.Error!Reader {
+        var z: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (shard_dir.len >= z.len) return error.Unreadable;
+        @memcpy(z[0..shard_dir.len], shard_dir);
+        z[shard_dir.len] = 0;
+        var self: Reader = .{ .shard = -1, .snaps = -1 };
+        defer wrong.* = self.wrong;
+        // As `Open.init`: a link in the shard directory's own path is the
+        // operator's.
+        self.shard = c.openat(c.AT.FDCWD, &z, c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+        if (self.shard < 0) return self.refused(std.posix.errno(@as(c_int, -1)), .dir, 0, "");
+        errdefer _ = c.close(self.shard);
+        self.snaps = try self.openChecked(self.shard, snapshot.DIR, .dir, 0, "");
+        return self;
+    }
+
+    pub fn close(self: *Reader) void {
+        _ = c.close(self.snaps);
+        _ = c.close(self.shard);
+    }
+
+    /// `path` under `parent`, once it is seen to be ours.
+    fn openChecked(self: *Reader, parent: c.fd_t, path: [*:0]const u8, kind: Kind, s: u64, name: []const u8) Reader.Error!c.fd_t {
+        // Opening a pipe to read waits for a writer: never, at boot.
+        const fd = c.openat(parent, path, c.O{ .ACCMODE = .RDONLY, .DIRECTORY = kind == .dir, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true });
+        if (fd < 0) return self.refused(std.posix.errno(@as(c_int, -1)), kind, s, name);
+        errdefer _ = c.close(fd);
+        const meta = stdx.fs.fdMeta(fd) catch return error.Unreadable;
+        if (judge(&meta, c.geteuid(), kind)) |why| return self.notOurs(why, s, name);
+        return fd;
+    }
+
+    fn judge(meta: *const stdx.fs.Meta, euid: u32, kind: Kind) ?Why {
+        const want = if (kind == .dir) stdx.fs.Meta.IFDIR else stdx.fs.Meta.IFREG;
+        if (meta.mode & stdx.fs.Meta.IFMT != want) return if (kind == .dir) .not_a_directory else .not_a_file;
+        if (meta.uid != euid) return .another_owner;
+        if (meta.mode & 0o077 != 0) return .open_to_others;
+        return null;
+    }
+
+    fn notOurs(self: *Reader, why: Why, s: u64, name: []const u8) Reader.Error {
+        self.wrong = .{ .why = why, .s = s, .name_len = @intCast(name.len) };
+        @memcpy(self.wrong.name_buf[0..name.len], name);
+        return error.NotOurs;
+    }
+
+    fn refused(self: *Reader, e: std.posix.E, kind: Kind, s: u64, name: []const u8) Reader.Error {
+        return switch (e) {
+            .NOENT => error.NotFound,
+            .MFILE, .NFILE, .NOMEM, .NOBUFS, .AGAIN => error.Blocked,
+            // A link, the wrong kind, and a socket.
+            .LOOP, .MLINK, .NOTDIR, .NXIO, .OPNOTSUPP => self.notOurs(if (kind == .dir) .not_a_directory else .not_a_file, s, name),
+            .ACCES, .PERM => self.notOurs(.no_access, s, name),
+            else => error.Unreadable,
+        };
+    }
+
+    pub const Look = enum {
+        rooted,
+        /// Left by a snapshot that never finished.
+        none,
+        /// The disk wouldn't say.
+        unreadable,
+        /// No descriptors or memory left to say.
+        blocked,
+        /// It, or its root, isn't what this module makes: `wrong` says how
+        /// for the last one listed.
+        not_ours,
+    };
+
+    pub const Found = struct { s: u64, root: Look };
+
+    /// The snapshots there, by index, oldest first. Nothing in a root or a
+    /// piece is read. Unlike the writer's listing it passes over nothing: a
+    /// directory named as a snapshot that can't be opened may be the only
+    /// sign that the log lost entries, and one that can't doesn't hide the
+    /// rest.
+    pub fn list(self: *Reader, a: Allocator) Reader.Error![]Found {
+        var out: std.ArrayListUnmanaged(Found) = .empty;
+        errdefer out.deinit(a);
+        self.set_aside = 0;
+        const again = try self.openChecked(self.snaps, ".", .dir, 0, "");
+        defer _ = c.close(again);
+        const d: stdx.fs.Dir = .{ .handle = again };
+        var it = d.iterate();
+        const io = stdx.io.instance();
+        while (it.next(io) catch |err| return if (err == error.SystemResources) error.Blocked else error.Unreadable) |de| {
+            const s = snapshot.parseDirName(de.name) orelse {
+                if (isAside(de.name)) self.set_aside += 1;
+                continue;
+            };
+            try out.append(a, .{ .s = s, .root = self.look(s) });
+        }
+        std.mem.sort(Found, out.items, {}, struct {
+            fn lt(_: void, x: Found, y: Found) bool {
+                return x.s < y.s;
+            }
+        }.lt);
+        return out.toOwnedSlice(a);
+    }
+
+    fn look(self: *Reader, s: u64) Look {
+        var snap = self.at(s) catch |err| return failedLook(err);
+        defer snap.close();
+        const fd = self.openChecked(snap.dir, snapshot.ROOT, .file, s, snapshot.ROOT) catch |err| return failedLook(err);
+        _ = c.close(fd);
+        return .rooted;
+    }
+
+    fn failedLook(err: Reader.Error) Look {
+        return switch (err) {
+            error.NotFound => .none,
+            error.NotOurs => .not_ours,
+            error.Blocked, error.OutOfMemory => .blocked,
+            error.Unreadable => .unreadable,
+        };
+    }
+
+    /// The snapshot at `s`, its directory held open until `close`.
+    pub fn at(self: *Reader, s: u64) Reader.Error!At {
+        var nb: [snapshot.DIR_NAME_LEN + 1]u8 = undefined;
+        return .{ .reader = self, .s = s, .dir = try self.openChecked(self.snaps, snapshot.dirName(&nb, s), .dir, s, "") };
+    }
+
+    pub const At = struct {
+        reader: *Reader,
+        s: u64,
+        dir: c.fd_t,
+
+        pub fn close(self: *At) void {
+            _ = c.close(self.dir);
+        }
+
+        /// The root's bytes. Null for one too long to be a root: that is
+        /// damage, found before it is read into memory.
+        pub fn rootBytes(self: *At, a: Allocator) Reader.Error!?[]u8 {
+            const fd = try self.reader.openChecked(self.dir, snapshot.ROOT, .file, self.s, snapshot.ROOT);
+            defer _ = c.close(fd);
+            const meta = stdx.fs.fdMeta(fd) catch return error.Unreadable;
+            if (meta.size > MAX_ROOT) return null;
+            const buf = try a.alloc(u8, @intCast(meta.size));
+            errdefer a.free(buf);
+            if (try readInto(fd, buf) != buf.len) return error.Unreadable;
+            return buf;
+        }
+
+        /// Fills `out` from the start of piece `number`, as far as the file
+        /// goes, and says how long the file is.
+        pub fn readPiece(self: *At, number: u32, out: []u8) Reader.Error!u64 {
+            var pb: [snapshot.PIECE_NAME_LEN + 1]u8 = undefined;
+            const name = snapshot.pieceName(&pb, number);
+            const fd = try self.reader.openChecked(self.dir, name, .file, self.s, name);
+            defer _ = c.close(fd);
+            const meta = stdx.fs.fdMeta(fd) catch return error.Unreadable;
+            const want = out[0..@intCast(@min(out.len, meta.size))];
+            if (try readInto(fd, want) != want.len) return error.Unreadable;
+            return meta.size;
+        }
+    };
+
+    fn readInto(fd: c.fd_t, out: []u8) Reader.Error!usize {
+        var n: usize = 0;
+        while (n < out.len) {
+            const got = c.read(fd, out[n..].ptr, out.len - n);
+            if (got < 0) switch (std.posix.errno(@as(c_int, -1))) {
+                .INTR => continue,
+                .NOMEM, .NOBUFS => return error.Blocked,
+                else => return error.Unreadable,
+            };
+            if (got == 0) break;
+            n += @intCast(got);
+        }
+        return n;
+    }
+};
+
+/// More than any root holds: its lists are a few bytes for each piece,
+/// namespace and term.
+const MAX_ROOT = 64 << 20;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Tests
@@ -819,6 +1105,65 @@ test "snapshot files: a link planted for the snapshots directory, a snapshot's d
     try testing.expect(try td.exists("elsewhere/target", .{}));
 }
 
+test "snapshot files: one found no good takes neither place of the two kept, two such stay at most, and none once two good ones newer stand" {
+    const a = testing.allocator;
+    var td = try TestDir.init();
+    defer td.deinit();
+    // Written a generation at a time, each as a start would leave it.
+    const Run = struct {
+        fn put(t: *const TestDir, s: u64, no_good: []const u64) !void {
+            const bytes = try testSnapshot(t, s, 1, .before_rename);
+            defer a.free(bytes);
+            const check = try Check.create(a, bytes);
+            defer check.destroy(a);
+            check.no_good = no_good;
+            for (0..check.root.pieces.len) |i| try checkPiece(a, t.path, check, @intCast(i));
+            try putRoot(a, t.path, check, bytes, .never);
+        }
+        fn expect(t: *const TestDir, want: []const u64) !void {
+            const o = try Open.init(t.path, false);
+            defer o.deinit();
+            const listed = try list(a, o.snaps);
+            defer a.free(listed);
+            var got: [8]u64 = undefined;
+            for (listed, 0..) |l, i| got[i] = l.s;
+            try testing.expectEqualSlices(u64, want, got[0..listed.len]);
+        }
+    };
+    try Run.put(&td, 10, &.{});
+    try Run.put(&td, 20, &.{});
+    // 20 is no good: the good one before it stays, where 20 would have
+    // cost it its place.
+    try Run.put(&td, 30, &.{20});
+    try Run.expect(&td, &.{ 10, 20, 30 });
+    // Two good and newer stand: it goes, with the good one past its turn.
+    try Run.put(&td, 40, &.{20});
+    try Run.expect(&td, &.{ 30, 40 });
+    // Every one damaged, start after start: the two newest stay.
+    try Run.put(&td, 50, &.{ 30, 40 });
+    try Run.expect(&td, &.{ 30, 40, 50 });
+    try Run.put(&td, 60, &.{ 30, 40, 50 });
+    try Run.expect(&td, &.{ 40, 50, 60 });
+}
+
+test "snapshot files: one set aside keeps all it held under a free name, and nothing lists or deletes it" {
+    const a = testing.allocator;
+    var td = try TestDir.init();
+    defer td.deinit();
+    var nb: [ASIDE_NAME_LEN + 1]u8 = undefined;
+    for ([_][]const u8{ "00000000000000000010.aside", "00000000000000000010.aside.2", "00000000000000000010.aside.3" }) |want| {
+        a.free(try testSnapshot(&td, 10, 1, .never));
+        try testing.expectEqualStrings(want, try setAside(td.path, 10, &nb));
+        try testing.expect(!try td.exists("snapshots/00000000000000000010", .{}));
+    }
+    for ([_]u64{ 20, 30, 40 }) |s| a.free(try testSnapshot(&td, s, 1, .never));
+    try sweep(a, td.path);
+    for ([_][]const u8{ "", ".2", ".3" }) |n| for ([_][]const u8{ "root", "0000000000.piece" }) |f| {
+        try testing.expect(try td.exists("snapshots/00000000000000000010.aside{s}/{s}", .{ n, f }));
+    };
+    try testing.expectError(error.NotFound, setAside(td.path, 10, &nb));
+}
+
 test "snapshot files: a root's pieces are checked one a call, in order; one out of turn is refused, and no root is written while one is unchecked" {
     const a = testing.allocator;
     var td = try TestDir.init();
@@ -924,4 +1269,107 @@ test "snapshot files: begin at an index that already has a root takes nothing an
     try begin(a, td.path, 150);
     try testing.expect(try td.exists("snapshots/{d:0>20}", .{@as(u64, 150)}));
     try testing.expect(!try td.exists("snapshots/{d:0>20}/0000000000.piece", .{@as(u64, 150)}));
+}
+
+test "snapshot reader: lists what is there without passing over anything, and reads a root and a piece back" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    const a = testing.allocator;
+    var wrong: Reader.Wrong = .{};
+    try testing.expectError(error.NotFound, Reader.open(td.path, &wrong));
+
+    const bytes = try testSnapshot(&td, 100, 1, .never);
+    defer a.free(bytes);
+    a.free(try testSnapshot(&td, 200, 2, .before_rename));
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    // A name that isn't a snapshot's, such as one set aside, is no snapshot.
+    try testing.expectEqual(@as(c_int, 0), c.mkdir(try td.z(&buf, "snapshots/{d:0>20}.aside", .{@as(u64, 300)}), 0o755));
+
+    var r = try Reader.open(td.path, &wrong);
+    defer r.close();
+    const found = try r.list(a);
+    defer a.free(found);
+    try testing.expectEqualSlices(Reader.Found, &.{ .{ .s = 100, .root = .rooted }, .{ .s = 200, .root = .none } }, found);
+
+    var at = try r.at(100);
+    defer at.close();
+    const root = (try at.rootBytes(a)).?;
+    defer a.free(root);
+    try testing.expectEqualSlices(u8, bytes, root);
+    const len = try at.readPiece(0, &.{});
+    const piece = try a.alloc(u8, @intCast(len + 10));
+    defer a.free(piece);
+    try testing.expectEqual(len, try at.readPiece(0, piece));
+    try testing.expectError(error.NotFound, at.readPiece(9999, &.{}));
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
+
+test "snapshot reader: a directory, root or piece that is a link, the wrong kind, or open to others is not ours, and named" {
+    const a = testing.allocator;
+    const Case = enum { open_to_others, link, pipe };
+    const Place = enum { snaps, dir, root, piece };
+    for (std.enums.values(Place)) |place| for (std.enums.values(Case)) |case| {
+        var td = try TestDir.init();
+        defer td.deinit();
+        a.free(try testSnapshot(&td, 100, 1, .never));
+        var b1: [std.fs.max_path_bytes:0]u8 = undefined;
+        var b2: [std.fs.max_path_bytes:0]u8 = undefined;
+        const s: u64 = 100;
+        const path = switch (place) {
+            .snaps => try td.z(&b1, "snapshots", .{}),
+            .dir => try td.z(&b1, "snapshots/{d:0>20}", .{s}),
+            .root => try td.z(&b1, "snapshots/{d:0>20}/root", .{s}),
+            .piece => try td.z(&b1, "snapshots/{d:0>20}/0000000000.piece", .{s}),
+        };
+        switch (case) {
+            .open_to_others => try testing.expectEqual(@as(c_int, 0), c.chmod(path, if (place == .snaps or place == .dir) 0o750 else 0o640)),
+            .link, .pipe => {
+                // What it names is a good one, so only the link is wrong.
+                const moved = try td.z(&b2, "moved", .{});
+                try testing.expectEqual(@as(c_int, 0), c.rename(path, moved));
+                if (case == .link) {
+                    var rb: [std.fs.max_path_bytes]u8 = undefined;
+                    const ups = switch (place) {
+                        .snaps => "moved",
+                        .dir => "../moved",
+                        .root, .piece => "../../moved",
+                    };
+                    const to = try std.fmt.bufPrintSentinel(&rb, "{s}", .{ups}, 0);
+                    try testing.expectEqual(@as(c_int, 0), c.symlink(to, path));
+                } else try testing.expectEqual(@as(c_int, 0), mkfifo(path, 0o600));
+            },
+        }
+        var wrong: Reader.Wrong = .{};
+        var r = Reader.open(td.path, &wrong) catch |err| {
+            try testing.expectEqual(Place.snaps, place);
+            try testing.expectEqual(error.NotOurs, err);
+            try testing.expectEqual(if (case == .open_to_others) Reader.Why.open_to_others else .not_a_directory, wrong.why);
+            continue;
+        };
+        defer r.close();
+        try testing.expect(place != .snaps);
+        if (place == .piece) {
+            var at = try r.at(s);
+            defer at.close();
+            try testing.expectError(error.NotOurs, at.readPiece(0, &.{}));
+            try testing.expectEqualStrings("0000000000.piece", r.wrong.name());
+        } else {
+            const found = try r.list(a);
+            defer a.free(found);
+            try testing.expectEqualSlices(Reader.Found, &.{.{ .s = s, .root = .not_ours }}, found);
+            try testing.expectEqualStrings(if (place == .root) "root" else "", r.wrong.name());
+        }
+        try testing.expectEqual(s, r.wrong.s);
+        const kind: Reader.Why = if (place == .dir) .not_a_directory else .not_a_file;
+        try testing.expectEqual(if (case == .open_to_others) Reader.Why.open_to_others else kind, r.wrong.why);
+    };
+}
+
+test "snapshot reader: another user's file is not ours whatever its mode" {
+    const file = stdx.fs.Meta.IFREG;
+    const meta: stdx.fs.Meta = .{ .dev = 1, .ino = 1, .mode = file | 0o600, .uid = 501, .ctime_ns = 0 };
+    try testing.expectEqual(@as(?Reader.Why, null), Reader.judge(&meta, 501, .file));
+    try testing.expectEqual(@as(?Reader.Why, .another_owner), Reader.judge(&meta, 502, .file));
+    try testing.expectEqual(@as(?Reader.Why, .not_a_directory), Reader.judge(&meta, 501, .dir));
 }

@@ -14,6 +14,9 @@ const SegmentWriter = @import("../storage/ual/writer.zig").SegmentWriter;
 const SegmentReader = @import("../storage/ual/reader.zig").SegmentReader;
 const repair = @import("repair.zig");
 const apply_marker = @import("apply_marker.zig");
+const snapshot_boot = @import("snapshot_boot.zig");
+const snapshot_files = @import("../storage/snapshot_files.zig");
+const data_format = @import("data_format.zig");
 
 const Entry = entry_mod.Entry;
 
@@ -420,6 +423,11 @@ pub fn readable(allocator: std.mem.Allocator, dir: []const u8) !Readable {
                 r.stop("segment {s} holds entry {d} where {d} was next", .{ name, e.header.index, next });
                 break :walk;
             }
+            // As a start does: no whole-file checksum covers an unsealed one.
+            if (!opened.reader.header.sealed()) e.validate() catch |err| {
+                r.stop("segment {s} holds an entry at byte {d} that fails its check ({s})", .{ name, offset, @errorName(err) });
+                break :walk;
+            };
             try r.note(allocator, &e, etype);
             r.through = next;
             next += 1;
@@ -445,11 +453,14 @@ pub fn readable(allocator: std.mem.Allocator, dir: []const u8) !Readable {
         var offset: usize = 0;
         const data_len = opened.reader.data_end - opened.reader.data_start;
         while (offset < data_len) {
-            const e = opened.reader.readEntryAt(offset) orelse {
+            const read = opened.reader.readEntryAt(offset);
+            const whole = if (read) |*e| opened.reader.header.sealed() or if (e.validate()) |_| true else |_| false else false;
+            if (!whole) {
                 r.config_unknown = true;
                 if (f.holds_skip) r.skips_unread = true;
                 break;
-            };
+            }
+            const e = read.?;
             offset += e.totalSize();
             if (e.header.index <= r.through or e.header.index > end) continue;
             const etype = std.enums.fromInt(entry_mod.EntryType, e.header.entry_type) orelse continue;
@@ -471,13 +482,61 @@ pub fn lostAfter(r: *const Readable, after: u64) Lost {
     };
 }
 
-pub const SalvageCutError = error{ NoLog, KeepsNothing, PastReadable, NothingToCut, PendingCutLower };
+/// What a cut after `after` drops, for the operator. Where a header won't
+/// read there is no count: the few the others account for, or none, would
+/// read as all there is to lose.
+pub fn lossText(buf: []u8, r: *const Readable, after: u64, shard: u16) []const u8 {
+    const lost = lostAfter(r, after);
+    if (!lost.at_least) return std.fmt.bufPrint(buf, "this drops {d} entries, {d} to {d}, from shard {d}, {d} of them committed as last flushed.", .{ lost.entries, after + 1, r.last_index, shard, lost.committed }) catch unreachable;
+    const unknown = "a segment's header can't be read, so an unknown number of entries from index {d} on are lost from shard {d}, committed ones possibly among them.";
+    if (lost.entries == 0) return std.fmt.bufPrint(buf, unknown, .{ after + 1, shard }) catch unreachable;
+    return std.fmt.bufPrint(buf, unknown ++ " The headers that read put it at {d} or more, {d} or more of them committed.", .{ after + 1, shard, lost.entries, lost.committed }) catch unreachable;
+}
 
-/// Drop every entry above `after` from the stopped shard `shard` in `dir`,
-/// and clear the marker records that name one. `r` is `readable(dir)`.
-/// Returns the marker records it cleared.
-pub fn salvage(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *const Readable, after: u64) !apply_marker.Held {
-    try checkSalvage(r, after);
+pub const Aside = snapshot_boot.Aside;
+
+/// The stopped shard's snapshots a salvage after `after` sets aside: each
+/// would keep the shard offline. Changes nothing; free the list.
+pub fn snapshotsToSetAside(allocator: std.mem.Allocator, dir: []const u8, shard: u16, after: u64) !snapshot_boot.Asides {
+    var segs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const segs = try std.fmt.bufPrint(&segs_buf, "{s}/segs", .{dir});
+    var writer = SegmentWriter.init(allocator, 0);
+    defer writer.deinit();
+    var dl = try durable_log_mod.DurableLog.init(allocator, &writer, segs);
+    defer dl.deinit();
+    _ = try dl.recoverActive();
+    const Look = struct {
+        dl: *durable_log_mod.DurableLog,
+        arena: []u8,
+        fn entryAt(ctx: *anyopaque, index: u64) durable_log_mod.DurableLog.EntryLook {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.dl.entryAt(index, self.arena);
+        }
+    };
+    const arena = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(arena);
+    var look: Look = .{ .dl = &dl, .arena = arena };
+    return snapshot_boot.toSetAside(allocator, dir, shard, data_format.CURRENT, after, .{ .ctx = &look, .last = after, .entryAt = Look.entryAt });
+}
+
+pub const SalvageCutError = error{ NoLog, NoLogButSnapshots, KeepsNothing, PastReadable, NothingToCut, PendingCutLower };
+
+pub const Salvage = enum {
+    cut,
+    /// The log ends at `after` and reads whole: only its snapshots are in
+    /// the way.
+    aside_only,
+};
+
+/// Set `asides` aside, then drop every entry above `after` from the stopped
+/// shard `shard` in `dir`, and clear the marker records that name one. `r`
+/// is `readable(dir)`, `asides` the list of `snapshotsToSetAside`. Returns
+/// the marker records it cleared.
+///
+/// The snapshots go first: cut first and stopped there, the shard could not
+/// start. Stopped anywhere, a second run finishes.
+pub fn salvage(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *const Readable, after: u64, asides: []const snapshot_boot.Aside) !apply_marker.Held {
+    const what = try checkSalvage(r, after, asides.len > 0);
     var segs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const segs = try std.fmt.bufPrint(&segs_buf, "{s}/segs", .{dir});
     var writer = SegmentWriter.init(allocator, 0);
@@ -487,6 +546,13 @@ pub fn salvage(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *co
     // What a boot would make of the active segment, first: its mark may
     // be behind entries a crash left synced.
     _ = try dl.recoverActive();
+    // Refused with nothing renamed.
+    if (what == .cut) _ = try dl.salvageCut(after);
+    for (asides) |x| {
+        var name: [snapshot_files.ASIDE_NAME_LEN + 1]u8 = undefined;
+        _ = snapshot_files.setAside(dir, x.s, &name) catch return error.SnapshotNotSetAside;
+    }
+    if (what == .aside_only) return apply_marker.clearAbove(dir, shard, after);
     try dl.salvageAfter(after);
     // Read back strictly: nothing past the cut, and no commit past it.
     for (try dl.segments()) |f| if (f.last_index > after) return error.SalvageIncomplete;
@@ -494,13 +560,20 @@ pub fn salvage(allocator: std.mem.Allocator, dir: []const u8, shard: u16, r: *co
     return apply_marker.clearAbove(dir, shard, after);
 }
 
-/// Whether a salvage may cut `r` after `after`.
-pub fn checkSalvage(r: *const Readable, after: u64) SalvageCutError!void {
-    if (r.last_index == 0 and r.unreadable_headers == 0) return error.NoLog;
+/// What a salvage of `r` after `after` does, or why it may not. `asides`:
+/// there are snapshots to set aside, which is something to do even where
+/// nothing is cut. A log that lost its tail, or all of it, reads whole as
+/// far as it goes, and only they keep the shard offline.
+pub fn checkSalvage(r: *const Readable, after: u64, asides: bool) SalvageCutError!Salvage {
+    if (r.last_index == 0 and r.unreadable_headers == 0) {
+        if (!asides) return error.NoLog;
+        return if (after == 0) .aside_only else error.NoLogButSnapshots;
+    }
     if (after == 0) return error.KeepsNothing;
     if (r.pending_cut) |j| if (after > j) return error.PendingCutLower;
     if (after > r.through) return error.PastReadable;
-    if (after >= r.last_index and r.unreadable_headers == 0) return error.NothingToCut;
+    if (after >= r.last_index and r.unreadable_headers == 0) return if (asides and r.damage() == null) .aside_only else error.NothingToCut;
+    return .cut;
 }
 
 // ─── Retired secrets ─────────────────────────────────────────────────────────
@@ -806,7 +879,7 @@ test "offline: salvage reads up to a header that won't read, counts what lies pa
     try testing.expectEqual(@as(u64, 5), lost.committed);
     try testing.expect(lost.at_least);
     // At or past the damage: refused, not clamped.
-    try testing.expectError(error.PastReadable, checkSalvage(&r, 4));
+    try testing.expectError(error.PastReadable, checkSalvage(&r, 4, false));
 
     const crashed = kvEntries(7, 1)[0];
     try apply_marker.writeCrashForTest(dir, 2, &crashed, apply_marker.build_name);
@@ -815,7 +888,7 @@ test "offline: salvage reads up to a header that won't read, counts what lies pa
         defer m.close();
         m.halted(5, 1, 0);
     }
-    const cleared = try salvage(testing.allocator, dir, 2, &r, 2);
+    const cleared = try salvage(testing.allocator, dir, 2, &r, 2, &.{});
     try testing.expectEqual(@as(u64, 7), cleared.crash.?.index);
     try testing.expectEqual(@as(u64, 5), cleared.halt.?.index);
     const held = apply_marker.read(dir, 2);
@@ -838,8 +911,8 @@ test "offline: salvage stops at a segment whose entries fail their checksum, and
     defer r.deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 4), r.through);
     try testing.expect(r.damage() == null);
-    try testing.expectError(error.NothingToCut, checkSalvage(&r, 4));
-    try checkSalvage(&r, 3);
+    try testing.expectError(error.NothingToCut, checkSalvage(&r, 4, false));
+    try testing.expectEqual(Salvage.cut, try checkSalvage(&r, 3, false));
 
     try damageSegment(dir, 3, @import("../storage/ual/segment.zig").HEADER_SIZE + 2);
     r.deinit(testing.allocator);
@@ -849,7 +922,7 @@ test "offline: salvage stops at a segment whose entries fail their checksum, and
     const lost = lostAfter(&r, 2);
     try testing.expectEqual(@as(u64, 2), lost.entries);
     try testing.expect(!lost.at_least);
-    _ = try salvage(testing.allocator, dir, 0, &r, 2);
+    _ = try salvage(testing.allocator, dir, 0, &r, 2, &.{});
     try testing.expectEqual(@as(u64, 2), (try summarizeDir(testing.allocator, dir)).last_index);
 }
 
@@ -872,8 +945,8 @@ test "offline: salvage keeps a lower pending cut and refuses one above it" {
     try testing.expectEqual(@as(u64, 4), r.last_index);
     // Committed as far as the pending cut keeps.
     try testing.expectEqual(@as(u64, 4), r.commit);
-    try testing.expectError(error.PendingCutLower, checkSalvage(&r, 5));
-    _ = try salvage(testing.allocator, dir, 0, &r, 3);
+    try testing.expectError(error.PendingCutLower, checkSalvage(&r, 5, false));
+    _ = try salvage(testing.allocator, dir, 0, &r, 3, &.{});
     const after = try summarizeDir(testing.allocator, dir);
     try testing.expectEqual(@as(u64, 3), after.last_index);
     try testing.expect(!after.truncation_pending);
@@ -955,7 +1028,7 @@ test "offline: salvage sees a config past the damage, and refuses a cut that kee
     try testing.expectEqual(@as(u64, 2), r.through);
     try testing.expect(r.saw_config);
     try testing.expect(r.config_unknown); // the damaged header itself
-    try testing.expectError(error.KeepsNothing, checkSalvage(&r, 0));
+    try testing.expectError(error.KeepsNothing, checkSalvage(&r, 0, false));
 }
 
 test "offline: inspect after a crash that lost the active segment's mark reports every entry, as a boot would" {
@@ -998,4 +1071,47 @@ test "offline: inspect after a crash that lost the active segment's mark reports
     }
     const sum = try summarizeDir(testing.allocator, dir);
     try testing.expectEqual(@as(u64, 6), sum.last_index);
+}
+
+test "offline: what a cut drops is counted and named, and said to be unknown where a header won't read" {
+    var buf: [400]u8 = undefined;
+    var r: Readable = .{ .last_index = 9, .commit = 8 };
+    try testing.expectEqualStrings("this drops 6 entries, 4 to 9, from shard 2, 5 of them committed as last flushed.", lossText(&buf, &r, 3, 2));
+    r.unreadable_headers = 1;
+    const some = lossText(&buf, &r, 3, 2);
+    try testing.expect(std.mem.startsWith(u8, some, "a segment's header can't be read, so an unknown number of entries from index 4 on are lost from shard 2"));
+    try testing.expect(std.mem.endsWith(u8, some, "at 6 or more, 5 or more of them committed."));
+    // The newest segment's: no header says anything was lost.
+    const none = lossText(&buf, &r, 9, 2);
+    try testing.expect(std.mem.indexOf(u8, none, "an unknown number of entries from index 10 on are lost") != null);
+    try testing.expect(std.mem.indexOf(u8, none, " 0 ") == null);
+    // Every number at its longest fits.
+    r.last_index = std.math.maxInt(u64);
+    r.commit = std.math.maxInt(u64);
+    _ = lossText(&buf, &r, 1, std.math.maxInt(u16));
+    r.unreadable_headers = 0;
+    _ = lossText(&buf, &r, 1, std.math.maxInt(u16));
+}
+
+test "offline: a newest segment cut short in its header is a loss of unknown size, never of none" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, testing.allocator, ".");
+    defer testing.allocator.free(dir);
+    try writeLog(dir, &kvEntries(1, 3), 3);
+    try writeLog(dir, &kvEntries(4, 1), 4);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/segs/{d:0>10}.flseg", .{ dir, 4 });
+    defer testing.allocator.free(path);
+    {
+        // The one `writeLog` made.
+        stdx.fs.closeFile(try stdx.fs.openFile(path, .{}));
+        const file = try stdx.fs.createFile(path, .{});
+        defer stdx.fs.closeFile(file);
+        try stdx.fs.writeAll(file, "FLSG");
+    }
+    var r = try readable(testing.allocator, dir);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(Salvage.cut, try checkSalvage(&r, r.through, false));
+    var buf: [400]u8 = undefined;
+    try testing.expectEqualStrings("a segment's header can't be read, so an unknown number of entries from index 4 on are lost from shard 0, committed ones possibly among them.", lossText(&buf, &r, r.through, 0));
 }
