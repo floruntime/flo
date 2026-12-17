@@ -12235,6 +12235,21 @@ test "a step's wait for room: a call given up is counted once, when the step tha
     try testing.expectEqual(@as(u64, 1), m.calls_gave_up_runs_total.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), m.calls_gave_up_memory_total.load(.monotonic));
 
+    // Its failure runs another step at once, whose own steps count nothing.
+    var f: RoomTest = .{};
+    try f.init("{\"kind\":\"Workflow\",\"name\":\"room-wf\",\"version\":\"1.0.0\"," ++
+        "\"start\":{\"run\":\"@workflow/kid-wf\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"after\"}}," ++
+        "\"steps\":{\"after\":{\"run\":\"@actions/step-b\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}}");
+    defer f.deinit();
+    f.begin();
+    while (!std.mem.eql(u8, f.call().?.target, "step-b")) try f.next();
+    try testing.expectEqual(@as(usize, 1), f.events("child_refused", "for room"));
+    const rev = f.handler.appliedRun(RoomTest.KEY).?.rev;
+    for (0..4) |_| try f.next();
+    try testing.expect(f.handler.appliedRun(RoomTest.KEY).?.rev > rev);
+    try testing.expectEqual(WorkflowHandler.RunStatus.waiting, f.status());
+    try testing.expectEqual(@as(u64, 1), f.registry.workflow.calls_gave_up_runs_total.load(.monotonic));
+
     // A plan's first of two executors doesn't wait for memory; its last does.
     var p: RoomTest = .{};
     try p.init("{\"kind\":\"Workflow\",\"name\":\"room-wf\",\"version\":\"1.0.0\",\"plans\":{\"p\":{\"executors\":[" ++
