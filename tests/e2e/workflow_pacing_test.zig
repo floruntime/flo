@@ -809,7 +809,16 @@ fn tick16Case(ctx: *stdx.testing.TestContext) !void {
     const laps = try timerLoop(ctx, "tick16", 1, 16);
     if (!try reachedPace("1 ms timer loop at 16 a second", laps, atRate(16, 16, 1500), true)) return;
     var sb: [4096]i64 = undefined;
-    const stamps = try stampsOf(ctx, "tick16", "signal_timeout", &sb);
+    // The sample comes about 40 laps in, just what `everyLapPaced` needs, so
+    // a fast machine can read one short. From 44 on, one late lap doesn't
+    // decide it either. The run ends at about 48: only one whose laps come
+    // late is still short after 2 s more, and it is judged as it stands.
+    const sampled = stdx.time.monotonicMs();
+    var stamps = try stampsOf(ctx, "tick16", "signal_timeout", &sb);
+    while (stamps.len < 44 and stdx.time.monotonicMs() - sampled < 2_000) {
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+        stamps = try stampsOf(ctx, "tick16", "signal_timeout", &sb);
+    }
     var gb: [4096]i64 = undefined;
     const gap = medianGap(stamps, 32, &gb);
     std.debug.print("1 ms timer loop at 16 a second: median {d} ms between laps past its first 32\n", .{gap});
