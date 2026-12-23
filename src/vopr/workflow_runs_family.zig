@@ -1530,8 +1530,9 @@ pub const Made = struct { entry_type: EntryType, payload: []const u8 };
 /// at a run's rev (some at one another leader moved past, some carrying
 /// enough events that a run's history passes what it keeps, some waiting
 /// or calling, some taking a call's end before it has one), child calls
-/// and refusals, a call's answers, and cancels of runs it holds.
-pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
+/// and refusals, a call's answers, and cancels of runs it holds. `store` is
+/// the leader's, for how near its share it stands.
+pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store_mod.Store) ?Made {
     const l = &leader.ledger;
     // The runs as the leader holds them, so most entries find what they
     // name: a free id for a start, a pending parent for its child's start,
@@ -1579,6 +1580,20 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
         const before = if (r.boolean()) latest + 1 else latest - @as(i64, r.uintLessThan(u8, 50));
         const p = ae.RunsDelete.encodeInto(buf, .{ .ns = NS.int(), .owner = NAMES[w], .before_ms = before, .runs = .{ .bytes = list[0..at], .count = n }, .orphans = .{ .bytes = "", .count = 0 } }) catch return null;
         return .{ .entry_type = .workflow_runs_delete, .payload = p };
+    }
+    // Under a share only, so no other draws from the stream move: near it, a
+    // waiting run's own signal, which is taken past the share within the
+    // slack. Left to the draws below, a swarm seldom meets both at once.
+    if (nearShare(store)) {
+        var waits: Pick = .{};
+        for (live.ids[0..live.n]) |i| {
+            const run = l.runs[i].?;
+            if (run.wait.wait == .signal and run.held_n < SIGNAL_BOUND) waits.add(i);
+        }
+        if (waits.n > 0 and r.uintLessThan(u8, 100) < WAKE_NEAR_SHARE_PERCENT) {
+            const c = waits.at(r);
+            return signalOf(r, buf, &kb, c, l.runs[c].?.wait.on);
+        }
     }
     const roll = r.uintLessThan(u8, 100);
     // The live run holding the most signals: pressed on until it holds as
@@ -1669,9 +1684,7 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
         if (l.runs[c]) |run| if (run.wait.wait == .signal and r.uintLessThan(u8, 100) < 60) {
             ty = run.wait.on;
         };
-        var sb: [64]u8 = undefined;
-        const value = rm.Signal.encodeInto(&sb, .{ .type = ty, .payload = SIG_PAYLOADS[r.uintLessThan(usize, SIG_PAYLOADS.len)] }) catch return null;
-        return command(buf, .workflow_signal, view_mod.idKey(&kb, NS, RUNS[c]) catch unreachable, value);
+        return signalOf(r, buf, &kb, c, ty);
     }
     // A completion names a run the leader holds, and its workflow.
     if (roll < 68 and held.n > 0) {
@@ -1744,6 +1757,22 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
     const rate: ?[]const u8 = if (rate_roll < 20) null else if (rate_roll < 80) rb[0..5] else if (rate_roll < 96) rb[0 .. 1 + rr.uintLessThan(usize, rm.MAX_START_RATE)] else rb[0..];
     var vb: [180]u8 = undefined;
     return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at, rate));
+}
+
+/// How often an entry made near the share is a waiting run's own signal.
+const WAKE_NEAR_SHARE_PERCENT: u8 = 25;
+
+/// Whether `store` has a share bound and is within about one signal of it.
+fn nearShare(store: *store_mod.Store) bool {
+    const b = settings.boundShare(.{ .store = store }) orelse return false;
+    return pool.useOf(store) +| 1024 > b.share_bytes;
+}
+
+/// A signal of type `ty` to run `c`.
+fn signalOf(r: std.Random, buf: []u8, kb: []u8, c: usize, ty: []const u8) ?Made {
+    var sb: [64]u8 = undefined;
+    const value = rm.Signal.encodeInto(&sb, .{ .type = ty, .payload = SIG_PAYLOADS[r.uintLessThan(usize, SIG_PAYLOADS.len)] }) catch return null;
+    return command(buf, .workflow_signal, view_mod.idKey(kb, NS, RUNS[c]) catch unreachable, value);
 }
 
 /// A callee's answer to a call (a reply or its end), its step's retry, or
