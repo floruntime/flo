@@ -25657,10 +25657,11 @@ test "Shard: a held history request whose chunk finds no room, or a disk that ca
     try Send.ok(s, conn, pair[1], &buf, &one, .workflow_create, 1, "gate", def);
     const named = [_]u8{ 0, 0, 0, 1, 2, 0, 'r', '1' };
     try Send.ok(s, conn, pair[1], &buf, &one, .workflow_start, 2, "gate", &named);
-    var sig: [2 + 1000]u8 = undefined;
-    std.mem.writeInt(u16, sig[0..2], 1000, .little);
+    // Three chunks of its events on the lane.
+    var sig: [2 + 256]u8 = undefined;
+    std.mem.writeInt(u16, sig[0..2], 256, .little);
     @memset(sig[2..], 'x');
-    for (0..10) |i| try Send.ok(s, conn, pair[1], &buf, &one, .workflow_signal, 3 + i, "r1", &sig);
+    for (0..40) |i| try Send.ok(s, conn, pair[1], &buf, &one, .workflow_signal, 100 + i, "r1", &sig);
     for (0..8) |_| {
         s.tickChannels();
         _ = s.drainInbox();
@@ -30009,7 +30010,8 @@ test "Shard: a leader that built its workflow caches while halted keeps what app
         .caller_slot = 0,
         .workflow = "wf",
         .ends = 0,
-        .has_output = false,
+        .takes_result = false,
+        .output_of = .none,
         .output = "",
         .call = "",
         .end_paced_ms = 0,
@@ -30901,6 +30903,46 @@ test "queues: a dequeue with block_ms 0 answers at once with none; one that wait
     } else return error.TestUnexpectedResult;
     const v = try QueuesTest.gotOf(got.data);
     try std.testing.expectEqualStrings("woken", v.payloadOf(0));
+}
+
+test "queues: an empty dequeue is counted only for a queue that exists" {
+    var registry = MetricsRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    var t: QueuesTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s = &t.a.shard;
+    s.setMetricsRegistry(&registry);
+
+    // One that exists: counted, with its only message leased out.
+    try t.enqueue("a");
+    try std.testing.expectEqual(@as(u32, 1), (try t.dequeue("c1", 1, null, false)).count);
+    try std.testing.expectEqual(@as(u32, 0), (try t.dequeue("c1", 1, null, false)).count);
+    const q = try registry.registerQueue("default", "q");
+    try std.testing.expectEqual(@as(u64, 1), q.snapshot().dequeue_messages_total);
+    try std.testing.expectEqual(@as(u64, 1), q.snapshot().dequeue_empty_total);
+    try std.testing.expectEqual(@as(usize, 1), registry.queueCount());
+
+    // Ones that don't: answered empty, and nothing is kept for them.
+    var b: [QueuesTest.Dequeue.request.max_size]u8 = undefined;
+    var name_buf: [16]u8 = undefined;
+    const at_once = try QueuesTest.Dequeue.request.encodeInto(&b, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = 0, .ack = false });
+    for (0..1000) |i| {
+        const resp = try t.a.ok(.queue_dequeue, try std.fmt.bufPrint(&name_buf, "none-{d}", .{i}), at_once);
+        try std.testing.expectEqual(@as(u32, 0), (try QueuesTest.gotOf(resp.data)).count);
+    }
+    try std.testing.expectEqual(@as(usize, 1), registry.queueCount());
+
+    // Nor for one that waits and times out.
+    const waits = try QueuesTest.Dequeue.request.encodeInto(&b, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = 1, .ack = false });
+    try t.a.feed(.queue_dequeue, "none-waiting", waits);
+    try std.testing.expectEqual(@as(u16, 1), s.waiter_pool.countByKind(.queue_dequeue));
+    s.waiter_pool.waiters[0].expires_at_ms = 0;
+    s.waiter_pool.expireTimeouts(handleWaiterTimeout, @ptrCast(s));
+    const resp = try nextAnswer(t.a.c, s, &t.a.out);
+    try std.testing.expectEqual(t.a.next_id, resp.header.request_id);
+    try std.testing.expectEqual(@as(u32, 0), (try QueuesTest.gotOf(resp.data)).count);
+    try std.testing.expectEqual(@as(usize, 1), registry.queueCount());
 }
 
 test "queues: a dequeue waiting on a queue is answered when a sink's enqueue parked under it is unparked" {
@@ -41359,7 +41401,8 @@ fn proposeCallOf(s: *Shard, kind: action_entries.CallKind, target: []const u8, w
         .caller_slot = calls_machine.callerSlot(.default, workflow),
         .workflow = workflow,
         .ends = 0,
-        .has_output = false,
+        .takes_result = false,
+        .output_of = .none,
         .output = "",
         .call = call,
         .end_paced_ms = 0,
@@ -43373,13 +43416,14 @@ test "Shard: a workflow run's history read waits while its chunks are on the his
     try ParkTest.ack(&shard);
     try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
-    // Signals it doesn't wait on, each event about a kilobyte: a chunk is
-    // sent, and stays on the lane until the channel ticks.
-    var sig: [2 + 1000]u8 = undefined;
-    std.mem.writeInt(u16, sig[0..2], 1000, .little);
+    // Signals it doesn't wait on, of the longest type, their events past a
+    // chunk's size: one is sent, and stays on the lane until the channel ticks.
+    const SIGNALS = 16;
+    var sig: [2 + 256]u8 = undefined;
+    std.mem.writeInt(u16, sig[0..2], 256, .little);
     @memset(sig[2..], 'x');
-    for (0..4) |i| {
-        shard.runRequest(conn, try ParkTest.request(.workflow_signal, 3 + i, "a", "r1", &sig, ""), .client);
+    for (0..SIGNALS) |i| {
+        shard.runRequest(conn, try ParkTest.request(.workflow_signal, 100 + i, "a", "r1", &sig, ""), .client);
         try ParkTest.ack(&shard);
         try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
         try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
@@ -43401,12 +43445,12 @@ test "Shard: a workflow run's history read waits while its chunks are on the his
     try std.testing.expectEqual(@as(u64, 9), one[0].header.request_id);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
     var hd: schema.Diagnostic = .{};
-    try std.testing.expectEqual(@as(u32, 5), (try history_read.Response.decodeAll(one[0].data, &hd)).events.count);
+    try std.testing.expectEqual(@as(u32, 1 + SIGNALS), (try history_read.Response.decodeAll(one[0].data, &hd)).events.count);
     // Asked again, it answers at once.
     shard.runRequest(conn, try ParkTest.request(.workflow_history, 10, "a", "r1", limit, ""), .client);
     try std.testing.expectEqual(@as(u16, 0), shard.waiter_pool.countByKind(.history_read));
     try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
-    try std.testing.expectEqual(@as(u32, 5), (try history_read.Response.decodeAll(one[0].data, &hd)).events.count);
+    try std.testing.expectEqual(@as(u32, 1 + SIGNALS), (try history_read.Response.decodeAll(one[0].data, &hd)).events.count);
 }
 
 test "Shard: a workflow run's delete is refused while it runs; once it ended, its status and history answer not found and its id starts a new run" {

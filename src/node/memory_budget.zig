@@ -131,7 +131,7 @@ const SEND_ROWS_BYTES: u64 = 3 * pool.RESIDENT_RECORD + channels.OUT_KEY + chann
 /// type; the run's own fields only shrink as its wait clears. The wake
 /// slack holds at least one.
 const MAX_WAKE_BYTES: u64 = pool.RESIDENT_RECORD + WorkflowHandler.MAX_START_KEY + 2 + 8 + runs_machine.Sig.max_size +
-    hp.recordBound("signal_received".len, runs_machine.MAX_NAME, 0) + hp.recordBound("signal_matched".len, runs_machine.MAX_NAME, 0);
+    hp.recordBound("signal_received".len, runs_machine.MAX_SIGNAL_TYPE, 0) + hp.recordBound("signal_matched".len, runs_machine.MAX_SIGNAL_TYPE, 0);
 
 comptime {
     std.debug.assert(start_verdict.WAKE_SLACK_BYTES >= MAX_WAKE_BYTES);
