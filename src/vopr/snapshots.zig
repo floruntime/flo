@@ -121,7 +121,11 @@ pub const Snapshot = struct {
                 .refused => |why| return .{ .refused = why },
                 .not_ours => return .not_ours,
             };
-            if (try load.check(arena, root, log, &NO_SKIPS, st.source())) |why| return .{ .refused = why };
+            const refused = load.check(arena, root, log, &NO_SKIPS, st.source()) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Blocked, error.NotOurs, error.Cancelled => unreachable, // `read` gives none
+            };
+            if (refused) |why| return .{ .refused = why };
         }
         return .{ .roots = roots };
     }
