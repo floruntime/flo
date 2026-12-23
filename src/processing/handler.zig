@@ -3305,7 +3305,7 @@ const JobsTest = struct {
     }
 
     fn submit(t: *JobsTest, key: []const u8, status: ProcessingHandler.JobStatus, yaml: []const u8, stamp_ms: u64) persistence_mod.ApplyError!Result {
-        var buf: [1024]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         return t.applyIn(.processing_submit, .default, key, testSubmitValue(&buf, status, yaml), stamp_ms);
     }
 
@@ -4090,13 +4090,15 @@ test "ProcessingHandler: a stored job naming more tags than a record carries sta
     defer t.deinit();
     for ([_]usize{ 32, 33 }, [_][]const u8{ "job-fits", "job-past" }) |n, id| {
         var w: std.Io.Writer = .fixed(&yaml_buf);
-        try w.writeAll("kind: Processing\nname: tagged\nsources: [{stream: {name: in}}]\nsinks:\n");
-        for (0..n) |i| try w.print("  - {{match: t{d}, stream: {{name: o{d}}}}}\n", .{ i, i });
+        try w.writeAll("kind: Processing\nname: tagged\nsources: [{stream: {name: in}}]\nsinks: [");
+        for (0..n) |i| try w.print("{{match: t{d}, stream: {{name: o{d}}}}}, ", .{ i, i });
+        try w.writeAll("]\n");
         _ = try t.submit(id, .running, w.buffered(), 1);
     }
     t.reconcile();
     try std.testing.expectEqual(ProcessingHandler.JobStatus.running, t.job("job-fits").?.status);
     try std.testing.expectEqual(ProcessingHandler.JobStatus.failed, t.job("job-past").?.status);
+    try std.testing.expect(std.mem.indexOf(u8, t.job("job-past").?.failure_owned, "\"t32\" is one too many") != null);
     try std.testing.expect(t.h.pipelines.contains("job-fits"));
     try std.testing.expect(!t.h.pipelines.contains("job-past"));
     // Each sink of the one that runs asks for a tag: none takes every record.
