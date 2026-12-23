@@ -129,15 +129,18 @@ pub const DurableLog = struct {
     /// Flushes appended, and segments created, for tests and benches.
     appends: u64 = 0,
     creates: u64 = 0,
-    /// Time this log's thread has spent writing, syncing, creating, renaming
-    /// and deleting files in a flush, or in finishing a cut one owes: it
-    /// tells a flush the disk held from one its own work held. Each call is
-    /// counted once, whether it fails or not. Not counted: reads (a listing,
-    /// a segment reopened, the bytes a seal sums), encoding, and a segment
-    /// the cut rewrites, which is both and its writes too; nor a cut made
-    /// outside a flush. A thread given no CPU inside a call looks like a
-    /// slow disk here.
+    /// Time this log's thread has spent in the disk calls a flush makes:
+    /// writing, syncing, creating, renaming and deleting files. It tells a
+    /// flush the disk held from one its own work held. Each call is counted
+    /// once, whether it fails or not. Of a cut, made in a flush or not, only
+    /// the deletes, their directory sync, clearing the intent and an owed
+    /// mark are counted: not the segment it rewrites, which is encoded and
+    /// written in one, nor closing the active one. Nor are reads (a listing,
+    /// a segment reopened, the bytes a seal sums) or encoding. A thread
+    /// given no CPU inside a call looks like a slow disk here.
     disk_ns: u64 = 0,
+    /// A `DiskTimer` is open.
+    disk_timing: bool = false,
     /// Truncations that did not reach every file; each one is a replay
     /// that may apply a suffix the leader discarded.
     truncate_failures: u64 = 0,
@@ -353,18 +356,22 @@ pub const DurableLog = struct {
         while (!h.go.load(.acquire)) stdx.time.sleep(std.time.ns_per_ms);
     }
 
-    /// Counts what `disk_ns` says from here to `end`. Never one inside
-    /// another: the time would count twice.
+    /// Adds the time from here to `end` to `disk_ns`. Never one inside
+    /// another: the time would count twice. `end` is deferred on the next
+    /// line, so every way out closes it.
     const DiskTimer = struct {
         log: *DurableLog,
         from: u64,
 
         fn end(t: DiskTimer) void {
             t.log.disk_ns += stdx.time.monotonicNs() -| t.from;
+            t.log.disk_timing = false;
         }
     };
 
     fn timeDisk(self: *DurableLog) DiskTimer {
+        std.debug.assert(!self.disk_timing);
+        self.disk_timing = true;
         return .{ .log = self, .from = stdx.time.monotonicNs() };
     }
 
@@ -948,20 +955,22 @@ pub const DurableLog = struct {
                 rewritten += 1;
             }
         }
-        const timer = self.timeDisk();
-        defer timer.end();
-        for (files) |f| {
-            if (f.first_index > after_index) {
-                try stdx.fs.deleteFile(f.path);
-                deleted += 1;
+        {
+            const timer = self.timeDisk();
+            defer timer.end();
+            for (files) |f| {
+                if (f.first_index > after_index) {
+                    try stdx.fs.deleteFile(f.path);
+                    deleted += 1;
+                }
             }
+            // The intent is cleared next; if these unlinks were still only in
+            // memory, a power loss would bring the deleted segments back with
+            // no intent left to delete them again. Synced even when this pass
+            // deleted nothing: a retry finds the files already gone after an
+            // earlier pass unlinked them and then failed to sync.
+            try stdx.fs.syncDir(self.segs_path);
         }
-        // The intent is cleared next; if these unlinks were still only in
-        // memory, a power loss would bring the deleted segments back with no
-        // intent left to delete them again. Synced even when this pass
-        // deleted nothing: a retry finds the files already gone after an
-        // earlier pass unlinked them and then failed to sync.
-        try stdx.fs.syncDir(self.segs_path);
         log.info("durable log: truncated after index {d}: {d} segment(s) rewritten, {d} deleted", .{ after_index, rewritten, deleted });
     }
 
