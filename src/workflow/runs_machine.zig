@@ -226,8 +226,9 @@ pub const StepOutput = Record(&.{
     .{ .name = "output", .T = Bytes(MAX_BODY) },
 });
 
-/// The events and outputs one step may log.
-pub const MAX_STEP_EVENTS: u32 = 64;
+/// The events and outputs one step may log: two events for each signal a run
+/// may hold, and 16 for what else its pass does.
+pub const MAX_STEP_EVENTS: u32 = 2 * MAX_SIGNALS + 16;
 pub const MAX_STEP_OUTPUTS: u32 = 16;
 
 /// Where an ending step's output is. A whole input or step output is named,

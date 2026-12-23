@@ -620,7 +620,7 @@ test "e2e/namespace: on 12 shards, in a namespace of its own and off shard 0, a 
     try ctx.exec(&.{ "namespace", "create", ns });
     // The floor: each shard's part one longest run's reserve, room for one
     // workflow run or two default action runs at these names.
-    const floor: u64 = 214_905;
+    const floor: u64 = 216_025;
     var qb: [32]u8 = undefined;
     try ctx.exec(&.{ "namespace", "alter", ns, "--history-quota", try std.fmt.bufPrint(&qb, "{d}", .{floor * shards}), "--config", ctx.server.config_file });
     try expectBound(ctx, ns, shards, floor);
@@ -753,7 +753,7 @@ test "e2e/namespace: on 12 shards, in a namespace of its own, a call and a child
     defer ctx.deinit();
     const ns = "qc-ns";
     try ctx.exec(&.{ "namespace", "create", ns });
-    const floor: u64 = 214_905;
+    const floor: u64 = 216_025;
     var qb: [32]u8 = undefined;
     try ctx.exec(&.{ "namespace", "alter", ns, "--history-quota", try std.fmt.bufPrint(&qb, "{d}", .{floor * shards}), "--config", ctx.server.config_file });
     try expectBound(ctx, ns, shards, floor);
@@ -890,7 +890,7 @@ test "e2e/namespace: on 12 shards, in a namespace of its own, a run's steps are 
         stdx.time.sleep(100 * std.time.ns_per_ms);
     }
     try testing.expect(waiting);
-    const floor: u64 = 214_905;
+    const floor: u64 = 216_025;
     var used: u64 = 0;
     for (0..100) |_| {
         used = (try heldOn(ctx, ns, at)).usage;
@@ -983,7 +983,7 @@ test "e2e/namespace: on 12 shards, in a namespace of its own, a run's steps held
         stdx.time.sleep(100 * std.time.ns_per_ms);
     }
     try testing.expect(used >= 90 * 3_000);
-    const floor: u64 = 214_905;
+    const floor: u64 = 216_025;
     var qb: [32]u8 = undefined;
     try ctx.exec(&.{ "namespace", "alter", ns, "--history-quota", try std.fmt.bufPrint(&qb, "{d}", .{floor * shards}), "--config", ctx.server.config_file });
     try expectBound(ctx, ns, shards, floor);
@@ -1080,7 +1080,7 @@ test "e2e/namespace: on 12 shards, in a namespace of its own, a schedule and a t
         var rb: [16]u8 = undefined;
         try ctx.exec(&.{ "workflow", "start", filler, big, "--run-id", try std.fmt.bufPrint(&rb, "qs-f-{d}", .{k}), "-n", ns });
     }
-    const floor: u64 = 214_905;
+    const floor: u64 = 216_025;
     var qb: [32]u8 = undefined;
     try ctx.exec(&.{ "namespace", "alter", ns, "--history-quota", try std.fmt.bufPrint(&qb, "{d}", .{floor * shards}), "--config", ctx.server.config_file });
     try expectBound(ctx, ns, shards, floor);

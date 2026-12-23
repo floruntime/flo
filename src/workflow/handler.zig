@@ -2716,9 +2716,23 @@ pub const WorkflowHandler = struct {
     const OUTPUT_FIXED: usize = 16;
     /// An event's type and lengths, at most, beside its detail.
     const EVENT_REST: usize = 64;
+    /// The most a step's value may take, whatever its run's key.
+    const STEP_LIMIT: usize = persistence_mod.MAX_PERSIST_PAYLOAD - entry_mod.COMMAND_PREFIX_SIZE - MAX_START_KEY;
+    /// What a step that makes no call and builds no output may need beside
+    /// what its pass held before: its fixed fields, its counters, its
+    /// workflow, the call it settles, its step's name and its wait's two, a
+    /// failed call's output row, a signal it takes, and three events, one of
+    /// them the run's end.
+    const STEP_REST: usize = STEP_FIXED + progress_mod.Progress.max_size + MAX_WORKFLOW_NAME_LEN + ae.MAX_RUN_ID +
+        3 * runs_machine.MAX_NAME +
+        (runs_machine.MAX_NAME + ae.MAX_OUTCOME + OUTPUT_FIXED) +
+        (runs_machine.Take.min_size + runs_machine.MAX_NAME) +
+        3 * (runs_machine.MAX_NAME + EVENT_REST);
     /// The most a pass's events and takes may come to before it takes another
     /// step: past it, it is logged as it stands and the run goes on in its
-    /// next pass, so the largest call still fits beside what is held.
+    /// next pass. Less before a step that may make a call (`callRoom`).
+    const STEP_ROOM: usize = STEP_LIMIT - STEP_REST;
+    /// The same before the largest call, so it fits beside what is held.
     const PASS_ROOM: usize = CALL_REST - CALL_STEP_REST;
     /// And the most events: one step, or one plan executor, adds at most 8,
     /// and the log keeps `MAX_STEP_EVENTS`, its marker and a run's end
@@ -2727,21 +2741,57 @@ pub const WorkflowHandler = struct {
     comptime {
         // What a new pass holds before its first step (that it is paced)
         // never stops it.
-        std.debug.assert(PASS_ROOM > 512);
+        std.debug.assert(PASS_ROOM > 512 and PASS_ROOM < STEP_ROOM);
         // A failed call's output is "{}".
         std.debug.assert(runs_machine.Step.min_size <= STEP_FIXED);
         std.debug.assert(runs_machine.StepOutput.min_size + "{}".len <= OUTPUT_FIXED);
         std.debug.assert(runs_machine.Event.min_size + "plan_executor_exhausted".len <= EVENT_REST);
     }
 
-    /// Whether `run`'s pass holds too much to take another step in.
-    fn passFull(run: *const RunRecord) bool {
+    /// The most `run`'s pass may hold before step `step`, its input `input`
+    /// bytes; null when it may hold no step before it. A completed run's
+    /// output, when its definition builds one, goes in the entry that ends
+    /// it and may be nearly as long, so a wait that completes its run starts
+    /// a pass. A run step that does so by failing at once is left what the
+    /// largest call would be.
+    fn stepRoom(run: *const RunRecord, def: *const definition.WorkflowDefinition, step: ?definition.Step, input: usize) ?usize {
+        switch (step orelse return STEP_ROOM) {
+            .wait_for_signal => |w| return if (completesWithOutput(def, w.getTransition(definition.StepOutcome.success))) null else STEP_ROOM,
+            .run => |s| {
+                // The outcomes a step has without a call's end.
+                for ([_][]const u8{ definition.StepOutcome.failure, definition.StepOutcome.execution_failure }) |outcome| {
+                    if (completesWithOutput(def, s.resolveTransition(outcome))) return PASS_ROOM;
+                }
+                return callRoom(run, input);
+            },
+        }
+    }
+
+    /// Whether `transition` completes its run, which then has an output.
+    fn completesWithOutput(def: *const definition.WorkflowDefinition, transition: ?definition.Transition) bool {
+        const t = transition orelse return false;
+        return def.output != null and resolveTerminalStatus(t.target, def.terminals) == .completed;
+    }
+
+    /// The most `run`'s pass may hold before its step calls something with
+    /// `input` bytes: what an entry has left beside the call, its target and
+    /// version taken at their longest. One too large to log fails its step.
+    fn callRoom(run: *const RunRecord, input: usize) usize {
+        const step = run.current_step_name_owned orelse "start";
+        const call = ae.Call.min_size + run.run_id_owned.len + run.workflow_name_owned.len + step.len +
+            ae.MAX_ACTION_NAME + ae.MAX_VERSION + ae.MAX_RUN_ID + input;
+        return @min(STEP_ROOM, STEP_LIMIT - CALL_STEP_REST - @min(call, MAX_LOGGED_CALL));
+    }
+
+    /// Whether `run`'s pass holds too much, past `room` bytes, to take
+    /// another step in.
+    fn passFull(run: *const RunRecord, room: usize) bool {
         const events = run.history.items[@min(run.hist_logged, run.history.items.len)..];
         if (events.len > MAX_PASS_EVENTS) return true;
         var held: usize = 0;
         for (events) |e| held += runs_machine.Event.min_size + e.event_type_owned.len + e.detail_owned.len;
         for (run.takes.items) |t| held += runs_machine.Take.min_size + t.len;
-        return held > PASS_ROOM;
+        return held > room;
     }
 
     /// Why a run its pace held for two minutes of paced time ended, and what
@@ -2819,6 +2869,10 @@ pub const WorkflowHandler = struct {
 
         const now_ms: i64 = self.nowMs();
 
+        // Whether this pass holds a step already: a call's end or a wait's
+        // timeout it goes on from, or one taken below.
+        var holds_step = run.hist_logged < run.history.items.len;
+
         switch (self.takeLap(shard, run_ns_key, run, def.lap_rate, now_ms)) {
             .go => {},
             .put_off, .ended => return,
@@ -2830,9 +2884,32 @@ pub const WorkflowHandler = struct {
         }
 
         while (run.mid_plan or run.steps_unwaited < MAX_ADVANCE_STEPS) {
+            // The step, and its input as it would call with it: they say how
+            // much the pass may hold before it.
+            const next: ?definition.Step = if (run.current_step_name_owned) |step_name| def.getStep(step_name) else def.start;
+            var resolved_input: ?[]u8 = null;
+            defer if (resolved_input) |ri| self.allocator.free(ri);
+            var input_too_deep = false;
+            if (next) |s| if (s == .run) if (s.run.input_mapping) |mapping| {
+                resolved_input = jsonpath.resolveInput(
+                    self.allocator,
+                    mapping,
+                    run.input_owned,
+                    if (run.step_outputs) |*so| so else null,
+                    run.run_id_owned,
+                    now_ms,
+                ) catch |err| failed: {
+                    input_too_deep = err == error.JsonTooDeep;
+                    break :failed null;
+                };
+            };
+            const step_input: []const u8 = resolved_input orelse run.input_owned;
+
             // Logged as it stands: the run, waiting for nothing, goes on in
-            // its next pass.
-            if (passFull(run)) return;
+            // its next pass, this step not counted.
+            const room = stepRoom(run, &def, next, step_input.len) orelse if (holds_step) return else STEP_ROOM;
+            if (passFull(run, room)) return;
+            holds_step = true;
             const mid_plan = run.mid_plan;
             run.mid_plan = false;
             if (!mid_plan) {
@@ -2844,15 +2921,8 @@ pub const WorkflowHandler = struct {
                 run.steps_taken +|= 1;
             }
 
-            // Determine current step
-            const step: definition.Step = if (run.current_step_name_owned) |step_name|
-                def.getStep(step_name) orelse {
-                    // Step not found in definition — fail the run
-                    self.completeRun(shard, run_ns_key, run, .failed, "step not found in definition", now_ms);
-                    return;
-                }
-            else
-                def.start; // first step
+            const step = next orelse
+                return self.completeRun(shard, run_ns_key, run, .failed, "step not found in definition", now_ms);
 
             switch (step) {
                 .run => |run_step| {
@@ -2860,31 +2930,11 @@ pub const WorkflowHandler = struct {
                     const step_label = run.current_step_name_owned orelse "start";
                     if (!mid_plan) self.addHistoryEvent(run, "step_started", step_label, now_ms);
 
-                    // Resolve input mapping via JSONPath
-                    var resolved_input: ?[]u8 = null;
-                    if (run_step.input_mapping) |mapping| {
-                        resolved_input = jsonpath.resolveInput(
-                            self.allocator,
-                            mapping,
-                            run.input_owned,
-                            if (run.step_outputs) |*so| so else null,
-                            run.run_id_owned,
-                            now_ms,
-                        ) catch |err| switch (err) {
-                            error.JsonTooDeep => {
-                                self.completeRun(shard, run_ns_key, run, .failed, "step input: " ++ json_depth.TOO_DEEP_MESSAGE, now_ms);
-                                return;
-                            },
-                            else => null,
-                        };
-                    }
-                    const step_input: []const u8 = resolved_input orelse run.input_owned;
+                    if (input_too_deep)
+                        return self.completeRun(shard, run_ns_key, run, .failed, "step input: " ++ json_depth.TOO_DEEP_MESSAGE, now_ms);
 
                     // Execute the step and determine outcome
-                    const outcome_or_park = self.executeRunStep(shard, run, &def, run_step, step_input, step_label, ns, now_ms);
-
-                    // Free resolved input after action invocation
-                    if (resolved_input) |ri| self.allocator.free(ri);
+                    const outcome_or_park = self.executeRunStep(shard, run, &def, run_step, step_input, room, step_label, ns, now_ms);
 
                     // null outcome means run is parked (async action), or its
                     // pass is full inside a plan
@@ -3069,6 +3119,7 @@ pub const WorkflowHandler = struct {
         def: *const definition.WorkflowDefinition,
         run_step: definition.RunStep,
         step_input: []const u8,
+        room: usize,
         step_label: []const u8,
         ns: NamespaceId,
         now_ms: i64,
@@ -3076,7 +3127,7 @@ pub const WorkflowHandler = struct {
         if (run_step.isAction()) {
             return self.invokeAction(shard, run, run_step.targetName(), step_input, step_label, ns, true, now_ms);
         } else if (run_step.isPlan()) {
-            return self.executePlan(shard, run, def, run_step.targetName(), step_input, step_label, ns, now_ms);
+            return self.executePlan(shard, run, def, run_step.targetName(), step_input, room, step_label, ns, now_ms);
         } else if (run_step.isChildWorkflow()) {
             return self.executeChildWorkflow(shard, run, run_step, step_input, step_label, ns, now_ms);
         }
@@ -3138,6 +3189,7 @@ pub const WorkflowHandler = struct {
         def: *const definition.WorkflowDefinition,
         plan_name: []const u8,
         step_input: []const u8,
+        room: usize,
         step_label: []const u8,
         ns: NamespaceId,
         now_ms: i64,
@@ -3161,7 +3213,7 @@ pub const WorkflowHandler = struct {
         while (run.plan_executor_idx < exec_count) {
             // As `advanceCopy` does before a step: one pass may skip or fail
             // many executors, and the plan's place is logged with it.
-            if (passFull(run)) {
+            if (passFull(run, room)) {
                 run.mid_plan = true;
                 return null;
             }
@@ -3331,7 +3383,7 @@ pub const WorkflowHandler = struct {
 
     /// The most a step's call may take: an entry, less room for the rest of
     /// the step that makes it (its key, its fields, a few events).
-    pub const MAX_LOGGED_CALL: usize = persistence_mod.MAX_PERSIST_PAYLOAD - entry_mod.COMMAND_PREFIX_SIZE - MAX_START_KEY - CALL_REST;
+    pub const MAX_LOGGED_CALL: usize = STEP_LIMIT - CALL_REST;
     const CALL_REST: usize = 8 * 1024;
 
     /// Proposes a step's call entry, charged to its namespace's share of
@@ -9532,6 +9584,33 @@ const BigStepTest = struct {
         t.passes(8, 20);
     }
 
+    /// One pass, the clock standing still.
+    fn lap(t: *BigStepTest) !void {
+        const rev = t.handler.appliedRun(KEY).?.rev;
+        t.handler.advanceWorkflow(&t.shard, KEY);
+        settleTest(&t.shard);
+        try testing.expectEqual(rev + 1, t.handler.appliedRun(KEY).?.rev);
+    }
+
+    /// A run of `n` waits, one after another, on signals of type `name`,
+    /// then of step `last`; `top` is what else its definition says.
+    fn initWaits(t: *BigStepTest, top: []const u8, name: []const u8, n: usize, last: []const u8, input: []const u8) !void {
+        var def: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer def.deinit();
+        const w = &def.writer;
+        try w.print("{{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",{s}\"start\":", .{top});
+        for (1..n + 1) |i| {
+            if (i == 2) try w.writeAll("\"steps\":{");
+            if (i > 1) try w.print("\"w{d}\":", .{i});
+            try w.print("{{\"wait_for_signal\":{{\"type\":\"{s}\"}},\"transitions\":{{\"success\":\"", .{name});
+            if (i < n) try w.print("w{d}", .{i + 1}) else try w.writeAll("last");
+            try w.writeAll("\"}},");
+        }
+        if (n == 1) try w.writeAll("\"steps\":{");
+        try w.print("\"last\":{s}}}}}", .{last});
+        try t.init(def.written(), input);
+    }
+
     /// How many of the run's events are `event`s, of `detail` if given.
     fn count(t: *BigStepTest, event: []const u8, detail: ?[]const u8) usize {
         var n: usize = 0;
@@ -9617,7 +9696,7 @@ test "step too large: every signal a run accepted is taken, whatever their names
         "\"steps\":{\"again\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"again\"}}}}", "{}");
     defer t.deinit();
     try t.signals(name, 59);
-    t.passes(2, 20);
+    t.passes(1, 20);
     // Stopped part-way: another leader takes the rest, each once.
     const held = t.handler.appliedRun(BigStepTest.KEY).?.sig_held;
     try testing.expect(held > 0 and held < 59);
@@ -9626,7 +9705,7 @@ test "step too large: every signal a run accepted is taken, whatever their names
     try t.expectStatus(.waiting);
     try testing.expectEqual(@as(u64, 0), t.handler.appliedRun(BigStepTest.KEY).?.sig_held);
     try testing.expectEqual(@as(usize, 59), t.count("step_completed", null));
-    try testing.expectEqual(@as(usize, 0), t.count("events_truncated", null));
+    try testing.expectEqual(@as(usize, 0), t.count(WorkflowHandler.MARKER_EVENT, null));
 }
 
 test "step too large: a wait that times out, then more signals than a pass takes, are each taken once" {
@@ -9828,19 +9907,22 @@ test "step too large: a fast run's short events are all logged, past what one st
     try t.expectStatus(.failed);
     try testing.expectEqual(@as(usize, 60), t.count("step_started", null));
     try testing.expectEqual(@as(usize, 60), t.count("step_completed", null));
-    try testing.expectEqual(@as(usize, 0), t.count("events_truncated", null));
+    try testing.expectEqual(@as(usize, 0), t.count(WorkflowHandler.MARKER_EVENT, null));
 }
 
 test "step too large: a run fed more signals than that bound goes on" {
+    // Long, so a pass takes only some of what is held.
+    const name = comptime @import("stdx").repeat("s", 1000);
     var t: BigStepTest = .{};
-    try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"again\"}}," ++
-        "\"steps\":{\"again\":{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"again\"}}}}", "{}");
+    try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"again\"}}," ++
+        "\"steps\":{\"again\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"again\"}}}}", "{}");
     defer t.deinit();
     // Never drained, so it never logs a wait: some are held as each pass ends.
     for (0..40) |_| {
         const held = t.handler.appliedRun(BigStepTest.KEY).?.sig_held;
-        try t.signals("go", @intCast(runs_machine.MAX_SIGNALS - held));
+        try t.signals(name, @intCast(runs_machine.MAX_SIGNALS - held));
         t.passes(1, 20);
+        try testing.expect(t.handler.appliedRun(BigStepTest.KEY).?.sig_held > 0);
     }
     try testing.expect(t.count("signal_received", null) > WorkflowHandler.MAX_ADVANCE_STEPS + 64);
     t.passes(8, 20);
@@ -9950,19 +10032,180 @@ test "step too large: a step logged between a plan's executors, but not inside i
     }
 }
 
-test "step too large: how many signals one pass takes" {
-    for ([_]struct { name: []const u8, takes: u64 }{ .{ .name = "go", .takes = 28 }, .{ .name = @import("stdx").repeat("s", 1000), .takes = 2 } }) |c| {
-        const def = try std.fmt.allocPrint(testing.allocator, "{{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{{\"wait_for_signal\":{{\"type\":\"{s}\"}},\"transitions\":{{\"success\":\"again\"}}}}," ++
-            "\"steps\":{{\"again\":{{\"wait_for_signal\":{{\"type\":\"{s}\"}},\"transitions\":{{\"success\":\"again\"}}}}}}}}", .{ c.name, c.name });
+test "step too large: how many signals one pass takes, and it logs every event" {
+    const repeat = @import("stdx").repeat;
+    // The clock stands still, so a second lap would show in what is held.
+    for ([_]struct { type: []const u8, step: []const u8 = "again", takes: u64 }{
+        .{ .type = "go", .takes = 64 },
+        .{ .type = comptime repeat("s", 203), .takes = 64 },
+        .{ .type = comptime repeat("s", 1000), .takes = 27 },
+        .{ .type = comptime repeat("s", runs_machine.MAX_NAME), .step = comptime repeat("n", runs_machine.MAX_NAME), .takes = 19 },
+    }) |c| {
+        const def = try std.fmt.allocPrint(testing.allocator, "{{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{{\"wait_for_signal\":{{\"type\":\"{s}\"}},\"transitions\":{{\"success\":\"{s}\"}}}}," ++
+            "\"steps\":{{\"{s}\":{{\"wait_for_signal\":{{\"type\":\"{s}\"}},\"transitions\":{{\"success\":\"{s}\"}}}}}}}}", .{ c.type, c.step, c.step, c.type, c.step });
         defer testing.allocator.free(def);
         var t: BigStepTest = .{};
         try t.init(def, "{}");
         defer t.deinit();
-        try t.signals(c.name, 59);
-        t.handler.advanceWorkflow(&t.shard, BigStepTest.KEY);
-        settleTest(&t.shard);
-        try testing.expectEqual(59 - c.takes, t.handler.appliedRun(BigStepTest.KEY).?.sig_held);
+        try t.signals(c.type, runs_machine.MAX_SIGNALS);
+        try t.lap();
+        try testing.expectEqual(runs_machine.MAX_SIGNALS - c.takes, t.handler.appliedRun(BigStepTest.KEY).?.sig_held);
+        try testing.expectEqual(c.takes, t.count("step_completed", null));
+        t.passes(16, 20);
+        try t.expectStatus(.waiting);
+        try testing.expectEqual(@as(u64, 0), t.handler.appliedRun(BigStepTest.KEY).?.sig_held);
+        try testing.expectEqual(@as(usize, runs_machine.MAX_SIGNALS), t.count("step_completed", null));
+        try testing.expectEqual(@as(usize, 0), t.count(WorkflowHandler.MARKER_EVENT, null));
     }
+}
+
+test "step too large: a step with every field at its longest fits beside the most its pass may hold" {
+    const a = testing.allocator;
+    const name = comptime @import("stdx").repeat("n", runs_machine.MAX_NAME);
+    const held = try a.alloc(u8, WorkflowHandler.STEP_ROOM - runs_machine.Event.min_size);
+    defer a.free(held);
+    @memset(held, 'h');
+    const eb = try a.alloc(u8, persistence_mod.MAX_PERSIST_PAYLOAD);
+    defer a.free(eb);
+    var events: wire_schema.Writer = .{ .buf = eb };
+    for ([_][2][]const u8{ .{ "", held }, .{ "waiting_for_signal", name }, .{ "step_completed", name }, .{ "workflow_timed_out", name } }) |e|
+        try runs_machine.Event.encode(&events, .{ .event = e[0], .detail = e[1], .at_ms = 0 });
+    var ob: [2 * runs_machine.MAX_NAME]u8 = undefined;
+    var outputs: wire_schema.Writer = .{ .buf = &ob };
+    try runs_machine.StepOutput.encode(&outputs, .{ .step = name, .outcome = name[0..ae.MAX_OUTCOME], .output = "{}" });
+    var tb: [2 * runs_machine.MAX_NAME]u8 = undefined;
+    var takes: wire_schema.Writer = .{ .buf = &tb };
+    try runs_machine.Take.encode(&takes, .{ .type = name });
+    const buf = try a.alloc(u8, persistence_mod.MAX_PERSIST_PAYLOAD);
+    defer a.free(buf);
+    const step = try runs_machine.Step.encodeInto(buf, .{
+        .created_ns = 0,
+        .rev = 0,
+        .step = name,
+        .events = .{ .bytes = events.written(), .count = 4 },
+        .outputs = .{ .bytes = outputs.written(), .count = 1 },
+        .wait = .signal,
+        .wait_kind = .action,
+        .wait_slot = 0,
+        .wait_on = name,
+        .wait_due_ms = 0,
+        .wait_timeout_to = name,
+        .progress = name[0..progress_mod.Progress.max_size],
+        .settles = name[0..ae.MAX_RUN_ID],
+        .takes = .{ .bytes = takes.written(), .count = 1 },
+        .caller_slot = 0,
+        .workflow = name[0..WorkflowHandler.MAX_WORKFLOW_NAME_LEN],
+        .ends = 0,
+        .takes_result = false,
+        .output_of = .none,
+        .output = "",
+        .call = "",
+        .end_paced_ms = 0,
+        .end_unpaced_ms = 0,
+        .end_in_stretch = false,
+        .end_tokens_milli = 0,
+    });
+    // Little to spare: less than any one name.
+    try testing.expect(step.len <= WorkflowHandler.STEP_LIMIT);
+    try testing.expect(step.len > WorkflowHandler.STEP_LIMIT - 512);
+}
+
+test "step too large: a run's built output fits, however many signals were waiting before the step that completes it" {
+    const type_name = comptime @import("stdx").repeat("s", 1000);
+    // Resolved twice in the output.
+    const input = "{\"b\":" ++ comptime BigStepTest.json(31_000) ++ "}";
+    const End = struct { step: []const u8, laps: usize };
+    for ([_]End{
+        .{ .step = "{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"flo.Completed\"}}", .laps = 2 },
+        .{ .step = "{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"shipped\"}}", .laps = 2 },
+        // Fails the run, with no output: as any other wait.
+        .{ .step = "{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"dropped\"}}", .laps = 1 },
+    }) |end| for ([_]usize{ 1, 20 }) |before| {
+        var t: BigStepTest = .{};
+        try t.initWaits("\"output\":\"{\\\"x\\\":\\\"$.input.b\\\",\\\"y\\\":\\\"$.input.b\\\"}\",\"terminals\":{\"shipped\":{\"status\":\"completed\"},\"dropped\":{\"status\":\"failed\"}},", type_name, before, end.step, input);
+        defer t.deinit();
+        try t.signals(type_name, before);
+        try t.signals("go", 1);
+        for (0..end.laps) |_| {
+            try t.expectStatus(.running);
+            try t.lap();
+        }
+        try t.expectStatus(if (end.laps == 2) .completed else .failed);
+        if (end.laps == 2) {
+            const run = t.handler.inspect(BigStepTest.KEY).?;
+            const long = for (run.history.items) |e| {
+                if (std.mem.eql(u8, e.event_type_owned, runs_machine.OUTPUT_EVENT)) break e.detail_owned;
+            } else return error.NoOutput;
+            try testing.expect(long.len > 62_000);
+        } else try testing.expectEqual(@as(usize, 1), t.count("workflow_failed", "dropped"));
+    };
+}
+
+test "step too large: a run step that completes its run by failing at once has the room the largest call would" {
+    const type_name = comptime @import("stdx").repeat("s", 1000);
+    const input = "{\"b\":" ++ comptime BigStepTest.json(30_000) ++ "}";
+    var t: BigStepTest = .{};
+    try t.initWaits("\"output\":\"{\\\"x\\\":\\\"$.input.b\\\",\\\"y\\\":\\\"$.input.b\\\"}\",", type_name, 20, "{\"run\":\"" ++ no_such_child ++ "\",\"input_mapping\":\"{}\",\"transitions\":{\"failure\":\"flo.Completed\"}}", input);
+    defer t.deinit();
+    try t.signals(type_name, 20);
+    t.passes(4, 20);
+    try t.expectStatus(.completed);
+}
+
+test "step too large: a pass's most events are logged, whatever took them" {
+    const a = testing.allocator;
+    var def: std.Io.Writer.Allocating = .init(a);
+    defer def.deinit();
+    // 18 steps that fail at once, three events each, then a loop of waits.
+    try def.writer.writeAll("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"run\":\"" ++ no_such_child ++ "\",\"transitions\":{\"failure\":\"f1\"}},\"steps\":{");
+    for (1..18) |i| try def.writer.print("\"f{d}\":{{\"run\":\"" ++ no_such_child ++ "\",\"transitions\":{{\"failure\":\"f{d}\"}}}},", .{ i, i + 1 });
+    try def.writer.writeAll("\"f18\":{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"f18\"}}}}");
+    var t: BigStepTest = .{};
+    try t.init(def.written(), "{}");
+    defer t.deinit();
+    try t.signals("go", runs_machine.MAX_SIGNALS);
+    try t.lap();
+    const held = t.handler.appliedRun(BigStepTest.KEY).?.sig_held;
+    try testing.expect(held > 0 and held < runs_machine.MAX_SIGNALS);
+    t.passes(8, 20);
+    try t.expectStatus(.waiting);
+    try testing.expectEqual(@as(usize, 18 + runs_machine.MAX_SIGNALS), t.count("step_completed", null));
+    try testing.expectEqual(@as(usize, 0), t.count(WorkflowHandler.MARKER_EVENT, null));
+}
+
+test "step too large: how many laps signals and then a call take, and the largest call still goes out" {
+    const a = testing.allocator;
+    const repeat = @import("stdx").repeat;
+    // What the largest call leaves its input, its other fields as here.
+    const rest = ae.Call.min_size + "run-big".len + "big-wf".len + "last".len + "step-b".len + ae.MAX_RUN_ID;
+    const largest = try a.alloc(u8, WorkflowHandler.MAX_LOGGED_CALL - rest);
+    defer a.free(largest);
+    @memset(largest, '1');
+    const step = "{\"run\":\"@actions/step-b\",\"transitions\":{\"success\":\"flo.Completed\"}}";
+    const plan = "{\"run\":\"@plan/p\",\"transitions\":{\"success\":\"flo.Completed\"}}";
+    const plans = "\"plans\":{\"p\":{\"executors\":[{\"name\":\"a\",\"run\":\"@actions/step-b\"}]}},";
+    for ([_]struct { type: []const u8, n: usize, input: []const u8, laps: usize }{
+        .{ .type = comptime repeat("s", 500), .n = runs_machine.MAX_SIGNALS, .input = "{}", .laps = 2 },
+        .{ .type = comptime repeat("s", 500), .n = runs_machine.MAX_SIGNALS, .input = largest, .laps = 3 },
+        .{ .type = comptime repeat("s", 1000), .n = 40, .input = "{}", .laps = 2 },
+        .{ .type = comptime repeat("s", 1000), .n = 40, .input = largest, .laps = 3 },
+        // All of them and a small call, in one lap.
+        .{ .type = comptime repeat("s", 203), .n = runs_machine.MAX_SIGNALS, .input = "{}", .laps = 1 },
+    }) |c| for ([_][2][]const u8{ .{ "", step }, .{ plans, plan } }) |last| {
+        var t: BigStepTest = .{};
+        try t.initWaits(last[0], c.type, c.n, last[1], c.input);
+        defer t.deinit();
+        try t.signals(c.type, c.n);
+        for (0..c.laps) |_| {
+            try testing.expectEqual(@as(usize, 0), t.count("awaiting_action", null));
+            try t.lap();
+        }
+        try testing.expectEqual(@as(usize, 1), t.count("awaiting_action", "step-b"));
+        try testing.expectEqual(@as(u64, 0), t.handler.appliedRun(BigStepTest.KEY).?.sig_held);
+        try testing.expectEqual(@as(u64, c.n + 1), t.handler.inspect(BigStepTest.KEY).?.steps_taken);
+        try t.complete("{}");
+        try t.expectStatus(.completed);
+    };
 }
 
 test "step too large: a plan whose pass fills goes on at its next executor, each tried once, its step started once" {
@@ -9974,8 +10217,12 @@ test "step too large: a plan whose pass fills goes on at its next executor, each
     const long: [ae.MAX_ACTION_NAME + 1]u8 = @splat('x');
     for (0..plan_types.MAX_PLAN_EXECUTORS - 1) |i| try def.writer.print("{{\"name\":\"e{d}\",\"run\":\"@actions/{s}\"}},", .{ i, &long });
     try def.writer.writeAll("{\"name\":\"last\",\"run\":\"@actions/step-a\"}]}},\"start\":{\"run\":\"@plan/p\",\"transitions\":{\"success\":\"flo.Completed\"}}}");
+    // The largest call, so little may be held before it.
+    const input = try a.alloc(u8, WorkflowHandler.MAX_LOGGED_CALL - (ae.Call.min_size + "run-big".len + "big-wf".len + "start".len + "step-a".len + ae.MAX_RUN_ID));
+    defer a.free(input);
+    @memset(input, '1');
     var t: BigStepTest = .{};
-    try t.init(def.written(), "{}");
+    try t.init(def.written(), input);
     defer t.deinit();
     t.passes(1, 20);
     // Stopped part-way, waiting for nothing: another leader goes on.

@@ -184,7 +184,7 @@ test "history reserve: a workflow run's step, end and wake, at every bound, land
     const body: []u8 = try a.alloc(u8, persistence.MAX_PERSIST_PAYLOAD);
     defer a.free(body);
     @memset(body, 'b');
-    for ([_][2]usize{ .{ 1, 1 }, .{ 16, 24 }, .{ he.MAX_OWNER, he.MAX_RUN } }) |names| for ([_]usize{ 1, 2, 7, 33, 64 }) |n| for ([_]usize{ 0, hp.HIST_CHUNK - 1 }) |pending| {
+    for ([_][2]usize{ .{ 1, 1 }, .{ 16, 24 }, .{ he.MAX_OWNER, he.MAX_RUN } }) |names| for ([_]usize{ 1, 2, 7, 33, 64, runs_machine.MAX_STEP_EVENTS }) |n| for ([_]usize{ 0, hp.HIST_CHUNK - 1 }) |pending| {
         var events: std.ArrayListUnmanaged(hp.Event) = .empty;
         defer events.deinit(a);
         // A step's n events sharing its list's bytes, each as long as it

@@ -1588,8 +1588,10 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store
     if (nearShare(store)) {
         var waits: Pick = .{};
         var idle: Pick = .{};
+        var answered: Pick = .{};
         for (live.ids[0..live.n]) |i| {
             const run = l.runs[i].?;
+            if (callCompleted(l, run)) answered.add(i);
             if (run.wait.wait == .signal and run.held_n < SIGNAL_BOUND) waits.add(i);
             if (run.wait.wait == .none) idle.add(i);
         }
@@ -1597,7 +1599,13 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store
             const c = waits.at(r);
             return signalOf(r, buf, &kb, c, l.runs[c].?.wait.on);
         }
-        // Past its namespace's part the leader holds steps, as below.
+        // Past its namespace's part the leader holds steps, as below. One
+        // that takes a completed call's result copies it, whatever the share.
+        if (answered.n > 0 and leader.quota_cap == null and r.uintLessThan(u8, 100) < TAKE_NEAR_SHARE_PERCENT) {
+            const c = answered.at(r);
+            const value = stepValue(r, buf[buf.len / 2 ..], c, l.runs[c].?, .{ .spare = true, .completed = true }) orelse return null;
+            return command(buf[0 .. buf.len / 2], .workflow_step, view_mod.idKey(&kb, NS, RUNS[c]) catch unreachable, value);
+        }
         if (waits.n == 0 and idle.n > 0 and leader.quota_cap == null and r.uintLessThan(u8, 100) < WAKE_NEAR_SHARE_PERCENT) {
             const c = idle.at(r);
             const value = stepValue(r, buf[buf.len / 2 ..], c, l.runs[c].?, .{ .spare = true, .waits = true }) orelse return null;
@@ -1772,6 +1780,10 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store
 /// when none waits, a step that leaves one waiting.
 const WAKE_NEAR_SHARE_PERCENT: u8 = 25;
 
+/// How often one is a step that takes a completed call's result, when a run
+/// waits on such a call.
+const TAKE_NEAR_SHARE_PERCENT: u8 = 25;
+
 /// Whether `store` has a share bound and is within about one signal of it.
 fn nearShare(store: *store_mod.Store) bool {
     const b = settings.boundShare(.{ .store = store }) orelse return false;
@@ -1899,7 +1911,7 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, how: st
     const wf = NAMES[run.wf];
     // Long steps are rare, but likelier for a run already long: every
     // replica's checksums walk them all.
-    const long_percent: u8 = if (run.hist_next >= rm.MAX_STEP_EVENTS) 50 else 4;
+    const long_percent: u8 = if (run.hist_next >= 64) 50 else 4;
     const events: u32 = if (r.uintLessThan(u8, 100) < long_percent) r.intRangeAtMost(u32, 56, rm.MAX_STEP_EVENTS) else r.uintLessThan(u32, 4);
     var eb: [rm.MAX_STEP_EVENTS * 24]u8 = undefined;
     var ew: schema.Writer = .{ .buf = &eb };
