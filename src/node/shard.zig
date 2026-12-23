@@ -1604,7 +1604,7 @@ pub const Shard = struct {
         if (boot_damage) |*damage| {
             losses.note(damage.path, nowMs(), shard_id, "{s}", .{damage.reason()});
             if (cluster_role == .single) {
-                log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. A restart may help if the cause was memory; otherwise {s}", .{ shard_id, damage.reason(), if (damage.unsalvageable) damage.remedy() else "the data directory needs repair" });
+                log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. A restart may help if the cause was memory; otherwise {s}. Its data directory is {s}", .{ shard_id, damage.reason(), if (damage.unsalvageable) damage.remedy() else "the data directory needs repair", data_dir orelse "(none)" });
             } else {
                 log.err("shard {d}: {s}. This node's copy can no longer be trusted and it takes no part in the group. Stop it, move its data directory aside, and start it again with --join <a live member>", .{ shard_id, damage.reason() });
             }
@@ -3368,7 +3368,7 @@ pub const Shard = struct {
             return;
         }
         if (self.offline != null and !status_op) {
-            var buf: [320]u8 = undefined;
+            var buf: [OFFLINE_MESSAGE_MAX]u8 = undefined;
             self.sendRefusal(conn, req.header.request_id, .unavailable, proto.notRun(self.offlineMessage(&buf)));
             return;
         }
@@ -4239,7 +4239,7 @@ pub const Shard = struct {
         // A walk asks every shard: one offline would leave its part missing
         // in an answer that looks whole.
         if (self.offlineShard()) |down| {
-            var buf: [320]u8 = undefined;
+            var buf: [OFFLINE_MESSAGE_MAX]u8 = undefined;
             self.sendErrorResponse(conn, req.header.request_id, .unavailable, down.offlineMessage(&buf));
             return;
         }
@@ -6381,7 +6381,7 @@ pub const Shard = struct {
             self.offline_published.store(true, .release);
             const what = if (damage.out_of_memory) "Its log is intact: restart the node once memory is free" else "The data directory needs repair";
             log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. {s}", .{ self.id, damage.reason(), what });
-            var buf: [320]u8 = undefined;
+            var buf: [OFFLINE_MESSAGE_MAX]u8 = undefined;
             self.stopTakingPart(self.offlineMessage(&buf));
             return;
         }
@@ -6796,6 +6796,10 @@ pub const Shard = struct {
         for (shards) |s| if (s.offline_published.load(.acquire)) return s;
         return null;
     }
+
+    /// Room for the longest reason with the longest remedy: a message that
+    /// doesn't fit is replaced by one that says neither.
+    const OFFLINE_MESSAGE_MAX = 640;
 
     /// What an offline shard answers every request with.
     fn offlineMessage(self: *const Shard, buf: []u8) []const u8 {
@@ -11916,14 +11920,15 @@ const SnapshotStart = union(enum) {
 
 // Each names the cut that sets the snapshot aside and drops nothing: the
 // log's last entry. A lower one drops entries that read. Both fit a reason's
-// buffer at any index.
+// buffer at any index. Clients read them, so the data directory is left to
+// fill in: the server's own log line names it.
 
 fn pastEnd(shard_id: u16, last: u64, s: u64) silent_loss.Damage {
-    return .init(.index_hole, "the log ends at {d} and a snapshot is at {d}: entries between are gone. `flo server salvage --shard {d} --truncate-after {d}` sets it aside", .{ last, s, shard_id, last });
+    return .init(.index_hole, "the log ends at {d} and a snapshot is at {d}: entries between are gone. `flo server salvage --data-dir <its data dir> --shard {d} --truncate-after {d}` shows what it would set aside; with --yes it does", .{ last, s, shard_id, last });
 }
 
 fn logChanged(shard_id: u16, last: u64, s: u64) silent_loss.Damage {
-    return .init(.log_changed, "log entry {d} isn't its snapshot's: writes were lost and replaced, or two copies mixed. `flo server salvage --shard {d} --truncate-after {d}` sets it aside", .{ s, shard_id, last });
+    return .init(.log_changed, "log entry {d} isn't its snapshot's: writes were lost and replaced, or two copies mixed. `flo server salvage --data-dir <its data dir> --shard {d} --truncate-after {d}` shows what it would set aside; with --yes it does", .{ s, shard_id, last });
 }
 
 /// What a lone shard's snapshots say of its log, whatever the setting is,
@@ -45244,11 +45249,44 @@ test "Shard: a snapshot this start found damaged doesn't cost the good one it fe
     for ([_]u64{ s, s2 }) |x| try std.testing.expect(try t.exists("/{d:0>20}/root", .{x}));
 }
 
-test "Shard: the way out a snapshot's refusal names isn't cut short by the reason's buffer, whatever the indices" {
+test "Shard: a snapshot's refusal reaches a client and /status whole, way out and all, whatever the indices" {
     const most: u64 = std.math.maxInt(u64);
     const shard_id: u16 = std.math.maxInt(u16);
-    for ([_]silent_loss.Damage{ pastEnd(shard_id, most, most), logChanged(shard_id, most, most) }) |d|
-        try std.testing.expect(std.mem.endsWith(u8, d.reason(), "`flo server salvage --shard 65535 --truncate-after 18446744073709551615` sets it aside"));
+    const way_out = ". `flo server salvage --data-dir <its data dir> --shard 65535 --truncate-after 18446744073709551615` shows what it would set aside; with --yes it does";
+    const whole = [_][]const u8{
+        "the log ends at 18446744073709551615 and a snapshot is at 18446744073709551615: entries between are gone" ++ way_out,
+        "log entry 18446744073709551615 isn't its snapshot's: writes were lost and replaced, or two copies mixed" ++ way_out,
+    };
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    for ([_]silent_loss.Damage{ pastEnd(shard_id, most, most), logChanged(shard_id, most, most) }, whole) |d, want| {
+        try std.testing.expectEqualStrings(want, d.reason());
+        var slot: health_mod.ShardSlot = .{};
+        slot.setReason(d.reason());
+        try std.testing.expectEqualStrings(want, slot.reason().?);
+
+        var sh = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+        defer sh.deinit();
+        sh.offline = d;
+        sh.id = shard_id;
+        defer sh.id = 0;
+        var buf: [Shard.OFFLINE_MESSAGE_MAX]u8 = undefined;
+        const message = sh.offlineMessage(&buf);
+        try std.testing.expectEqualStrings("unavailable: shard 65535 is offline on this node: ", message[0..50]);
+        try std.testing.expect(std.mem.startsWith(u8, message[50..], want));
+        // A refusal's frame has room for it.
+        var frame: [Shard.REFUSAL_FRAME_MAX]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, proto.Response.serializeRefusal(.unavailable, 1, proto.notRun(message), &frame), message) != null);
+    }
+    // The longest of each still fits.
+    var sh = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer sh.deinit();
+    var longest = silent_loss.Damage.init(.segment_unreadable, "{s}", .{&@as([health_mod.REASON_MAX]u8, @splat('x'))});
+    longest.unsalvageable = true;
+    sh.offline = longest;
+    var buf: [Shard.OFFLINE_MESSAGE_MAX]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, sh.offlineMessage(&buf), longest.remedy()));
 }
 
 test "Shard: a snapshot past the log's end takes the shard offline whatever the setting, and stays" {

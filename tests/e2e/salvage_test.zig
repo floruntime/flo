@@ -114,7 +114,7 @@ test "e2e/salvage: a shard offline on a segment that won't read comes up with th
         var refused = try offline.runRaw(&.{ "server", "salvage", "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0" });
         defer refused.deinit();
         try testing.expect(refused.exit_code != 0);
-        const want = try std.fmt.allocPrint(testing.allocator, "run again with --truncate-after {s}", .{keep});
+        const want = try std.fmt.allocPrint(testing.allocator, "`flo server salvage --data-dir {s} --shard 0 --truncate-after {s}` shows", .{ ctx.server.getDataDir(), keep });
         defer testing.allocator.free(want);
         try testing.expect(refused.contains(want));
     }
@@ -204,7 +204,9 @@ test "e2e/salvage: a cut that drops a repair of an entry it keeps is refused unl
         defer refused.deinit();
         try testing.expect(refused.exit_code != 0);
         try testing.expect(refused.stdoutContains("drops the repair at entry"));
-        try testing.expect(refused.contains("--undo-repairs"));
+        const want = try std.fmt.allocPrint(testing.allocator, "`flo server salvage --data-dir {s} --shard 0 --truncate-after {s} --undo-repairs` shows", .{ ctx.server.getDataDir(), index });
+        defer testing.allocator.free(want);
+        try testing.expect(refused.contains(want));
         try testing.expect(refused.contains("higher --truncate-after"));
     }
     try ctx.restartServer();

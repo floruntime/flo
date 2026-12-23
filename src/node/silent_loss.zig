@@ -93,7 +93,8 @@ pub const Damage = struct {
     /// The file itself may be whole: it can't be read for its permissions,
     /// or a disk that fails.
     unread: bool = false,
-    buf: [192]u8 = undefined,
+    /// As much as /status keeps of a reason.
+    buf: [@import("health.zig").REASON_MAX]u8 = undefined,
     len: usize = 0,
 
     pub fn init(path: Path, comptime fmt: []const u8, args: anytype) Damage {

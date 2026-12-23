@@ -205,7 +205,7 @@ test "e2e/snapshots: a cluster member told to write snapshots refuses to start, 
     try testing.expect(try server.logsContain("is for a server that runs alone"));
 }
 
-test "e2e/snapshots: killed and started again, a server comes up from its snapshot and the log after it with every acked write, and says so; with the snapshot damaged it replays the whole log to the same data, and says why" {
+test "e2e/snapshots: killed and started again, a server comes up from its snapshot and the log after it with every acked write, and says so; with the snapshot damaged it replays the whole log to the same data, and says why; with it past the log's end, the command its refusal prints brings the shard back" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -309,6 +309,52 @@ test "e2e/snapshots: killed and started again, a server comes up from its snapsh
     try testing.expect(try third.logsContain(try std.fmt.allocPrint(a, "the snapshot at {d} can't be started from", .{root_at})));
     for (asks, said) |ask, want| try testing.expectEqualStrings(want, try anyTier(a, try printed(a, third, ask.args)));
     try testing.expectEqualStrings("kept-e610", try printed(a, third, &.{ "kv", "get", "later" }));
+
+    // Moved past the log's end: the shard is offline, and says what to run.
+    third.kill();
+    const snaps = try std.fmt.allocPrint(a, "{s}/00000/snapshots", .{server.data_dir});
+    try stdx.fs.rename(try std.fmt.allocPrint(a, "{s}/{d:0>20}", .{ snaps, @as(u64, @intCast(root_at)) }), try std.fmt.allocPrint(a, "{s}/{d:0>20}", .{ snaps, @as(u64, @intCast(root_at)) + 1_000_000 }));
+    const refusing = try ServerProcess.initWithConfig(testing.allocator, .{ .shards = 1, .metrics_enabled = true, .snapshots = .on, .durability = .sync, .data_dir_of = server.data_dir });
+    defer refusing.deinit();
+    try refusing.start();
+    const command = blk: {
+        const asking = try stdx.testing.CliRunner.init(testing.allocator, refusing.flo_binary, try std.fmt.bufPrint(&ep, "127.0.0.1:{d}", .{refusing.port}));
+        defer asking.deinit();
+        var res = try asking.run(&.{ "kv", "get", "later" });
+        defer res.deinit();
+        // The path is the operator's: only the server's own log has it.
+        try testing.expect(!res.contains(server.data_dir));
+        const from_tick = std.mem.indexOfScalar(u8, res.stderr, '`') orelse return error.NoCommand;
+        const len = std.mem.indexOfScalar(u8, res.stderr[from_tick + 1 ..], '`') orelse return error.NoCommand;
+        break :blk try a.dupe(u8, res.stderr[from_tick + 1 ..][0..len]);
+    };
+    try testing.expect(try refusing.logsContain(try std.fmt.allocPrint(a, "Its data directory is {s}", .{server.data_dir})));
+    refusing.kill();
+    // Run as printed, but for the directory, where no config or default
+    // directory can stand in for it.
+    const slot = "<its data dir>";
+    const at = std.mem.indexOf(u8, command, slot) orelse return error.NoDirectoryToFillIn;
+    var args: std.ArrayListUnmanaged([]const u8) = .empty;
+    var words = std.mem.tokenizeScalar(u8, command[0..at], ' ');
+    try testing.expectEqualStrings("flo", words.next().?);
+    while (words.next()) |w| try args.append(a, w);
+    try args.append(a, server.data_dir);
+    words = std.mem.tokenizeScalar(u8, command[at + slot.len ..], ' ');
+    while (words.next()) |w| try args.append(a, w);
+    var env = try stdx.process.currentEnv(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/nonexistent");
+    for ([_][]const u8{ "Would set 1 of shard 0's snapshots aside", "Set 1 snapshot(s) aside" }) |want| {
+        var res = try cli.runRawIn(args.items, &env, "/");
+        defer res.deinit();
+        try testing.expect(res.stdoutContains(want));
+        try args.append(a, "--yes");
+    }
+    const back = try ServerProcess.initWithConfig(testing.allocator, .{ .shards = 1, .metrics_enabled = true, .snapshots = .on, .durability = .sync, .data_dir_of = server.data_dir });
+    defer back.deinit();
+    try back.start();
+    for (asks, said) |ask, want| try testing.expectEqualStrings(want, try anyTier(a, try printed(a, back, ask.args)));
+    try testing.expectEqualStrings("kept-e610", try printed(a, back, &.{ "kv", "get", "later" }));
 }
 
 const SHARDS = 12;

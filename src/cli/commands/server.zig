@@ -1034,9 +1034,34 @@ fn skipRefusal(ctx: *commander.Context, err: anyerror, shard: u16, index: u64, h
     return switch (err) {
         error.IsSkip => outcome.localRefusal(ctx, "entry {d} is itself a repair; a skip is never skipped", .{index}),
         error.NotSkippable => outcome.localRefusal(ctx, "entry {d} is a config or a term's no-op, which a shard applies even while halted; it is never skipped", .{index}),
-        error.NamespaceEntry => outcome.localRefusal(ctx, "entry {d} creates a namespace, and the writes behind it carry its id: skipped, they would land under an id another namespace may take. It is never skipped; cut the log before it instead (flo server salvage --shard {d} --truncate-after {d}), which drops those writes with it", .{ index, shard, index -| 1 }),
+        error.NamespaceEntry => outcome.localRefusal(ctx, "entry {d} creates a namespace, and the writes behind it carry its id: skipped, they would land under an id another namespace may take. It is never skipped; cut the log before it instead (flo server salvage --data-dir <its data dir> --shard {d} --truncate-after {d}), which with --yes drops those writes with it", .{ index, shard, index -| 1 }),
         else => outcome.localRefusal(ctx, "shard {d} is not halted at entry {d} (term {d}): only the entry a shard halted at is skipped. Start the server to see where it halts", .{ shard, index, halted.header.term }),
     };
+}
+
+/// The salvage to run next, whole, on the directory this one was given.
+const NextSalvage = struct {
+    data_dir: []const u8,
+    shard: u16,
+    after: u64,
+    undo: bool = false,
+
+    pub fn format(n: NextSalvage, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll("`flo server salvage --data-dir ");
+        try writeShellWord(w, n.data_dir);
+        try w.print(" --shard {d} --truncate-after {d}{s}`", .{ n.shard, n.after, if (n.undo) " --undo-repairs" else "" });
+    }
+};
+
+/// `word` as a shell reads it back: quoted only where it needs to be.
+fn writeShellWord(w: *std.Io.Writer, word: []const u8) std.Io.Writer.Error!void {
+    const plain = for (word) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "/._-+,:@%=", c) == null) break false;
+    } else word.len > 0;
+    if (plain) return w.writeAll(word);
+    try w.writeByte('\'');
+    for (word) |c| if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+    try w.writeByte('\'');
 }
 
 fn runSalvage(ctx: *commander.Context) commander.Error!void {
@@ -1093,7 +1118,7 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     if (r.pending_cut) |j| ctx.print("note:        a cut after {d} is pending\n", .{j});
     const after = ctx.getChangedUint("truncate-after") orelse {
         const most = @min(r.through, r.pending_cut orelse r.through);
-        return outcome.usage(ctx, "--truncate-after is required: the last entry to keep. The highest shard {d} can keep is {d}: run again with --truncate-after {d}", .{ shard, most, most });
+        return outcome.usage(ctx, "--truncate-after is required: the last entry to keep. The highest shard {d} can keep is {d}: {f} shows what it would drop; with --yes it does", .{ shard, most, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = most } });
     };
 
     const asides: []const offline.Aside = switch (offline.snapshotsToSetAside(ctx.allocator, dir, shard, &r, after) catch |err|
@@ -1110,12 +1135,12 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     defer ctx.allocator.free(asides);
     const what = offline.checkSalvage(&r, after, asides.len > 0) catch |err| return switch (err) {
         error.NoLog => outcome.localRefusal(ctx, "shard {d} has no log; there is nothing to salvage", .{shard}),
-        error.NoLogButSnapshots => outcome.localRefusal(ctx, "shard {d} has no log, and snapshots that say it had one: they keep it offline. Run again with --truncate-after 0 to set them aside and start it empty", .{shard}),
-        error.EndsBelowSnapshots => outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}, below {d}, and snapshots that don't fit it keep the shard offline. Run again with --truncate-after {d} to set them aside", .{ shard, r.last_index, after, r.last_index }),
+        error.NoLogButSnapshots => outcome.localRefusal(ctx, "shard {d} has no log, and snapshots that say it had one: they keep it offline. {f} shows what it would set aside; with --yes it does, and the shard starts empty", .{ shard, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = 0 } }),
+        error.EndsBelowSnapshots => outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}, below {d}, and snapshots that don't fit it keep the shard offline. {f} shows what it would set aside; with --yes it does", .{ shard, r.last_index, after, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = r.last_index } }),
         error.KeepsNothing => outcome.localRefusal(ctx, "--truncate-after 0 keeps nothing; salvage keeps entry 1 at least. With nothing worth keeping, move the data directory aside instead", .{}),
-        error.PendingCutLower => outcome.localRefusal(ctx, "a cut after entry {d} is already pending on shard {d}, and it drops more than this would: run salvage with --truncate-after {d} or lower, or start and stop the server once to finish it", .{ r.pending_cut.?, shard, r.pending_cut.? }),
+        error.PendingCutLower => outcome.localRefusal(ctx, "a cut after entry {d} is already pending on shard {d}, and it drops more than this would: start and stop the server once to finish it, or cut there or lower. {f} shows what it would drop; with --yes it does", .{ r.pending_cut.?, shard, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = r.pending_cut.? } }),
         error.PastReadable => if (r.damage() != null)
-            outcome.localRefusal(ctx, "entry {d} is past the damage: the highest entry shard {d} can keep is {d}. Run again with --truncate-after {d}", .{ after, shard, r.through, r.through })
+            outcome.localRefusal(ctx, "entry {d} is past the damage: the highest entry shard {d} can keep is {d}. {f} shows what it would drop; with --yes it does", .{ after, shard, r.through, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = r.through } })
         else
             outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}; there is nothing after {d} to drop", .{ shard, r.last_index, after }),
         error.NothingToCut => outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}; there is nothing after {d} to drop", .{ shard, r.last_index, after }),
@@ -1129,7 +1154,7 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     if (r.unreadable_headers > 0) ctx.print("repair:      past the damage, a segment's header won't read and it may hold a repair: an entry it skipped may apply again\n", .{});
     if (r.mayUndo(after) and !ctx.getBool("undo-repairs")) {
         // Where even the highest cut may undo one, keeping more is no way out.
-        return outcome.localRefusal(ctx, "the cut would undo a repair, or may (above); run again with --undo-repairs to cut anyway{s}", .{if (r.mayUndo(r.through)) "" else ", or keep more with a higher --truncate-after"});
+        return outcome.localRefusal(ctx, "the cut would undo a repair, or may (above). {f} shows what it would do anyway; with --yes it does{s}", .{ NextSalvage{ .data_dir = data_dir, .shard = shard, .after = after, .undo = true }, if (r.mayUndo(r.through)) "" else ". Or keep more with a higher --truncate-after" });
     }
     for (asides) |x| switch (x.why) {
         .past_cut => ctx.print("snapshot:    the one at entry {d} holds the state through it, which the log won't: set aside, not deleted\n", .{x.s}),
@@ -1587,4 +1612,12 @@ test "create server command" {
 
     try std.testing.expectEqualStrings("server", cmd.name);
     try std.testing.expect(cmd.commands.items.len >= 2);
+}
+
+test "salvage: the command it names carries its data directory, quoted where a shell would split it" {
+    var buf: [256]u8 = undefined;
+    for ([_]struct { NextSalvage, []const u8 }{
+        .{ .{ .data_dir = "/var/lib/flo", .shard = 3, .after = 18233 }, "`flo server salvage --data-dir /var/lib/flo --shard 3 --truncate-after 18233`" },
+        .{ .{ .data_dir = "/a b/it's", .shard = 65535, .after = 0, .undo = true }, "`flo server salvage --data-dir '/a b/it'\\''s' --shard 65535 --truncate-after 0 --undo-repairs`" },
+    }) |x| try std.testing.expectEqualStrings(x[1], try std.fmt.bufPrint(&buf, "{f}", .{x[0]}));
 }
