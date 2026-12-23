@@ -761,9 +761,11 @@ pub const QueueHandler = struct {
 
     /// Metered under the namespace's name as the node's table has it, or
     /// on shard 0 its own log; one another shard's table doesn't have yet
-    /// is not metered rather than mislabelled.
+    /// is not metered rather than mislabelled. A queue's metrics stay
+    /// until a restart, so only a queue that exists gets any.
     fn recordDequeue(self: *QueueHandler, shard: *Shard, ns: NamespaceId, name: []const u8, n: usize, bytes: usize) void {
         const mr = self.metrics_registry orelse return;
+        if (n == 0 and metaOf(shard, ns, name) == null) return;
         const nh = shard.namespace_handler;
         const namespace = nh.table.nameOf(ns) orelse nh.createdName(ns) orelse return;
         const qm = mr.registerQueue(namespace, name) catch return;

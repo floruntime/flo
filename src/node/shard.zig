@@ -30874,6 +30874,46 @@ test "queues: a dequeue with block_ms 0 answers at once with none; one that wait
     try std.testing.expectEqualStrings("woken", v.payloadOf(0));
 }
 
+test "queues: an empty dequeue is counted only for a queue that exists" {
+    var registry = MetricsRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    var t: QueuesTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const s = &t.a.shard;
+    s.setMetricsRegistry(&registry);
+
+    // One that exists: counted, with its only message leased out.
+    try t.enqueue("a");
+    try std.testing.expectEqual(@as(u32, 1), (try t.dequeue("c1", 1, null, false)).count);
+    try std.testing.expectEqual(@as(u32, 0), (try t.dequeue("c1", 1, null, false)).count);
+    const q = try registry.registerQueue("default", "q");
+    try std.testing.expectEqual(@as(u64, 1), q.snapshot().dequeue_messages_total);
+    try std.testing.expectEqual(@as(u64, 1), q.snapshot().dequeue_empty_total);
+    try std.testing.expectEqual(@as(usize, 1), registry.queueCount());
+
+    // Ones that don't: answered empty, and nothing is kept for them.
+    var b: [QueuesTest.Dequeue.request.max_size]u8 = undefined;
+    var name_buf: [16]u8 = undefined;
+    const at_once = try QueuesTest.Dequeue.request.encodeInto(&b, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = 0, .ack = false });
+    for (0..1000) |i| {
+        const resp = try t.a.ok(.queue_dequeue, try std.fmt.bufPrint(&name_buf, "none-{d}", .{i}), at_once);
+        try std.testing.expectEqual(@as(u32, 0), (try QueuesTest.gotOf(resp.data)).count);
+    }
+    try std.testing.expectEqual(@as(usize, 1), registry.queueCount());
+
+    // Nor for one that waits and times out.
+    const waits = try QueuesTest.Dequeue.request.encodeInto(&b, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = 1, .ack = false });
+    try t.a.feed(.queue_dequeue, "none-waiting", waits);
+    try std.testing.expectEqual(@as(u16, 1), s.waiter_pool.countByKind(.queue_dequeue));
+    s.waiter_pool.waiters[0].expires_at_ms = 0;
+    s.waiter_pool.expireTimeouts(handleWaiterTimeout, @ptrCast(s));
+    const resp = try nextAnswer(t.a.c, s, &t.a.out);
+    try std.testing.expectEqual(t.a.next_id, resp.header.request_id);
+    try std.testing.expectEqual(@as(u32, 0), (try QueuesTest.gotOf(resp.data)).count);
+    try std.testing.expectEqual(@as(usize, 1), registry.queueCount());
+}
+
 test "queues: a dequeue waiting on a queue is answered when a sink's enqueue parked under it is unparked" {
     var t: QueuesTest = undefined;
     try t.init();
