@@ -708,8 +708,9 @@ test "JobDefinition: a kv_lookup whose key template can make no key is refused, 
             try std.testing.expect(refused == null);
             continue;
         };
-        try std.testing.expect(std.mem.indexOf(u8, refused.?, "\"look\": its lookup_key ") != null);
-        try std.testing.expect(std.mem.indexOf(u8, refused.?, says) != null);
+        const said = refused orelse return error.TestExpectedRefusal;
+        try std.testing.expect(std.mem.indexOf(u8, said, "\"look\": its lookup_key ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, said, says) != null);
     }
 }
 
