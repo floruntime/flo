@@ -11919,9 +11919,11 @@ const SnapshotStart = union(enum) {
 };
 
 // Each names the cut that sets the snapshot aside and drops nothing: the
-// log's last entry. A lower one drops entries that read. Both fit a reason's
-// buffer at any index. Clients read them, so the data directory is left to
-// fill in: the server's own log line names it.
+// log's last entry. A lower one drops entries that read. Clients read them,
+// so the data directory is left to fill in: the server's own log line names
+// it. A reason too long for its buffer is cut short, and the way out comes
+// last: "a snapshot's refusal reaches a client and /status whole" holds that
+// both fit at any index.
 
 fn pastEnd(shard_id: u16, last: u64, s: u64) silent_loss.Damage {
     return .init(.index_hole, "the log ends at {d} and a snapshot is at {d}: entries between are gone. `flo server salvage --data-dir <its data dir> --shard {d} --truncate-after {d}` shows what it would set aside; with --yes it does", .{ last, s, shard_id, last });
