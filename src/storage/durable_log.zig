@@ -165,6 +165,9 @@ pub const DurableLog = struct {
     test_seal_error: ?anyerror = null,
     /// Tests only: where creating a segment stops. Null in production.
     test_create_stop: ?CreateStop = null,
+    /// Tests only: holds a flush where it would wait on the disk. Null in
+    /// production.
+    test_sync_hold: ?*SyncHold = null,
     /// Tests only: an error the next mark write after an append returns.
     test_mark_error: ?anyerror = null,
     /// The active segment's newest mark failed to write: its entries are
@@ -322,6 +325,17 @@ pub const DurableLog = struct {
         return &self.active.?;
     }
 
+    /// Tests only: a flush that comes to its sync says so, then waits.
+    pub const SyncHold = struct {
+        reached: std.atomic.Value(bool) = .init(false),
+        go: std.atomic.Value(bool) = .init(false),
+
+        fn wait(self: *SyncHold) void {
+            self.reached.store(true, .release);
+            while (!self.go.load(.acquire)) stdx.time.sleep(std.time.ns_per_ms);
+        }
+    };
+
     /// Tests only: `full` and `dir_sync` are errors, returned as a disk's
     /// are; the rest leave the directory as a crash there would.
     pub const CreateStop = union(enum) {
@@ -448,6 +462,7 @@ pub const DurableLog = struct {
         // Room first: once the bytes are on disk, counting them can't fail.
         try a.reserve(self.allocator, w.entry_count);
         try stdx.fs.writeAt(a.file, data, segment.HEADER_SIZE + a.data_size);
+        if (self.test_sync_hold) |h| h.wait();
         try stdx.fs.sync(a.file);
         did(.entries_synced);
         self.appends += 1;

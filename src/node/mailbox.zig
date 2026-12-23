@@ -15,6 +15,8 @@
 //!   it forwards, and their cancels. A sender with its share unread waits (its client's
 //!   connection left unread) and is woken when the consumer drains some, so
 //!   no one shard's clients can fill another's inbox and crowd out the rest.
+//! - `doing`: what the shard is doing, for the others to say when it
+//!   doesn't answer.
 //!
 //! The mailbox is heap-allocated so its address is stable: peers hold
 //! `*Mailbox`, and each ring points at the wake.
@@ -122,6 +124,48 @@ pub const Wake = struct {
     }
 };
 
+/// What a shard's thread is doing. Three parts of a tick, so a shard that
+/// doesn't answer can be told apart: asleep, flushing, or busy.
+pub const Phase = enum(u2) {
+    not_started,
+    polling,
+    running,
+    /// All of `Shard.flushSegmentToDisk`, not only its sync: buffering again
+    /// what the log's hook could not, a seal's read and checksum, and
+    /// encoding a snapshot's root. A thread given no CPU there reads the
+    /// same. Each flush starts the time again.
+    flushing,
+
+    pub fn text(self: Phase) []const u8 {
+        return switch (self) {
+            .not_started => "not started",
+            .polling => "waiting for events",
+            .running => "running",
+            .flushing => "in a segment flush",
+        };
+    }
+};
+
+/// A shard's phase and when it entered it. One word, so a reader never pairs
+/// one phase with another's time; nothing else is read by it, so no ordering
+/// is needed. Written every tick and read almost never: a line of its own.
+pub const Doing = struct {
+    word: Atomic(u64) align(std.atomic.cache_line) = Atomic(u64).init(0),
+
+    pub const Now = struct { phase: Phase, since_ms: u64 };
+
+    /// The shard's own thread, at `now_ms` on the monotonic clock.
+    pub fn enter(self: *Doing, phase: Phase, now_ms: u64) void {
+        self.word.store(now_ms << 2 | @backingInt(phase), .monotonic);
+    }
+
+    /// Any thread.
+    pub fn read(self: *const Doing) Now {
+        const w = self.word.load(.monotonic);
+        return .{ .phase = @fromBackingInt(@as(u2, @truncate(w))), .since_ms = w >> 2 };
+    }
+};
+
 /// Inbox room kept out before the shares are cut (`shareFor`).
 pub const UNSHARED_ROOM: usize = 64;
 
@@ -129,6 +173,7 @@ pub const Mailbox = struct {
     inbox: Inbox,
     replies: Inbox,
     wake: Wake = .{},
+    doing: Doing = .{},
     /// Per sending shard: its client requests unread in `inbox`, and
     /// whether it waits to hear that some were drained.
     shares: []Share,

@@ -148,6 +148,10 @@ pub const ServerProcess = struct {
     data_dir: []const u8,
     config_file: []const u8,
     log_file_path: []const u8,
+    /// How much of this run's log `dumpLogs` has printed: what the server
+    /// writes after, as it stops, is printed at `deinit`. A tick that held
+    /// a command up says so only when it ends.
+    log_dumped: ?usize,
     /// Where `[admin] socket` puts the node's admin socket: a test's data
     /// dir is too deep for a Unix socket path (103 bytes on macOS), so it
     /// is named after the dir instead, which keeps it the node's own across
@@ -353,6 +357,7 @@ pub const ServerProcess = struct {
         self.crash_awaited = false;
         self.extra_env = &.{};
         self.dump_log_on_failure = true;
+        self.log_dumped = null;
 
         return self;
     }
@@ -362,6 +367,7 @@ pub const ServerProcess = struct {
         // Stop the server if it runs, awaited or not: its log thread reads
         // this struct until it is joined.
         self.stop();
+        self.dumpLogRest();
         self.keepLog();
 
         self.allocator.free(self.flo_binary);
@@ -466,6 +472,7 @@ pub const ServerProcess = struct {
             var prev_buf: [std.fs.max_path_bytes]u8 = undefined;
             const prev = std.fmt.bufPrint(&prev_buf, "{s}.prev", .{self.log_file_path}) catch "";
             if (prev.len > 0) stdx.fs.rename(self.log_file_path, prev) catch {};
+            self.log_dumped = null;
         }
 
         // Open log file for output redirection
@@ -981,6 +988,16 @@ pub const ServerProcess = struct {
         defer self.allocator.free(logs);
 
         std.debug.print("\n=== SERVER LOGS ({s}) ===\n{s}\n=== END SERVER LOGS ===\n", .{ self.log_file_path, logs });
+        self.log_dumped = logs.len;
+    }
+
+    /// What a stopped server wrote after its log was dumped, if it was.
+    fn dumpLogRest(self: *Self) void {
+        const from = self.log_dumped orelse return;
+        const logs = self.readLogs() catch return;
+        defer self.allocator.free(logs);
+        if (logs.len <= from) return;
+        std.debug.print("\n=== SERVER LOGS, AFTER THE DUMP ABOVE, UNTIL IT STOPPED ===\n{s}\n=== END SERVER LOGS ===\n", .{logs[from..]});
     }
 
     /// Force kill the server process and everything in its group.

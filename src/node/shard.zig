@@ -1728,7 +1728,12 @@ pub const Shard = struct {
     pub fn flushSegmentToDisk(self: *Shard) !void {
         const dl = self.durable_log orelse return;
         const started = nowMs();
-        defer self.tick_flush_ms += nowMs() -| started;
+        self.mailbox.doing.enter(.flushing, started);
+        defer {
+            const ended = nowMs();
+            self.tick_flush_ms += ended -| started;
+            self.mailbox.doing.enter(.running, ended);
+        }
         try self.rebufferGap(dl.writer);
         const tip = dl.flushTip();
         try dl.flush(self.raft_node.commit_index);
@@ -4670,33 +4675,46 @@ pub const Shard = struct {
     }
 
     /// The oldest request of a sweep that went unanswered, and where its
-    /// target stood as it was given up: was the request there unread, was
-    /// the target asleep, did an answer wait here unread. Ids and counts.
+    /// target stood as it was given up: what it was doing and for how long,
+    /// was the request there unread, was the target asleep, did an answer
+    /// wait here unread. Ids and counts.
     fn describeExpired(self: *Shard, slot: ReplyPool.Slot, now: u64) void {
         const v = self.expiredView(slot, now) orelse return;
-        log.warn("shard {d}: oldest unanswered: conn {d} request {d}, op {d}, writes={}, to shard {d}, taken {d} ms ago, answered={}; shard {d} then: inbox {d} pending, asleep={}, this shard's unread share {d} of {d}; this shard's replies pending {d}", .{
-            self.id,         slot.conn_id,   slot.request_id, slot.op,           slot.writes,
-            slot.target,     v.age_ms,       slot.answered,   slot.target,       v.inbox_pending,
-            v.target_asleep, v.share_unread, v.share,         v.replies_pending,
-        });
+        log.warn("shard {d}: oldest unanswered: conn {d} request {d}, op {d}, writes={}, to shard {d}, taken {d} ms ago; {f}", .{ self.id, slot.conn_id, slot.request_id, slot.op, slot.writes, slot.target, v.age_ms, v });
     }
 
     /// What `describeExpired` says of a slot's target. Another shard's
     /// rings are read with the any-thread accessors only.
     const ExpiredView = struct {
+        target: u16,
         age_ms: u64,
+        target_phase: mailbox_mod.Phase,
+        /// How long the target had been in that phase.
+        target_phase_ms: u64,
         inbox_pending: usize,
         target_asleep: bool,
         share_unread: u16,
         share: u16,
         replies_pending: usize,
+
+        pub fn format(v: ExpiredView, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.print("shard {d} then: {s}", .{ v.target, v.target_phase.text() });
+            // One not started has no time it entered that.
+            if (v.target_phase != .not_started) try w.print(" for {d} ms", .{v.target_phase_ms});
+            try w.print(", inbox {d} pending, asleep={}, this shard's unread share {d} of {d}; this shard's replies pending {d}", .{ v.inbox_pending, v.target_asleep, v.share_unread, v.share, v.replies_pending });
+        }
     };
 
     fn expiredView(self: *Shard, slot: ReplyPool.Slot, now: u64) ?ExpiredView {
         const target = (self.peer_mailboxes orelse return null)[slot.target];
         const me: u8 = @intCast(self.id);
+        const doing = target.doing.read();
         return .{
+            .target = slot.target,
             .age_ms = now -| slot.taken_ms,
+            .target_phase = doing.phase,
+            // It may have moved on since `now` was read: then 0.
+            .target_phase_ms = now -| doing.since_ms,
             .inbox_pending = target.inbox.pending(),
             .target_asleep = target.wake.idle.load(.seq_cst),
             .share_unread = target.shares[me].unread.load(.seq_cst),
@@ -8226,11 +8244,14 @@ pub const Shard = struct {
         // wake to take back and a pipe to empty.
         const may_sleep = timeout_ms > 0 and self.mailbox.prepareSleep();
         const poll_started = nowMs();
+        self.mailbox.doing.enter(.polling, poll_started);
         const events = self.reactor.poll(if (may_sleep) timeout_ms else 0) catch |err| {
             if (may_sleep) self.mailbox.wake.woke();
             return err;
         };
-        self.tick_poll_ms = nowMs() -| poll_started;
+        const polled = nowMs();
+        self.tick_poll_ms = polled -| poll_started;
+        self.mailbox.doing.enter(.running, polled);
         if (may_sleep) self.mailbox.wake.woke();
         if (self.shard_metrics) |sm| sm.recordReactorLoop();
 
@@ -20428,6 +20449,67 @@ test "Shard: an expired request's target is read with the any-thread accessors: 
     a.describeExpired(slot, now);
     var drained: [1]InboxMessage = undefined;
     try std.testing.expectEqual(@as(usize, 1), b.mailbox.inbox.drain(&drained));
+}
+
+test "Shard: an expired request's line says its target is in a segment flush, and for how long, while the flush is still held" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&db, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var two: TwoShards = undefined;
+    try two.initAt(dir);
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    const Other = struct {
+        fn flush(s: *Shard) void {
+            s.flushSegmentToDisk() catch {};
+        }
+        fn sleepyTick(s: *Shard) void {
+            _ = s.tick(10_000) catch {};
+        }
+    };
+    const slot: ReplyPool.Slot = .{ .active = true, .target = 1, .taken_ms = Shard.nowMs() };
+    var buf: [512]u8 = undefined;
+    const fresh = try std.fmt.bufPrint(&buf, "{f}", .{a.expiredView(slot, Shard.nowMs()).?});
+    try std.testing.expect(std.mem.startsWith(u8, fresh, "shard 1 then: not started, inbox 0 pending"));
+    _ = try KVHandler.testProposePut(b, "k", "v");
+    {
+        var hold: @import("../storage/durable_log.zig").DurableLog.SyncHold = .{};
+        b.durable_log.?.test_sync_hold = &hold;
+        const t = try std.Thread.spawn(.{}, Other.flush, .{b});
+        defer b.durable_log.?.test_sync_hold = null;
+        defer t.join();
+        // Before the join, however the checks below end.
+        defer hold.go.store(true, .release);
+        const give_up = Shard.nowMs() + 10_000;
+        while (!hold.reached.load(.acquire)) {
+            try std.testing.expect(Shard.nowMs() < give_up);
+            @import("stdx").time.sleep(std.time.ns_per_ms);
+        }
+        const seen = Shard.nowMs();
+        const v = a.expiredView(slot, seen + 3_000).?;
+        try std.testing.expectEqual(mailbox_mod.Phase.flushing, v.target_phase);
+        try std.testing.expect(v.target_phase_ms >= 3_000 and v.target_phase_ms <= 3_000 + 10_000);
+        const line = try std.fmt.bufPrint(&buf, "{f}", .{v});
+        try std.testing.expect(std.mem.startsWith(u8, line, "shard 1 then: in a segment flush for "));
+        a.describeExpired(slot, seen + 3_000);
+    }
+    // Over, it runs again; asleep, it says that instead.
+    try std.testing.expectEqual(mailbox_mod.Phase.running, b.mailbox.doing.read().phase);
+    {
+        const t = try std.Thread.spawn(.{}, Other.sleepyTick, .{b});
+        defer t.join();
+        defer b.mailbox.wake.set(.share_returned);
+        const give_up = Shard.nowMs() + 5_000;
+        while (true) {
+            const v = a.expiredView(slot, Shard.nowMs()).?;
+            if (v.target_phase == .polling and v.target_asleep) break;
+            try std.testing.expect(Shard.nowMs() < give_up);
+            @import("stdx").time.sleep(std.time.ns_per_ms);
+        }
+    }
+    try std.testing.expectEqual(mailbox_mod.Phase.running, b.mailbox.doing.read().phase);
 }
 
 test "Shard: at stop, a connection with nothing outstanding is not named, and one with bytes the kernel holds unread is, whether or not its line is said" {

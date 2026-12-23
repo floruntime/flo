@@ -285,7 +285,7 @@ jobs:
           name: e2e-server-logs-${{ strategy.job-index }}
           path: ${{ runner.temp }}/server-logs/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 30
 
   # The required check. It fails unless every shard passed, the shards are
   # exactly 1..N of one N, their tests add up to the whole suite, and their
