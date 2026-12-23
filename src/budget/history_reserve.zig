@@ -201,12 +201,14 @@ test "history reserve: a workflow run's step, end and wake, at every bound, land
     };
 }
 
-test "history reserve: the most events a step may log, their list full, fit what is kept for its records" {
-    // By themselves: the reserve as a whole counts more chunks than a run
-    // makes, and that room would hide a count of events that is too small.
+test "history reserve: the most events a step may log, their list full, come to what is kept for its records" {
+    // By themselves, and exactly: the reserve as a whole counts more chunks
+    // than a run makes, and that room would hide a wrong count of events.
     const n = runs_machine.MAX_STEP_EVENTS;
-    const per = (persistence.MAX_PERSIST_PAYLOAD - n * runs_machine.Event.min_size) / n;
-    try testing.expect(n * rb(0, per, 0) <= STEP_RECORDS);
+    const text = persistence.MAX_PERSIST_PAYLOAD - n * runs_machine.Event.min_size;
+    var records: u64 = 0;
+    for (0..n) |i| records += rb(0, text / n + @intFromBool(i < text % n), 0);
+    try testing.expectEqual(STEP_RECORDS, records);
 }
 
 test "history reserve: an action run's attempts and end land within its reserve, which falls as they're made" {

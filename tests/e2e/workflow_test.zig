@@ -4327,7 +4327,19 @@ test "e2e/workflow: a disabled workflow stays disabled across a restart: listed 
     // Enabled, it stays so across a restart too.
     try ctx.exec(&.{ "workflow", "enable", "paused" });
     try ctx.restartServer();
-    try ctx.exec(&.{ "workflow", "start", "paused", "{}", "--run-id", "after" });
+    // A new leader's start allowance begins empty, and the schedule may take
+    // the first start: this one is then refused for a few tens of ms, as the
+    // shard busy or, its namespace's own bucket empty too, over its rate.
+    for (0..40) |_| {
+        var after = try ctx.cli.run(&.{ "workflow", "start", "paused", "{}", "--run-id", "after" });
+        defer after.deinit();
+        if (after.exit_code == 0) break;
+        if (!after.stderrContains("[limit/starts_busy]") and !after.stderrContains("[limit/start_rate]")) {
+            std.debug.print("start after the restart: {s}{s}\n", .{ after.stdout, after.stderr });
+            return error.StartRefused;
+        }
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    } else return error.StartRateNeverRefilled;
 }
 
 /// A schedule with one slot a minute, its runs never finishing.
