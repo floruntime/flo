@@ -46511,6 +46511,10 @@ fn sealedBelowSnapshot(t: *SnapTest) !u64 {
     try std.testing.expect(s > sealed_through);
     try SnapTest.finish(&sh);
     try sh.flushSegmentToDisk();
+    // The three segments the tests damage: whole files the snapshot covers.
+    const files = try dl.segments();
+    try std.testing.expect(files.len > 3);
+    for (files[0..3]) |f| try std.testing.expect(f.sealed and f.last_index < s);
     return s;
 }
 

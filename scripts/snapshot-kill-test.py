@@ -335,6 +335,7 @@ def kill_before_flush(writes):
 
 
 def main():
+    passed = False
     # Through `finally`; the threads are daemons, so none holds the exit up.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     if sys.platform != "darwin":
@@ -402,6 +403,7 @@ def main():
         short = [f"{s} ({t[0]})" for s, t in tally.items() if t[0] < args.rounds]
         if short:
             raise Failed(f"fewer than {args.rounds} kills landed at: {', '.join(short)}")
+        passed = True
         print(f"RESULT: ok; on and off the same after a kill at {len(compared)} of {len(STEPS)} steps")
     except Failed as e:
         print(f"RESULT: FAILED: {e}")
@@ -409,7 +411,10 @@ def main():
     finally:
         for left in list(Server.running):
             left.kill()
-        shutil.rmtree(DIR, ignore_errors=True)
+        if passed:
+            shutil.rmtree(DIR, ignore_errors=True)
+        else:
+            print(f"kept: {DIR}")
     return 0
 
 
