@@ -57,7 +57,8 @@ fn putUntilClosed(port: u16, client: usize, acked: *std.ArrayList(u64)) void {
             if (proto.Response.parse(in[off..got])) |r| {
                 tr.answered += 1;
                 if (r.header.status == @backingInt(proto.StatusCode.ok)) {
-                    if (tr.first_ack_ms < 0) tr.first_ack_ms = @intCast(stdx.time.monotonicMs() - t0);
+                    // The test waits for it from another thread.
+                    if (tr.first_ack_ms < 0) @atomicStore(i64, &tr.first_ack_ms, @intCast(stdx.time.monotonicMs() - t0), .release);
                     acked.append(std.heap.page_allocator, r.header.request_id) catch return;
                 } else {
                     if (tr.bad == 0) {
@@ -94,6 +95,25 @@ fn putUntilClosed(port: u16, client: usize, acked: *std.ArrayList(u64)) void {
     }
 }
 
+/// The longest any client waited for its first ok answer, once each has had
+/// one; null if one still has none after `limit_ms`.
+fn longestFirstAck(limit_ms: i64) ?i64 {
+    const t0 = stdx.time.monotonicMs();
+    while (true) : (stdx.time.sleep(10 * std.time.ns_per_ms)) {
+        var longest: i64 = 0;
+        for (&traces) |*t| {
+            const ms = @atomicLoad(i64, &t.first_ack_ms, .acquire);
+            if (ms < 0) break;
+            longest = @max(longest, ms);
+        } else return longest;
+        if (stdx.time.monotonicMs() - t0 >= limit_ms) return null;
+    }
+}
+
+fn printTraces(acked: *const [CLIENTS]std.ArrayList(u64)) void {
+    for (traces, acked, 0..) |t, a, i| std.debug.print("TRACE client {d}: connect {d} ms, first ack {d} ms, answered {d}, not ok {d} ({s}), ended '{s}' at {d} ms, acked {d}\n", .{ i, t.connect_ms, t.first_ack_ms, t.answered, t.bad, t.first_bad[0..t.first_bad_len], t.end, t.end_ms, a.items.len });
+}
+
 test "e2e/shutdown: SIGTERM under load stops the server promptly, and every acknowledged write survives it" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
         .server = .{ .shards = 4, .durability = .sync },
@@ -104,9 +124,23 @@ test "e2e/shutdown: SIGTERM under load stops the server promptly, and every ackn
     defer for (&acked) |*a| a.deinit(std.heap.page_allocator);
     var threads: [CLIENTS]std.Thread = undefined;
     for (&threads, 0..) |*t, c| t.* = try std.Thread.spawn(.{}, putUntilClosed, .{ ctx.getPort(), c, &acked[c] });
+    const pid = ctx.server.process.?.id;
+    // Load is every client being answered, however slow the disk was to its
+    // first writes: a flush of seconds would otherwise spend the 2 s below
+    // and leave a client with nothing acknowledged to read back.
+    const first = longestFirstAck(30_000) orelse {
+        // The log as the server stands, then what each client saw.
+        ctx.dumpServerLogs();
+        _ = std.c.kill(pid, .KILL);
+        for (threads) |t| t.join();
+        printTraces(&acked);
+        std.debug.print("a client had no write acknowledged 30 s after it started\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    // Said when the test passes too: a server that stalled still did.
+    if (first > 1_000) std.debug.print("a client waited {d} ms for its first acknowledged write\n", .{first});
     stdx.time.sleep(2 * std.time.ns_per_s);
 
-    const pid = ctx.server.process.?.id;
     ctx.server.sent_term = true;
     _ = std.c.kill(pid, .TERM);
     const t0 = stdx.time.monotonicMs();
@@ -128,20 +162,11 @@ test "e2e/shutdown: SIGTERM under load stops the server promptly, and every ackn
         return error.TestUnexpectedResult;
     }
 
-    // A client with no acks at all fails below before any write is read
-    // back. It happens rarely, so far only on Linux; say what each client
-    // saw, so a run that hits it shows whether it never connected, was
-    // refused, or was never answered.
-    for (&acked, 0..) |*a, c| if (a.items.len == 0) {
-        for (traces, 0..) |t, i| std.debug.print("TRACE client {d}: connect {d} ms, first ack {d} ms, answered {d}, not ok {d} ({s}), ended '{s}' at {d} ms, acked {d}\n", .{ i, t.connect_ms, t.first_ack_ms, t.answered, t.bad, t.first_bad[0..t.first_bad_len], t.end, t.end_ms, acked[i].items.len });
-        std.debug.print("TRACE client {d} acked nothing\n", .{c});
-        ctx.dumpServerLogs();
-        break;
-    };
     try ctx.restartServer();
     // Each client's last acknowledged keys, the ones a lost flush would
     // take first, read back.
     for (&acked, 0..) |*a, c| {
+        // Every client was answered before the signal.
         try testing.expect(a.items.len > 0);
         std.mem.sort(u64, a.items, {}, std.sort.asc(u64));
         for (a.items[a.items.len -| 20..]) |id| {

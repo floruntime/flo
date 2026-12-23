@@ -279,6 +279,21 @@ jobs:
           else
             echo "No server logged an internal poll op rejection."
           fi
+      # A stall that no test failed on is still a stall, and a passing run
+      # keeps no server logs: say here every tick of 1 s or more.
+      - name: Slow ticks
+        if: always()
+        env:
+          LOGS: ${{ runner.temp }}/server-logs
+        run: |
+          found=
+          for f in "$LOGS"/*.log; do
+            [ -f "$f" ] || { echo "No server left a log."; exit 0; }
+            lines=$(grep -E 'slow tick: [0-9]{4,} ms' "$f") || continue
+            found=1
+            printf '%s\n%s\n' "$(head -1 "$f")" "$lines"
+          done
+          [ -n "$found" ] || echo "No tick took 1 s or more in the logs kept (the last 256 KB of each server's)."
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
