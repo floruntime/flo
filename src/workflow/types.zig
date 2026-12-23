@@ -822,11 +822,14 @@ pub const StepOutputMap = struct {
         // Check if step already exists (update case)
         for (self.entries) |*entry| {
             if (mem.eql(u8, entry.step_name, step_name)) {
-                // Update existing entry
+                // Update existing entry, which stands if out of memory.
+                const new_output = try allocator.dupe(u8, output);
+                errdefer allocator.free(new_output);
+                const new_outcome = try allocator.dupe(u8, outcome);
                 allocator.free(entry.output);
                 allocator.free(entry.outcome);
-                entry.output = try allocator.dupe(u8, output);
-                entry.outcome = try allocator.dupe(u8, outcome);
+                entry.output = new_output;
+                entry.outcome = new_outcome;
                 return;
             }
         }

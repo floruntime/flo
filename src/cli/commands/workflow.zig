@@ -92,7 +92,7 @@ pub fn createWorkflowCommand(allocator: Allocator) !*commander.Command {
                     "flo workflow signal run-456 --type payment_received --payload '{\"amount\":100}'",
                 })
                 .arg("run_id", "Workflow run ID")
-                .stringFlag("type", 't', "", "Signal type (required)")
+                .stringFlag("type", 't', "", "Signal type, at most 256 bytes (required)")
                 .stringFlag("payload", 0, "", "Signal payload (JSON)")
                 .action(wrapHandler(runSignal)),
         )
