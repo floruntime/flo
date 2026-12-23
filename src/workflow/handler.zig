@@ -8319,7 +8319,7 @@ test "step executor: a call due while its namespace's history share is held wait
     shard.outbox_caps.other.channel = 64;
     const other = testKey(.default, "run-o");
     createTestRun(&handler, other, "run-o", "test-wf");
-    signalTestRun(&handler, other, 4, 1000);
+    signalTestRun(&handler, other, SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
     try testing.expect(shard.historyWait(.default) != null);
     const due = @import("stdx").time.milliTimestamp() + 60_000;
     const before = shard.raft_node.log.lastIndex();
@@ -8489,7 +8489,7 @@ test "workflow duty: a timer due while the history lane holds steps fires once t
     testSetWait(&handler, &shard, testKey(.default, "due"), .{ .signal = "go", .due = now - 1 });
     // Another run's chunks on the lane, past its cap: steps wait.
     shard.outbox_caps.other.channel = 64;
-    signalTestRun(&handler, testKey(.default, "noisy"), 4, 1000);
+    signalTestRun(&handler, testKey(.default, "noisy"), SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
     try testing.expect(shard.historyWait(.default) != null);
     // Its timer comes due while steps wait: kept for when the hold clears,
     // not lost, and not copied to find out.
@@ -8552,7 +8552,7 @@ test "workflow duty: runs held by one namespace's history share don't delay anot
     // The noisy namespace's chunks on the lane past its share: its steps
     // wait, the quiet namespace's don't.
     shard.outbox_caps.other.channel = 64;
-    signalTestRun(&handler, testKey(.default, "noisy"), 4, 1000);
+    signalTestRun(&handler, testKey(.default, "noisy"), SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
     try testing.expect(shard.historyWait(.default) != null);
     try testing.expect(shard.historyWait(TEST_NS_A) == null);
     // Held as they come due, none copied to find out.
@@ -8606,7 +8606,7 @@ test "workflow duty: a held run leaves the held set when an entry of its own app
     const now = @import("stdx").time.milliTimestamp();
     testSetWait(&handler, &shard, testKey(.default, "due"), .{ .signal = "go", .due = now + 10 });
     shard.outbox_caps.other.channel = 64;
-    signalTestRun(&handler, testKey(.default, "noisy"), 4, 1000);
+    signalTestRun(&handler, testKey(.default, "noisy"), SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
     handler.checkPendingActionsAt(&shard, now + 20);
     try testing.expect(handler.held.contains(testKey(.default, "due")));
     // The signal it waits on applies: it leaves, and its hold's count goes.
@@ -8768,7 +8768,7 @@ test "workflow duty: a hold that clears puts back only its own runs" {
     createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
     createTestRun(&handler, testKey(.default, "noisy"), "noisy", "test-wf");
     shard.outbox_caps.other.channel = 64;
-    signalTestRun(&handler, testKey(.default, "noisy"), 4, 1000);
+    signalTestRun(&handler, testKey(.default, "noisy"), SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
     try testing.expect(shard.historyWait(.default) != null);
     try testing.expect(shard.historyWait(TEST_NS_A) == null);
     // Two runs under a hold that holds, two under one that doesn't.
@@ -9596,17 +9596,18 @@ const BigStepTest = struct {
     }
 
     /// A run of `n` waits, one after another, on signals of type `name`,
-    /// then of step `last`; `top` is what else its definition says.
-    fn initWaits(t: *BigStepTest, top: []const u8, name: []const u8, n: usize, last: []const u8, input: []const u8) !void {
+    /// then of step `last`; `top` is what else its definition says, `pad`
+    /// what each step's name ends in.
+    fn initWaits(t: *BigStepTest, top: []const u8, name: []const u8, pad: []const u8, n: usize, last: []const u8, input: []const u8) !void {
         var def: std.Io.Writer.Allocating = .init(testing.allocator);
         defer def.deinit();
         const w = &def.writer;
         try w.print("{{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",{s}\"start\":", .{top});
         for (1..n + 1) |i| {
             if (i == 2) try w.writeAll("\"steps\":{");
-            if (i > 1) try w.print("\"w{d}\":", .{i});
+            if (i > 1) try w.print("\"w{d}{s}\":", .{ i, pad });
             try w.print("{{\"wait_for_signal\":{{\"type\":\"{s}\"}},\"transitions\":{{\"success\":\"", .{name});
-            if (i < n) try w.print("w{d}", .{i + 1}) else try w.writeAll("last");
+            if (i < n) try w.print("w{d}{s}", .{ i + 1, pad }) else try w.writeAll("last");
             try w.writeAll("\"}},");
         }
         if (n == 1) try w.writeAll("\"steps\":{");
@@ -9695,7 +9696,7 @@ test "step too large: a run's output that is its last step's large result is kep
 test "step too large: every signal a run accepted is taken, whatever their names' length" {
     const name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
     // Long too, so a pass takes only some.
-    const again = comptime @import("stdx").repeat("a", 1000);
+    const again = comptime @import("stdx").repeat("a", runs_machine.MAX_NAME);
     var t: BigStepTest = .{};
     try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}," ++
         "\"steps\":{\"" ++ again ++ "\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}}}", "{}");
@@ -9716,7 +9717,7 @@ test "step too large: every signal a run accepted is taken, whatever their names
 test "step too large: a wait that times out, then more signals than a pass takes, are each taken once" {
     const name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
     // Long too, so a pass takes only some.
-    const again = comptime @import("stdx").repeat("a", 1000);
+    const again = comptime @import("stdx").repeat("a", runs_machine.MAX_NAME);
     var t: BigStepTest = .{};
     try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"never\",\"timeout_ms\":500,\"on_timeout\":\"" ++ again ++ "\"},\"transitions\":{\"success\":\"flo.Completed\"}}," ++
         "\"steps\":{\"" ++ again ++ "\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}}}", "{}");
@@ -9725,6 +9726,12 @@ test "step too large: a wait that times out, then more signals than a pass takes
     try t.expectStatus(.waiting);
     try t.signals(name, 59);
     try testing.expectEqual(@as(u64, 59), t.handler.appliedRun(BigStepTest.KEY).?.sig_held);
+    // The timeout's own pass takes some, not all.
+    t.handler.test_now_ms.? += 1_000;
+    t.handler.checkPendingActions(&t.shard);
+    settleTest(&t.shard);
+    const held = t.handler.appliedRun(BigStepTest.KEY).?.sig_held;
+    try testing.expect(held > 0 and held < 59);
     t.passes(64, 1_000);
     try t.expectStatus(.waiting);
     try testing.expectEqual(@as(u64, 0), t.handler.appliedRun(BigStepTest.KEY).?.sig_held);
@@ -9920,7 +9927,7 @@ test "step too large: a fast run's short events are all logged, past what one st
 test "step too large: a run fed more signals than that bound goes on" {
     const name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
     // Long too, so a pass takes only some.
-    const again = comptime @import("stdx").repeat("a", 1000);
+    const again = comptime @import("stdx").repeat("a", runs_machine.MAX_NAME);
     var t: BigStepTest = .{};
     try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}," ++
         "\"steps\":{\"" ++ again ++ "\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}}}", "{}");
@@ -10129,7 +10136,7 @@ test "step too large: a run's built output fits, however many signals were waiti
         .{ .step = "{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"dropped\"}}", .laps = 1 },
     }) |end| for ([_]usize{ 1, 20 }) |before| {
         var t: BigStepTest = .{};
-        try t.initWaits("\"output\":\"{\\\"x\\\":\\\"$.input.b\\\",\\\"y\\\":\\\"$.input.b\\\"}\",\"terminals\":{\"shipped\":{\"status\":\"completed\"},\"dropped\":{\"status\":\"failed\"}},", type_name, before, end.step, input);
+        try t.initWaits("\"output\":\"{\\\"x\\\":\\\"$.input.b\\\",\\\"y\\\":\\\"$.input.b\\\"}\",\"terminals\":{\"shipped\":{\"status\":\"completed\"},\"dropped\":{\"status\":\"failed\"}},", type_name, "", before, end.step, input);
         defer t.deinit();
         try t.signals(type_name, before);
         try t.signals("go", 1);
@@ -10152,7 +10159,7 @@ test "step too large: a run step that completes its run by failing at once has t
     const type_name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
     const input = "{\"b\":" ++ comptime BigStepTest.json(30_000) ++ "}";
     var t: BigStepTest = .{};
-    try t.initWaits("\"output\":\"{\\\"x\\\":\\\"$.input.b\\\",\\\"y\\\":\\\"$.input.b\\\"}\",", type_name, 20, "{\"run\":\"" ++ no_such_child ++ "\",\"input_mapping\":\"{}\",\"transitions\":{\"failure\":\"flo.Completed\"}}", input);
+    try t.initWaits("\"output\":\"{\\\"x\\\":\\\"$.input.b\\\",\\\"y\\\":\\\"$.input.b\\\"}\",", type_name, "", 20, "{\"run\":\"" ++ no_such_child ++ "\",\"input_mapping\":\"{}\",\"transitions\":{\"failure\":\"flo.Completed\"}}", input);
     defer t.deinit();
     try t.signals(type_name, 20);
     t.passes(4, 20);
@@ -10193,14 +10200,17 @@ test "step too large: how many laps signals and then a call take, and the larges
     const plans = "\"plans\":{\"p\":{\"executors\":[{\"name\":\"a\",\"run\":\"@actions/step-b\"}]}},";
     // Beside this one the signals fit; not beside half as much again.
     const middling = largest[0..20_000];
-    for ([_]struct { input: []const u8, laps: usize }{
+    // The signals alone fill a pass, their definition nearly an entry.
+    const pad = comptime @import("stdx").repeat("n", 346);
+    for ([_]struct { input: []const u8, pad: []const u8 = "", laps: usize }{
         .{ .input = "{}", .laps = 1 },
         .{ .input = middling, .laps = 1 },
         .{ .input = largest[0..30_000], .laps = 2 },
         .{ .input = largest, .laps = 2 },
+        .{ .input = "{}", .pad = pad, .laps = 2 },
     }) |c| for ([_][2][]const u8{ .{ "", step }, .{ plans, plan } }) |last| {
         var t: BigStepTest = .{};
-        try t.initWaits(last[0], type_name, runs_machine.MAX_SIGNALS, last[1], c.input);
+        try t.initWaits(last[0], type_name, c.pad, runs_machine.MAX_SIGNALS, last[1], c.input);
         defer t.deinit();
         try t.signals(type_name, runs_machine.MAX_SIGNALS);
         for (0..c.laps) |_| {
@@ -13254,12 +13264,15 @@ test "step executor: a call first unregistered, then over its action's shard's s
     try testing.expectEqual([2]usize{ 1, 1 }, S.notes(handler.inspect(key).?));
 }
 
+/// Signals of the longest type whose events send one chunk, more pending.
+const SIGNALS_PAST_CHUNK = 20;
+
 /// `n` signals to run `key`, each with a type `size` bytes long, applied as
-/// a shard applies them: their events fill its chunks fast.
+/// a shard applies them.
 fn signalTestRun(handler: *WorkflowHandler, key: []const u8, n: usize, size: usize) void {
-    var tb: [1024]u8 = undefined;
-    var vb: [1100]u8 = undefined;
-    var pb: [1300]u8 = undefined;
+    var tb: [runs_machine.MAX_SIGNAL_TYPE]u8 = undefined;
+    var vb: [runs_machine.MAX_SIGNAL_TYPE + 64]u8 = undefined;
+    var pb: [runs_machine.MAX_SIGNAL_TYPE + 256]u8 = undefined;
     for (0..n) |i| {
         @memset(tb[0..size], 'a' + @as(u8, @intCast(i % 26)));
         const value = runs_machine.Signal.encodeInto(&vb, .{ .type = tb[0..size], .payload = "" }) catch unreachable;
@@ -13304,7 +13317,8 @@ test "workflow history: a run's events read back whole and in order, past its ch
     const key = testKey(.default, "run-h");
     createTestRun(&handler, key, "run-h", "x{y}z");
     // About three events a chunk: past 16 chunks, so its rows fold.
-    signalTestRun(&handler, key, 60, 1000);
+    const detail: [1000]u8 = @splat('d');
+    for (0..60) |i| stepTestRun(&handler, key, "x{y}z", i, &detail);
     settleTest(&shard);
     const rec = runs_machine.runOf(handler.defsRead(), key).?;
     try testing.expectEqual(@as(u64, 60), rec.hist_next);
@@ -13323,11 +13337,11 @@ test "workflow history: a run's events read back whole and in order, past its ch
         try testing.expectEqual(@as(usize, 60), down.len);
         for (down, 0..) |s, i| try testing.expectEqual(@as(u64, 59 - i), s);
     }
-    // Each event as its signal applied it.
+    // Each event as its step applied it.
     const run = handler.inspect(key).?;
     try testing.expectEqual(@as(usize, 60), run.history.items.len);
-    try testing.expectEqualStrings("signal_received", run.history.items[59].event_type_owned);
-    try testing.expectEqual(@as(usize, 1000), run.history.items[59].detail_owned.len);
+    try testing.expectEqualStrings("big", run.history.items[59].event_type_owned);
+    try testing.expectEqualStrings(&detail, run.history.items[59].detail_owned);
 }
 
 test "workflow history: a read whose chunks haven't landed waits, and at its deadline says which are missing" {
@@ -13344,7 +13358,7 @@ test "workflow history: a read whose chunks haven't landed waits, and at its dea
     const key = testKey(.default, "run-w");
     createTestRun(&handler, key, "run-w", "test-wf");
     // Sent, not delivered: its chunks are on the lane.
-    signalTestRun(&handler, key, 8, 1000);
+    signalTestRun(&handler, key, 30, runs_machine.MAX_SIGNAL_TYPE);
     const rec = runs_machine.runOf(handler.defsRead(), key).?;
     try testing.expect(rec.hist_flushed > 0);
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -13376,7 +13390,7 @@ test "workflow history: a read whose chunks haven't landed waits, and at its dea
     // Landed: whole, with no wait.
     settleTest(&shard);
     const landed = (try handler.readRunHistory(a, key, rec, .{}, 100, false)).page;
-    try testing.expectEqual(@as(usize, 8), landed.events.len);
+    try testing.expectEqual(@as(usize, 30), landed.events.len);
     for (landed.events, 0..) |e, i| try testing.expectEqual(@as(u64, i), e.seq);
 }
 
@@ -13411,7 +13425,7 @@ test "workflow history: past its history lane's cap, a shard holds new runs and 
     const key = testKey(.default, "run-q");
     createTestRun(&handler, key, "run-q", "test-wf");
     // Its chunks on the lane, past its cap: a start, and a step, wait.
-    signalTestRun(&handler, key, 4, 1000);
+    signalTestRun(&handler, key, SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
     try testing.expect(shard.historyWait(.default) != null);
     try testing.expectError(error.Overloaded, handler.proposeStart(&shard, .default, "run-r", "test-wf", "latest", "{}", null, "workflow_started", null));
     try testing.expect(handler.proposeRun(&shard, .default, "run-r", "test-wf", "latest", "{}", null, "schedule_started") == null);
