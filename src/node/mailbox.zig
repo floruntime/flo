@@ -133,7 +133,8 @@ pub const Phase = enum(u2) {
     /// All of `Shard.flushSegmentToDisk`, not only its sync: buffering again
     /// what the log's hook could not, a seal's read and checksum, and
     /// encoding a snapshot's root. A thread given no CPU there reads the
-    /// same. Each flush starts the time again.
+    /// same. Each flush starts the time again, but not one made inside
+    /// another.
     flushing,
 
     pub fn text(self: Phase) []const u8 {

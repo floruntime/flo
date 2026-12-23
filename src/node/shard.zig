@@ -453,6 +453,11 @@ pub const Shard = struct {
     /// ticks it has not named since.
     tick_poll_ms: u64 = 0,
     tick_flush_ms: u64 = 0,
+    /// Of `tick_flush_ms`, inside the log's disk calls (`DurableLog.disk_ns`).
+    tick_flush_disk_ns: u64 = 0,
+    /// In `flushSegmentToDisk`: a flush made inside another is the outer
+    /// one's time.
+    in_flush: bool = false,
     slow_tick_warn_ms: u64 = 0,
     slow_ticks_unsaid: u32 = 0,
     /// Connections found owed something as the loop stopped.
@@ -1727,13 +1732,22 @@ pub const Shard = struct {
     /// sealed under the current commit index.
     pub fn flushSegmentToDisk(self: *Shard) !void {
         const dl = self.durable_log orelse return;
+        if (self.in_flush) return self.flushLog(dl);
         const started = nowMs();
+        const disk_before = dl.disk_ns;
+        self.in_flush = true;
         self.mailbox.doing.enter(.flushing, started);
         defer {
             const ended = nowMs();
+            self.in_flush = false;
             self.tick_flush_ms += ended -| started;
+            self.tick_flush_disk_ns += dl.disk_ns - disk_before;
             self.mailbox.doing.enter(.running, ended);
         }
+        return self.flushLog(dl);
+    }
+
+    fn flushLog(self: *Shard, dl: *DurableLog) !void {
         try self.rebufferGap(dl.writer);
         const tip = dl.flushTip();
         try dl.flush(self.raft_node.commit_index);
@@ -8222,6 +8236,7 @@ pub const Shard = struct {
     pub fn tick(self: *Shard, timeout_ms: u32) !usize {
         self.apply_tick_spent = 0;
         self.tick_flush_ms = 0;
+        self.tick_flush_disk_ns = 0;
         self.in_tick = true;
         defer self.in_tick = false;
         // Lazily register acceptor pipe with reactor on first tick
@@ -8551,6 +8566,21 @@ pub const Shard = struct {
     /// client of the shard that long.
     const SLOW_TICK_MS: u64 = 250;
 
+    /// A tick's time in segment flushes, as the slow-tick line says it.
+    const FlushTime = struct {
+        ms: u64,
+        disk_ms: u64,
+
+        pub fn format(f: FlushTime, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.print("segment flush {d} ms, of which writing and syncing {d} ms", .{ f.ms, f.disk_ms });
+        }
+    };
+
+    fn flushTime(self: *const Shard) FlushTime {
+        // Two clocks' roundings: never more than the whole.
+        return .{ .ms = self.tick_flush_ms, .disk_ms = @min(self.tick_flush_disk_ns / std.time.ns_per_ms, self.tick_flush_ms) };
+    }
+
     /// Say a slow tick, at most once a second: where its time went.
     fn noteSlowTick(self: *Shard, asked_ms: u32, took_ms: u64, events: usize) void {
         const slept = @min(self.tick_poll_ms, asked_ms);
@@ -8562,7 +8592,7 @@ pub const Shard = struct {
         }
         self.slow_tick_warn_ms = now;
         const rest = took_ms -| self.tick_poll_ms -| self.tick_flush_ms;
-        log.warn("shard {d}: slow tick: {d} ms (poll {d} ms of {d} ms asked, segment flush {d} ms, the rest {d} ms; {d} events; {d} more slow ticks since the last line)", .{ self.id, took_ms, self.tick_poll_ms, asked_ms, self.tick_flush_ms, rest, events, self.slow_ticks_unsaid });
+        log.warn("shard {d}: slow tick: {d} ms (poll {d} ms of {d} ms asked, {f}, the rest {d} ms; {d} events; {d} more slow ticks since the last line)", .{ self.id, took_ms, self.tick_poll_ms, asked_ms, self.flushTime(), rest, events, self.slow_ticks_unsaid });
         self.slow_ticks_unsaid = 0;
     }
 
@@ -20475,10 +20505,10 @@ test "Shard: an expired request's line says its target is in a segment flush, an
     try std.testing.expect(std.mem.startsWith(u8, fresh, "shard 1 then: not started, inbox 0 pending"));
     _ = try KVHandler.testProposePut(b, "k", "v");
     {
-        var hold: @import("../storage/durable_log.zig").DurableLog.SyncHold = .{};
-        b.durable_log.?.test_sync_hold = &hold;
+        var hold: DurableLog.Hold = .{ .at = .sync };
+        b.durable_log.?.test_hold = &hold;
         const t = try std.Thread.spawn(.{}, Other.flush, .{b});
-        defer b.durable_log.?.test_sync_hold = null;
+        defer b.durable_log.?.test_hold = null;
         defer t.join();
         // Before the join, however the checks below end.
         defer hold.go.store(true, .release);
@@ -20510,6 +20540,89 @@ test "Shard: an expired request's line says its target is in a segment flush, an
         }
     }
     try std.testing.expectEqual(mailbox_mod.Phase.running, b.mailbox.doing.read().phase);
+}
+
+test "Shard: a slow tick's line counts a flush held at its sync as writing and syncing, and one held outside its disk calls not" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&db, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var two: TwoShards = undefined;
+    try two.initAt(dir);
+    defer two.deinit();
+    const b = &two.shards[1];
+    const Other = struct {
+        fn flush(s: *Shard, failed: *bool) void {
+            s.flushSegmentToDisk() catch {
+                failed.* = true;
+            };
+        }
+    };
+    for ([_]@FieldType(DurableLog.Hold, "at"){ .sync, .before_disk }) |at| {
+        _ = try KVHandler.testProposePut(b, "k", "v");
+        b.tick_flush_ms = 0;
+        b.tick_flush_disk_ns = 0;
+        var hold: DurableLog.Hold = .{ .at = at };
+        b.durable_log.?.test_hold = &hold;
+        defer b.durable_log.?.test_hold = null;
+        var failed = false;
+        var held_ms: u64 = 0;
+        {
+            const t = try std.Thread.spawn(.{}, Other.flush, .{ b, &failed });
+            defer t.join();
+            defer hold.go.store(true, .release);
+            const give_up = Shard.nowMs() + 10_000;
+            while (!hold.reached.load(.acquire)) {
+                try std.testing.expect(Shard.nowMs() < give_up);
+                @import("stdx").time.sleep(std.time.ns_per_ms);
+            }
+            const from = @import("stdx").time.monotonicNs();
+            @import("stdx").time.sleep(100 * std.time.ns_per_ms);
+            held_ms = (@import("stdx").time.monotonicNs() - from) / std.time.ns_per_ms;
+        }
+        try std.testing.expect(!failed);
+        const f = b.flushTime();
+        // Two millisecond readings may lose one between them.
+        try std.testing.expect(f.ms + 1 >= held_ms);
+        try std.testing.expect(f.disk_ms <= f.ms);
+        switch (at) {
+            .sync => try std.testing.expect(f.disk_ms + 1 >= held_ms),
+            // However slow the disk was, the hold is no part of its time.
+            .before_disk => try std.testing.expect(f.disk_ms + held_ms <= f.ms + 1),
+        }
+        var buf: [128]u8 = undefined;
+        var want: [128]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&want, "segment flush {d} ms, of which writing and syncing {d} ms", .{ f.ms, f.disk_ms }),
+            try std.fmt.bufPrint(&buf, "{f}", .{f}),
+        );
+    }
+}
+
+test "Shard: a flush made inside another adds no time of its own and leaves the shard in the outer one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&db, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var two: TwoShards = undefined;
+    try two.initAt(dir);
+    defer two.deinit();
+    const b = &two.shards[1];
+    const dl = b.durable_log.?;
+    _ = try KVHandler.testProposePut(b, "k", "v");
+    b.tick_flush_ms = 0;
+    b.tick_flush_disk_ns = 0;
+    const disk = dl.disk_ns;
+    b.mailbox.doing.enter(.flushing, 7);
+    b.in_flush = true;
+    try b.flushSegmentToDisk();
+    try std.testing.expect(b.in_flush);
+    b.in_flush = false;
+    // It wrote, and the outer flush, which reads the same total, counts it.
+    try std.testing.expect(dl.disk_ns > disk);
+    try std.testing.expectEqual(@as(u64, 0), b.tick_flush_disk_ns);
+    try std.testing.expectEqual(@as(u64, 0), b.tick_flush_ms);
+    try std.testing.expectEqual(mailbox_mod.Doing.Now{ .phase = .flushing, .since_ms = 7 }, b.mailbox.doing.read());
 }
 
 test "Shard: at stop, a connection with nothing outstanding is not named, and one with bytes the kernel holds unread is, whether or not its line is said" {
