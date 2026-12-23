@@ -25628,10 +25628,11 @@ test "Shard: a held history request whose chunk finds no room, or a disk that ca
     try Send.ok(s, conn, pair[1], &buf, &one, .workflow_create, 1, "gate", def);
     const named = [_]u8{ 0, 0, 0, 1, 2, 0, 'r', '1' };
     try Send.ok(s, conn, pair[1], &buf, &one, .workflow_start, 2, "gate", &named);
-    var sig: [2 + 1000]u8 = undefined;
-    std.mem.writeInt(u16, sig[0..2], 1000, .little);
+    // Three chunks of its events on the lane.
+    var sig: [2 + 256]u8 = undefined;
+    std.mem.writeInt(u16, sig[0..2], 256, .little);
     @memset(sig[2..], 'x');
-    for (0..10) |i| try Send.ok(s, conn, pair[1], &buf, &one, .workflow_signal, 3 + i, "r1", &sig);
+    for (0..40) |i| try Send.ok(s, conn, pair[1], &buf, &one, .workflow_signal, 100 + i, "r1", &sig);
     for (0..8) |_| {
         s.tickChannels();
         _ = s.drainInbox();

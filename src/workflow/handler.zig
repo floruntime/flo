@@ -2749,6 +2749,16 @@ pub const WorkflowHandler = struct {
         std.debug.assert(runs_machine.Step.min_size <= STEP_FIXED);
         std.debug.assert(runs_machine.StepOutput.min_size + "{}".len <= OUTPUT_FIXED);
         std.debug.assert(runs_machine.Event.min_size + "plan_executor_exhausted".len <= EVENT_REST);
+        // A plan's last executor that fails and ends its run logs four
+        // events, after an earlier one's output row: they fit `STEP_REST`
+        // too, as a terminal's name is shorter than a step's.
+        const plan_end = runs_machine.Step.min_size + progress_mod.Progress.max_size + MAX_WORKFLOW_NAME_LEN + ae.MAX_RUN_ID +
+            runs_machine.MAX_NAME +
+            (runs_machine.StepOutput.min_size + runs_machine.MAX_NAME + ae.MAX_OUTCOME + "{}".len) +
+            4 * runs_machine.Event.min_size +
+            ("plan_executor_start".len + "plan_executor_exhausted".len + "step_completed".len + 3 * runs_machine.MAX_NAME) +
+            ("workflow_timed_out".len + parser.MAX_TERMINAL_NAME);
+        std.debug.assert(plan_end <= STEP_REST);
     }
 
     /// The most `run`'s pass may hold before step `step`, its input `input`
