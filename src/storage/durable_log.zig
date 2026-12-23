@@ -139,7 +139,7 @@ pub const DurableLog = struct {
     /// a segment reopened, the bytes a seal sums) or encoding. A thread
     /// given no CPU inside a call looks like a slow disk here.
     disk_ns: u64 = 0,
-    /// A `DiskTimer` is open.
+    /// A `DiskTimer` is counting.
     disk_timing: bool = false,
     /// Truncations that did not reach every file; each one is a replay
     /// that may apply a suffix the leader discarded.
@@ -356,21 +356,23 @@ pub const DurableLog = struct {
         while (!h.go.load(.acquire)) stdx.time.sleep(std.time.ns_per_ms);
     }
 
-    /// Adds the time from here to `end` to `disk_ns`. Never one inside
-    /// another: the time would count twice. `end` is deferred on the next
-    /// line, so every way out closes it.
+    /// Adds the time from here to `end` to `disk_ns`. One opened inside
+    /// another does nothing: the outer one counts the time, once. `end` is
+    /// deferred on the next line, so every way out closes it.
     const DiskTimer = struct {
         log: *DurableLog,
-        from: u64,
+        /// Null for one opened inside another.
+        from: ?u64,
 
         fn end(t: DiskTimer) void {
-            t.log.disk_ns += stdx.time.monotonicNs() -| t.from;
+            const from = t.from orelse return;
+            t.log.disk_ns += stdx.time.monotonicNs() -| from;
             t.log.disk_timing = false;
         }
     };
 
     fn timeDisk(self: *DurableLog) DiskTimer {
-        std.debug.assert(!self.disk_timing);
+        if (self.disk_timing) return .{ .log = self, .from = null };
         self.disk_timing = true;
         return .{ .log = self, .from = stdx.time.monotonicNs() };
     }
@@ -1485,6 +1487,34 @@ fn fileNames(dir_path: []const u8, out: *std.ArrayListUnmanaged([]const u8)) !vo
             return std.mem.lessThan(u8, a, b);
         }
     }.lt);
+}
+
+test "durable log: a disk timer opened inside another does nothing, so the time is counted once and the outer one still closes" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+    const from = stdx.time.monotonicNs();
+    const outer = dl.timeDisk();
+    const inner = dl.timeDisk();
+    stdx.time.sleep(20 * std.time.ns_per_ms);
+    inner.end();
+    try testing.expectEqual(@as(u64, 0), dl.disk_ns);
+    try testing.expect(dl.disk_timing);
+    outer.end();
+    const once = dl.disk_ns;
+    // All of the sleep, and no more than went by.
+    try testing.expect(once >= 20 * std.time.ns_per_ms);
+    try testing.expect(once <= stdx.time.monotonicNs() - from);
+    try testing.expect(!dl.disk_timing);
+    // The next one counts again.
+    const next = dl.timeDisk();
+    stdx.time.sleep(std.time.ns_per_ms);
+    next.end();
+    try testing.expect(dl.disk_ns > once);
+    try testing.expect(!dl.disk_timing);
 }
 
 test "durable log: watermark is the highest commit index any segment was sealed under" {
