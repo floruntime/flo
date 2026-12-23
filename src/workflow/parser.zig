@@ -448,7 +448,7 @@ fn parseWaitForSignalStep(allocator: Allocator, obj: JsonValue, d: D) ParseError
     const mark = d.push("wait_for_signal");
     try checkKeys(d, wait_obj, &.{ "type", "timeout_ms", "on_timeout" });
     const signal_type = try reqString(d, wait_obj, "type");
-    try checkName(d, "a signal type", signal_type);
+    try checkLength(d, "a signal type", signal_type, MAX_SIGNAL_TYPE);
     const timeout_ms = try optAtLeast(d, wait_obj, "timeout_ms", 1);
     const on_timeout: ?[]u8 = if (try optString(d, wait_obj, "on_timeout")) |t| blk: {
         try checkName(d, "a timeout's step or terminal", t);
@@ -534,12 +534,20 @@ fn parseSteps(allocator: Allocator, root: JsonValue, d: D) ParseError![]NamedSte
 }
 
 pub const MAX_TERMINAL_NAME: usize = 256;
-/// The longest step, plan or executor name, signal type, or `run` target:
-/// a run's log keeps these whole (`runs_machine.MAX_NAME`).
+/// The longest step, plan or executor name, or `run` target: a run's log
+/// keeps these whole (`runs_machine.MAX_NAME`).
 pub const MAX_NAME: usize = 1024;
 
+/// The longest signal type, in bytes: a client names one with each signal, as
+/// it does a workflow, an action or a group, which stop there too.
+pub const MAX_SIGNAL_TYPE: usize = 256;
+
 fn checkName(d: D, what: []const u8, name: []const u8) ParseError!void {
-    if (name.len > MAX_NAME) return d.fail(ParseError.InvalidFieldType, "{s} is at most {d} bytes, not {d}", .{ what, MAX_NAME, name.len });
+    return checkLength(d, what, name, MAX_NAME);
+}
+
+fn checkLength(d: D, what: []const u8, name: []const u8, most: usize) ParseError!void {
+    if (name.len > most) return d.fail(ParseError.InvalidFieldType, "{s} is at most {d} bytes, not {d}", .{ what, most, name.len });
 }
 
 /// The longest version a definition names.
@@ -1351,7 +1359,7 @@ test "parser: a name a run's log couldn't keep whole is refused, and one at the 
     const past = at ++ "n";
     const Case = struct { what: []const u8, def: []const u8 };
     const cases = struct {
-        fn with(comptime n: []const u8) [7]Case {
+        fn with(comptime n: []const u8) [6]Case {
             const head = "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1\",";
             const end = "\"transitions\":{\"success\":\"flo.Completed\"}}";
             const start = "\"start\":{\"run\":\"@actions/a\"," ++ end;
@@ -1360,7 +1368,6 @@ test "parser: a name a run's log couldn't keep whole is refused, and one at the 
                 .{ .what = "a step's name", .def = head ++ start ++ ",\"steps\":{\"" ++ n ++ "\":{\"run\":\"@actions/a\"," ++ end ++ "}}" },
                 .{ .what = "what a step runs", .def = head ++ "\"start\":{\"run\":\"" ++ n ++ "\"," ++ end ++ "}" },
                 .{ .what = "a transition's step or terminal", .def = head ++ "\"start\":{\"run\":\"@actions/a\",\"transitions\":{\"success\":\"" ++ n ++ "\"}}}" },
-                .{ .what = "a signal type", .def = head ++ wait ++ "\"type\":\"" ++ n ++ "\"}," ++ end ++ "}" },
                 .{ .what = "a timeout's step or terminal", .def = head ++ wait ++ "\"type\":\"t\",\"on_timeout\":\"" ++ n ++ "\"}," ++ end ++ "}" },
                 .{ .what = "a plan's name", .def = head ++ start ++ ",\"plans\":{\"" ++ n ++ "\":{\"executors\":[{\"name\":\"e\",\"run\":\"@actions/a\"}]}}}" },
                 .{ .what = "an executor's name", .def = head ++ start ++ ",\"plans\":{\"p\":{\"executors\":[{\"name\":\"" ++ n ++ "\",\"run\":\"@actions/a\"}]}}}" },
@@ -1375,5 +1382,24 @@ test "parser: a name a run's log couldn't keep whole is refused, and one at the 
         try std.testing.expectError(ParseError.InvalidFieldType, parseWorkflow(std.testing.allocator, bad.def, &diag));
         try std.testing.expect(std.mem.startsWith(u8, diag.message(), bad.what));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "is at most 1024 bytes, not 1025") != null);
+    }
+}
+
+test "parser: a signal type is at most 256 bytes, counted in bytes" {
+    const repeat = @import("stdx").repeat;
+    const S = struct {
+        fn def(comptime signal_type: []const u8) []const u8 {
+            return "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1\",\"start\":{\"wait_for_signal\":{\"type\":\"" ++ signal_type ++ "\"},\"transitions\":{\"success\":\"flo.Completed\"}}}";
+        }
+    };
+    inline for (.{ comptime repeat("s", 256), comptime repeat("\u{e9}", 128) }) |ok| {
+        var def = try parseWorkflow(std.testing.allocator, comptime S.def(ok), null);
+        defer def.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(ok, def.start.wait_for_signal.signal_type);
+    }
+    inline for (.{ .{ comptime repeat("s", 257), "257" }, .{ comptime repeat("\u{e9}", 129), "258" } }) |bad| {
+        var diag: Diagnostic = .{};
+        try std.testing.expectError(ParseError.InvalidFieldType, parseWorkflow(std.testing.allocator, comptime S.def(bad[0]), &diag));
+        try std.testing.expect(std.mem.startsWith(u8, diag.message(), "a signal type is at most 256 bytes, not " ++ bad[1]));
     }
 }

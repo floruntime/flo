@@ -1999,9 +1999,9 @@ pub const WorkflowHandler = struct {
             return null;
         }
         // No wait can name a longer one.
-        if (signal_type.len > parser.MAX_NAME) {
+        if (signal_type.len > parser.MAX_SIGNAL_TYPE) {
             var mb: [96]u8 = undefined;
-            shard.sendErrorResponse(conn, req.header.request_id, .bad_request, std.fmt.bufPrint(&mb, "a signal type is at most {d} bytes, not {d}", .{ parser.MAX_NAME, signal_type.len }) catch unreachable);
+            shard.sendErrorResponse(conn, req.header.request_id, .bad_request, std.fmt.bufPrint(&mb, "a signal type is at most {d} bytes, not {d}", .{ parser.MAX_SIGNAL_TYPE, signal_type.len }) catch unreachable);
             return null;
         }
         // A leading '_' is reserved for types the server makes.
@@ -2721,13 +2721,16 @@ pub const WorkflowHandler = struct {
     /// What a step that makes no call and builds no output may need beside
     /// what its pass held before: its fixed fields, its counters, its
     /// workflow, the call it settles, its step's name and its wait's two, a
-    /// failed call's output row, a signal it takes, and three events, one of
-    /// them the run's end.
-    const STEP_REST: usize = STEP_FIXED + progress_mod.Progress.max_size + MAX_WORKFLOW_NAME_LEN + ae.MAX_RUN_ID +
-        3 * runs_machine.MAX_NAME +
-        (runs_machine.MAX_NAME + ae.MAX_OUTCOME + OUTPUT_FIXED) +
-        (runs_machine.Take.min_size + runs_machine.MAX_NAME) +
-        3 * (runs_machine.MAX_NAME + EVENT_REST);
+    /// failed call's output row, a signal it takes, and three events: its
+    /// wait, its end and the run's.
+    const STEP_REST: usize = runs_machine.Step.min_size + progress_mod.Progress.max_size + MAX_WORKFLOW_NAME_LEN + ae.MAX_RUN_ID +
+        2 * runs_machine.MAX_NAME + runs_machine.MAX_WAIT_ON +
+        (runs_machine.StepOutput.min_size + runs_machine.MAX_NAME + ae.MAX_OUTCOME + "{}".len) +
+        (runs_machine.Take.min_size + runs_machine.MAX_SIGNAL_TYPE) +
+        3 * runs_machine.Event.min_size +
+        ("waiting_for_signal".len + runs_machine.MAX_SIGNAL_TYPE) +
+        ("step_completed".len + runs_machine.MAX_NAME) +
+        ("workflow_timed_out".len + runs_machine.MAX_NAME);
     /// The most a pass's events and takes may come to before it takes another
     /// step: past it, it is logged as it stands and the run goes on in its
     /// next pass. Less before a step that may make a call (`callRoom`).
@@ -9690,10 +9693,12 @@ test "step too large: a run's output that is its last step's large result is kep
 }
 
 test "step too large: every signal a run accepted is taken, whatever their names' length" {
-    const name = comptime @import("stdx").repeat("s", 1000);
+    const name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
+    // Long too, so a pass takes only some.
+    const again = comptime @import("stdx").repeat("a", 1000);
     var t: BigStepTest = .{};
-    try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"again\"}}," ++
-        "\"steps\":{\"again\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"again\"}}}}", "{}");
+    try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}," ++
+        "\"steps\":{\"" ++ again ++ "\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}}}", "{}");
     defer t.deinit();
     try t.signals(name, 59);
     t.passes(1, 20);
@@ -9709,10 +9714,12 @@ test "step too large: every signal a run accepted is taken, whatever their names
 }
 
 test "step too large: a wait that times out, then more signals than a pass takes, are each taken once" {
-    const name = comptime @import("stdx").repeat("s", 1000);
+    const name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
+    // Long too, so a pass takes only some.
+    const again = comptime @import("stdx").repeat("a", 1000);
     var t: BigStepTest = .{};
-    try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"never\",\"timeout_ms\":500,\"on_timeout\":\"again\"},\"transitions\":{\"success\":\"flo.Completed\"}}," ++
-        "\"steps\":{\"again\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"again\"}}}}", "{}");
+    try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"never\",\"timeout_ms\":500,\"on_timeout\":\"" ++ again ++ "\"},\"transitions\":{\"success\":\"flo.Completed\"}}," ++
+        "\"steps\":{\"" ++ again ++ "\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}}}", "{}");
     defer t.deinit();
     t.passes(1, 20);
     try t.expectStatus(.waiting);
@@ -9768,9 +9775,9 @@ test "workflow signal: a type as long as a wait may name is kept; one byte longe
     try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@actions/step-a\",\"transitions\":{\"success\":\"flo.Completed\"}}}", "{}");
     defer t.deinit();
     t.pass();
-    for ([_]usize{ parser.MAX_NAME, parser.MAX_NAME + 1 }) |len| {
-        const ok = len == parser.MAX_NAME;
-        var value: [2 + parser.MAX_NAME + 1]u8 = @splat('s');
+    for ([_]usize{ parser.MAX_SIGNAL_TYPE, parser.MAX_SIGNAL_TYPE + 1 }) |len| {
+        const ok = len == parser.MAX_SIGNAL_TYPE;
+        var value: [2 + parser.MAX_SIGNAL_TYPE + 1]u8 = @splat('s');
         std.mem.writeInt(u16, value[0..2], @intCast(len), .little);
         var conn = try Connection.init(testing.allocator, -1, 0, 0);
         defer conn.deinit();
@@ -9778,7 +9785,7 @@ test "workflow signal: a type as long as a wait may name is kept; one byte longe
         if (!ok) {
             const answer = try queuedAnswer(&conn);
             try testing.expectEqual(@backingInt(proto.StatusCode.bad_request), answer.header.status);
-            try testing.expectEqualStrings("a signal type is at most 1024 bytes, not 1025", (try answer.refused()).message);
+            try testing.expectEqualStrings("a signal type is at most 256 bytes, not 257", (try answer.refused()).message);
         }
         settleTest(&t.shard);
         // The first's place, and no other.
@@ -9911,11 +9918,12 @@ test "step too large: a fast run's short events are all logged, past what one st
 }
 
 test "step too large: a run fed more signals than that bound goes on" {
-    // Long, so a pass takes only some of what is held.
-    const name = comptime @import("stdx").repeat("s", 1000);
+    const name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
+    // Long too, so a pass takes only some.
+    const again = comptime @import("stdx").repeat("a", 1000);
     var t: BigStepTest = .{};
-    try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"again\"}}," ++
-        "\"steps\":{\"again\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"again\"}}}}", "{}");
+    try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}," ++
+        "\"steps\":{\"" ++ again ++ "\":{\"wait_for_signal\":{\"type\":\"" ++ name ++ "\"},\"transitions\":{\"success\":\"" ++ again ++ "\"}}}}", "{}");
     defer t.deinit();
     // Never drained, so it never logs a wait: some are held as each pass ends.
     for (0..40) |_| {
@@ -10038,8 +10046,8 @@ test "step too large: how many signals one pass takes, and it logs every event" 
     for ([_]struct { type: []const u8, step: []const u8 = "again", takes: u64 }{
         .{ .type = "go", .takes = 64 },
         .{ .type = comptime repeat("s", 203), .takes = 64 },
-        .{ .type = comptime repeat("s", 1000), .takes = 27 },
-        .{ .type = comptime repeat("s", runs_machine.MAX_NAME), .step = comptime repeat("n", runs_machine.MAX_NAME), .takes = 19 },
+        .{ .type = comptime repeat("s", runs_machine.MAX_SIGNAL_TYPE), .takes = 64 },
+        .{ .type = comptime repeat("s", runs_machine.MAX_SIGNAL_TYPE), .step = comptime repeat("n", runs_machine.MAX_NAME), .takes = 38 },
     }) |c| {
         const def = try std.fmt.allocPrint(testing.allocator, "{{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"start\":{{\"wait_for_signal\":{{\"type\":\"{s}\"}},\"transitions\":{{\"success\":\"{s}\"}}}}," ++
             "\"steps\":{{\"{s}\":{{\"wait_for_signal\":{{\"type\":\"{s}\"}},\"transitions\":{{\"success\":\"{s}\"}}}}}}}}", .{ c.type, c.step, c.step, c.type, c.step });
@@ -10068,14 +10076,14 @@ test "step too large: a step with every field at its longest fits beside the mos
     const eb = try a.alloc(u8, persistence_mod.MAX_PERSIST_PAYLOAD);
     defer a.free(eb);
     var events: wire_schema.Writer = .{ .buf = eb };
-    for ([_][2][]const u8{ .{ "", held }, .{ "waiting_for_signal", name }, .{ "step_completed", name }, .{ "workflow_timed_out", name } }) |e|
+    for ([_][2][]const u8{ .{ "", held }, .{ "waiting_for_signal", name[0..runs_machine.MAX_SIGNAL_TYPE] }, .{ "step_completed", name }, .{ "workflow_timed_out", name } }) |e|
         try runs_machine.Event.encode(&events, .{ .event = e[0], .detail = e[1], .at_ms = 0 });
     var ob: [2 * runs_machine.MAX_NAME]u8 = undefined;
     var outputs: wire_schema.Writer = .{ .buf = &ob };
     try runs_machine.StepOutput.encode(&outputs, .{ .step = name, .outcome = name[0..ae.MAX_OUTCOME], .output = "{}" });
     var tb: [2 * runs_machine.MAX_NAME]u8 = undefined;
     var takes: wire_schema.Writer = .{ .buf = &tb };
-    try runs_machine.Take.encode(&takes, .{ .type = name });
+    try runs_machine.Take.encode(&takes, .{ .type = name[0..runs_machine.MAX_SIGNAL_TYPE] });
     const buf = try a.alloc(u8, persistence_mod.MAX_PERSIST_PAYLOAD);
     defer a.free(buf);
     const step = try runs_machine.Step.encodeInto(buf, .{
@@ -10087,7 +10095,7 @@ test "step too large: a step with every field at its longest fits beside the mos
         .wait = .signal,
         .wait_kind = .action,
         .wait_slot = 0,
-        .wait_on = name,
+        .wait_on = name[0..runs_machine.MAX_WAIT_ON],
         .wait_due_ms = 0,
         .wait_timeout_to = name,
         .progress = name[0..progress_mod.Progress.max_size],
@@ -10105,15 +10113,14 @@ test "step too large: a step with every field at its longest fits beside the mos
         .end_in_stretch = false,
         .end_tokens_milli = 0,
     });
-    // Little to spare: less than any one name.
-    try testing.expect(step.len <= WorkflowHandler.STEP_LIMIT);
-    try testing.expect(step.len > WorkflowHandler.STEP_LIMIT - 512);
+    try testing.expectEqual(WorkflowHandler.STEP_LIMIT, step.len);
 }
 
 test "step too large: a run's built output fits, however many signals were waiting before the step that completes it" {
-    const type_name = comptime @import("stdx").repeat("s", 1000);
-    // Resolved twice in the output.
-    const input = "{\"b\":" ++ comptime BigStepTest.json(31_000) ++ "}";
+    const type_name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
+    // Resolved twice in the output, which fits an entry with its own step,
+    // and not with one signal's before it.
+    const input = "{\"b\":" ++ comptime BigStepTest.json(32_450) ++ "}";
     const End = struct { step: []const u8, laps: usize };
     for ([_]End{
         .{ .step = "{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"flo.Completed\"}}", .laps = 2 },
@@ -10136,13 +10143,13 @@ test "step too large: a run's built output fits, however many signals were waiti
             const long = for (run.history.items) |e| {
                 if (std.mem.eql(u8, e.event_type_owned, runs_machine.OUTPUT_EVENT)) break e.detail_owned;
             } else return error.NoOutput;
-            try testing.expect(long.len > 62_000);
+            try testing.expect(long.len > 64_900);
         } else try testing.expectEqual(@as(usize, 1), t.count("workflow_failed", "dropped"));
     };
 }
 
 test "step too large: a run step that completes its run by failing at once has the room the largest call would" {
-    const type_name = comptime @import("stdx").repeat("s", 1000);
+    const type_name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
     const input = "{\"b\":" ++ comptime BigStepTest.json(30_000) ++ "}";
     var t: BigStepTest = .{};
     try t.initWaits("\"output\":\"{\\\"x\\\":\\\"$.input.b\\\",\\\"y\\\":\\\"$.input.b\\\"}\",", type_name, 20, "{\"run\":\"" ++ no_such_child ++ "\",\"input_mapping\":\"{}\",\"transitions\":{\"failure\":\"flo.Completed\"}}", input);
@@ -10175,7 +10182,7 @@ test "step too large: a pass's most events are logged, whatever took them" {
 
 test "step too large: how many laps signals and then a call take, and the largest call still goes out" {
     const a = testing.allocator;
-    const repeat = @import("stdx").repeat;
+    const type_name = comptime @import("stdx").repeat("s", runs_machine.MAX_SIGNAL_TYPE);
     // What the largest call leaves its input, its other fields as here.
     const rest = ae.Call.min_size + "run-big".len + "big-wf".len + "last".len + "step-b".len + ae.MAX_RUN_ID;
     const largest = try a.alloc(u8, WorkflowHandler.MAX_LOGGED_CALL - rest);
@@ -10184,25 +10191,25 @@ test "step too large: how many laps signals and then a call take, and the larges
     const step = "{\"run\":\"@actions/step-b\",\"transitions\":{\"success\":\"flo.Completed\"}}";
     const plan = "{\"run\":\"@plan/p\",\"transitions\":{\"success\":\"flo.Completed\"}}";
     const plans = "\"plans\":{\"p\":{\"executors\":[{\"name\":\"a\",\"run\":\"@actions/step-b\"}]}},";
-    for ([_]struct { type: []const u8, n: usize, input: []const u8, laps: usize }{
-        .{ .type = comptime repeat("s", 500), .n = runs_machine.MAX_SIGNALS, .input = "{}", .laps = 2 },
-        .{ .type = comptime repeat("s", 500), .n = runs_machine.MAX_SIGNALS, .input = largest, .laps = 3 },
-        .{ .type = comptime repeat("s", 1000), .n = 40, .input = "{}", .laps = 2 },
-        .{ .type = comptime repeat("s", 1000), .n = 40, .input = largest, .laps = 3 },
-        // All of them and a small call, in one lap.
-        .{ .type = comptime repeat("s", 203), .n = runs_machine.MAX_SIGNALS, .input = "{}", .laps = 1 },
+    // Beside this one the signals fit; not beside half as much again.
+    const middling = largest[0..20_000];
+    for ([_]struct { input: []const u8, laps: usize }{
+        .{ .input = "{}", .laps = 1 },
+        .{ .input = middling, .laps = 1 },
+        .{ .input = largest[0..30_000], .laps = 2 },
+        .{ .input = largest, .laps = 2 },
     }) |c| for ([_][2][]const u8{ .{ "", step }, .{ plans, plan } }) |last| {
         var t: BigStepTest = .{};
-        try t.initWaits(last[0], c.type, c.n, last[1], c.input);
+        try t.initWaits(last[0], type_name, runs_machine.MAX_SIGNALS, last[1], c.input);
         defer t.deinit();
-        try t.signals(c.type, c.n);
+        try t.signals(type_name, runs_machine.MAX_SIGNALS);
         for (0..c.laps) |_| {
             try testing.expectEqual(@as(usize, 0), t.count("awaiting_action", null));
             try t.lap();
         }
         try testing.expectEqual(@as(usize, 1), t.count("awaiting_action", "step-b"));
         try testing.expectEqual(@as(u64, 0), t.handler.appliedRun(BigStepTest.KEY).?.sig_held);
-        try testing.expectEqual(@as(u64, c.n + 1), t.handler.inspect(BigStepTest.KEY).?.steps_taken);
+        try testing.expectEqual(@as(u64, runs_machine.MAX_SIGNALS + 1), t.handler.inspect(BigStepTest.KEY).?.steps_taken);
         try t.complete("{}");
         try t.expectStatus(.completed);
     };

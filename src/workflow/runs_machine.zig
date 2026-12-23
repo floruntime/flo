@@ -147,7 +147,7 @@ pub const Run = Record(&.{
     .{ .name = "wait", .T = schema.Enum(Wait) },
     .{ .name = "wait_kind", .T = schema.Enum(ae.CallKind) },
     .{ .name = "wait_slot", .T = Int(u16) },
-    .{ .name = "wait_on", .T = Bytes(MAX_PERSIST_PAYLOAD) },
+    .{ .name = "wait_on", .T = Bytes(MAX_WAIT_ON) },
     .{ .name = "wait_due_ms", .T = Int(i64) },
     .{ .name = "wait_timeout_to", .T = Bytes(MAX_PERSIST_PAYLOAD) },
     // The step's own counters, as its leader encoded them; kept verbatim.
@@ -173,18 +173,18 @@ pub const MAX_SIGNALS: u64 = 64;
 
 /// A `workflow_signal` value: a client's signal to the run its key names.
 pub const Signal = Record(&.{
-    .{ .name = "type", .T = Bytes(MAX_NAME) },
+    .{ .name = "type", .T = Bytes(MAX_SIGNAL_TYPE) },
     .{ .name = "payload", .T = Bytes(MAX_BODY) },
 });
 
 /// A signal a run was sent, at its entry's stamp.
 /// A signal type a step's wait took: the oldest of it the run holds.
 pub const Take = Record(&.{
-    .{ .name = "type", .T = Bytes(MAX_NAME) },
+    .{ .name = "type", .T = Bytes(MAX_SIGNAL_TYPE) },
 });
 
 pub const Sig = Record(&.{
-    .{ .name = "type", .T = Bytes(MAX_NAME) },
+    .{ .name = "type", .T = Bytes(MAX_SIGNAL_TYPE) },
     .{ .name = "payload", .T = Bytes(MAX_BODY) },
     .{ .name = "at_ms", .T = Int(i64) },
 });
@@ -203,6 +203,12 @@ pub const Wait = enum(u8) {
 
 /// The most a step's counters (`progress`) may hold.
 pub const MAX_PROGRESS: usize = 1024;
+
+/// The longest signal type a definition waits on or a client sends.
+pub const MAX_SIGNAL_TYPE = parser.MAX_SIGNAL_TYPE;
+
+/// The most a run's `wait_on` holds: a signal's type, or its call's run id.
+pub const MAX_WAIT_ON = @max(MAX_SIGNAL_TYPE, ae.MAX_RUN_ID);
 
 /// The most a logged event's type, a step's name or an outcome holds.
 pub const MAX_NAME = 1024;
@@ -254,7 +260,7 @@ pub const Step = Record(&.{
     .{ .name = "wait", .T = schema.Enum(Wait) },
     .{ .name = "wait_kind", .T = schema.Enum(ae.CallKind) },
     .{ .name = "wait_slot", .T = Int(u16) },
-    .{ .name = "wait_on", .T = Bytes(MAX_PERSIST_PAYLOAD) },
+    .{ .name = "wait_on", .T = Bytes(MAX_WAIT_ON) },
     .{ .name = "wait_due_ms", .T = Int(i64) },
     .{ .name = "wait_timeout_to", .T = Bytes(MAX_PERSIST_PAYLOAD) },
     .{ .name = "progress", .T = Bytes(MAX_PERSIST_PAYLOAD) },

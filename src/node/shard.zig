@@ -43346,13 +43346,14 @@ test "Shard: a workflow run's history read waits while its chunks are on the his
     try ParkTest.ack(&shard);
     try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
-    // Signals it doesn't wait on, each event about a kilobyte: a chunk is
-    // sent, and stays on the lane until the channel ticks.
-    var sig: [2 + 1000]u8 = undefined;
-    std.mem.writeInt(u16, sig[0..2], 1000, .little);
+    // Signals it doesn't wait on, of the longest type, their events past a
+    // chunk's size: one is sent, and stays on the lane until the channel ticks.
+    const SIGNALS = 16;
+    var sig: [2 + 256]u8 = undefined;
+    std.mem.writeInt(u16, sig[0..2], 256, .little);
     @memset(sig[2..], 'x');
-    for (0..4) |i| {
-        shard.runRequest(conn, try ParkTest.request(.workflow_signal, 3 + i, "a", "r1", &sig, ""), .client);
+    for (0..SIGNALS) |i| {
+        shard.runRequest(conn, try ParkTest.request(.workflow_signal, 100 + i, "a", "r1", &sig, ""), .client);
         try ParkTest.ack(&shard);
         try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
         try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
@@ -43374,12 +43375,12 @@ test "Shard: a workflow run's history read waits while its chunks are on the his
     try std.testing.expectEqual(@as(u64, 9), one[0].header.request_id);
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
     var hd: schema.Diagnostic = .{};
-    try std.testing.expectEqual(@as(u32, 5), (try history_read.Response.decodeAll(one[0].data, &hd)).events.count);
+    try std.testing.expectEqual(@as(u32, 1 + SIGNALS), (try history_read.Response.decodeAll(one[0].data, &hd)).events.count);
     // Asked again, it answers at once.
     shard.runRequest(conn, try ParkTest.request(.workflow_history, 10, "a", "r1", limit, ""), .client);
     try std.testing.expectEqual(@as(u16, 0), shard.waiter_pool.countByKind(.history_read));
     try ParkTest.responses(&shard, conn, pair[1], &buf, &one);
-    try std.testing.expectEqual(@as(u32, 5), (try history_read.Response.decodeAll(one[0].data, &hd)).events.count);
+    try std.testing.expectEqual(@as(u32, 1 + SIGNALS), (try history_read.Response.decodeAll(one[0].data, &hd)).events.count);
 }
 
 test "Shard: a workflow run's delete is refused while it runs; once it ended, its status and history answer not found and its id starts a new run" {

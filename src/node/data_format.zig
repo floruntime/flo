@@ -368,10 +368,10 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // A step names its call's result, and a run's whole-input or whole-step
     // output, where it carried them: apply copies them. A step's counters
     // gain the steps taken without waiting, and it logs up to 144 events,
-    // so a run's history reserves more. A definition naming a step,
-    // plan, executor, signal type or target past 1,024 bytes no longer
-    // parses: its create is refused, and a log holding one from before would
-    // halt where it applies.
+    // so what a run's history reserves moves. A definition naming a step,
+    // plan, executor or target past 1,024 bytes, or a signal type past 256,
+    // no longer parses: its create is refused. A log from before holding one,
+    // or a signal of such a type, would halt where it applies.
     .{ .format = 92, .segment_version = 52, .entries = 0xa6ce79292319b200 },
 };
 
@@ -381,7 +381,7 @@ comptime {
     // machines' bounds: a change to any of them moves it, and a log applied
     // under the old floor would apply differently. Pinned, so such a change
     // fails here and takes a format row.
-    std.debug.assert(@import("../budget/history_reserve.zig").PART_FLOOR == 216_025);
+    std.debug.assert(@import("../budget/history_reserve.zig").PART_FLOOR == 214_489);
     // So is the part a namespace is held to before its first bind.
     std.debug.assert(@import("../settings/machine.zig").UNBOUND_PART == 53 << 20);
     // So are the run budget, a namespace's limit, and what an ended run's
