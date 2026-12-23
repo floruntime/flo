@@ -1582,17 +1582,26 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store
         return .{ .entry_type = .workflow_runs_delete, .payload = p };
     }
     // Under a share only, so no other draws from the stream move: near it, a
-    // waiting run's own signal, which is taken past the share within the
-    // slack. Left to the draws below, a swarm seldom meets both at once.
+    // step that leaves a run waiting on a signal, then that signal, which is
+    // taken past the share within the slack. Left to the draws below, a
+    // swarm seldom meets both at once: few runs start there.
     if (nearShare(store)) {
         var waits: Pick = .{};
+        var idle: Pick = .{};
         for (live.ids[0..live.n]) |i| {
             const run = l.runs[i].?;
             if (run.wait.wait == .signal and run.held_n < SIGNAL_BOUND) waits.add(i);
+            if (run.wait.wait == .none) idle.add(i);
         }
         if (waits.n > 0 and r.uintLessThan(u8, 100) < WAKE_NEAR_SHARE_PERCENT) {
             const c = waits.at(r);
             return signalOf(r, buf, &kb, c, l.runs[c].?.wait.on);
+        }
+        // Past its namespace's part the leader holds steps, as below.
+        if (waits.n == 0 and idle.n > 0 and leader.quota_cap == null and r.uintLessThan(u8, 100) < WAKE_NEAR_SHARE_PERCENT) {
+            const c = idle.at(r);
+            const value = stepValue(r, buf[buf.len / 2 ..], c, l.runs[c].?, .{ .spare = true, .waits = true }) orelse return null;
+            return command(buf[0 .. buf.len / 2], .workflow_step, view_mod.idKey(&kb, NS, RUNS[c]) catch unreachable, value);
         }
     }
     const roll = r.uintLessThan(u8, 100);
@@ -1663,7 +1672,7 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store
             as.wf = g.wf;
             as.created_ns = g.created_ns;
         };
-        const value = stepValue(r, vb, c, as, spare, callCompleted(l, as)) orelse return null;
+        const value = stepValue(r, vb, c, as, .{ .spare = spare, .completed = callCompleted(l, as) }) orelse return null;
         return command(buf[0 .. buf.len / 2], .workflow_step, view_mod.idKey(&kb, NS, RUNS[c]) catch unreachable, value);
     }
     // A call's answer, retry or clear: mostly of a call the leader holds.
@@ -1759,7 +1768,8 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store
     return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at, rate));
 }
 
-/// How often an entry made near the share is a waiting run's own signal.
+/// How often an entry made near the share is a waiting run's own signal, or,
+/// when none waits, a step that leaves one waiting.
 const WAKE_NEAR_SHARE_PERCENT: u8 = 25;
 
 /// Whether `store` has a share bound and is within about one signal of it.
@@ -1877,8 +1887,15 @@ fn samePlace(g: rm.PerDef.Value, want: ?WorkflowRuns.PlaceL) bool {
 /// now and then leaves it unsettled or takes another call's end (both
 /// refused). Any other run waits for nothing, a call, a signal or a timer,
 /// or ends.
-/// A `spare` step neither ends its run nor takes its signals.
-fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: bool, completed: bool) ?[]const u8 {
+fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, how: struct {
+    /// It neither ends its run nor takes its signals.
+    spare: bool = false,
+    /// The call its run waits on completed.
+    completed: bool = false,
+    /// It leaves its run, waiting for nothing now, waiting on a signal.
+    waits: bool = false,
+}) ?[]const u8 {
+    const spare = how.spare;
     const wf = NAMES[run.wf];
     // Long steps are rare, but likelier for a run already long: every
     // replica's checksums walk them all.
@@ -1933,7 +1950,7 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: 
             value.settles = if (roll < 55) run.wait.on else CALLEES[r.uintLessThan(usize, CALLEES.len)];
             value.caller_slot = slotOf(wf);
             // Its result too: refused when it has none.
-            value.takes_result = r.uintLessThan(u8, 100) < @as(u8, if (completed) 75 else 25);
+            value.takes_result = r.uintLessThan(u8, 100) < @as(u8, if (how.completed) 75 else 25);
             // Now and then the run's last: its output may be that result.
             if (!spare and r.uintLessThan(u8, 100) < 25) {
                 next = false;
@@ -1966,7 +1983,7 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: 
     value.takes = .{ .bytes = tw.written(), .count = takes };
     var cb: [256]u8 = undefined;
     if (next) {
-        const w = r.uintLessThan(u8, 100);
+        const w = if (how.waits) 30 else r.uintLessThan(u8, 100);
         if (w < 30) {
             const kind: ae.CallKind = if (r.boolean()) .action else .workflow;
             const callee = CALLEES[r.uintLessThan(usize, CALLEES.len)];
