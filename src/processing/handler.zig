@@ -808,7 +808,7 @@ pub const ProcessingHandler = struct {
             shard.sendErrorResponse(conn, req.header.request_id, .bad_request, why);
             return;
         }
-        if (def.tagsRefusal(&why_buf) orelse def.tsSinkRefusal(&why_buf)) |why| {
+        if (def.limitsRefusal(&why_buf)) |why| {
             shard.sendErrorResponse(conn, req.header.request_id, .bad_request, why);
             return;
         }

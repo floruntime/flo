@@ -149,7 +149,7 @@ pub const KvLookupOperator = struct {
                 // Find closing "}"
                 const end = std.mem.indexOfScalarPos(u8, owned_template, start + 2, '}') orelse {
                     // Malformed — treat rest as literal
-                    try parts_list.append(allocator, .{ .literal = owned_template[i..] });
+                    try parts_list.append(allocator, .{ .literal = owned_template[start..] });
                     try ranges_list.append(allocator, .{ .start = 0, .end = 0 });
                     break;
                 };
@@ -313,6 +313,20 @@ pub const KvLookupOperator = struct {
     // Template resolution
     // =========================================================================
 
+    /// The least bytes a key of `template` takes: its literal parts, split
+    /// as `init` splits them; and whether that is all of it.
+    pub fn literalBytes(template: []const u8) struct { bytes: usize, whole: bool } {
+        var bytes: usize = 0;
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, template, i, "${")) |start| {
+            const end = std.mem.indexOfScalarPos(u8, template, start + 2, '}') orelse break;
+            bytes += start - i;
+            i = end + 1;
+        } else return .{ .bytes = bytes + template.len - i, .whole = i == 0 };
+        // An unclosed placeholder is a literal, with all before it.
+        return .{ .bytes = bytes + template.len - i, .whole = i == 0 };
+    }
+
     /// Build the lookup key by resolving the template against the record value,
     /// parsed once into `arena`. NoField if a JSONPath placeholder has no
     /// string there, NotJson when the record can't be read at all. Never a
@@ -405,6 +419,22 @@ pub const KvLookupOperator = struct {
 // =============================================================================
 // Tests
 // =============================================================================
+
+test "KvLookupOperator — literalBytes counts the literal parts init makes" {
+    for ([_][]const u8{ "", "k", "a:${$.x}", "${$.x}", "a${$.x}b${$.y}cd", "a${$.x", "a${$.x}b${$.y", "${}", "}a${$.x}}" }) |template| {
+        var op = try KvLookupOperator.init(std.testing.allocator, "l", template, "default", .filter, "_kv");
+        defer op.deinit(std.testing.allocator);
+        var bytes: usize = 0;
+        var whole = true;
+        for (op.parts) |part| switch (part) {
+            .literal => |lit| bytes += lit.len,
+            .json_path => whole = false,
+        };
+        const got = KvLookupOperator.literalBytes(template);
+        try std.testing.expectEqual(bytes, got.bytes);
+        try std.testing.expectEqual(whole, got.whole);
+    }
+}
 
 test "KvLookupOperator — template parsing: simple prefix" {
     const allocator = std.testing.allocator;

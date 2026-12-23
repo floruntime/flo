@@ -84,6 +84,7 @@ const std = @import("std");
 const client_names = @import("../protocol/names.zig");
 const limits = @import("../protocol/limits.zig");
 const ts_mod = @import("../projection/ts.zig");
+const KvLookupOperator = @import("operators/kv_lookup.zig").KvLookupOperator;
 const Allocator = std.mem.Allocator;
 
 // =============================================================================
@@ -519,6 +520,25 @@ pub const JobDefinition = struct {
         return null;
     }
 
+    /// Why this job can't run, written into `buf`, if a kv_lookup's key
+    /// template can make no key a KV holds, whatever the record: it is
+    /// empty, or its literal parts alone are too long.
+    pub fn lookupKeyRefusal(self: *const JobDefinition, buf: []u8) ?[]const u8 {
+        for (self.operators.items) |op| {
+            if (!std.mem.eql(u8, op.type_name, "kv_lookup")) continue;
+            const literal = KvLookupOperator.literalBytes(op.getConfig("lookup_key") orelse continue);
+            if (literal.whole and literal.bytes == 0) return std.fmt.bufPrint(buf, "operator \"{f}\": its lookup_key is empty", .{shown(op.name)}) catch "a kv_lookup's lookup_key is empty";
+            if (literal.bytes > limits.MAX_QUALIFIED_KEY) return std.fmt.bufPrint(buf, "operator \"{f}\": its lookup_key is too long: {d} bytes without what a record fills in, and a key is at most {d}", .{ shown(op.name), literal.bytes, limits.MAX_QUALIFIED_KEY }) catch std.fmt.comptimePrint("a kv_lookup's lookup_key is too long: a key is at most {d} bytes", .{limits.MAX_QUALIFIED_KEY});
+        }
+        return null;
+    }
+
+    /// The first of a job's own limits it is past, whatever server it runs
+    /// on: what a submit refuses and `flo validate` reports.
+    pub fn limitsRefusal(self: *const JobDefinition, buf: []u8) ?[]const u8 {
+        return self.tagsRefusal(buf) orelse self.tsSinkRefusal(buf) orelse self.lookupKeyRefusal(buf);
+    }
+
     /// A name as a refusal says it: its first bytes, escaped, so a long one
     /// leaves room for the reason.
     fn shown(name: []const u8) client_names.Escaped {
@@ -662,6 +682,34 @@ test "JobDefinition: a job naming a 33rd tag is refused by that tag's name, wher
         };
         try std.testing.expect(std.mem.indexOf(u8, refused.?, "at most 32 different tags") != null);
         try std.testing.expect(std.mem.indexOf(u8, refused.?, named) != null);
+    }
+}
+
+test "JobDefinition: a kv_lookup whose key template can make no key is refused, naming the operator; one a record may still fit is taken" {
+    const parser = @import("parser.zig");
+    const allocator = std.testing.allocator;
+    const long: [limits.MAX_QUALIFIED_KEY + 1]u8 = @splat('k');
+    const longest = long[0..limits.MAX_QUALIFIED_KEY];
+    var buf: [limits.MAX_QUALIFIED_KEY + 512]u8 = undefined;
+    var why: [256]u8 = undefined;
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ longest, "", null },
+        .{ &long, "", "is too long: 4097 bytes" },
+        .{ "", "", "is empty" },
+        .{ "", "${$.id}", null },
+        .{ longest, "${$.id}", null },
+        .{ longest, "${$.id}k", "is too long: 4097 bytes" },
+    }) |c| {
+        const json = try std.fmt.bufPrint(&buf, "{{\"kind\":\"Processing\",\"sources\":[{{\"stream\":{{\"name\":\"in\"}}}}],\"sinks\":[{{\"stream\":{{\"name\":\"out\"}}}}],\"operators\":[{{\"type\":\"kv_lookup\",\"name\":\"look\",\"lookup_key\":\"{s}{s}\"}}]}}", .{ c[0], c[1] });
+        var def = try parser.parseJobDefinition(allocator, json, null);
+        defer def.deinit(allocator);
+        const refused = def.limitsRefusal(&why);
+        const says = c[2] orelse {
+            try std.testing.expect(refused == null);
+            continue;
+        };
+        try std.testing.expect(std.mem.indexOf(u8, refused.?, "\"look\": its lookup_key ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, refused.?, says) != null);
     }
 }
 

@@ -166,7 +166,7 @@ fn runValidateProcessing(ctx: *commander.Context) commander.Error!void {
 
     // What a submit refuses past the parse, whatever server it reaches.
     var why_buf: [256]u8 = undefined;
-    if (def.tagsRefusal(&why_buf) orelse def.tsSinkRefusal(&why_buf)) |why| {
+    if (def.limitsRefusal(&why_buf)) |why| {
         ctx.printErr("ERR   {s}\n", .{why});
         errors += 1;
     }
