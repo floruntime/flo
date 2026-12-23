@@ -45506,16 +45506,22 @@ test "Shard: damage in a segment never sealed that ends at the snapshot takes th
                 const opened = try SegmentReader.initFromFile(a, path);
                 defer a.free(opened.buf);
                 damage = header + opened.reader.findOffset(s - 1).? + entry_mod.HEADER_SIZE;
-                _ = try KVHandler.testProposePut(&sh, "past", "v");
-                _ = sh.applyCommitted();
             } else {
                 try std.testing.expectEqualStrings(path, newest.path);
                 try std.testing.expect(newest.last_index > s);
             }
-            last = newest.last_index;
+            // Read before the next write, which a sync shard flushes itself.
             bytes.* = try fs.readFileAlloc(a, path, 1 << 24);
+            if (last == 0) {
+                _ = try KVHandler.testProposePut(&sh, "past", "v");
+                _ = sh.applyCommitted();
+            }
+            last = newest.last_index;
         }
     }
+    // Both damaged below have a mark that ends at the snapshot.
+    const seg = @import("../storage/ual/segment.zig");
+    try std.testing.expectEqual(s, (try seg.SegmentHeader.parse(flushed[0][0..header])).last_index);
     const lagging = try std.mem.concat(a, u8, &.{ flushed[0][0..header], flushed[1][header..] });
     defer a.free(lagging);
     const write = struct {
