@@ -401,7 +401,7 @@ pub const TSHandler = struct {
         // this did — meant replay reconstructed every point as `<measurement>/
         // value` at the entry's own timestamp with no tags, silently losing
         // three of the four dimensions on restart.
-        var val_buf: [ts_mod.MAX_TAG_STRING + 512]u8 = undefined;
+        var val_buf: [ts_mod.MAX_WRITE_VALUE]u8 = undefined;
         const encoded = ts_mod.TsWriteValue.encode(&val_buf, .{
             .value = value,
             // 0: the point takes the entry's stamp.

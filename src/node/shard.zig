@@ -16863,6 +16863,35 @@ test "Shard: a job whose sink writes to the system namespace, named or as the jo
     try std.testing.expectEqual(@as(u32, 0), a.processing_handler.jobCount());
 }
 
+test "Shard: a job naming a 33rd tag, or a TS sink whose names leave no room for a point, is refused at submit and logs nothing" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var out: [512]u8 = undefined;
+    const from = a.raft_node.log.lastIndex();
+    const head = "kind: Processing\nname: j\nsources: [{stream: {name: in}}]\nsinks: [";
+    const tagged = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var y: []const u8 = head;
+        for (0..33) |i| y = y ++ std.fmt.comptimePrint("{{match: t{d}, stream: {{name: o{d}}}}}, ", .{ i, i });
+        break :blk y ++ "]\n";
+    };
+    const wide = comptime head ++ "{name: pts, ts: {measurement: m, tags: {" ++ @import("stdx").repeat("n", 1100) ++ ": h}, fields: {f: v}}}]\n";
+    for ([_][]const u8{ tagged, wide }, [_][]const u8{ "\"t32\" is one too many", "\"pts\": its tag names leave no room" }, 0..) |yaml, says, i| {
+        a.runRequest(c.conn, try ParkTest.request(.processing_submit, 20 + i, "", "", yaml, ""), .client);
+        two.settle();
+        const r = try nextAnswer(c, a, &out);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), r.header.status);
+        try std.testing.expect(std.mem.indexOf(u8, (try r.refused()).message, says) != null);
+    }
+    try std.testing.expectEqual(from, a.raft_node.log.lastIndex());
+    try std.testing.expectEqual(@as(u32, 0), a.processing_handler.jobCount());
+}
+
 /// Client writes of `value` to `key` in the default namespace, from request
 /// id 10, until one is refused: its id. The shard's log must not commit.
 fn fillShare(a: *Shard, c: TestClient, key: []const u8, value: []const u8) !u64 {

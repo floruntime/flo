@@ -143,6 +143,10 @@ pub const MAX_TAGS = 32;
 /// Upper bound on a canonical tag string.
 pub const MAX_TAG_STRING = 1024;
 
+/// The most a write's value takes (`TsWriteValue`): its fixed part, field
+/// name and tags.
+pub const MAX_WRITE_VALUE = MAX_TAG_STRING + 512;
+
 /// Normalize a tag set into its canonical form: pairs trimmed, empty pairs
 /// dropped, and **sorted**, joined with `,`. This is the string stored in the
 /// tag dictionary and the exact bytes `canonicalTagHash` hashes, so a tag set
