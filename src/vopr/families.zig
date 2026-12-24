@@ -1168,8 +1168,8 @@ pub const Actions = struct {
         const a = arena.allocator();
         const at = pre.completed_ns / std.time.ns_per_ms;
         if (history_lane.orphaned(pre.action, t.id, pre.created_ns)) {
-            if (hm.orphanRow(self.read(), a, .action, t.ns, pre.action, t.id, pre.created_ns) == null) return "a deleted run whose drop was lost past its retries isn't marked orphaned";
-            if (hm.endedRow(self.read(), a, .action, t.ns, pre.action, t.id, pre.created_ns, at) == null) return "an orphaned run's history rows are gone";
+            if ((hm.orphanRow(self.read(), a, .action, t.ns, pre.action, t.id, pre.created_ns) catch return "a history row could not be read") == null) return "a deleted run whose drop was lost past its retries isn't marked orphaned";
+            if ((hm.endedRow(self.read(), a, .action, t.ns, pre.action, t.id, pre.created_ns, at) catch return "a history row could not be read") == null) return "an orphaned run's history rows are gone";
         } else if (hm.holdsAny(self.read(), a, .action, t.ns, pre.action, t.id, pre.created_ns, at) catch true) return "a deleted run's history rows aren't gone";
         return null;
     }
@@ -1207,7 +1207,7 @@ pub const Actions = struct {
             const a = arena.allocator();
             const at = pre.completed_ns / std.time.ns_per_ms;
             if (history_lane.orphaned(pre.action, t.id, pre.created_ns)) {
-                if (hm.orphanRow(self.read(), a, .action, t.ns, pre.action, t.id, pre.created_ns) == null) return "a bulk-deleted run whose drop was lost past its retries isn't marked orphaned";
+                if ((hm.orphanRow(self.read(), a, .action, t.ns, pre.action, t.id, pre.created_ns) catch return "a history row could not be read") == null) return "a bulk-deleted run whose drop was lost past its retries isn't marked orphaned";
             } else if (hm.holdsAny(self.read(), a, .action, t.ns, pre.action, t.id, pre.created_ns, at) catch true) return "a bulk-deleted run's history rows aren't gone";
         }
         return null;
@@ -1360,7 +1360,7 @@ pub const Actions = struct {
         if (v.input.len != 0 or v.labels != null) return "an ended run keeps its input or labels";
         var arena = std.heap.ArenaAllocator.init(self.store.allocator);
         defer arena.deinit();
-        if (hm.endedRow(self.read(), arena.allocator(), .action, ns, v.action, id, v.created_ns, v.completed_ns / std.time.ns_per_ms) == null) return "an ended run's history row is not where its summary says";
+        if ((hm.endedRow(self.read(), arena.allocator(), .action, ns, v.action, id, v.created_ns, v.completed_ns / std.time.ns_per_ms) catch return "a history row could not be read") == null) return "an ended run's history row is not where its summary says";
         return null;
     }
 
