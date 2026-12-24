@@ -1416,6 +1416,16 @@ pub const StreamHandler = struct {
         /// being read back from disk (the next poll resumes there, so the
         /// read isn't asked again each tick).
         more: bool = false,
+        /// Why the read stopped before the stream's end for no budget's
+        /// sake: an empty read without it is the end.
+        short: enum {
+            no,
+            /// No memory for its answer: it holds nothing, and `last_id` is
+            /// where it began.
+            memory,
+            /// At an append being read back from disk.
+            disk,
+        } = .no,
 
         pub fn deinit(self: PayloadRead, allocator: Allocator) void {
             allocator.free(self.payloads);
@@ -1525,6 +1535,7 @@ pub const StreamHandler = struct {
         var count: usize = 0;
         var last_id = after_id;
         var more = more_after;
+        var short: @FieldType(PayloadRead, "short") = .no;
         self.beginRead();
         self.disk_window.stream = stream_key;
         // The payloads are good until the shard's next tick lands disk reads,
@@ -1544,6 +1555,7 @@ pub const StreamHandler = struct {
             // the read is back, resumes there.
             if (result == null and self.held != .no) {
                 more = false;
+                short = .disk;
                 break;
             }
             var j: u64 = 0;
@@ -1576,14 +1588,14 @@ pub const StreamHandler = struct {
         }
 
         // Out of memory: nothing read, so the cursor stays put.
-        const out = self.allocator.alloc([]const u8, count) catch return .{ .payloads = &.{}, .ids = &.{}, .last_id = after_id };
+        const out = self.allocator.alloc([]const u8, count) catch return .{ .payloads = &.{}, .ids = &.{}, .last_id = after_id, .short = .memory };
         const ids = self.allocator.alloc(StreamID, count) catch {
             self.allocator.free(out);
-            return .{ .payloads = &.{}, .ids = &.{}, .last_id = after_id };
+            return .{ .payloads = &.{}, .ids = &.{}, .last_id = after_id, .short = .memory };
         };
         @memcpy(out, results[0..count]);
         @memcpy(ids, result_ids[0..count]);
-        return .{ .payloads = out, .ids = ids, .last_id = last_id, .more = more };
+        return .{ .payloads = out, .ids = ids, .last_id = last_id, .more = more, .short = short };
     }
 
     /// A record's batch blob by its locator (`ual_index`, `part`): from the
@@ -2476,6 +2488,17 @@ test "stream handler: the processing source resumes after whole appends" {
     }
     const done = handler.readPayloadsForStream("s1", "default", after, 500);
     try testing.expectEqual(@as(usize, 0), done.payloads.len);
+    try testing.expect(done.short == .no);
+    // Short of memory for either of its lists: empty too, and it says so.
+    for (0..2) |i| {
+        var failing = testing.FailingAllocator.init(allocator, .{ .fail_index = i });
+        handler.allocator = failing.allocator();
+        const none = handler.readPayloadsForStream("s1", "default", StreamID.MIN, 500);
+        handler.allocator = allocator;
+        try testing.expectEqual(@as(usize, 0), none.payloads.len);
+        try testing.expect(none.short == .memory);
+        try testing.expect(none.last_id.eql(StreamID.MIN));
+    }
 }
 
 test "stream handler: a read finds the same records whatever number it asks for, whole appends each time" {

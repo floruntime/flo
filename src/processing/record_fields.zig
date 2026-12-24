@@ -48,6 +48,13 @@ const KEY: usize = 256;
 /// that doesn't fit is `TooLong`, never cut; one without escapes is read in
 /// place, whatever its length.
 pub fn read(record: []const u8, names: []const []const u8, out: []?Field, buf: []u8) Error!void {
+    var looked: u64 = 0;
+    return readCounting(record, names, out, buf, &looked);
+}
+
+/// `read`, adding to `looked` how many names its keys were held against:
+/// many keys with many names cost far more than the record's length says.
+pub fn readCounting(record: []const u8, names: []const []const u8, out: []?Field, buf: []u8, looked: *u64) Error!void {
     std.debug.assert(out.len == names.len);
     if (buf.len <= STATE) return error.TooLong;
     @memset(out, null);
@@ -69,6 +76,7 @@ pub fn read(record: []const u8, names: []const []const u8, out: []?Field, buf: [
         };
         // Every slot asking for it, not yet filled: a field the record gave
         // before has filled its slots, so this, a later one, fills none.
+        looked.* += names.len;
         var wanted = false;
         if (key) |k| for (names, out) |n, o| {
             if (o == null and std.mem.eql(u8, n, k)) wanted = true;

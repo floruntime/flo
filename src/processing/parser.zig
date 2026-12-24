@@ -37,6 +37,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 const limits = @import("../protocol/limits.zig");
 const ts_mod = @import("../projection/ts.zig");
+const MAX_SENDS = @import("../contract/channels.zig").MAX_SENDS;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
@@ -821,6 +822,9 @@ fn parseOneSink(allocator: Allocator, d: D, item: JsonValue, index: usize, defau
         snk.ts_field_keys = try parseStringPairs(allocator, d, obj, "fields");
         // A point's tags are a TS read's: past its count no read finds them.
         if (snk.ts_tag_keys.len / 2 > ts_mod.MAX_TAGS) return d.fail(ParseError.InvalidFormat, "\"tags\" takes at most {d} tags, not {d}", .{ ts_mod.MAX_TAGS, snk.ts_tag_keys.len / 2 });
+        // Each is a write of its own, and one record's writes go together:
+        // with more, every record would be too large.
+        if (snk.ts_field_keys.len / 2 > MAX_SENDS) return d.fail(ParseError.InvalidFormat, "\"fields\" takes at most {d} fields, not {d}", .{ MAX_SENDS, snk.ts_field_keys.len / 2 });
         // The record fields the sink reads, each named in `"name":` form
         // when a record is searched for it: one longer never matches.
         try fieldNameFits(d, "value_field", snk.ts_value_field);
@@ -2577,6 +2581,24 @@ test "parser: a TS source at either limit names its series: the runtime's tag ha
         for (0..tags.len / 2) |i| pairs[i] = .{ .key = tags[2 * i], .value = tags[2 * i + 1] };
         var buf: [ts_mod.MAX_TAG_STRING]u8 = undefined;
         try std.testing.expect(ts_mod.canonicalTagHashPairs(pairs[0 .. tags.len / 2], &buf) != 0);
+    }
+}
+
+test "parser: a TS sink takes 64 fields, as many as one record may write, and no more" {
+    const allocator = std.testing.allocator;
+    for ([_]usize{ MAX_SENDS, MAX_SENDS + 1 }) |n| {
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        defer text.deinit();
+        const w = &text.writer;
+        try w.writeAll("{\"kind\":\"Processing\",\"name\":\"j\",\"sources\":[{\"stream\":{\"name\":\"in\"}}],\"sinks\":[{\"ts\":{\"measurement\":\"m\",\"fields\":{");
+        for (0..n) |i| try w.print("{s}\"f{d}\":\"r{d}\"", .{ if (i == 0) "" else ",", i, i });
+        try w.writeAll("}}}]}");
+        if (n > MAX_SENDS) {
+            try expectRefused(text.written(), ParseError.InvalidFormat, "\"fields\" takes at most 64 fields, not 65 at sinks[0].ts");
+        } else {
+            var def = try parseJobDefinition(allocator, text.written(), null);
+            def.deinit(allocator);
+        }
     }
 }
 

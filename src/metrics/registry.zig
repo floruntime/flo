@@ -2307,7 +2307,7 @@ fn writeProcessingMetrics(writer: anytype, snapshot: ProcessingMetrics.Snapshot)
     try writer.print("# HELP flo_processing_sink_batches_total Sink batches proposed: a pipeline's writes with the cursor they move it to\n", .{});
     try writer.print("# TYPE flo_processing_sink_batches_total counter\n", .{});
     try writer.print("flo_processing_sink_batches_total {d}\n", .{snapshot.sink_batches_total});
-    try writer.print("# HELP flo_processing_records_too_large_total Records skipped because their sink writes don't fit one entry\n", .{});
+    try writer.print("# HELP flo_processing_records_too_large_total Records skipped because their sink writes don't fit one entry, or their operators needed more than one record may use\n", .{});
     try writer.print("# TYPE flo_processing_records_too_large_total counter\n", .{});
     try writer.print("flo_processing_records_too_large_total {d}\n", .{snapshot.records_too_large_total});
 

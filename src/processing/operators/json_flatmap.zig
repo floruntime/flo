@@ -110,29 +110,33 @@ pub const JsonFlatMapOperator = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
         // Parse input JSON
-        const parsed = std.json.parseFromSlice(
-            std.json.Value,
-            self.allocator,
-            rec.value,
-            .{},
-        ) catch |err| return if (err == error.OutOfMemory) err else ctx.skip("flatmap: the record isn't JSON it can read");
-        defer parsed.deinit();
+        const root = std.json.parseFromSliceLeaky(std.json.Value, ctx.scratch(), rec.value, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else ctx.skip("flatmap: the record isn't JSON it can read");
 
         // Navigate to the array field
-        const array_val = navigateJson(parsed.value, self.array_segments);
+        const array_val = try path_segments.find(ctx.meter, root, self.array_segments) orelse return;
         const items = switch (array_val) {
             .array => |arr| arr.items,
             else => return, // Not an array — drop record
         };
 
-        // Emit one record per array element
+        try ctx.collector.expect(items.len);
+        // Emit one record per array element. Each is written in one buffer,
+        // then copied at its size: grown apart, their buffers would add up.
+        var out: std.Io.Writer.Allocating = .init(ctx.scratch());
         for (items) |element| {
             // Serialize element to JSON string
-            const elem_str = try json_out.valueAlloc(ctx.allocator, element);
+            out.clearRetainingCapacity();
+            var jw: std.json.Stringify = .{ .writer = &out.writer };
+            json_out.writeValue(&jw, element) catch |err| return switch (err) {
+                error.WriteFailed => error.OutOfMemory,
+                error.NestingTooDeep => error.NestingTooDeep,
+            };
+            const elem_str = try ctx.allocator.dupe(u8, out.written());
 
             // Extract key from element if configured, otherwise use original key
             const key = if (self.key_segments) |key_segs|
-                try extractStringValue(ctx.allocator, navigateJson(element, key_segs)) orelse rec.key
+                try keyText(ctx.allocator, (try path_segments.find(ctx.meter, element, key_segs)) orelse .null) orelse rec.key
             else
                 rec.key;
 
@@ -160,43 +164,15 @@ pub const JsonFlatMapOperator = struct {
     // Helpers
     // =========================================================================
 
-    fn splitJsonPath(allocator: Allocator, expr: []const u8) ![]const []const u8 {
-        const path = if (std.mem.startsWith(u8, expr, "$."))
-            expr[2..]
-        else
-            expr;
-
-        var seg_list: std.ArrayListUnmanaged([]const u8) = .empty;
-        var iter = std.mem.splitScalar(u8, path, '.');
-        while (iter.next()) |seg| {
-            try seg_list.append(allocator, seg);
-        }
-        return try seg_list.toOwnedSlice(allocator);
-    }
-
-    /// Like splitJsonPath but dupes each segment (owned copies).
-    fn navigateJson(root: std.json.Value, segments: []const []const u8) std.json.Value {
-        var current = root;
-        for (segments) |seg| {
-            switch (current) {
-                .object => |obj| {
-                    if (obj.get(seg)) |child| {
-                        current = child;
-                    } else {
-                        return .null;
-                    }
-                },
-                else => return .null,
-            }
-        }
-        return current;
-    }
-
-    fn extractStringValue(allocator: Allocator, value: std.json.Value) !?[]u8 {
+    /// An element's key as text, or null when it has none to give: a number
+    /// as every operator writes one, so `1e300` is five bytes, not 301.
+    fn keyText(allocator: Allocator, value: std.json.Value) error{OutOfMemory}!?[]u8 {
         return switch (value) {
             .string => |s| try allocator.dupe(u8, s),
-            .integer => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
-            .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
+            .integer, .float => json_out.valueAlloc(allocator, value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => unreachable,
+            },
             .bool => |b| try allocator.dupe(u8, if (b) "true" else "false"),
             else => null,
         };

@@ -94,8 +94,10 @@ pub const ClassifyOperator = struct {
         var tagged_rec = rec;
         var any_matched = false;
         log.debug("classify '{f}': processing record value[{d}]={f}", .{ client_names.escaped(self.name), rec.value.len, client_names.escaped(if (rec.value.len > 200) rec.value[0..200] else rec.value) });
+        // Parsed once for all the rules, however many ask.
+        var doc: ExprFilterOperator.Doc = .init(rec, ctx.scratch(), ctx.meter);
         for (self.rules) |*rule| {
-            const matched = (try rule.condition.judge(rec, ctx.allocator)) == .pass;
+            const matched = (try rule.condition.judgeWith(rec, &doc)) == .pass;
             log.debug("classify '{f}': rule bit={d} cond='{f}' matched={}", .{ client_names.escaped(self.name), rule.tag_bit, client_names.escaped(rule.condition.condition), matched });
             if (matched) {
                 tagged_rec.addTag(rule.tag_bit);

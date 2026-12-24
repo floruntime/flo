@@ -77,6 +77,8 @@ const TsPoint = source_page.TsPoint;
 const ReadAt = ts_mod.TSProjection.ReadAt;
 const operator_mod = @import("operator.zig");
 const Operator = operator_mod.Operator;
+const record_memory = @import("record_memory.zig");
+const RecordMemory = record_memory.RecordMemory;
 const collector_mod = @import("collector.zig");
 const OutputCollector = collector_mod.OutputCollector;
 const context_mod = @import("context.zig");
@@ -133,10 +135,11 @@ pub const ProcessingHandler = struct {
     sink_read: ?*SinkRead = null,
     /// Batches stopped short of memory, across jobs.
     memory_stalls: u64 = 0,
-    /// What an operator chain's arena allocates from, when set. For tests
-    /// only, which give it an allocator that fails; null, the shard's, in
-    /// every server.
+    /// What a record's memory comes from, when set. For tests only, which
+    /// give it an allocator that fails; null, the shard's, in every server.
     chain_backing: ?Allocator = null,
+    /// What one source record may use. A field so a test can lower it.
+    record_limits: record_memory.Limits = .{},
     chain_errors: u64 = 0,
     chain_warn_ms: i64 = NEVER_MS,
     /// The job whose pipeline is ticking, so a drop or chain error names it.
@@ -166,7 +169,10 @@ pub const ProcessingHandler = struct {
     rec_buf: []u8 = &.{},
     entry_buf: []u8 = &.{},
     msg_buf: []u8 = &.{},
-    /// Records skipped because their writes don't fit one entry.
+    /// A stream write's stored form, which `msg_buf`'s entry is built from.
+    stored_buf: []u8 = &.{},
+    /// Records skipped whole: their writes don't fit one entry, or their
+    /// operators needed more than one record may use.
     too_large: u64 = 0,
     /// Pipelines here waiting for a sink's namespace, as last counted.
     waiting_ns: usize = 0,
@@ -305,16 +311,28 @@ pub const ProcessingHandler = struct {
         read_seq: u64 = 0,
         read_term: u64 = 0,
         read_sent_ms: i64 = 0,
-        /// When a batch last stopped short of memory (`nowMs`). For a while
-        /// after, the pipeline waits: its retry is the shard's own wake, not
-        /// its poll interval's.
+        /// When a batch last stopped short of memory (`nowMs`). For
+        /// `stall_wait_ms` after, the pipeline waits: its retry is the shard's
+        /// own wake, not its poll interval's.
         stalled_ms: i64 = NEVER_MS,
+        /// How long it waits: longer each time the same record stops it, 0
+        /// once a record passes.
+        stall_wait_ms: i64 = 0,
+        /// When the record it is stopped at first stopped it; NEVER_MS while
+        /// none does. Apart from `wait`, which each tick writes over.
+        stall_since_ms: i64 = NEVER_MS,
         next_read_seq: u64 = 0,
         /// Per-tick processing time (ns) over productive ticks: last/max/sum/count.
         tick_ns_last: u64 = 0,
         tick_ns_max: u64 = 0,
         tick_ns_sum: u64 = 0,
         tick_count: u64 = 0,
+
+        /// The record that stopped it, if one did, stops it no more.
+        fn passStall(self: *PipelineState) void {
+            self.stall_wait_ms = 0;
+            self.stall_since_ms = NEVER_MS;
+        }
 
         /// The field's write count as read now (null: it has no series).
         /// Any write, late or not, restarts the idle clock.
@@ -448,7 +466,7 @@ pub const ProcessingHandler = struct {
         self.dropRuns();
         self.runs.deinit();
         self.pipelines.deinit();
-        for ([_][]u8{ self.batch_buf, self.rec_buf, self.entry_buf, self.msg_buf }) |b| if (b.len > 0) self.allocator.free(b);
+        for ([_][]u8{ self.batch_buf, self.rec_buf, self.entry_buf, self.msg_buf, self.stored_buf }) |b| if (b.len > 0) self.allocator.free(b);
     }
 
     /// Shard that owns `key` in `namespace`, by the router the dispatchers use
@@ -1191,9 +1209,15 @@ pub const ProcessingHandler = struct {
         while (it.next()) |e| {
             const key = e.key_ptr.*;
             const base = if (std.mem.indexOfScalar(u8, key, 0)) |nul| key[0..nul] else key;
-            if (!std.mem.eql(u8, base, job.job_id_owned) or e.value_ptr.wait == .none) continue;
+            const pipe = e.value_ptr;
+            if (!std.mem.eql(u8, base, job.job_id_owned)) continue;
+            if (pipe.stall_since_ms != NEVER_MS) {
+                w.print("waiting for memory, for {d} s", .{@divTrunc(self.nowMs() - pipe.stall_since_ms, 1000)}) catch {};
+                break;
+            }
+            if (pipe.wait == .none) continue;
             var wb: [160]u8 = undefined;
-            w.writeAll(waitText(e.value_ptr.wait, &wb)) catch {};
+            w.writeAll(waitText(pipe.wait, &wb)) catch {};
             break;
         }
         if (job.drops > 0) {
@@ -1519,9 +1543,10 @@ pub const ProcessingHandler = struct {
     /// KV lookup callback passed to KvLookupOperator. It reads this shard's
     /// KV on this shard's thread. A job with a lookup is refused on a server
     /// of more than one shard, so this KV is all there is.
-    fn shardKvLookup(ctx: *anyopaque, namespace: []const u8, key: []const u8) ?[]const u8 {
+    fn shardKvLookup(ctx: *anyopaque, namespace: []const u8, key: []const u8, meter: ?*record_memory.Meter) error{OutOfMemory}!?[]const u8 {
         const self: *ProcessingHandler = @ptrCast(@alignCast(ctx));
         const kv = self.local_kv orelse return null;
+        if (meter) |m| try m.step(kv.kv.searchBytes(key.len));
         const entry = kv.kv.getIn(self.namespaceIdOf(namespace), key) orelse return null;
         return entry.value;
     }
@@ -1780,8 +1805,10 @@ pub const ProcessingHandler = struct {
     /// can't drift from what a tick does.
     pub const Gate = enum { skip, not_due, ready };
 
-    /// How long a pipeline waits after a batch stopped short of memory.
+    /// How long a pipeline waits after a batch stopped short of memory: the
+    /// first time, and at most, doubling while the same record stops it.
     const MEMORY_STALL_MS: i64 = 100;
+    const MEMORY_STALL_MAX_MS: i64 = 5_000;
 
     /// Pages a pipeline reads in one tick. A poll of `batch_size` records
     /// is spread over ticks, a page each, so one job's poll takes the
@@ -1794,7 +1821,7 @@ pub const ProcessingHandler = struct {
         if (run.held or run.failure_owned.len > 0) return .skip;
         // Short of memory a moment ago: a wait, retried on the shard's own
         // wake, so a short poll interval doesn't retry it every ms.
-        if (now_ms - pipe.stalled_ms < MEMORY_STALL_MS) return .skip;
+        if (now_ms - pipe.stalled_ms < pipe.stall_wait_ms) return .skip;
         // A poll reads up to `batch_size` records, a page at a time:
         // while a page fills its batch, the next is read as soon as
         // that batch applies, not at the next poll.
@@ -2146,7 +2173,7 @@ pub const ProcessingHandler = struct {
         const f = shard.ts_handler.ts.fieldRecord(ns, pipe.src_measurement, pipe.src_field);
         pipe.noteWrites(if (f) |v| v.writes else null, now);
         if (pipe.lateEdge()) |e| pipe.late_points = if (f) |v| v.late[e] else 0;
-        const n = source_page.readTsPage(shard.ts_handler.ts, ns, pipe.src_measurement, pipe.src_field, pipe.src_tag_hash, pipe.ts_cursor, throughFor(f, pipe.holdBackNs(now)), limit, &points);
+        const n = source_page.readTsPage(shard.ts_handler.ts, ns, pipe.src_measurement, pipe.src_field, pipe.src_tag_hash, pipe.ts_cursor, throughFor(f, pipe.holdBackNs(now)), limit, &points) catch return self.noteMemoryStall(pipe, "its next points");
         self.processTsPage(pipeline_key, pipe, shard, job_ns, points[0..n]);
     }
 
@@ -2154,64 +2181,34 @@ pub const ProcessingHandler = struct {
     /// in (time, position) order after the cursor. Its points' writes go in
     /// one batch, as many whole points as fit.
     fn processTsPage(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, job_ns: NamespaceId, points: []const TsPoint) void {
-        const batch = self.beginBatch(pipe) orelse return;
+        const batch = self.beginBatch(pipe) orelse return self.noteMemoryStall(pipe, "its next batch");
         // Where the batch moves the cursor, when it ends before a record
         // its operators ran on; else where the read reached.
         var to: ?sinks_machine.At = null;
         var taken: u32 = 0;
         // One point at a time: its JSON and what its chain allocates are
         // freed once its outputs are written.
-        var arena = std.heap.ArenaAllocator.init(self.chain_backing orelse shard.allocator);
-        defer arena.deinit();
+        var mem: RecordMemory = undefined;
+        mem.init(self.chain_backing orelse shard.allocator, self.record_limits);
+        defer mem.deinit();
+        if (points.len == 0) pipe.passStall();
         for (points) |pt| {
-            defer _ = arena.reset(.retain_capacity);
+            mem.begin();
             // Format TS point as JSON record. Short of memory, the batch
             // stops here, the point still ahead of the cursor.
             const ts_ms: i64 = @intCast(pt.timestamp_ns / 1_000_000);
             var ab: [48]u8 = undefined;
             const at = std.fmt.bufPrint(&ab, "point {d}/{d}", .{ pt.timestamp_ns, pt.ual }) catch "a point";
-            const json = tsPointJson(arena.allocator(), pipe.src_measurement, pipe.src_field, pt.value, ts_ms, pt.tags) catch {
+            const json = tsPointJson(mem.outputs.allocator(), pipe.src_measurement, pipe.src_field, pt.value, ts_ms, pt.tags) catch {
+                // Its first allocation, a few KB: only the node is short, or
+                // the point would be read again for ever.
+                std.debug.assert(mem.meter.past == null);
+                batch.full = true;
                 self.noteMemoryStall(pipe, at);
                 break;
             };
-            batch.beginRecord();
-            // Apply operator chain (or pass through directly). A record
-            // the chain failed on is counted and skipped: passing it through
-            // raw would write what the operators were there to change.
-            var skips: Skips = .{};
-            const output_records = applyOperatorChain(pipe.operators, json, ts_ms, arena.allocator(), &skips) catch |err| switch (err) {
-                // Short of memory the batch stops here, the record still
-                // ahead of the cursor: not a record to skip.
-                error.OutOfMemory => {
-                    self.noteMemoryStall(pipe, at);
-                    break;
-                },
-                // An aggregate had counted it: run again it would count twice.
-                error.OutOfMemoryAfterState => blk: {
-                    self.noteSkips(shard.metrics_registry, at, OOM_AFTER_STATE, 1);
-                    break :blk @as(?[]const ProcessingRecord, &.{});
-                },
-                else => blk: {
-                    self.noteChainError(shard.metrics_registry, err);
-                    break :blk @as(?[]const ProcessingRecord, &.{});
-                },
-            };
-            if (skips.n > 0) {
-                var sb: [48]u8 = undefined;
-                skips.note(self, shard, std.fmt.bufPrint(&sb, "point {d}/{d}", .{ pt.timestamp_ns, pt.ual }) catch "a point");
-            }
-            if (output_records) |records| {
-                // A TS sink writes what the operators made of the point: its
-                // record's `value`. Tags and time stay the point's, whatever
-                // the record says.
-                const ts_sink = pipe.hasTsSink();
-                for (records) |rec| self.writeSinkRecord(batch, pipe, shard, arena.allocator(), rec.value, if (ts_sink) outputValue(rec.value) else null, pt.timestamp_ns, pt.tags, rec.tags);
-            } else {
-                self.writeSinkRecord(batch, pipe, shard, arena.allocator(), json, pt.value, pt.timestamp_ns, pt.tags, 0);
-            }
-            var pb: [48]u8 = undefined;
             const before = readAt(pipe);
-            const ended = self.endRecord(batch, pipe, shard, std.fmt.bufPrint(&pb, "point {d}/{d}", .{ pt.timestamp_ns, pt.ual }) catch "a point");
+            const ended = self.runRecord(batch, pipe, shard, &mem, at, .{ .value = json, .time_ms = ts_ms, .point = pt });
             if (ended == .cut) break;
             if (ended == .carried) to = before;
             pipe.ts_cursor = .{ .ns = pt.timestamp_ns, .ual = pt.ual };
@@ -2238,57 +2235,32 @@ pub const ProcessingHandler = struct {
         const cursor = StreamID{ .timestamp_ms = pipe.stream_cursor_ts, .sequence = pipe.stream_cursor_seq };
         const result = shard.stream_handler.readPayloadsForStream(pipe.src_stream, pipe.src_namespace, cursor, limit);
         defer result.deinit(shard.stream_handler.allocator);
-        self.processStreamPage(pipeline_key, pipe, shard, job_ns, result.payloads, result.ids, result.last_id, result.more);
+        if (result.short == .memory) return self.noteMemoryStall(pipe, "its next records");
+        self.processStreamPage(pipeline_key, pipe, shard, job_ns, result.payloads, result.ids, result.last_id, result.more, result.short == .disk);
     }
 
     /// A page of a stream source read from the pipeline's cursor, here or
     /// sent by the shard that owns it: `last_id` is where the read reached.
     /// Its records' writes go in one batch, as many whole records as fit.
-    fn processStreamPage(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, job_ns: NamespaceId, payloads: []const []const u8, ids: []const StreamID, last_id: StreamID, source_more: bool) void {
-        const batch = self.beginBatch(pipe) orelse return;
+    /// `on_disk`: it stopped at an append still being read back.
+    fn processStreamPage(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, job_ns: NamespaceId, payloads: []const []const u8, ids: []const StreamID, last_id: StreamID, source_more: bool, on_disk: bool) void {
+        const batch = self.beginBatch(pipe) orelse return self.noteMemoryStall(pipe, "its next batch");
         var to: ?sinks_machine.At = null;
         var taken: u32 = 0;
         // One payload's chain at a time: what it allocates is freed once its
         // outputs are written.
-        var arena = std.heap.ArenaAllocator.init(self.chain_backing orelse shard.allocator);
-        defer arena.deinit();
+        var mem: RecordMemory = undefined;
+        mem.init(self.chain_backing orelse shard.allocator, self.record_limits);
+        defer mem.deinit();
         var all = true;
+        // Nothing left to be short of memory for.
+        if (payloads.len == 0 and !on_disk) pipe.passStall();
         for (payloads, ids) |payload, id| {
-            defer _ = arena.reset(.retain_capacity);
-            batch.beginRecord();
-            var skips: Skips = .{};
+            mem.begin();
             var ab: [48]u8 = undefined;
             const at = std.fmt.bufPrint(&ab, "record {d}-{d}", .{ id.timestamp_ms, id.sequence }) catch "a record";
-            const output_records = applyOperatorChain(pipe.operators, payload, @import("stdx").time.milliTimestamp(), arena.allocator(), &skips) catch |err| switch (err) {
-                // Short of memory the batch stops here, the record still
-                // ahead of the cursor: not a record to skip.
-                error.OutOfMemory => {
-                    self.noteMemoryStall(pipe, at);
-                    all = false;
-                    break;
-                },
-                // An aggregate had counted it: run again it would count twice.
-                error.OutOfMemoryAfterState => blk: {
-                    self.noteSkips(shard.metrics_registry, at, OOM_AFTER_STATE, 1);
-                    break :blk @as(?[]const ProcessingRecord, &.{});
-                },
-                else => blk: {
-                    self.noteChainError(shard.metrics_registry, err);
-                    break :blk @as(?[]const ProcessingRecord, &.{});
-                },
-            };
-            if (skips.n > 0) {
-                var sb: [48]u8 = undefined;
-                skips.note(self, shard, std.fmt.bufPrint(&sb, "record {d}-{d}", .{ id.timestamp_ms, id.sequence }) catch "a record");
-            }
-            if (output_records) |records| {
-                for (records) |rec| self.writeSinkRecordFromStream(batch, pipe, shard, arena.allocator(), rec.key, rec.value, rec.tags);
-            } else {
-                self.writeSinkRecordFromStream(batch, pipe, shard, arena.allocator(), "", payload, 0);
-            }
-            var pb: [48]u8 = undefined;
             const before = readAt(pipe);
-            const ended = self.endRecord(batch, pipe, shard, std.fmt.bufPrint(&pb, "record {d}-{d}", .{ id.timestamp_ms, id.sequence }) catch "a record");
+            const ended = self.runRecord(batch, pipe, shard, &mem, at, .{ .value = payload, .time_ms = @import("stdx").time.milliTimestamp() });
             if (ended == .cut) {
                 all = false;
                 break;
@@ -2399,7 +2371,12 @@ pub const ProcessingHandler = struct {
         if (to >= mailboxes.len) return;
         var b: source_page.Page.Builder = .{};
         defer b.deinit(shard.allocator);
-        const page = (if (shard.servesAsks()) buildSourcePage(shard, r, &b) else refusedPage(shard, r, &b, .not_ready)) catch return;
+        const page = (if (shard.servesAsks()) buildSourcePage(shard, r, &b) else refusedPage(shard, r, &b, .not_ready)) catch blk: {
+            // Without the page there may be memory to say so.
+            b.deinit(shard.allocator);
+            b = .{};
+            break :blk refusedPage(shard, r, &b, .no_memory) catch return;
+        };
         if (!mailboxes[to].inbox.send(.{ .tag = .source_page, .src_shard = @intCast(shard.id), .payload_len = @intCast(page.len), .payload_ptr = page.ptr }))
             shard.allocator.free(page);
     }
@@ -2426,7 +2403,9 @@ pub const ProcessingHandler = struct {
                 // again, the append is there.
                 const result = sh.readPayloadsForStream(r.source, r.namespace, from, r.limit);
                 defer result.deinit(sh.allocator);
+                if (result.short == .memory) return error.OutOfMemory;
                 b.more = result.more;
+                b.on_disk = result.short == .disk;
                 var last = result.last_id;
                 for (result.payloads, result.ids, 0..) |whole, id, i| {
                     const p = if (r.asker == .trigger) whole[0..@min(whole.len, source_page.TRIGGER_EVENT_MAX)] else whole;
@@ -2447,7 +2426,7 @@ pub const ProcessingHandler = struct {
                 // The asker judged the field idle at a write count; a write
                 // since, which it hasn't seen, holds the window again.
                 const idle = r.idle_at != 0 and f != null and f.?.writes == r.idle_at;
-                const n = source_page.readTsPage(shard.ts_handler.ts, ns, r.source, r.field, r.tag_hash, .{ .ns = r.from_a, .ual = r.from_b }, throughFor(f, if (idle) 0 else r.behind_ns), r.limit, &points);
+                const n = try source_page.readTsPage(shard.ts_handler.ts, ns, r.source, r.field, r.tag_hash, .{ .ns = r.from_a, .ual = r.from_b }, throughFor(f, if (idle) 0 else r.behind_ns), r.limit, &points);
                 for (points[0..n]) |p| try b.point(shard.allocator, p);
                 const late = if (f) |v| if (ts_machine.lateEdgeFor(r.behind_ns)) |e| v.late[e] else 0 else 0;
                 return b.finish(shard.allocator, if (f) |v| v.newest_ns else 0, if (f) |v| v.writes else 0, late);
@@ -2469,10 +2448,13 @@ pub const ProcessingHandler = struct {
         pipe.read_seq = 0;
         // The owner read nothing: the cursor stays, and the next tick asks
         // again from it.
+        const base_job_id = if (std.mem.indexOfScalar(u8, pipeline_key, 0)) |nul| pipeline_key[0..nul] else pipeline_key;
+        self.ticking_job = base_job_id;
+        defer self.ticking_job = "";
+        if (page.status == .no_memory) return self.noteMemoryStall(pipe, "its next page");
         if (page.status != .ok) return;
         const raft = shard.raft_node;
         if (raft.role != .leader or raft.current_term != page.term) return;
-        const base_job_id = if (std.mem.indexOfScalar(u8, pipeline_key, 0)) |nul| pipeline_key[0..nul] else pipeline_key;
         const run = self.runs.getPtr(base_job_id) orelse return;
         if (run.held or run.failure_owned.len > 0) return;
         const ns = run.ns_id;
@@ -2490,8 +2472,6 @@ pub const ProcessingHandler = struct {
             return;
         }
 
-        self.ticking_job = base_job_id;
-        defer self.ticking_job = "";
         const before = pipe.records_in;
         switch (pipe.source_kind) {
             .stream => {
@@ -2514,7 +2494,7 @@ pub const ProcessingHandler = struct {
                     p.* = rec.payload;
                     id.* = .{ .timestamp_ms = rec.ms, .sequence = rec.seq };
                 }
-                self.processStreamPage(pipeline_key, pipe, shard, ns, payloads, ids, .{ .timestamp_ms = page.last_a, .sequence = page.last_b }, page.more);
+                self.processStreamPage(pipeline_key, pipe, shard, ns, payloads, ids, .{ .timestamp_ms = page.last_a, .sequence = page.last_b }, page.more, page.on_disk);
             },
             .ts => {
                 if (page.kind != .ts) return;
@@ -2550,6 +2530,15 @@ pub const ProcessingHandler = struct {
         /// The source records the batch covers.
         records: u32 = 0,
         over: bool = false,
+        /// What the record's sinks made of it, noted once it is known what
+        /// becomes of it: a record short of memory runs again, and would be
+        /// counted again. How many of the operators' outputs reached the
+        /// sinks, how many sink writes were dropped, and the last one's sink
+        /// and reason.
+        rec_outputs: u32 = 0,
+        rec_drops: u32 = 0,
+        last_drop: [160]u8 = undefined,
+        last_drop_len: usize = 0,
         /// The batch took no more records: the next one is the next batch's.
         full: bool = false,
 
@@ -2557,7 +2546,20 @@ pub const ProcessingHandler = struct {
             b.r.pos = 0;
             b.rec_n = 0;
             b.rec_bytes = 0;
+            b.rec_outputs = 0;
+            b.rec_drops = 0;
             b.over = false;
+        }
+
+        /// A write of the record's a sink refuses: the record is lost to it.
+        fn drop(b: *Batch, kind: []const u8, target: []const u8, why: []const u8) void {
+            b.rec_drops += 1;
+            const text = std.fmt.bufPrint(&b.last_drop, "{s} sink '{s}': {s}", .{ kind, target, why }) catch null;
+            b.last_drop_len = if (text) |t| t.len else b.last_drop.len;
+        }
+
+        fn lastDrop(b: *const Batch) []const u8 {
+            return b.last_drop[0..b.last_drop_len];
         }
 
         /// Adds one of the record's writes.
@@ -2595,6 +2597,7 @@ pub const ProcessingHandler = struct {
     /// the tick reads nothing, its cursor where it was.
     fn beginBatch(self: *ProcessingHandler, pipe: *PipelineState) ?*Batch {
         if (self.rec_buf.len == 0) self.rec_buf = self.allocator.alloc(u8, BATCH_MESSAGES_MAX) catch return null;
+        if (self.stored_buf.len == 0) self.stored_buf = self.allocator.alloc(u8, sink_payload.MAX_PAYLOAD) catch return null;
         if (self.batch_buf.len == 0) {
             self.batch_buf = self.allocator.alloc(u8, BATCH_MESSAGES_MAX) catch return null;
             self.entry_buf = self.allocator.alloc(u8, limits.MAX_LOG_ENTRY_PAYLOAD) catch {
@@ -2621,7 +2624,8 @@ pub const ProcessingHandler = struct {
             self.batch.bytes = pipe.carry_bytes;
             // The record they are for: this batch's cursor passes it.
             self.batch.records = 1;
-            pipe.carry.clearRetainingCapacity();
+            // Freed, not kept: up to an entry's worth for each pipeline.
+            pipe.carry.clearAndFree(self.allocator);
             pipe.carry_n = 0;
             pipe.carry_bytes = 0;
         }
@@ -2634,37 +2638,117 @@ pub const ProcessingHandler = struct {
         kept,
         /// Its writes go in the next batch: this one ends before it.
         carried,
-        /// Not kept, and out of memory to carry it: the batch ends before
-        /// it, and it is read again.
+        /// Out of memory for it: the batch ends before it, and it is read
+        /// again.
         cut,
-        /// Too large even alone: skipped.
+        /// Skipped whole, counted, and the cursor goes past it.
         skipped,
     };
+
+    /// A source record as its chain takes it. `point` is the point it was
+    /// made of, for a TS source.
+    const Input = struct { value: []const u8, time_ms: i64, point: ?TsPoint = null };
+
+    /// One source record: through the operators, into its sinks' writes, and
+    /// into the batch. `at` names it. What it makes of itself is counted once
+    /// it is kept or skipped, not each time it is tried.
+    fn runRecord(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState, shard: *Shard, mem: *RecordMemory, at: []const u8, in: Input) Ended {
+        const metrics = shard.metrics_registry;
+        batch.beginRecord();
+        var skips: Skips = .{};
+        const ended: Ended = self.takeRecord(batch, pipe, shard, mem, in, &skips) catch |err| switch (err) {
+            error.OutOfMemory => blk: {
+                // Short of memory the batch stops here, the record still
+                // ahead of the cursor: not a record to skip.
+                if (!mem.changed_state) {
+                    batch.full = true;
+                    self.noteMemoryStall(pipe, at);
+                    return .cut;
+                }
+                // An aggregate had counted it: run again it would count twice.
+                self.noteSkips(metrics, at, OOM_AFTER_STATE, 1);
+                break :blk .skipped;
+            },
+            error.RecordTooLarge => blk: {
+                var rb: [128]u8 = undefined;
+                self.skipTooLarge(metrics, at, pastLimit(&rb, mem));
+                break :blk .skipped;
+            },
+            error.WritesTooLarge => blk: {
+                self.skipTooLarge(metrics, at, WRITES_TOO_LARGE);
+                break :blk .skipped;
+            },
+            // A record the chain failed on is counted and skipped: passing it
+            // through raw would write what the operators were there to
+            // change.
+            else => blk: {
+                self.noteChainError(metrics, err);
+                break :blk .skipped;
+            },
+        };
+        pipe.passStall();
+        if (ended != .skipped) {
+            pipe.records_out += batch.rec_outputs;
+            if (skips.n > 0) self.noteSkips(metrics, at, skips.why, skips.n);
+            if (batch.rec_drops > 0) self.noteSinkDrops(metrics, batch.rec_drops, batch.lastDrop());
+        }
+        return ended;
+    }
+
+    fn takeRecord(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState, shard: *Shard, mem: *RecordMemory, in: Input, skips: *Skips) !Ended {
+        if (try applyOperatorChain(pipe.operators, in.value, in.time_ms, mem, skips)) |records| {
+            // A TS sink writes what the operators made of a point: its
+            // record's `value`. Tags and time stay the point's, whatever the
+            // record says.
+            const reads_value = in.point != null and pipe.hasTsSink();
+            for (records) |rec| {
+                // Read here, and by no sink when its tags match none.
+                mem.meter.step(rec.value.len) catch return error.RecordTooLarge;
+                try self.writeOutput(batch, pipe, shard, &mem.meter, rec.key, rec.value, rec.tags, in.point, if (reads_value) outputValue(rec.value) else null);
+                // Too large whatever the rest are: no more are built.
+                if (batch.over) break;
+            }
+        } else try self.writeOutput(batch, pipe, shard, &mem.meter, "", in.value, 0, in.point, if (in.point) |p| p.value else null);
+        return self.endRecord(batch, pipe);
+    }
 
     /// The record just added: in the batch if its writes fit beside the
     /// rest. If they don't, the batch ends before it, and its writes, built
     /// already, wait in `pipe.carry` to lead the next, so its operators
     /// don't run on it twice. If they don't fit an entry even alone, it is
-    /// skipped and counted, loudly, and the cursor moves past it. `at`
-    /// names it for that.
-    fn endRecord(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState, shard: *Shard, at: []const u8) Ended {
-        if (batch.over) return self.skipTooLarge(shard, at);
+    /// refused.
+    fn endRecord(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState) error{ OutOfMemory, WritesTooLarge }!Ended {
+        if (batch.over) return error.WritesTooLarge;
         if (batch.fits()) {
             batch.take();
             return .kept;
         }
-        batch.full = true;
-        pipe.carry.appendSlice(self.allocator, batch.r.written()) catch return .cut;
+        try pipe.carry.ensureTotalCapacityPrecise(self.allocator, batch.r.pos);
+        pipe.carry.appendSliceAssumeCapacity(batch.r.written());
         pipe.carry_n = batch.rec_n;
         pipe.carry_bytes = batch.rec_bytes;
+        batch.full = true;
         return .carried;
     }
 
-    fn skipTooLarge(self: *ProcessingHandler, shard: *Shard, at: []const u8) Ended {
+    const WRITES_TOO_LARGE = std.fmt.comptimePrint("its writes don't fit one entry (at most {d} writes and {d} bytes a record)", .{ channels_mod.MAX_SENDS, channels_mod.MAX_SEND_BYTES });
+
+    /// Why a record passed what one may use.
+    fn pastLimit(buf: []u8, mem: *const RecordMemory) []const u8 {
+        var bb: [16]u8 = undefined;
+        const counted = if (mem.changed_state) "; an aggregate had counted some of it" else "";
+        return switch (mem.meter.past orelse .memory) {
+            .memory => std.fmt.bufPrint(buf, "its operators needed more than {s} for this one record{s}", .{ channel_driver.bytesText(&bb, mem.meter.limits.bytes), counted }) catch "its operators needed more memory than one record may use",
+            .work => std.fmt.bufPrint(buf, "its operators and sinks read more than {s} for this one record{s}", .{ channel_driver.bytesText(&bb, mem.meter.limits.work), counted }) catch "its operators and sinks read more than one record may cause",
+        };
+    }
+
+    /// A record skipped whole for its size: counted, loudly, and the cursor
+    /// moves past it.
+    fn skipTooLarge(self: *ProcessingHandler, metrics: ?*MetricsRegistry, at: []const u8, why: []const u8) void {
         self.too_large += 1;
-        if (shard.metrics_registry) |m| m.processing.recordTooLarge();
-        self.noteDrop(shard.metrics_registry, at, std.fmt.comptimePrint("its writes don't fit one entry (at most {d} writes and {d} bytes a record)", .{ channels_mod.MAX_SENDS, channels_mod.MAX_SEND_BYTES }));
-        return .skipped;
+        if (metrics) |m| m.processing.recordTooLarge();
+        self.noteDrop(metrics, at, why);
     }
 
     /// Proposes `batch` with the cursor it moves the pipeline to: its
@@ -2727,11 +2811,11 @@ pub const ProcessingHandler = struct {
 
     /// Back to where the pipeline's last applied batch left it: what it
     /// read since is read again, and its operators run on it again.
-    fn rewindTo(_: *ProcessingHandler, pipe: *PipelineState, at: sinks_machine.At) void {
+    fn rewindTo(self: *ProcessingHandler, pipe: *PipelineState, at: sinks_machine.At) void {
         pipe.ahead = false;
         // Read again from the logged cursor: counted again as they are.
         pipe.unlogged_records = 0;
-        pipe.carry.clearRetainingCapacity();
+        pipe.carry.clearAndFree(self.allocator);
         pipe.carry_n = 0;
         pipe.carry_bytes = 0;
         switch (pipe.source_kind) {
@@ -2751,54 +2835,54 @@ pub const ProcessingHandler = struct {
     pub const Skips = struct {
         n: u32 = 0,
         why: []const u8 = "",
-
-        /// The skipped records counted as dropped, in the job's status.
-        fn note(self: Skips, handler: *ProcessingHandler, shard: *Shard, at: []const u8) void {
-            handler.noteSkips(shard.metrics_registry, at, self.why, self.n);
-        }
     };
 
     /// The operator chain over one input value: its output records, or
     /// null with no operators. Everything the chain allocates, the records
-    /// and what they point at, is in `arena`, which the caller frees (or
-    /// resets) once it has written them; a record may also point into
-    /// `value`, which must live as long. A record an operator skips is
-    /// counted in `skips`.
-    fn applyOperatorChain(operators: []Operator, value: []const u8, event_time_ms: i64, arena: Allocator, skips: *Skips) !?[]const ProcessingRecord {
+    /// and what they point at, is in `mem`, whose next `begin` frees it; a
+    /// record may also point into `value`, which must live as long. A record
+    /// an operator skips is counted in `skips`. One that needs more than
+    /// `mem` gives a record is `RecordTooLarge`; `OutOfMemory` is the node's
+    /// own shortage.
+    fn applyOperatorChain(operators: []Operator, value: []const u8, event_time_ms: i64, mem: *RecordMemory, skips: *Skips) !?[]const ProcessingRecord {
         if (operators.len == 0) return null;
-        var collector = OutputCollector.init(arena);
         var metrics = OperatorMetrics{};
         var ctx = OperatorContext{
-            .collector = &collector,
+            .collector = &mem.collector,
             .metrics = &metrics,
-            .allocator = arena,
+            .allocator = mem.outputs.allocator(),
+            .working = mem.working.allocator(),
+            .meter = &mem.meter,
             .current_processing_time_ms = @import("stdx").time.milliTimestamp(),
             .operator_name = "",
         };
-        return chainBody(operators, value, event_time_ms, arena, &collector, &ctx, skips) catch |err| switch (err) {
-            // Short of memory once an operator kept state from the record,
-            // it can't be run again without counting it twice.
-            error.OutOfMemory => if (ctx.changed_state) error.OutOfMemoryAfterState else error.OutOfMemory,
-            else => err,
-        };
-    }
-
-    fn chainBody(operators: []Operator, value: []const u8, event_time_ms: i64, arena: Allocator, collector: *OutputCollector, ctx: *OperatorContext, skips: *Skips) ![]const ProcessingRecord {
-        try runOperator(operators[0], ProcessingRecord.fromValue(value, event_time_ms), ctx, skips);
-        // Each operator takes the one before's output; a staged record and
-        // what it points at stay in the arena, so one passed through, still
-        // pointing at them, stays good.
+        defer mem.changed_state = ctx.changed_state;
+        try runOperator(operators[0], ProcessingRecord.fromValue(value, event_time_ms), mem, &ctx, skips);
+        // Each operator takes the one before's output; what a staged record
+        // points at stays, so one passed through, still pointing at it, stays
+        // good. The list itself is freed: a chain of filters would otherwise
+        // hold one for each.
         for (operators[1..]) |op| {
-            const staged = try collector.records.toOwnedSlice(arena);
-            for (staged) |rec| try runOperator(op, rec, ctx, skips);
+            var staged = mem.collector.records;
+            mem.collector.records = .empty;
+            defer staged.deinit(mem.collector.allocator);
+            // Most operators pass on as many as they are given.
+            mem.collector.expect(staged.items.len) catch |err| return if (mem.meter.past != null) error.RecordTooLarge else err;
+            for (staged.items) |rec| try runOperator(op, rec, mem, &ctx, skips);
         }
-        return collector.records.items;
+        return mem.collector.records.items;
     }
 
     /// One record through one operator: one it skips is counted in `skips`
     /// and the chain goes on with the others.
-    fn runOperator(op: Operator, rec: ProcessingRecord, ctx: *OperatorContext, skips: *Skips) !void {
-        op.processElement(rec, ctx) catch |err| switch (err) {
+    fn runOperator(op: Operator, rec: ProcessingRecord, mem: *RecordMemory, ctx: *OperatorContext, skips: *Skips) !void {
+        defer mem.endCall();
+        // The key too: one long key can be shared by thousands of records.
+        const ran: anyerror!void = if (mem.meter.step(rec.value.len + rec.key.len)) |_| op.processElement(rec, ctx) else |err| err;
+        // Asked whatever the operator made of it: an allocation refused must
+        // not pass as a record it couldn't read.
+        if (mem.meter.past != null) return error.RecordTooLarge;
+        ran catch |err| switch (err) {
             error.RecordSkipped => {
                 skips.n += 1;
                 skips.why = ctx.skipped orelse "an operator skipped it";
@@ -2878,22 +2962,23 @@ pub const ProcessingHandler = struct {
         };
     }
 
-    /// A sink write refused at the pipeline's shard, before it was sent:
-    /// the record is lost to that sink. Counted, and said once per
-    /// interval with the count.
-    pub fn noteSinkDrop(self: *ProcessingHandler, metrics: ?*MetricsRegistry, kind: []const u8, target: []const u8, why: []const u8) void {
-        self.sink_drops += 1;
-        if (metrics) |m| m.processing.recordDropped();
+    /// `n` of a record's sink writes refused at the pipeline's shard, before
+    /// they were sent: the record is lost to those sinks. Counted, and said
+    /// once per interval with the count. `last` is the last one's sink and
+    /// reason.
+    fn noteSinkDrops(self: *ProcessingHandler, metrics: ?*MetricsRegistry, n: u32, last: []const u8) void {
+        self.sink_drops += n;
+        if (metrics) |m| m.processing.recordDroppedN(n);
         const job = self.runs.getPtr(self.ticking_job) orelse return;
         self.reported = true;
-        job.write_drops += 1;
-        const text = std.fmt.bufPrint(&job.last_write_drop, "{s} sink '{s}': {s}", .{ kind, target, why }) catch null;
-        job.last_write_drop_len = if (text) |t| t.len else job.last_write_drop.len;
+        job.write_drops += n;
+        job.last_write_drop_len = @min(last.len, job.last_write_drop.len);
+        @memcpy(job.last_write_drop[0..job.last_write_drop_len], last[0..job.last_write_drop_len]);
         const now = self.nowMs();
         if (now - job.drop_warn_ms < 30_000) return;
         job.drop_warn_ms = now;
         // Its records' doing, not the server's.
-        log.warn("job '{s}': {s} sink '{f}': record dropped: {f} ({d} dropped by this job so far)", .{ self.ticking_job, kind, client_names.escaped(target), client_names.escaped(why), job.write_drops });
+        log.warn("job '{s}': record dropped by {f} ({d} dropped by this job so far)", .{ self.ticking_job, client_names.escaped(last), job.write_drops });
     }
 
     /// A whole record skipped by every sink: counted as dropped, said in
@@ -2914,18 +2999,20 @@ pub const ProcessingHandler = struct {
     }
 
     /// A batch stopped short of memory before the record at `at`: that
-    /// record and the rest are read again at the next tick. Counted on the
-    /// job, shown in its status, and logged at most once every 30 s.
+    /// record and the rest are read again after a wait. Counted on the job,
+    /// shown in its status, and logged at most once every 30 s.
     fn noteMemoryStall(self: *ProcessingHandler, pipe: *PipelineState, at: []const u8) void {
         self.memory_stalls += 1;
-        pipe.stalled_ms = self.nowMs();
+        const now = self.nowMs();
+        pipe.stalled_ms = now;
+        if (pipe.stall_since_ms == NEVER_MS) pipe.stall_since_ms = now;
+        pipe.stall_wait_ms = std.math.clamp(pipe.stall_wait_ms * 2, MEMORY_STALL_MS, MEMORY_STALL_MAX_MS);
         const job = self.runs.getPtr(self.ticking_job) orelse return;
         self.reported = true;
         job.memory_stalls += 1;
-        const now = self.nowMs();
         if (now - job.memory_warn_ms < 30_000) return;
         job.memory_warn_ms = now;
-        log.warn("job '{s}': short of memory at {f}: the batch stops before it, and it is read again next tick ({d} so far)", .{ self.ticking_job, client_names.escaped(at), job.memory_stalls });
+        log.warn("job '{s}': short of memory at {f}: the batch stops before it, and it is read again in {d} ms or more ({d} so far)", .{ self.ticking_job, client_names.escaped(at), pipe.stall_wait_ms, job.memory_stalls });
     }
 
     /// `n` records an operator couldn't read, skipped: counted as dropped,
@@ -2956,25 +3043,35 @@ pub const ProcessingHandler = struct {
         log.err("job '{s}': operator chain failed on a record ({s}); record skipped ({d} so far)", .{ self.ticking_job, @errorName(err), self.chain_errors });
     }
 
-    /// Write a processed record to all matching sinks (TS source variant).
-    /// Tag filtering: sinks with required_tags=0 (firehose) get all records;
-    /// sinks with required_tags set only get records where record_tags matches.
-    /// `field_value` is what a TS sink writes; null drops the record for
-    /// TS sinks, counted, while the others still take it.
-    fn writeSinkRecord(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState, shard: *Shard, scratch: Allocator, payload: []const u8, field_value: ?f64, timestamp_ns: u64, src_tags: []const u8, record_tags: u32) void {
-        pipe.records_out += 1; // operator chain emitted a record into the sink stage
+    /// One output record to every sink that takes it: sinks with
+    /// required_tags=0 (firehose) get all records; sinks with required_tags
+    /// set only get records where `record_tags` matches. `record_key` is the
+    /// record's partitioning key (set by `keyby`, empty otherwise), for the
+    /// KV sink's key. From a TS source, a TS sink writes `point_value` at the
+    /// point's time and tags, and a KV sink's key has no record key; a null
+    /// value drops the record for TS sinks, counted, while the others still
+    /// take it.
+    fn writeOutput(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState, shard: *Shard, meter: *record_memory.Meter, record_key: []const u8, payload: []const u8, record_tags: u32, point: ?TsPoint, point_value: ?f64) error{ OutOfMemory, RecordTooLarge }!void {
+        batch.rec_outputs += 1;
         for (pipe.sinks) |snk| {
             if (snk.required_tags != 0 and (record_tags & snk.required_tags) != snk.required_tags) continue;
+            // Every kind, whether or not its write is kept: each reads or
+            // copies the record, into buffers no allocation counts.
+            // A KV sink reads the key too, which thousands of outputs can share.
+            meter.step(payload.len + if (snk.kind == .kv) record_key.len else 0) catch return error.RecordTooLarge;
             const ns = self.namespaceIdOf(snk.namespace);
             switch (snk.kind) {
-                .stream => self.addWrite(batch, shard, snk, sink_payload.stream(self.msg_buf, scratch, ns, snk.target, payload)),
-                .ts => if (field_value) |v|
-                    self.sendTsPoint(batch, shard, snk, snk.value_field, v, timestamp_ns, src_tags)
-                else
-                    self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, "the operators' record has no finite number `value`"),
-                .kv => self.writeKvSink(batch, snk, shard, "", payload),
-                .queue => self.addWrite(batch, shard, snk, sink_payload.queue(self.msg_buf, shard.queue_handler.caps, ns, snk.target, snk.queue_priority, payload)),
+                .stream => addWrite(batch, snk, sink_payload.stream(self.msg_buf, self.stored_buf, ns, snk.target, payload)),
+                .ts => if (point) |p| {
+                    if (point_value) |v|
+                        self.sendTsPoint(batch, snk, snk.value_field, v, p.timestamp_ns, p.tags)
+                    else
+                        batch.drop("ts", snk.measurement, "the operators' record has no finite number `value`");
+                } else try self.writeTsSinkFromJson(batch, snk, meter, payload),
+                .kv => self.writeKvSink(batch, snk, if (point == null) record_key else "", payload),
+                .queue => addWrite(batch, snk, sink_payload.queue(self.msg_buf, shard.queue_handler.caps, ns, snk.target, snk.queue_priority, payload)),
             }
+            if (batch.over) return;
         }
     }
 
@@ -2989,29 +3086,12 @@ pub const ProcessingHandler = struct {
         return if (std.math.isFinite(v)) v else null;
     }
 
-    /// Write a processed record to all matching sinks (stream source variant).
-    /// `record_key` is the record's partitioning key (set by `keyby`, empty otherwise);
-    /// it is used to construct the KV sink key.
-    fn writeSinkRecordFromStream(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState, shard: *Shard, scratch: Allocator, record_key: []const u8, payload: []const u8, record_tags: u32) void {
-        pipe.records_out += 1; // operator chain emitted a record into the sink stage
-        for (pipe.sinks) |snk| {
-            if (snk.required_tags != 0 and (record_tags & snk.required_tags) != snk.required_tags) continue;
-            const ns = self.namespaceIdOf(snk.namespace);
-            switch (snk.kind) {
-                .stream => self.addWrite(batch, shard, snk, sink_payload.stream(self.msg_buf, scratch, ns, snk.target, payload)),
-                .ts => self.writeTsSinkFromJson(batch, pipe, snk, shard, payload),
-                .kv => self.writeKvSink(batch, snk, shard, record_key, payload),
-                .queue => self.addWrite(batch, shard, snk, sink_payload.queue(self.msg_buf, shard.queue_handler.caps, ns, snk.target, snk.queue_priority, payload)),
-            }
-        }
-    }
-
     /// One sink write into the batch; one its client path would refuse is
     /// counted dropped instead.
-    fn addWrite(self: *ProcessingHandler, batch: *Batch, shard: *Shard, snk: SinkConfig, r: sink_payload.Result) void {
+    fn addWrite(batch: *Batch, snk: SinkConfig, r: sink_payload.Result) void {
         switch (r) {
             .built => |b| batch.add(b),
-            .refused => |why| self.noteSinkDrop(shard.metrics_registry, @tagName(snk.kind), if (snk.kind == .ts) snk.measurement else snk.target, why.why),
+            .refused => |why| batch.drop(@tagName(snk.kind), if (snk.kind == .ts) snk.measurement else snk.target, why.why),
         }
     }
 
@@ -3019,25 +3099,27 @@ pub const ProcessingHandler = struct {
     /// `field_name ← json_key` pair) and the `tags:` map (real tag hash). Falls back
     /// to the `value_field` shorthand (single "value" field) when no fields map is set.
     /// Each point takes the stamp of the entry its target applies.
-    fn writeTsSinkFromJson(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState, snk: SinkConfig, shard: *Shard, payload: []const u8) void {
-        _ = pipe;
+    fn writeTsSinkFromJson(self: *ProcessingHandler, batch: *Batch, snk: SinkConfig, meter: *record_memory.Meter, payload: []const u8) error{ OutOfMemory, RecordTooLarge }!void {
         // Every field the sink reads, in one pass over the record: the tags'
         // first, then the fields' or the value's. Its buffer is the
         // handler's, kept between records, not on the stack.
-        const fr = self.sinkRead() orelse return self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, "out of memory");
-        defer fr.release(self.allocator);
+        const fr = self.sinkRead() orelse return error.OutOfMemory;
         const n_tags = flatPairCount(snk.ts_tag_keys);
+        // Each is looked for, and one that isn't there is a drop with its
+        // reason: nothing but this counts them.
+        meter.step(record_memory.STEP * (n_tags + flatPairCount(snk.ts_field_keys))) catch return error.RecordTooLarge;
         // A record that is a JSON number alone is its value, for a sink with
         // no tags or fields to read from it.
         if (snk.ts_tag_keys.len == 0 and snk.ts_field_keys.len == 0) if (record_fields.bareNumber(payload, fr.buf[0..SinkRead.STATE])) |v| {
-            if (!std.math.isFinite(v)) return self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, "the value is not a finite number");
-            return self.sendTsPoint(batch, shard, snk, "value", v, 0, "");
+            if (!std.math.isFinite(v)) return batch.drop("ts", snk.measurement, "the value is not a finite number");
+            return self.sendTsPoint(batch, snk, "value", v, 0, "");
         };
-        const read = fr.read(self.allocator, payload, snk.ts_tag_keys, snk.ts_field_keys, snk.value_field) catch |err| return self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, switch (err) {
+        const got = fr.read(payload, snk.ts_tag_keys, snk.ts_field_keys, snk.value_field);
+        meter.step(fr.looked) catch return error.RecordTooLarge;
+        const read = got catch |err| return batch.drop("ts", snk.measurement, switch (err) {
             error.NotObject => "the record is not a JSON object",
             error.TooLong => std.fmt.comptimePrint("an escaped field it reads decodes past {d} bytes", .{SinkRead.BUF - SinkRead.STATE}),
             error.TooDeep => std.fmt.comptimePrint("the record nests past {d} levels", .{record_fields.MAX_DEPTH}),
-            error.OutOfMemory => "out of memory",
         });
         var sink_tag_buf: [ts_mod.MAX_TAG_STRING]u8 = undefined;
         var missing: []const u8 = "";
@@ -3045,7 +3127,7 @@ pub const ProcessingHandler = struct {
         // in another, which no read of these tags finds.
         const sink_tags = computeTsSinkTags(snk.ts_tag_keys, read[0..n_tags], &sink_tag_buf, &missing) catch |err| {
             var wb: [parser.MAX_SINK_FIELD_NAME + 64]u8 = undefined;
-            return self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, switch (err) {
+            return batch.drop("ts", snk.measurement, switch (err) {
                 error.TagsTooLong => std.fmt.comptimePrint("its tags pass {d} bytes", .{ts_mod.MAX_TAG_STRING}),
                 error.NoTagField => std.fmt.bufPrint(&wb, "the record has no string field \"{s}\" for a tag", .{missing}) catch "the record has no field for a tag",
                 error.TagValueEmpty => std.fmt.bufPrint(&wb, "the record's field \"{s}\" for a tag is empty: a tag needs a value", .{missing}) catch "a tag's value is empty",
@@ -3058,30 +3140,32 @@ pub const ProcessingHandler = struct {
             var it = FlatPairIterator.init(snk.ts_field_keys);
             var i: usize = n_tags;
             while (it.next()) |pair| : (i += 1) {
+                // Too large whatever the rest are.
+                if (batch.over) return;
                 // pair.key = TS field name, pair.value = JSON field to extract from.
                 const value = (if (read[i]) |f| f.float() else null) orelse {
-                    self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, "the record has no numeric field for it");
+                    batch.drop("ts", snk.measurement, "the record has no numeric field for it");
                     continue;
                 };
                 if (!std.math.isFinite(value)) {
-                    self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, "the value is not a finite number");
+                    batch.drop("ts", snk.measurement, "the value is not a finite number");
                     continue;
                 }
-                self.sendTsPoint(batch, shard, snk, pair.key, value, 0, sink_tags);
+                self.sendTsPoint(batch, snk, pair.key, value, 0, sink_tags);
             }
             return;
         }
 
         // value_field shorthand: the named field, stored as "value".
         const value = (if (read[n_tags]) |f| f.float() else null) orelse
-            return self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, "the record has no numeric field for it");
-        if (!std.math.isFinite(value)) return self.noteSinkDrop(shard.metrics_registry, "ts", snk.measurement, "the value is not a finite number");
-        self.sendTsPoint(batch, shard, snk, "value", value, 0, sink_tags);
+            return batch.drop("ts", snk.measurement, "the record has no numeric field for it");
+        if (!std.math.isFinite(value)) return batch.drop("ts", snk.measurement, "the value is not a finite number");
+        self.sendTsPoint(batch, snk, "value", value, 0, sink_tags);
     }
 
     /// One TS point, at `timestamp_ns` (0: its entry's stamp).
-    fn sendTsPoint(self: *ProcessingHandler, batch: *Batch, shard: *Shard, snk: SinkConfig, field: []const u8, value: f64, timestamp_ns: u64, tags: []const u8) void {
-        self.addWrite(batch, shard, snk, sink_payload.ts(self.msg_buf, self.namespaceIdOf(snk.namespace), snk.measurement, field, value, timestamp_ns, tags));
+    fn sendTsPoint(self: *ProcessingHandler, batch: *Batch, snk: SinkConfig, field: []const u8, value: f64, timestamp_ns: u64, tags: []const u8) void {
+        addWrite(batch, snk, sink_payload.ts(self.msg_buf, self.namespaceIdOf(snk.namespace), snk.measurement, field, value, timestamp_ns, tags));
     }
 
     const MAX_SINK_KEY = @import("../protocol/limits.zig").MAX_QUALIFIED_KEY;
@@ -3098,9 +3182,9 @@ pub const ProcessingHandler = struct {
     }
 
     /// The sink's key for a record, or null with the record counted as dropped.
-    fn kvSinkKeyOrDrop(self: *ProcessingHandler, buf: *[MAX_SINK_KEY]u8, snk: SinkConfig, metrics: ?*MetricsRegistry, record_key: []const u8) ?[]const u8 {
+    fn kvSinkKeyOrDrop(batch: *Batch, buf: *[MAX_SINK_KEY]u8, snk: SinkConfig, record_key: []const u8) ?[]const u8 {
         return kvSinkKey(buf, snk.kv_key_prefix, snk.kv_separator, record_key) catch |err| {
-            self.noteSinkDrop(metrics, "kv", if (snk.kv_key_prefix.len > 0) snk.kv_key_prefix else "(no prefix)", switch (err) {
+            batch.drop("kv", if (snk.kv_key_prefix.len > 0) snk.kv_key_prefix else "(no prefix)", switch (err) {
                 error.NoKey => "the record has no key",
                 error.KeyTooLong => std.fmt.comptimePrint("the key is longer than {d} bytes", .{MAX_SINK_KEY}),
             });
@@ -3110,10 +3194,10 @@ pub const ProcessingHandler = struct {
 
     /// KV sink: write the record under `key_prefix + separator + record_key`,
     /// on the shard that owns that key, so a later `kv get` finds it.
-    fn writeKvSink(self: *ProcessingHandler, batch: *Batch, snk: SinkConfig, shard: *Shard, record_key: []const u8, payload: []const u8) void {
+    fn writeKvSink(self: *ProcessingHandler, batch: *Batch, snk: SinkConfig, record_key: []const u8, payload: []const u8) void {
         var key_buf: [MAX_SINK_KEY]u8 = undefined;
-        const full_key = self.kvSinkKeyOrDrop(&key_buf, snk, shard.metrics_registry, record_key) orelse return;
-        self.addWrite(batch, shard, snk, sink_payload.kv(self.msg_buf, self.namespaceIdOf(snk.namespace), full_key, payload, snk.kv_ttl_ms));
+        const full_key = kvSinkKeyOrDrop(batch, &key_buf, snk, record_key) orelse return;
+        addWrite(batch, snk, sink_payload.kv(self.msg_buf, self.namespaceIdOf(snk.namespace), full_key, payload, snk.kv_ttl_ms));
     }
 
     /// The shard that owns `target` in `namespace`: this one when there are
@@ -3205,37 +3289,25 @@ pub const ProcessingHandler = struct {
 
     /// A TS sink's read of one record: each field it names, the tags'
     /// first, then its fields' (or its value's), all in one pass
-    /// (`record_fields.read`). A sink naming more than `NAMES` fields asks
-    /// the heap.
+    /// (`record_fields.readCounting`).
     const SinkRead = struct {
-        const NAMES = 64;
+        /// The most a job may name in one sink (`parser`).
+        const NAMES = ts_mod.MAX_TAGS + channels_mod.MAX_SENDS;
         /// Room for the reader's own state and for decoding escaped values
         /// (an unescaped one is read in place): a tag past `MAX_TAG_STRING`
         /// is refused after anyway.
         const BUF = 8 * 1024;
         const STATE = record_fields.STATE;
-        names_fixed: [NAMES][]const u8 = undefined,
-        out_fixed: [NAMES]?record_fields.Field = undefined,
-        names_heap: [][]const u8 = &.{},
-        out_heap: []?record_fields.Field = &.{},
+        names: [NAMES][]const u8 = undefined,
+        out: [NAMES]?record_fields.Field = undefined,
+        /// How many names the last read held the record's keys against.
+        looked: u64 = 0,
         buf: [BUF]u8 = undefined,
 
-        /// What a record past `NAMES` took from the heap, given back.
-        fn release(r: *SinkRead, a: Allocator) void {
-            if (r.names_heap.len > 0) a.free(r.names_heap);
-            if (r.out_heap.len > 0) a.free(r.out_heap);
-            r.names_heap = &.{};
-            r.out_heap = &.{};
-        }
-
-        fn read(r: *SinkRead, a: Allocator, payload: []const u8, tag_keys: []const u8, field_keys: []const u8, value_field: []const u8) (record_fields.Error || error{OutOfMemory})![]const ?record_fields.Field {
+        fn read(r: *SinkRead, payload: []const u8, tag_keys: []const u8, field_keys: []const u8, value_field: []const u8) record_fields.Error![]const ?record_fields.Field {
             const n = flatPairCount(tag_keys) + if (field_keys.len > 0) flatPairCount(field_keys) else 1;
-            const names: [][]const u8 = if (n <= NAMES) r.names_fixed[0..n] else blk: {
-                r.names_heap = try a.alloc([]const u8, n);
-                r.out_heap = try a.alloc(?record_fields.Field, n);
-                break :blk r.names_heap;
-            };
-            const out: []?record_fields.Field = if (n <= NAMES) r.out_fixed[0..n] else r.out_heap;
+            const names = r.names[0..n];
+            const out = r.out[0..n];
             var i: usize = 0;
             var tags = FlatPairIterator.init(tag_keys);
             while (tags.next()) |p| : (i += 1) names[i] = p.value;
@@ -3243,7 +3315,8 @@ pub const ProcessingHandler = struct {
                 var fields = FlatPairIterator.init(field_keys);
                 while (fields.next()) |p| : (i += 1) names[i] = p.value;
             } else names[i] = value_field;
-            try record_fields.read(payload, names, out, &r.buf);
+            r.looked = 0;
+            try record_fields.readCounting(payload, names, out, &r.buf, &r.looked);
             return out;
         }
     };
@@ -3365,8 +3438,11 @@ test "ProcessingHandler: init and deinit" {
 }
 
 test "ProcessingHandler: applyOperatorChain with no operators returns null" {
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{});
+    defer mem.deinit();
     var skips: ProcessingHandler.Skips = .{};
-    const result = try ProcessingHandler.applyOperatorChain(&.{}, "hello", 100, std.testing.allocator, &skips);
+    const result = try ProcessingHandler.applyOperatorChain(&.{}, "hello", 100, &mem, &skips);
     try std.testing.expect(result == null);
 }
 
@@ -3383,10 +3459,11 @@ test "ProcessingHandler: applyOperatorChain with passthrough operator" {
     defer create_result.deinit(allocator);
 
     var ops = [_]Operator{create_result.op};
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{});
+    defer mem.deinit();
     var skips: ProcessingHandler.Skips = .{};
-    const result = try ProcessingHandler.applyOperatorChain(&ops, "test-value", 42, arena.allocator(), &skips);
+    const result = try ProcessingHandler.applyOperatorChain(&ops, "test-value", 42, &mem, &skips);
     try std.testing.expect(result != null);
     const records = result.?;
 
@@ -3413,10 +3490,11 @@ test "ProcessingHandler: applyOperatorChain with filter operator rejects" {
 
     // Feed a record with no key — filter should reject it
     var ops = [_]Operator{create_result.op};
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{});
+    defer mem.deinit();
     var skips: ProcessingHandler.Skips = .{};
-    const result = try ProcessingHandler.applyOperatorChain(&ops, "some-data", 0, arena.allocator(), &skips);
+    const result = try ProcessingHandler.applyOperatorChain(&ops, "some-data", 0, &mem, &skips);
     try std.testing.expect(result != null);
     const records = result.?;
     // key_not_empty filter rejects records with empty key
@@ -3448,13 +3526,14 @@ test "ProcessingHandler: a flatmap, map, pass-through and aggregate chain frees 
         op.* = m.op;
     }
 
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{});
+    defer mem.deinit();
     const input = "{\"items\":[{\"k\":\"a\",\"v\":1},{\"k\":\"b\",\"v\":2},{\"k\":\"a\",\"v\":3}]}";
     for (0..1000) |i| {
-        defer _ = arena.reset(.retain_capacity);
+        mem.begin();
         var skips: ProcessingHandler.Skips = .{};
-        const records = (try ProcessingHandler.applyOperatorChain(&ops, input, @intCast(i), arena.allocator(), &skips)).?;
+        const records = (try ProcessingHandler.applyOperatorChain(&ops, input, @intCast(i), &mem, &skips)).?;
         // One aggregate result per element, keyed by its element's key.
         try std.testing.expectEqual(@as(usize, 3), records.len);
         try std.testing.expectEqualStrings("a", records[2].key);
@@ -3598,8 +3677,8 @@ test "ProcessingHandler: a TS source record keeps a repeated tag key's first pai
 
 /// Operators made from `specs` on the testing allocator, freed by `deinit`.
 const TestChain = struct {
-    made: [4]native_registry.CreateResult = undefined,
-    ops: [4]Operator = undefined,
+    made: [24]native_registry.CreateResult = undefined,
+    ops: [24]Operator = undefined,
     n: usize = 0,
 
     fn init(specs: []const definition.OperatorSpec) !TestChain {
@@ -3634,10 +3713,11 @@ test "ProcessingHandler: a point whose tags repeat a key or aren't UTF-8 goes th
         for (chains) |specs| {
             var chain = try TestChain.init(specs);
             defer chain.deinit();
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer arena.deinit();
+            var mem: RecordMemory = undefined;
+            mem.init(std.testing.allocator, .{});
+            defer mem.deinit();
             var skips: ProcessingHandler.Skips = .{};
-            const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], json, 9, arena.allocator(), &skips)).?;
+            const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], json, 9, &mem, &skips)).?;
             try std.testing.expectEqual(@as(u32, 0), skips.n);
             try std.testing.expectEqual(@as(usize, 1), records.len);
             try std.testing.expectEqual(@as(?f64, 7), ProcessingHandler.outputValue(records[0].value));
@@ -3659,11 +3739,13 @@ test "ProcessingHandler: a record an aggregate skips leaves its totals as they w
     }) |c| {
         var chain = try TestChain.init(&.{.{ .type_name = "aggregate", .name = "a", .config = c.cfg }});
         defer chain.deinit();
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
+        var mem: RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{});
+        defer mem.deinit();
         for ([_][]const u8{ "{\"value\":2}", "not json", "{\"value\":\"x\"}", "{\"value\":3}" }, c.want) |input, want| {
+            mem.begin();
             var skips: ProcessingHandler.Skips = .{};
-            const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, arena.allocator(), &skips)).?;
+            const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, &mem, &skips)).?;
             if (want) |w| {
                 try std.testing.expectEqual(@as(usize, 1), records.len);
                 try std.testing.expectEqual(@as(?f64, w), ProcessingHandler.outputValue(records[0].value));
@@ -3673,12 +3755,371 @@ test "ProcessingHandler: a record an aggregate skips leaves its totals as they w
     // An enriching kv_lookup passes an unreadable record on as it is.
     var chain = try TestChain.init(&.{.{ .type_name = "kv_lookup", .name = "kv", .config = &kv_enrich }});
     defer chain.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{});
+    defer mem.deinit();
     var skips: ProcessingHandler.Skips = .{};
-    const passed = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "not json", 0, arena.allocator(), &skips)).?;
+    const passed = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "not json", 0, &mem, &skips)).?;
     try std.testing.expectEqual(@as(u32, 0), skips.n);
     try std.testing.expectEqualStrings("not json", passed[0].value);
+}
+
+/// A KV value of `len` bytes for every key, for a lookup in a test chain.
+fn TestLookup(comptime len: usize) type {
+    return struct {
+        const value: [len]u8 = @splat('v');
+        fn get(_: *anyopaque, _: []const u8, _: []const u8, _: ?*record_memory.Meter) error{OutOfMemory}!?[]const u8 {
+            return &value;
+        }
+        fn wire(c: *TestChain) void {
+            for (c.made[0..c.n]) |*m| if (m.backing == .kv_lookup) m.backing.kv_lookup.setLookupFn(get, @ptrCast(@constCast(&value)));
+        }
+    };
+}
+
+/// `{"items":[<item>,<item>,...]}`, `n` of them, on the testing allocator.
+fn testItems(n: usize, item: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll("{\"items\":[");
+    for (0..n) |i| try out.writer.print("{s}{s}", .{ if (i == 0) "" else ",", item });
+    try out.writer.writeAll("]}");
+    return out.toOwnedSlice();
+}
+
+const test_flatmap = definition.OperatorSpec{ .type_name = "flatmap", .name = "fm", .config = &.{.{ .key = "array_field", .value = "$.items" }} };
+const test_enrich = definition.OperatorSpec{ .type_name = "kv_lookup", .name = "kv", .config = &.{ .{ .key = "lookup_key", .value = "acct:${$.id}" }, .{ .key = "mode", .value = "enrich" } } };
+const test_pass = definition.OperatorSpec{ .type_name = "passthrough", .name = "p", .config = null };
+
+test "ProcessingHandler: a small record whose operators need more than the limit is too large, and no more than the limit was held" {
+    const LIMIT = 1 << 20;
+    const enriched = try testItems(100, "{\"id\":\"a\"}");
+    defer std.testing.allocator.free(enriched);
+    const wide = "{\"v\":\"" ++ comptime @import("stdx").repeat("x", 40_000) ++ "\"}";
+    const names = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var cfg: [40]definition.OperatorSpec.ConfigEntry = undefined;
+        for (&cfg, 0..) |*e, i| e.* = .{ .key = std.fmt.comptimePrint("f{d}", .{i}), .value = "$.v" };
+        break :blk cfg;
+    };
+    const Case = struct { input: []const u8, specs: []const definition.OperatorSpec };
+    for ([_]Case{
+        // Each of 100 small objects given its own copy of a 40 KB value.
+        .{ .input = enriched, .specs = &.{ test_flatmap, test_enrich } },
+        // One large field copied into 40.
+        .{ .input = wide, .specs = &.{.{ .type_name = "map", .name = "m", .config = &names }} },
+    }) |c| {
+        var chain = try TestChain.init(c.specs);
+        defer chain.deinit();
+        TestLookup(40_000).wire(&chain);
+        var mem: RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{ .bytes = LIMIT });
+        defer mem.deinit();
+        var skips: ProcessingHandler.Skips = .{};
+        try std.testing.expectError(error.RecordTooLarge, ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], c.input, 0, &mem, &skips));
+        try std.testing.expect(mem.meter.peak <= LIMIT);
+        try std.testing.expect(!mem.changed_state);
+        var rb: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("its operators needed more than 1 MiB for this one record", ProcessingHandler.pastLimit(&rb, &mem));
+        // The next record starts from nothing.
+        mem.begin();
+        const next = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"items\":[{\"id\":\"a\"}],\"v\":1}", 0, &mem, &skips)).?;
+        try std.testing.expectEqual(@as(usize, 1), next.len);
+    }
+}
+
+test "ProcessingHandler: a record split in thousands and passed along by many operators fits, its lists and parsed trees freed as it goes" {
+    const input = try testItems(5_000, "{\"id\":\"a\",\"v\":1}");
+    defer std.testing.allocator.free(input);
+    // Twenty operators that each parse every element or only pass it on.
+    const rule = [_]definition.OperatorSpec.ConfigEntry{.{ .key = "condition", .value = "json:v=1" }};
+    var specs: [21]definition.OperatorSpec = @splat(test_pass);
+    specs[0] = test_flatmap;
+    specs[1] = .{ .type_name = "filter", .name = "f", .config = &rule };
+    var chain = try TestChain.init(&specs);
+    defer chain.deinit();
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{ .bytes = 10 << 20, .work = 1 << 30 });
+    defer mem.deinit();
+    var skips: ProcessingHandler.Skips = .{};
+    const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, &mem, &skips)).?;
+    try std.testing.expectEqual(@as(usize, 5_000), records.len);
+}
+
+test "ProcessingHandler: a classify parses its record once, whatever its rules" {
+    const wide = try testItems(2_000, "1");
+    defer std.testing.allocator.free(wide);
+    const cfg = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var c: [60]definition.OperatorSpec.ConfigEntry = undefined;
+        for (0..30) |i| {
+            c[2 * i] = .{ .key = std.fmt.comptimePrint("condition_{d}", .{i}), .value = "json:absent=1" };
+            c[2 * i + 1] = .{ .key = std.fmt.comptimePrint("tag_{d}", .{i}), .value = std.fmt.comptimePrint("t{d}", .{i}) };
+        }
+        break :blk c;
+    };
+    const one = definition.OperatorSpec{ .type_name = "classify", .name = "c", .config = cfg[0..2] };
+    const many = definition.OperatorSpec{ .type_name = "classify", .name = "c", .config = &cfg };
+    var peaks: [2]usize = undefined;
+    for ([_]definition.OperatorSpec{ one, many }, &peaks) |spec, *peak| {
+        var def_tags = definition.TagRegistry{};
+        for (0..30) |i| _ = def_tags.getOrCreate(cfg[2 * i + 1].value);
+        const made = try native_registry.create(std.testing.allocator, &spec, &def_tags);
+        defer made.deinit(std.testing.allocator);
+        var ops = [_]Operator{made.op};
+        var mem: RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{});
+        defer mem.deinit();
+        var skips: ProcessingHandler.Skips = .{};
+        _ = try ProcessingHandler.applyOperatorChain(&ops, wide, 0, &mem, &skips);
+        peak.* = mem.meter.peak;
+    }
+    try std.testing.expectEqual(peaks[0], peaks[1]);
+}
+
+test "ProcessingHandler: an operator short of memory says so at every allocation, and never passes its record on changed or as it was" {
+    const Entry = definition.OperatorSpec.ConfigEntry;
+    const input = "{\"items\":[{\"k\":1e300,\"id\":\"a\"},{\"k\":\"b\",\"id\":\"c\"}],\"id\":\"a\",\"k\":\"a key long enough to be copied\",\"v\":2}";
+    const cases = [_]definition.OperatorSpec{
+        test_enrich,
+        .{ .type_name = "kv_lookup", .name = "kv", .config = &[_]Entry{.{ .key = "lookup_key", .value = "acct:${$.id}" }} },
+        .{ .type_name = "keyby", .name = "k", .config = &[_]Entry{.{ .key = "key_expression", .value = "$.k" }} },
+        .{ .type_name = "map", .name = "m", .config = &[_]Entry{ .{ .key = "a", .value = "$.v" }, .{ .key = "b", .value = "const" } } },
+        .{ .type_name = "flatmap", .name = "fm", .config = &[_]Entry{ .{ .key = "array_field", .value = "$.items" }, .{ .key = "element_key", .value = "$.k" } } },
+        .{ .type_name = "filter", .name = "f", .config = &[_]Entry{.{ .key = "condition", .value = "json:v=2" }} },
+        .{ .type_name = "aggregate", .name = "a", .config = &[_]Entry{ .{ .key = "function", .value = "sum" }, .{ .key = "field", .value = "$.v" } } },
+    };
+    for (cases) |spec| {
+        // What it makes of the record with memory to spare.
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(std.testing.allocator);
+        var fail_at: usize = std.math.maxInt(usize);
+        while (true) {
+            var chain = try TestChain.init(&.{spec});
+            defer chain.deinit();
+            TestLookup(200).wire(&chain);
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_at });
+            var mem: RecordMemory = undefined;
+            mem.init(failing.allocator(), .{});
+            defer mem.deinit();
+            var skips: ProcessingHandler.Skips = .{};
+            const got = ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, &mem, &skips);
+            if (failing.has_induced_failure) {
+                try std.testing.expectError(error.OutOfMemory, got);
+                try std.testing.expect(!mem.changed_state);
+                fail_at += 1;
+                continue;
+            }
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(std.testing.allocator);
+            for ((try got).?) |r| try text.print(std.testing.allocator, "{s}={s};", .{ r.key, r.value });
+            if (fail_at == std.math.maxInt(usize)) {
+                try std.testing.expect(text.items.len > 0);
+                try want.appendSlice(std.testing.allocator, text.items);
+                fail_at = 0;
+                continue;
+            }
+            // Past its last allocation: as with memory to spare.
+            try std.testing.expect(fail_at > 0);
+            try std.testing.expectEqualStrings(want.items, text.items);
+            break;
+        }
+    }
+}
+
+test "ProcessingHandler: an allocation refused inside an operator that then skips its record is too large, not a skip" {
+    const Greedy = struct {
+        fn process(_: *anyopaque, _: ProcessingRecord, ctx: *OperatorContext) anyerror!void {
+            _ = ctx.allocator.alloc(u8, 1 << 20) catch {};
+            return ctx.skip("couldn't read it");
+        }
+        fn name(_: *anyopaque) []const u8 {
+            return "greedy";
+        }
+        fn close(_: *anyopaque) void {}
+        const vtable: Operator.VTable = .{ .processElement = process, .getName = name, .close = close };
+    };
+    var none: u8 = 0;
+    var ops = [_]Operator{.{ .ptr = &none, .vtable = &Greedy.vtable }};
+    var skips: ProcessingHandler.Skips = .{};
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{ .bytes = 1 << 20 });
+    defer mem.deinit();
+    try std.testing.expectError(error.RecordTooLarge, ProcessingHandler.applyOperatorChain(&ops, "x", 0, &mem, &skips));
+    try std.testing.expectEqual(@as(u32, 0), skips.n);
+}
+
+test "ProcessingHandler: an aggregate's new groups count toward their record, its table's growth doesn't, and a number key is short" {
+    const Entry = definition.OperatorSpec.ConfigEntry;
+    const by_k = definition.OperatorSpec{ .type_name = "keyby", .name = "k", .config = &[_]Entry{.{ .key = "key_expression", .value = "$.k" }} };
+    const count = definition.OperatorSpec{ .type_name = "aggregate", .name = "a", .config = &[_]Entry{.{ .key = "function", .value = "count" }} };
+    // Far more groups than the limit has room for, one a record: every small
+    // record passes, the one that makes the table grow too.
+    {
+        var chain = try TestChain.init(&.{ by_k, count });
+        defer chain.deinit();
+        var mem: RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{ .bytes = 16 * 1024 });
+        defer mem.deinit();
+        for (0..2_000) |i| {
+            mem.begin();
+            var ib: [64]u8 = undefined;
+            const input = try std.fmt.bufPrint(&ib, "{{\"k\":\"user-{d}\"}}", .{i});
+            var skips: ProcessingHandler.Skips = .{};
+            _ = try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, &mem, &skips);
+        }
+    }
+    // One record that makes many groups pays for each.
+    {
+        const by_item = definition.OperatorSpec{ .type_name = "flatmap", .name = "fm", .config = &[_]Entry{ .{ .key = "array_field", .value = "$.items" }, .{ .key = "element_key", .value = "$.k" } } };
+        var chain = try TestChain.init(&.{ by_item, count });
+        defer chain.deinit();
+        var mem: RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{});
+        defer mem.deinit();
+        var skips: ProcessingHandler.Skips = .{};
+        const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"items\":[{\"k\":1e300},{\"k\":2.5},{\"k\":7}]}", 0, &mem, &skips)).?;
+        const held = mem.meter.held;
+        try std.testing.expectEqualStrings("1e300", records[0].key);
+        try std.testing.expectEqualStrings("2.5", records[1].key);
+        try std.testing.expectEqualStrings("7", records[2].key);
+        // The same record again makes no group, and holds less by three.
+        mem.begin();
+        _ = try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"items\":[{\"k\":1e300},{\"k\":2.5},{\"k\":7}]}", 0, &mem, &skips);
+        try std.testing.expect(mem.meter.held < held);
+    }
+}
+
+test "ProcessingHandler: many small records that each cost little are too much for one record, whatever causes them" {
+    const Entry = definition.OperatorSpec.ConfigEntry;
+    const LIMIT = 1 << 20;
+    const tiny = try testItems(2_000, "{\"id\":\"a\"}");
+    defer std.testing.allocator.free(tiny);
+    const rules = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var c: [200]Entry = undefined;
+        for (0..100) |i| {
+            c[2 * i] = .{ .key = std.fmt.comptimePrint("condition_{d}", .{i}), .value = "json:a=1" };
+            c[2 * i + 1] = .{ .key = std.fmt.comptimePrint("tag_{d}", .{i}), .value = "t" };
+        }
+        break :blk c;
+    };
+    const holes = comptime @import("stdx").repeat("${$.id}", 100);
+    const Case = struct { spec: definition.OperatorSpec, value: bool = false };
+    for ([_]Case{
+        .{ .spec = .{ .type_name = "classify", .name = "c", .config = &rules } },
+        .{ .spec = .{ .type_name = "kv_lookup", .name = "kv", .config = &[_]Entry{.{ .key = "lookup_key", .value = holes }} } },
+        // Its value is only read, never copied: a filter's.
+        .{ .spec = .{ .type_name = "kv_lookup", .name = "kv", .config = &[_]Entry{.{ .key = "lookup_key", .value = "a" }} }, .value = true },
+    }) |c| {
+        var tags = definition.TagRegistry{};
+        _ = tags.getOrCreate("t");
+        const flat = try native_registry.create(std.testing.allocator, &test_flatmap, null);
+        defer flat.deinit(std.testing.allocator);
+        const made = try native_registry.create(std.testing.allocator, &c.spec, &tags);
+        defer made.deinit(std.testing.allocator);
+        if (made.backing == .kv_lookup) {
+            if (c.value) made.backing.kv_lookup.setLookupFn(TestLookup(8_000).get, undefined) else made.backing.kv_lookup.setLookupFn(TestLookup(1).get, undefined);
+        }
+        var ops = [_]Operator{ flat.op, made.op };
+        var mem: RecordMemory = undefined;
+        // Room for the split alone, several times over.
+        mem.init(std.testing.allocator, .{ .work = 8 * LIMIT });
+        defer mem.deinit();
+        var skips: ProcessingHandler.Skips = .{};
+        _ = try ProcessingHandler.applyOperatorChain(ops[0..1], tiny, 0, &mem, &skips);
+        mem.begin();
+        try std.testing.expectError(error.RecordTooLarge, ProcessingHandler.applyOperatorChain(&ops, tiny, 0, &mem, &skips));
+        try std.testing.expectEqual(record_memory.Meter.Past.work, mem.meter.past.?);
+        var rb: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("its operators and sinks read more than 8 MiB for this one record", ProcessingHandler.pastLimit(&rb, &mem));
+    }
+}
+
+test "ProcessingHandler: a long key shared by thousands of records counts for each" {
+    const Entry = definition.OperatorSpec.ConfigEntry;
+    const by_k = definition.OperatorSpec{ .type_name = "keyby", .name = "k", .config = &[_]Entry{.{ .key = "key_expression", .value = "$.k" }} };
+    const count = definition.OperatorSpec{ .type_name = "aggregate", .name = "a", .config = &[_]Entry{ .{ .key = "function", .value = "count" }, .{ .key = "window", .value = "count" }, .{ .key = "window_size", .value = "1000000" } } };
+    var chain = try TestChain.init(&.{ by_k, test_flatmap, count });
+    defer chain.deinit();
+    var input: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer input.deinit();
+    try input.writer.writeAll("{\"k\":\"" ++ comptime @import("stdx").repeat("k", 50_000) ++ "\",\"items\":[1");
+    for (0..2_000) |_| try input.writer.writeAll(",1");
+    try input.writer.writeAll("]}");
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{});
+    defer mem.deinit();
+    var skips: ProcessingHandler.Skips = .{};
+    try std.testing.expectError(error.RecordTooLarge, ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input.written(), 0, &mem, &skips));
+    try std.testing.expectEqual(record_memory.Meter.Past.work, mem.meter.past.?);
+}
+
+test "ProcessingHandler: every operator counts at least what it is given and what it makes" {
+    const Entry = definition.OperatorSpec.ConfigEntry;
+    const input = "{\"id\":\"a\",\"n\":1,\"items\":[\"" ++ comptime @import("stdx").repeat("x", 50_000) ++ "\"]}";
+    // One of each kind the registry makes: a kind added there and not here
+    // fails the count below.
+    const specs = [_]definition.OperatorSpec{
+        test_flatmap,
+        test_enrich,
+        test_pass,
+        .{ .type_name = "map", .name = "m", .config = &[_]Entry{.{ .key = "a", .value = "$.items" }} },
+        .{ .type_name = "keyby", .name = "k", .config = &[_]Entry{.{ .key = "key_expression", .value = "$.id" }} },
+        .{ .type_name = "filter", .name = "f", .config = &[_]Entry{.{ .key = "condition", .value = "not_empty" }} },
+        .{ .type_name = "aggregate", .name = "a", .config = &[_]Entry{ .{ .key = "function", .value = "sum" }, .{ .key = "field", .value = "$.n" } } },
+        .{ .type_name = "classify", .name = "c", .config = &[_]Entry{ .{ .key = "condition_0", .value = "not_empty" }, .{ .key = "tag_0", .value = "t" } } },
+    };
+    try std.testing.expectEqual(@typeInfo(native_registry.CreateResult.Backing).@"union".field_names.len, specs.len);
+    var tags = definition.TagRegistry{};
+    _ = tags.getOrCreate("t");
+    for (specs) |spec| {
+        const made = try native_registry.create(std.testing.allocator, &spec, &tags);
+        defer made.deinit(std.testing.allocator);
+        if (made.backing == .kv_lookup) made.backing.kv_lookup.setLookupFn(TestLookup(1_000).get, undefined);
+        var ops = [_]Operator{made.op};
+        var mem: RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{});
+        defer mem.deinit();
+        var skips: ProcessingHandler.Skips = .{};
+        const records = (try ProcessingHandler.applyOperatorChain(&ops, input, 0, &mem, &skips)).?;
+        // What it only passes on, it doesn't make.
+        var least: usize = input.len;
+        for (records) |r| {
+            if (r.value.ptr != input.ptr) least += r.value.len;
+        }
+        try std.testing.expect(records.len > 0);
+        try std.testing.expect(mem.meter.work >= least);
+    }
+}
+
+test "ProcessingHandler: a record past the limit once an aggregate counted some of it says so, and the group keeps what it counted" {
+    const Entry = definition.OperatorSpec.ConfigEntry;
+    const flat = definition.OperatorSpec{ .type_name = "flatmap", .name = "fm", .config = &[_]Entry{ .{ .key = "array_field", .value = "$.items" }, .{ .key = "element_key", .value = "$.k" } } };
+    const count = definition.OperatorSpec{ .type_name = "aggregate", .name = "a", .config = &[_]Entry{.{ .key = "function", .value = "count" }} };
+    const enrich = definition.OperatorSpec{ .type_name = "kv_lookup", .name = "kv", .config = &[_]Entry{ .{ .key = "lookup_key", .value = "acct:${$.key}" }, .{ .key = "mode", .value = "enrich" } } };
+    var chain = try TestChain.init(&.{ flat, count, enrich });
+    defer chain.deinit();
+    TestLookup(40_000).wire(&chain);
+    const input = try testItems(100, "{\"k\":\"a\"}");
+    defer std.testing.allocator.free(input);
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{ .bytes = 1 << 20 });
+    defer mem.deinit();
+    var skips: ProcessingHandler.Skips = .{};
+    try std.testing.expectError(error.RecordTooLarge, ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, &mem, &skips));
+    try std.testing.expect(mem.changed_state);
+    var rb: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("its operators needed more than 1 MiB for this one record; an aggregate had counted some of it", ProcessingHandler.pastLimit(&rb, &mem));
+    try std.testing.expectEqual(@as(u64, 100), chain.made[1].backing.json_aggregate.getGroup("a").?.count);
+    // A window of one record keeps nothing from it.
+    const each = definition.OperatorSpec{ .type_name = "aggregate", .name = "a", .config = &[_]Entry{ .{ .key = "function", .value = "count" }, .{ .key = "window", .value = "count" }, .{ .key = "window_size", .value = "1" } } };
+    var one = try TestChain.init(&.{each});
+    defer one.deinit();
+    mem.begin();
+    const out = (try ProcessingHandler.applyOperatorChain(one.ops[0..one.n], "{\"k\":\"a\"}", 0, &mem, &skips)).?;
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expect(!mem.changed_state);
 }
 
 test "ProcessingHandler: an operator's output numbers print in a form operators read as numbers" {
@@ -3688,10 +4129,11 @@ test "ProcessingHandler: an operator's output numbers print in a form operators 
     for ([_][]const Entry{ &map_cfg, &agg_cfg }, [_][]const u8{ "map", "aggregate" }) |cfg, kind| {
         var chain = try TestChain.init(&.{.{ .type_name = kind, .name = "o", .config = cfg }});
         defer chain.deinit();
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
+        var mem: RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{});
+        defer mem.deinit();
         var skips: ProcessingHandler.Skips = .{};
-        const out = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"value\":1e300}", 0, arena.allocator(), &skips)).?;
+        const out = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"value\":1e300}", 0, &mem, &skips)).?;
         try std.testing.expect(std.mem.indexOf(u8, out[0].value, "\"value\":1e300") != null);
         try std.testing.expect(out[0].value.len < 64);
     }
@@ -3715,10 +4157,11 @@ test "ProcessingHandler: an operator that can't read its record skips it with a 
         for ([_][]const u8{ "{\"value\":2,\"value\":3}", "not json", "{\"value\":\xff}" }) |input| {
             var chain = try TestChain.init(&.{c.spec});
             defer chain.deinit();
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer arena.deinit();
+            var mem: RecordMemory = undefined;
+            mem.init(std.testing.allocator, .{});
+            defer mem.deinit();
             var skips: ProcessingHandler.Skips = .{};
-            const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, arena.allocator(), &skips)).?;
+            const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, &mem, &skips)).?;
             try std.testing.expectEqual(@as(usize, 0), records.len);
             try std.testing.expectEqual(@as(u32, 1), skips.n);
             try std.testing.expectEqualStrings(c.why, skips.why);
@@ -3728,10 +4171,11 @@ test "ProcessingHandler: an operator that can't read its record skips it with a 
     for ([_][]const u8{ "{\"other\":\"a\"}", "{\"id\":7}" }) |input| {
         var kv_chain = try TestChain.init(&.{.{ .type_name = "kv_lookup", .name = "kv", .config = &kv_cfg }});
         defer kv_chain.deinit();
-        var kv_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer kv_arena.deinit();
+        var kv_mem: RecordMemory = undefined;
+        kv_mem.init(std.testing.allocator, .{});
+        defer kv_mem.deinit();
         var kv_skips: ProcessingHandler.Skips = .{};
-        const records = (try ProcessingHandler.applyOperatorChain(kv_chain.ops[0..kv_chain.n], input, 0, kv_arena.allocator(), &kv_skips)).?;
+        const records = (try ProcessingHandler.applyOperatorChain(kv_chain.ops[0..kv_chain.n], input, 0, &kv_mem, &kv_skips)).?;
         try std.testing.expectEqual(@as(usize, 0), records.len);
         try std.testing.expectEqual(@as(u32, 1), kv_skips.n);
         try std.testing.expectEqualStrings("kv_lookup: the record has no string field its key template names", kv_skips.why);
@@ -3740,13 +4184,15 @@ test "ProcessingHandler: an operator that can't read its record skips it with a 
     // past an i64 is read as the number it is.
     var chain = try TestChain.init(&.{.{ .type_name = "aggregate", .name = "a", .config = &agg_cfg }});
     defer chain.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
+    var mem: RecordMemory = undefined;
+    mem.init(std.testing.allocator, .{});
+    defer mem.deinit();
     var skips: ProcessingHandler.Skips = .{};
-    _ = try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"value\":\"high\"}", 0, arena.allocator(), &skips);
+    _ = try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"value\":\"high\"}", 0, &mem, &skips);
     try std.testing.expectEqualStrings("aggregate: the record's field isn't a number", skips.why);
     skips = .{};
-    const big = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"value\":10000000000000000000}", 0, arena.allocator(), &skips)).?;
+    mem.begin();
+    const big = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], "{\"value\":10000000000000000000}", 0, &mem, &skips)).?;
     try std.testing.expectEqual(@as(u32, 0), skips.n);
     try std.testing.expectEqual(@as(?f64, 1e19), ProcessingHandler.outputValue(big[0].value));
 }
@@ -3783,18 +4229,17 @@ test "ProcessingHandler: a KV sink key is refused when there is none at all or i
 }
 
 test "ProcessingHandler: a KV sink record with no key, or one too long, is counted as dropped" {
-    var handler = ProcessingHandler.init(std.testing.allocator);
-    defer handler.deinit();
+    var batch: ProcessingHandler.Batch = .{ .w = .{ .buf = &.{} }, .r = .{ .buf = &.{} } };
     var buf: [ProcessingHandler.MAX_SINK_KEY]u8 = undefined;
     const bare: ProcessingHandler.SinkConfig = .{ .kind = .kv, .kv_separator = ":" };
     const prefixed: ProcessingHandler.SinkConfig = .{ .kind = .kv, .kv_key_prefix = "user", .kv_separator = ":" };
-    try std.testing.expectEqualStrings("42", handler.kvSinkKeyOrDrop(&buf, bare, null, "42").?);
-    try std.testing.expectEqual(@as(u64, 0), handler.sink_drops);
-    try std.testing.expect(handler.kvSinkKeyOrDrop(&buf, bare, null, "") == null);
-    try std.testing.expectEqual(@as(u64, 1), handler.sink_drops);
+    try std.testing.expectEqualStrings("42", ProcessingHandler.kvSinkKeyOrDrop(&batch, &buf, bare, "42").?);
+    try std.testing.expectEqual(@as(u32, 0), batch.rec_drops);
+    try std.testing.expect(ProcessingHandler.kvSinkKeyOrDrop(&batch, &buf, bare, "") == null);
+    try std.testing.expectEqual(@as(u32, 1), batch.rec_drops);
     const too_long = comptime @import("stdx").repeat("k", ProcessingHandler.MAX_SINK_KEY);
-    try std.testing.expect(handler.kvSinkKeyOrDrop(&buf, prefixed, null, too_long) == null);
-    try std.testing.expectEqual(@as(u64, 2), handler.sink_drops);
+    try std.testing.expect(ProcessingHandler.kvSinkKeyOrDrop(&batch, &buf, prefixed, too_long) == null);
+    try std.testing.expectEqual(@as(u32, 2), batch.rec_drops);
 }
 
 test "ProcessingHandler: a TS source record writes a non-finite value as null" {
@@ -4061,8 +4506,8 @@ test "ProcessingHandler: kv_lookup reads its own shard's KV, whatever the key ha
     try t0.put(Key.init(&kbuf, .default, elsewhere).stored, "here", 0);
     try t1.put(Key.init(&kbuf, .default, "only-there").stored, "there", 0);
 
-    try std.testing.expectEqualStrings("here", ProcessingHandler.shardKvLookup(&handler, "default", elsewhere).?);
-    try std.testing.expect(ProcessingHandler.shardKvLookup(&handler, "default", "only-there") == null);
+    try std.testing.expectEqualStrings("here", (try ProcessingHandler.shardKvLookup(&handler, "default", elsewhere, null)).?);
+    try std.testing.expect(try ProcessingHandler.shardKvLookup(&handler, "default", "only-there", null) == null);
 
     // The longest key a KV holds is looked up; a byte more is no key, and
     // never reaches the KV: whether the template or the record makes it.
@@ -4082,13 +4527,50 @@ test "ProcessingHandler: kv_lookup reads its own shard's KV, whatever the key ha
         var chain = try TestChain.init(&.{.{ .type_name = "kv_lookup", .name = "kv", .config = &cfg }});
         defer chain.deinit();
         chain.made[0].backing.kv_lookup.setLookupFn(ProcessingHandler.shardKvLookup, @ptrCast(&handler));
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
+        var mem: RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{});
+        defer mem.deinit();
         var skips: ProcessingHandler.Skips = .{};
-        const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], c[1], 0, arena.allocator(), &skips)).?;
+        const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], c[1], 0, &mem, &skips)).?;
         try std.testing.expectEqual(@as(usize, @intFromBool(c[2] == null)), records.len);
         try std.testing.expectEqual(@as(u32, @intFromBool(c[2] != null)), skips.n);
         if (c[2]) |why| try std.testing.expectEqualStrings(why, skips.why);
+    }
+}
+
+test "ProcessingHandler: a lookup's search is counted by its key and how many keys there are, so many long keys that aren't there reach the work limit" {
+    const allocator = std.testing.allocator;
+    const Key = @import("../kv/state.zig").Key;
+    var t = @import("../kv/machine.zig").TestKv.init(allocator);
+    defer t.deinit();
+    var kbuf: [@import("../protocol/limits.zig").MAX_KV_KEY]u8 = undefined;
+    var name: [8]u8 = undefined;
+    for (0..255) |i| try t.put(Key.init(&kbuf, .default, try std.fmt.bufPrint(&name, "n{d}", .{i})).stored, "v", 0);
+    var kv = t.state();
+    var h = kv_handler_mod.KVHandler.init(allocator, &kv);
+    var handler = ProcessingHandler.init(allocator);
+    defer handler.deinit();
+    handler.local_kv = &h;
+
+    const input = try testItems(2_000, "1");
+    defer allocator.free(input);
+    const longest = comptime @import("stdx").repeat("k", @import("../protocol/limits.zig").MAX_QUALIFIED_KEY);
+    for ([_]struct { key: []const u8, fits: bool }{ .{ .key = "k", .fits = true }, .{ .key = longest, .fits = false } }) |c| {
+        const cfg = [_]definition.OperatorSpec.ConfigEntry{.{ .key = "lookup_key", .value = c.key }};
+        var chain = try TestChain.init(&.{ test_flatmap, .{ .type_name = "kv_lookup", .name = "kv", .config = &cfg } });
+        defer chain.deinit();
+        chain.made[1].backing.kv_lookup.setLookupFn(ProcessingHandler.shardKvLookup, @ptrCast(&handler));
+        var mem: RecordMemory = undefined;
+        mem.init(allocator, .{});
+        defer mem.deinit();
+        var skips: ProcessingHandler.Skips = .{};
+        const ran = ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], input, 0, &mem, &skips);
+        if (c.fits) {
+            try std.testing.expectEqual(@as(usize, 0), (try ran).?.len);
+        } else {
+            try std.testing.expectError(error.RecordTooLarge, ran);
+            try std.testing.expectEqual(record_memory.Meter.Past.work, mem.meter.past.?);
+        }
     }
 }
 
@@ -4339,6 +4821,24 @@ test "ProcessingHandler: waits, stalls and warnings are timed on the pipelines' 
     t.h.noteMemoryStall(pipe, "r0");
     try std.testing.expectEqual(@as(i64, 500), pipe.stalled_ms);
     try std.testing.expectEqual(@as(i64, 500), run.memory_warn_ms);
+    // The same record stopping it again waits twice as long, up to 5 s, and
+    // the status says since when; a record that passes ends it.
+    Clock.ms = 12_500;
+    for ([_]i64{ 200, 400, 800, 1_600, 3_200, 5_000, 5_000 }) |want| {
+        t.h.noteMemoryStall(pipe, "r0");
+        try std.testing.expectEqual(want, pipe.stall_wait_ms);
+    }
+    {
+        pipe.wait = .none;
+        const job = t.job("job-w").?;
+        var nb: [512]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, t.h.liveNote(&job, &nb).?, "waiting for memory, for 12 s"));
+    }
+    pipe.passStall();
+    t.h.noteMemoryStall(pipe, "r1");
+    try std.testing.expectEqual(@as(i64, 100), pipe.stall_wait_ms);
+    try std.testing.expectEqual(@as(i64, 12_500), pipe.stall_since_ms);
+    Clock.ms = 500;
     t.h.noteChainError(null, error.TestFailure);
     try std.testing.expectEqual(@as(i64, 500), t.h.chain_warn_ms);
     t.h.noteDrop(null, "r0", "dropped");
@@ -4347,7 +4847,7 @@ test "ProcessingHandler: waits, stalls and warnings are timed on the pipelines' 
     t.h.noteSkips(null, "r0", "skipped", 1);
     try std.testing.expectEqual(@as(i64, 500), run.drop_warn_ms);
     run.drop_warn_ms = ProcessingHandler.NEVER_MS;
-    t.h.noteSinkDrop(null, "stream", "out", "refused");
+    t.h.noteSinkDrops(null, 1, "stream sink 'out': refused");
     try std.testing.expectEqual(@as(i64, 500), run.drop_warn_ms);
 }
 
@@ -4599,8 +5099,7 @@ test "processing: a namespace may hold three quarters of an outbox, and past a q
 /// A TS sink's tags for `record`, its fields read as the sink reads them.
 fn sinkTagsOf(keys: []const u8, record: []const u8, buf: []u8, missing: *[]const u8) ![]const u8 {
     var r: ProcessingHandler.SinkRead = .{};
-    defer r.release(std.testing.allocator);
-    const read = try r.read(std.testing.allocator, record, keys, "", "value");
+    const read = try r.read(record, keys, "", "value");
     return ProcessingHandler.computeTsSinkTags(keys, read[0 .. read.len - 1], buf, missing);
 }
 

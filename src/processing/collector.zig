@@ -52,6 +52,16 @@ pub const OutputCollector = struct {
         self.emit_count += 1;
     }
 
+    /// Room for `n` more records in one allocation. The first is sized for
+    /// just them; a list that has some grows as it would by itself, or
+    /// thousands of small splits would each copy it.
+    pub fn expect(self: *Self, n: usize) !void {
+        const need = self.records.items.len + n;
+        if (need <= self.records.capacity) return;
+        if (self.records.capacity == 0) return self.records.ensureTotalCapacityPrecise(self.allocator, need);
+        return self.records.ensureTotalCapacity(self.allocator, need);
+    }
+
     /// Clear the output buffer for the next operator invocation.
     pub fn clear(self: *Self) void {
         self.records.clearRetainingCapacity();
@@ -87,6 +97,22 @@ test "OutputCollector emit and drain" {
     try std.testing.expectEqual(@as(usize, 2), records.len);
     try std.testing.expectEqualStrings("k1", records[0].key);
     try std.testing.expectEqualStrings("k2", records[1].key);
+}
+
+test "OutputCollector: a list told what to expect is made once, at that size" {
+    var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var c = OutputCollector.init(counted.allocator());
+    defer c.deinit();
+    try c.expect(1_000);
+    for (0..1_000) |_| try c.emit(ProcessingRecord.init("k", "v", 0));
+    try std.testing.expectEqual(@as(usize, 1), counted.allocations);
+    try std.testing.expectEqual(@as(usize, 1_000), c.records.capacity);
+    // One more at a time, it grows in steps, not by one.
+    for (0..1_000) |_| {
+        try c.expect(1);
+        try c.emit(ProcessingRecord.init("k", "v", 0));
+    }
+    try std.testing.expect(counted.allocations + counted.resize_index < 20);
 }
 
 test "OutputCollector clear resets buffer" {
