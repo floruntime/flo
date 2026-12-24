@@ -620,8 +620,9 @@ pub const ServerMetrics = struct {
     client_version_refused: Atomic(u64) = Atomic(u64).init(0),
     /// Connections accepted and closed at once because the node was at its
     /// connection cap. A rising count means clients are being turned away;
-    /// raise the open-file limit or `max_connections`, or look at which clients
-    /// have connections open.
+    /// raise `max_connections`, or what set it (the start log says: the
+    /// open-file limit, or memory), or look at which clients have connections
+    /// open.
     connections_rejected_total: Atomic(u64) = Atomic(u64).init(0),
     /// Connections closed because a request they began wasn't sent in full
     /// within `request_receive_timeout_ms`.
