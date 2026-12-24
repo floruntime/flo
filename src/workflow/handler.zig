@@ -2513,6 +2513,10 @@ pub const WorkflowHandler = struct {
 
     /// The most of one field a list's search reads.
     pub const SEARCH_SPAN: usize = 4096;
+    // All of a run's search attributes, so a search misses none it kept.
+    comptime {
+        std.debug.assert(runs_machine.MAX_ATTRIBUTES <= SEARCH_SPAN);
+    }
 
     fn span(field: []const u8) []const u8 {
         return field[0..@min(field.len, SEARCH_SPAN)];

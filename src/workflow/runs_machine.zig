@@ -73,6 +73,16 @@ const Stored = delivery.Stored;
 const MAX_PERSIST_PAYLOAD = persistence.MAX_PERSIST_PAYLOAD;
 
 const log = @import("stdx").log;
+const build_options = @import("build_options");
+/// Only the fault tests' binary has these (`build_options.test_faults`).
+const test_faults = @import("../node/test_faults.zig");
+
+/// More than any field of a record holds, for a planted fault.
+fn tooLong(arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    const b = try arena.alloc(u8, MAX_PERSIST_PAYLOAD + 1);
+    @memset(b, 'x');
+    return b;
+}
 const plant = @import("../plant.zig");
 
 pub const RunStatus = enum(u8) {
@@ -1146,6 +1156,8 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
 
     // Everything the start writes is staged before its verdict.
     const mark = view.mark();
+    // A run that starts ended keeps none, so it's told of none left out.
+    const attributes: SearchAttributes = if (def != null and !s.status.isTerminal()) try searchAttributes(arena, def.?.attributes, s.input, n.run, stamp_ms) else .{ .json = "" };
     var run: Run.Value = .{
         .workflow = s.workflow,
         .version = s.version,
@@ -1157,7 +1169,7 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
         .has_output = 0,
         .output = "",
         .output_truncated = false,
-        .search_tags = if (def) |d| try searchTags(arena, d.yaml, s.input, n.run, stamp_ms) else "",
+        .search_tags = attributes.json,
         .hist_next = 0,
         .hist_flushed = 0,
         .hist_pending = "",
@@ -1178,9 +1190,13 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     // The run's first history event, as the start path recorded it. A run
     // that starts ended sends it as its last.
     if (s.event.len > 0) try appendHist(view, n, &run, s.event, s.input, stamp_ms);
+    if (attributes.left_out.len > 0) try appendHist(view, n, &run, ATTRIBUTES_LEFT_OUT, attributes.left_out, stamp_ms);
     if (s.status.isTerminal()) {
         run.completed_at_ms = stamp_ms;
         try summarize(view, n, &run, null, false, stamp_ms);
+    }
+    if (comptime build_options.test_faults) {
+        if (test_faults.ofWorkflow(s.workflow, test_faults.RUN_TOO_LONG)) run.search_tags = try tooLong(arena);
     }
     try view.put(RunFam, cmd.key, .{ .v = run });
     // A live run reserves what its history may still add, staged with it,
@@ -1733,11 +1749,11 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
 fn completedBytes(view: *View, n: Named, run_key: []const u8, run: *const Run.Value) ApplyError!u64 {
     const arena = view.arena;
     const charge = run_share.recordCharge;
-    var total = charge(run_key.len, try encodedLen(RunFam, arena, .{ .v = run.* }));
+    var total = charge(run_key.len, try view.encodedLen(RunFam, .{ .v = run.* }));
     total += charge((try runAtKey(arena, n.ns, run.workflow, run.created_at_ms, n.run)).len, 0);
     total += charge((try runAllKey(arena, n.ns, run.created_at_ms, n.run)).len, 0);
     total += charge((try endedAtKey(arena, n.ns, run.workflow, run.completed_at_ms, n.run)).len, 0);
-    if (run.idempotency_key.len > 0) total += charge((try idemKey(arena, n.ns, run.workflow, run.idempotency_key)).len, try encodedLen(IdemFam, arena, .{ .v = .{ .run = n.run } }));
+    if (run.idempotency_key.len > 0) total += charge((try idemKey(arena, n.ns, run.workflow, run.idempotency_key)).len, try view.encodedLen(IdemFam, .{ .v = .{ .run = n.run } }));
     const range = try runRange(arena, n.ns, n.run);
     var outs = try view.range(OutFam, range);
     while (try outs.next()) |o| total += charge(o.key.len, o.len);
@@ -1811,13 +1827,6 @@ fn emptyRunLen() usize {
 fn idemLen(run: []const u8) usize {
     var buf: [64]u8 = undefined;
     return (Idem.encodeInto(&buf, .{ .run = "" }) catch unreachable).len + run.len;
-}
-
-/// The bytes a store record of family `F` holding `value` is.
-fn encodedLen(comptime F: type, arena: std.mem.Allocator, value: F.Value) error{OutOfMemory}!usize {
-    var w: std.Io.Writer.Allocating = .init(arena);
-    value.encode(&w.writer) catch return error.OutOfMemory;
-    return w.written().len;
 }
 
 /// A run's pace as it ended, told its caller: its bucket, which the caller
@@ -1913,7 +1922,7 @@ fn applyParent(view: *View, e: *const Entry, n: Named) ApplyError!void {
                 .parent_workflow = p.parent_workflow,
                 .workflow = p.workflow,
                 .version = p.version,
-                .input = p.input,
+                .input = if (comptime build_options.test_faults) (if (test_faults.ofWorkflow(p.workflow, test_faults.CHILD_TOO_LONG)) try tooLong(view.arena) else p.input) else p.input,
                 .state = .pending,
                 .pace_tokens = p.pace_tokens,
                 .pace_paced_ms = p.pace_paced_ms,
@@ -1958,49 +1967,126 @@ fn skipped(view: *View, e: *const Entry, why: []const u8) ApplyError!void {
     try reply(view, .of(p.ns), p.run, p.parent_slot, .skipped, why);
 }
 
-/// The run's search attributes, from its definition and its input:
-/// `{"name":value,...}`, a value null where its path resolves to nothing.
-/// Empty when the definition names none.
-/// A run's search tags, as its start applies. `stamp_ms` is the start
-/// entry's stamp, what `$.flo.timestamp` reads: the same on every replica
-/// and at every replay, as nothing an apply stores may come from a clock.
-fn searchTags(arena: std.mem.Allocator, yaml: []const u8, input: []const u8, run_id: []const u8, stamp_ms: i64) error{OutOfMemory}![]const u8 {
-    var def = parser.parseWorkflow(arena, yaml, null) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        // Its create parsed it here already.
-        return "";
-    };
-    defer def.deinit(arena);
-    if (def.search_attributes.len == 0) return "";
-    var resolver = jsonpath.PathResolver.init(arena, input, null, run_id, stamp_ms);
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    const w = &aw.writer;
-    w.writeByte('{') catch return error.OutOfMemory;
-    for (def.search_attributes, 0..) |attr, i| {
-        const resolved = resolver.resolve(attr.from) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => null,
-        };
-        if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
-        w.writeByte('"') catch return error.OutOfMemory;
-        writeJsonEscaped(w, attr.name) catch return error.OutOfMemory;
-        w.writeAll("\":") catch return error.OutOfMemory;
-        // Already JSON: strings quoted, numbers raw.
-        w.writeAll(resolved orelse "null") catch return error.OutOfMemory;
-    }
-    w.writeByte('}') catch return error.OutOfMemory;
-    return aw.written();
+/// The most a run's search attributes take: a list's search reads no more of
+/// them (`WorkflowHandler.SEARCH_SPAN`).
+pub const MAX_ATTRIBUTES: usize = 4096;
+
+/// The history event naming the attributes a run went without, and why.
+pub const ATTRIBUTES_LEFT_OUT = "search_attributes_left_out";
+
+/// The most that event says: well under half a chunk, so it never leaves the
+/// pending history early, and a start still sends one chunk at most.
+const LEFT_OUT_MAX: usize = 1024;
+
+comptime {
+    // Every name, each byte escaped, with a `null`, leaves room for values.
+    const each = 2 * parser.MAX_SEARCH_ATTRIBUTE_NAME + "\"\":null,".len;
+    std.debug.assert(parser.MAX_SEARCH_ATTRIBUTES * each + "{}".len <= MAX_ATTRIBUTES);
 }
 
-fn writeJsonEscaped(w: *std.Io.Writer, s: []const u8) !void {
-    for (s) |ch| switch (ch) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        else => if (ch < 0x20) try w.print("\\u{x:0>4}", .{ch}) else try w.writeByte(ch),
-    };
+const SearchAttributes = struct {
+    /// `{"name":value,...}`, or empty when the definition names none.
+    json: []const u8,
+    /// The left-out event's detail, or empty when nothing was left out.
+    left_out: []const u8 = "",
+};
+
+/// A run's search attributes, from its definition's record and its input, at
+/// most `MAX_ATTRIBUTES` bytes. In the definition's order each value goes in
+/// if there is room beside every name; one that doesn't fit, or can't be read,
+/// is `null` and named in `left_out`. One whose path finds nothing is `null`.
+/// `stamp_ms` is the start entry's stamp, what `$.flo.timestamp` reads: the
+/// same on every replica and at every replay, as nothing an apply stores may
+/// come from a clock.
+fn searchAttributes(arena: std.mem.Allocator, attrs: defs_machine.Attributes.Value, input: []const u8, run_id: []const u8, stamp_ms: i64) ApplyError!SearchAttributes {
+    if (attrs.count == 0) return .{ .json = "" };
+    const buf = try arena.alloc(u8, if (plant.is(.runs_attributes_unbounded)) MAX_ATTRIBUTES + 7 * input.len * attrs.count else MAX_ATTRIBUTES);
+    // Its room is reserved, so writing a name or a `null` can't fail.
+    var w: std.Io.Writer = .fixed(buf);
+    var spare = buf.len - namesLen(attrs);
+    var source: jsonpath.Source = .{ .arena = arena, .text = input };
+    var names: [parser.MAX_SEARCH_ATTRIBUTES][]const u8 = undefined;
+    var why: [parser.MAX_SEARCH_ATTRIBUTES]Left = undefined;
+    var unreadable: ?jsonpath.Unreadable = null;
+    var n: usize = 0;
+    var it = attrs.iterator();
+    while (it.next() catch return error.Halt) |attr| : (n += 1) {
+        w.writeByte(if (n == 0) '{' else ',') catch return error.Halt;
+        std.json.Stringify.encodeJsonString(attr.name, .{}, &w) catch return error.Halt;
+        w.writeByte(':') catch return error.Halt;
+        // Its create refused any other path.
+        const found: jsonpath.Found = switch (parser.searchPath(attr.from) orelse return error.Halt) {
+            .input => |field| try source.find(field),
+            .run_id => .{ .text = run_id },
+            .timestamp => .{ .int = stamp_ms },
+            .output, .outcome => return error.Halt,
+        };
+        names[n] = attr.name;
+        why[n] = .no;
+        if (found == .unreadable) {
+            why[n] = .unreadable;
+            unreadable = found.unreadable;
+        }
+        // It takes the place of its `null`.
+        const room = spare + "null".len;
+        var v: std.Io.Writer = .fixed(buf[w.end..][0..room]);
+        const fits = !found.outgrows(room) and if (found.write(&v)) |_| true else |_| false;
+        if (!fits) {
+            why[n] = .no_room;
+            v.end = 0;
+            v.writeAll("null") catch return error.Halt;
+        }
+        w.end += v.end;
+        spare = room - v.end;
+    }
+    w.writeByte('}') catch return error.Halt;
+    return .{ .json = w.buffered(), .left_out = try leftOut(arena, names[0..n], why[0..n], unreadable) };
+}
+
+/// Why an attribute was left out, if it was.
+const Left = enum { no, no_room, unreadable };
+
+/// What `attrs` take with every value `null`.
+fn namesLen(attrs: defs_machine.Attributes.Value) usize {
+    var len: usize = "{".len;
+    var it = attrs.iterator();
+    while (it.next() catch null) |attr| {
+        len += attr.name.len + "\"\":null,".len;
+        // A name holds no control character, so these alone are escaped.
+        for (attr.name) |c| len += @intFromBool(c == '"' or c == '\\');
+    }
+    return len;
+}
+
+/// The left-out event's detail: each reason and the attributes it left out,
+/// or how many more there are.
+fn leftOut(arena: std.mem.Allocator, names: []const []const u8, why: []const Left, unreadable: ?jsonpath.Unreadable) ApplyError![]const u8 {
+    if (std.mem.allEqual(Left, why, .no)) return "";
+    var w: std.Io.Writer = .fixed(try arena.alloc(u8, LEFT_OUT_MAX));
+    for ([_]Left{ .no_room, .unreadable }) |reason| {
+        var left: usize = 0;
+        for (why) |y| left += @intFromBool(y == reason);
+        if (left == 0) continue;
+        if (w.end > 0) w.writeAll("; ") catch return error.Halt;
+        // Each reason has its half, and room at its end for the count.
+        const end = w.end + LEFT_OUT_MAX / 2 - "; , and 16 more".len;
+        switch (reason) {
+            .no => unreachable,
+            .no_room => w.print("no room in {d} bytes for: ", .{MAX_ATTRIBUTES}) catch return error.Halt,
+            .unreadable => w.print("the input {s}, so nothing was read for: ", .{unreadable.?.says()}) catch return error.Halt,
+        }
+        var first = true;
+        for (names, why) |name, y| {
+            if (y != reason) continue;
+            if (w.end + ", ".len + name.len > end) break;
+            if (!first) w.writeAll(", ") catch return error.Halt;
+            w.writeAll(name) catch return error.Halt;
+            first = false;
+            left -= 1;
+        }
+        if (left > 0) w.print(", and {d} more", .{left}) catch return error.Halt;
+    }
+    return w.buffered();
 }
 
 pub const machine: machine_mod.Machine = .{
@@ -2314,6 +2400,228 @@ fn startValue(buf: []u8, wf: []const u8, event: []const u8, idem: []const u8) []
 fn completeValue(buf: []u8, status: RunStatus, wf: []const u8) []const u8 {
     const c: Complete = .{ .status = status, .output = null, .event = "workflow_cancelled", .detail = "stop", .workflow = wf, .created_ns = 0 };
     return c.encode(buf).?;
+}
+
+/// Creates "wf" with the search attributes `attrs`, JSON.
+fn createWith(f: *Fixture, attrs: []const u8) !void {
+    var kb: [64]u8 = undefined;
+    var buf: [16 * 1024]u8 = undefined;
+    const def = try std.fmt.bufPrint(&buf, "{{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"search_attributes\":[{s}],\"start\":{{\"run\":\"@actions/a\",\"transitions\":{{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}}}}", .{attrs});
+    try testing.expect((try f.command(.workflow_create, view_mod.idKey(&kb, .default, "wf") catch unreachable, def, 1)).refused() == null);
+}
+
+/// Starts run `run_id` of "wf" with `input`, at 2 ms.
+fn startWith(f: *Fixture, run_id: []const u8, status: RunStatus, input: []const u8) !void {
+    var kb: [64]u8 = undefined;
+    var vb: [MAX_PERSIST_PAYLOAD]u8 = undefined;
+    const s: Start = .{ .workflow = "wf", .version = "1", .status = status, .event = "workflow_started", .idem = null, .input = input };
+    try testing.expect((try f.command(.workflow_start, view_mod.idKey(&kb, .default, run_id) catch unreachable, s.encode(&vb).?, 2)).refused() == null);
+}
+
+/// What `run_id`'s pending history says was left out, or null; fails if it
+/// says so twice.
+fn leftOutOf(f: *Fixture, run_id: []const u8) !?[]const u8 {
+    const pending = f.get(run_id).?.hist_pending;
+    var diag: schema.Diagnostic = .{};
+    var r: schema.Reader = .{ .bytes = pending, .diag = &diag };
+    var found: ?[]const u8 = null;
+    while (r.pos < pending.len) {
+        const h = try HistRec.decode(&r, "rec");
+        if (!std.mem.eql(u8, h.event, ATTRIBUTES_LEFT_OUT)) continue;
+        try testing.expect(found == null);
+        found = h.detail;
+    }
+    return found;
+}
+
+test "runs machine: a start whose search attributes would outgrow their record applies, without them, and its history says so" {
+    var f = Fixture.init();
+    defer f.deinit();
+    try createWith(&f, "{\"name\":\"a\",\"from\":\"$.input\"},{\"name\":\"b\",\"from\":\"$.input\"}");
+    // Twice this is past what the record's field holds.
+    const input: [32_763]u8 = @splat('1');
+    try startWith(&f, "r1", .running, &input);
+    try testing.expectEqualStrings("{\"a\":null,\"b\":null}", f.get("r1").?.search_tags);
+    try testing.expectEqualStrings("no room in 4096 bytes for: a, b", (try leftOutOf(&f, "r1")).?);
+}
+
+test "runs machine: search attributes fill 4096 bytes to the last, a value taking its null's place; one that doesn't fit doesn't stop a later one" {
+    var f = Fixture.init();
+    defer f.deinit();
+    try createWith(&f, "{\"name\":\"a\",\"from\":\"$.input.a\"},{\"name\":\"b\",\"from\":\"$.input.b\"}");
+    // `{"a":,"b":}` is 11 bytes, and four are kept for b's `null`.
+    const most = MAX_ATTRIBUTES - 11 - "null".len;
+    const text: [most + 1]u8 = @splat('x');
+    const Case = struct { run: []const u8, a_len: usize, b: []const u8, len: usize, left: ?[]const u8 };
+    for ([_]Case{
+        .{ .run = "r1", .a_len = most, .b = "7", .len = MAX_ATTRIBUTES - 3, .left = null },
+        .{ .run = "r2", .a_len = most, .b = "1234", .len = MAX_ATTRIBUTES, .left = null },
+        .{ .run = "r3", .a_len = most, .b = "12345", .len = MAX_ATTRIBUTES, .left = "no room in 4096 bytes for: b" },
+        .{ .run = "r4", .a_len = most + 1, .b = "12345", .len = 11 + "null".len + 5, .left = "no room in 4096 bytes for: a" },
+    }) |c| {
+        errdefer std.debug.print("run {s}\n", .{c.run});
+        var buf: [5000]u8 = undefined;
+        try startWith(&f, c.run, .running, try std.fmt.bufPrint(&buf, "{{\"a\":\"{s}\",\"b\":{s}}}", .{ text[0 .. c.a_len - 2], c.b }));
+        try testing.expectEqual(c.len, f.get(c.run).?.search_tags.len);
+        const left = try leftOutOf(&f, c.run);
+        if (c.left) |want| try testing.expectEqualStrings(want, left.?) else try testing.expect(left == null);
+    }
+}
+
+test "runs machine: a search attribute much longer than its room is left out without its text being read, and a later one still goes in" {
+    var f = Fixture.init();
+    defer f.deinit();
+    try createWith(&f, "{\"name\":\"a\",\"from\":\"$.input.a\"},{\"name\":\"b\",\"from\":\"$.input.b\"}");
+    const long = comptime @import("stdx").repeat("x", 60_000);
+    for ([_][]const u8{ "\"" ++ long ++ "\"", "\"\u{e9}" ++ long ++ "\"", "[1,{\"k\":\"" ++ long ++ "\"}]", "{\"" ++ long ++ "\":1}" }, [_][]const u8{ "r1", "r2", "r3", "r4" }) |a, run| {
+        errdefer std.debug.print("run {s}\n", .{run});
+        const input = try std.fmt.allocPrint(testing.allocator, "{{\"a\":{s},\"b\":7}}", .{a});
+        defer testing.allocator.free(input);
+        const before = jsonpath.Found.writes;
+        try startWith(&f, run, .running, input);
+        // Only b's: a writer reads all of a string before it finds no room.
+        try testing.expectEqual(@as(usize, 1), jsonpath.Found.writes - before);
+        try testing.expectEqualStrings("{\"a\":null,\"b\":7}", f.get(run).?.search_tags);
+        try testing.expectEqualStrings("no room in 4096 bytes for: a", (try leftOutOf(&f, run)).?);
+    }
+}
+
+test "runs machine: a search attribute with a character to escape is kept when what is written fits to the byte, and left out one past it" {
+    var f = Fixture.init();
+    defer f.deinit();
+    try createWith(&f, "{\"name\":\"a\",\"from\":\"$.input.a\"}");
+    // `{"a":}` is 6 bytes; the value is two quotes, the text, and `\"`.
+    const most = MAX_ATTRIBUTES - 6 - 4;
+    const text: [most + 1]u8 = @splat('x');
+    for ([_]usize{ most, most + 1 }, [_][]const u8{ "r1", "r2" }) |len, run| {
+        var buf: [5000]u8 = undefined;
+        const before = jsonpath.Found.writes;
+        try startWith(&f, run, .running, try std.fmt.bufPrint(&buf, "{{\"a\":\"{s}\\\"\"}}", .{text[0..len]}));
+        // Unescaped, both have room: only the write can tell.
+        try testing.expectEqual(@as(usize, 1), jsonpath.Found.writes - before);
+        const fits = len == most;
+        try testing.expectEqual(if (fits) MAX_ATTRIBUTES else "{\"a\":null}".len, f.get(run).?.search_tags.len);
+        try testing.expectEqual(fits, try leftOutOf(&f, run) == null);
+    }
+}
+
+test "runs machine: each path of a search attribute stores its value or null, and only one that couldn't be kept is in the history" {
+    var f = Fixture.init();
+    defer f.deinit();
+    try createWith(&f,
+        \\{"name":"k","from":"$.input.k"},{"name":"all","from":"$.input"},{"name":"gone","from":"$.input.x"},{"name":"run","from":"$.flo.run_id"},{"name":"at","from":"$.flo.timestamp"}
+    );
+    const Case = struct { run: []const u8, input: []const u8, tags: []const u8, left: ?[]const u8 };
+    for ([_]Case{
+        .{ .run = "r1", .input = "{\"k\":1e308}", .tags = "{\"k\":1e308,\"all\":{\"k\":1e308},\"gone\":null,\"run\":\"r1\",\"at\":2}", .left = null },
+        // A start with no input is read back as one with `{}`.
+        .{ .run = "r2", .input = "", .tags = "{\"k\":null,\"all\":{},\"gone\":null,\"run\":\"r2\",\"at\":2}", .left = null },
+        .{ .run = "r3", .input = "{", .tags = "{\"k\":null,\"all\":null,\"gone\":null,\"run\":\"r3\",\"at\":2}", .left = "the input isn't JSON, so nothing was read for: k, all, gone" },
+        .{ .run = "r4", .input = "{\"k\":1,\"k\":2}", .tags = "{\"k\":null,\"all\":null,\"gone\":null,\"run\":\"r4\",\"at\":2}", .left = "the input repeats a key, so nothing was read for: k, all, gone" },
+    }) |c| {
+        const before = jsonpath.Source.parses;
+        try startWith(&f, c.run, .running, c.input);
+        try testing.expect(jsonpath.Source.parses - before <= 1);
+        try testing.expectEqualStrings(c.tags, f.get(c.run).?.search_tags);
+        const left = try leftOutOf(&f, c.run);
+        if (c.left) |want| try testing.expectEqualStrings(want, left.?) else try testing.expect(left == null);
+    }
+    // One that starts ended keeps none, and is told of none.
+    try startWith(&f, "r5", .failed, "{");
+    try testing.expectEqualStrings("", f.get("r5").?.search_tags);
+    try testing.expectEqual(@as(u64, 1), f.get("r5").?.hist_next);
+}
+
+test "runs machine: 16 of the longest names, every byte escaped and no value fitting, stay in bounds, their history's detail too" {
+    var f = Fixture.init();
+    defer f.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var attrs: []const u8 = "";
+    // 62 quotes and two letters, so that no two are alike.
+    const pairs: [62][2]u8 = @splat(.{ '\\', '"' });
+    const quotes = std.mem.sliceAsBytes(&pairs);
+    for (0..16) |i| attrs = try std.fmt.allocPrint(a, "{s}{s}{{\"name\":\"{s}{d:0>2}\",\"from\":\"$.input\"}}", .{ attrs, if (i == 0) "" else ",", quotes, i });
+    try createWith(&f, attrs);
+    const input: [5000]u8 = @splat('1');
+    try startWith(&f, "r1", .running, &input);
+    const tags = f.get("r1").?.search_tags;
+    try testing.expect(tags.len <= MAX_ATTRIBUTES);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, tags, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 16), parsed.value.object.count());
+    const left = (try leftOutOf(&f, "r1")).?;
+    try testing.expect(left.len <= LEFT_OUT_MAX);
+    try testing.expect(std.mem.endsWith(u8, left, " more"));
+}
+
+test "runs machine: a first event of half a chunk waits with the event of what was left out; one byte more is one chunk, never two" {
+    var f = Fixture.init();
+    defer f.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Names long enough to fill the half of its detail a reason has.
+    var attrs: []const u8 = "";
+    const name: [62]u8 = @splat('n');
+    for (0..16) |i| attrs = try std.fmt.allocPrint(a, "{s}{s}{{\"name\":\"{s}{d:0>2}\",\"from\":\"$.input\"}}", .{ attrs, if (i == 0) "" else ",", name, i });
+    try createWith(&f, attrs);
+
+    const head = try HistRec.encodedSize(.{ .seq = 0, .event = "workflow_started", .detail = "", .extra = "", .at_ms = 2 });
+    const digits: [HIST_CHUNK]u8 = @splat('1');
+    const Case = struct { run: []const u8, over: usize, sent: usize };
+    var before: usize = 0;
+    for ([_]Case{ .{ .run = "r1", .over = 0, .sent = 0 }, .{ .run = "r2", .over = 1, .sent = 1 } }) |c| {
+        errdefer std.debug.print("run {s}\n", .{c.run});
+        try startWith(&f, c.run, .running, digits[0 .. HIST_CHUNK / 2 - head + c.over]);
+        const left = (try leftOutOf(&f, c.run)).?;
+        try testing.expect(left.len > LEFT_OUT_MAX / 2 - 100 and left.len <= LEFT_OUT_MAX);
+        const sent = (try f.chunks()).len;
+        try testing.expectEqual(c.sent, sent - before);
+        before = sent;
+        const run = f.get(c.run).?;
+        try testing.expectEqual(@as(u64, 2), run.hist_next);
+        try testing.expectEqual(@as(u64, c.sent), run.hist_flushed);
+    }
+}
+
+test "runs machine: a run keeps the search attributes of the definition it started from, and an enable or a disable keeps the definition's" {
+    var f = Fixture.init();
+    defer f.deinit();
+    var kb: [64]u8 = undefined;
+    const wf = view_mod.idKey(&kb, .default, "wf") catch unreachable;
+    try createWith(&f, "{\"name\":\"a\",\"from\":\"$.input\"}");
+    for ([_]u8{ 0, 1 }) |on| _ = try f.command(.workflow_enabled, wf, &.{on}, 1);
+    try startWith(&f, "r1", .running, "1");
+    try createWith(&f, "{\"name\":\"b\",\"from\":\"$.input\"}");
+    try startWith(&f, "r2", .running, "1");
+    try testing.expectEqualStrings("{\"a\":1}", f.get("r1").?.search_tags);
+    try testing.expectEqualStrings("{\"b\":1}", f.get("r2").?.search_tags);
+}
+
+test "runs machine: a create or a start short of memory is OutOfMemory at every allocation, and stores nothing" {
+    for ([_]bool{ false, true }) |starting| {
+        var fail_at: usize = 0;
+        while (true) : (fail_at += 1) {
+            var f = Fixture.init();
+            defer f.deinit();
+            const attrs = "{\"name\":\"a\",\"from\":\"$.input.a\"},{\"name\":\"b\",\"from\":\"$.input\"}";
+            if (starting) try createWith(&f, attrs);
+            var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+            f.scratch.deinit();
+            f.scratch = .init(failing.allocator());
+            const outcome = if (starting) startWith(&f, "r1", .running, "{\"a\":[1,2,3]}") else createWith(&f, attrs);
+            outcome catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                if (starting) try testing.expect(f.get("r1") == null) else try testing.expectEqual(@as(usize, 0), f.store.families[defs_machine.DefFam.ID].count);
+                continue;
+            };
+            if (starting) try testing.expectEqualStrings("{\"a\":[1,2,3],\"b\":{\"a\":[1,2,3]}}", f.get("r1").?.search_tags);
+            break;
+        }
+        try testing.expect(fail_at > 0);
+    }
 }
 
 test "runs machine: a live run reserves its quota share at its start, released whole at its end; a refused start or one that starts ended reserves nothing" {

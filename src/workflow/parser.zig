@@ -15,6 +15,7 @@
 //! ```
 
 const std = @import("std");
+const jsonpath = @import("jsonpath.zig");
 const stdx = @import("stdx");
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -299,6 +300,16 @@ fn parseWorkflowFromJson(allocator: Allocator, root: JsonValue, d: D) ParseError
     };
 }
 
+/// A path a search attribute may read; null for one that names nothing a
+/// starting run has.
+pub fn searchPath(from: []const u8) ?jsonpath.Path {
+    const path = jsonpath.Path.parse(from) orelse return null;
+    return switch (path) {
+        .input, .run_id, .timestamp => path,
+        .output, .outcome => null,
+    };
+}
+
 fn parseSearchAttributes(allocator: Allocator, root: JsonValue, d: D) ParseError![]SearchAttrDef {
     const arr = try optArray(d, root, "search_attributes") orelse return allocator.alloc(SearchAttrDef, 0) catch ParseError.OutOfMemory;
     const list_mark = d.push("search_attributes");
@@ -313,6 +324,7 @@ fn parseSearchAttributes(allocator: Allocator, root: JsonValue, d: D) ParseError
     for (arr, 0..) |item, i| {
         const mark = d.pushIndex(i);
         defer d.pop(mark);
+        if (i == MAX_SEARCH_ATTRIBUTES) return d.fail(ParseError.InvalidFieldType, "a workflow has at most {d} search attributes", .{MAX_SEARCH_ATTRIBUTES});
         if (item != .object) return d.fail(ParseError.InvalidFieldType, "a search attribute must be a map, not {s}", .{kindName(item)});
         try checkKeys(d, item, &.{ "name", "type", "from" });
 
@@ -321,6 +333,13 @@ fn parseSearchAttributes(allocator: Allocator, root: JsonValue, d: D) ParseError
         const attr_type = try oneOf(SearchAttrType, d, "type", try optString(d, item, "type") orelse "string", &.{
             .{ "string", .string }, .{ "number", .number }, .{ "timestamp", .timestamp },
         }, ParseError.InvalidSearchAttrType);
+
+        if (attr_name.len == 0 or attr_name.len > MAX_SEARCH_ATTRIBUTE_NAME) return d.fail(ParseError.InvalidFieldType, "a search attribute's name is 1 to {d} bytes, not {d}", .{ MAX_SEARCH_ATTRIBUTE_NAME, attr_name.len });
+        for (attr_name) |c| if (std.ascii.isControl(c)) return d.fail(ParseError.InvalidFieldType, "a search attribute's name can't have a control character", .{});
+        for (attrs.items) |a| if (std.mem.eql(u8, a.name, attr_name)) return d.fail(ParseError.InvalidFieldType, "two search attributes are named \"{s}\"", .{attr_name});
+        if (from.len > MAX_SEARCH_ATTRIBUTE_PATH) return d.fail(ParseError.InvalidFieldType, "a search attribute's path is at most {d} bytes, not {d}", .{ MAX_SEARCH_ATTRIBUTE_PATH, from.len });
+        // Worked out as a run starts, before any step has an output.
+        if (searchPath(from) == null) return d.fail(ParseError.InvalidFieldType, "search attribute \"{s}\" can read only $.input, a field of it, $.flo.run_id or $.flo.timestamp, not \"{s}\"", .{ attr_name, from });
 
         const name_d = try dupe(allocator, attr_name);
         errdefer allocator.free(name_d);
@@ -556,6 +575,13 @@ pub const MAX_VERSION: usize = @import("../protocol/action_entries.zig").MAX_VER
 /// The longest input a schedule gives its runs, in bytes: their start must
 /// fit one log entry beside its names (`WorkflowHandler.START_LIMIT`).
 pub const MAX_SCHEDULE_INPUT: usize = 64_000;
+
+/// Limits on a definition's search attributes. Its record holds each name and
+/// path, and a run's holds each name with a value, or `null` where there is no
+/// room for one: the names alone must always fit (`runs_machine.zig`).
+pub const MAX_SEARCH_ATTRIBUTES: usize = 16;
+pub const MAX_SEARCH_ATTRIBUTE_NAME: usize = 64;
+pub const MAX_SEARCH_ATTRIBUTE_PATH: usize = 512;
 
 /// The longest outcome a transition follows: the longest a worker can
 /// complete a run with, so no branch is out of reach.
@@ -859,8 +885,8 @@ test "parseWorkflow: with search attributes" {
         \\  "name": "order-flow",
         \\  "version": "1.0.0",
         \\  "search_attributes": [
-        \\    {"name": "customer_id", "type": "string", "from": "input.customer_id"},
-        \\    {"name": "order_amount", "type": "number", "from": "input.amount"}
+        \\    {"name": "customer_id", "type": "string", "from": "$.input.customer_id"},
+        \\    {"name": "order_amount", "type": "number", "from": "$.input.amount"}
         \\  ],
         \\  "start": {
         \\    "run": "@actions/validate",
@@ -1372,6 +1398,50 @@ test "parser: lap_rate and max_steps out of range are refused by name; in range 
     defer none.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?u32, null), none.lap_rate);
     try std.testing.expectEqual(@as(?u64, null), none.max_steps);
+}
+
+/// A definition whose search attributes are `attrs`, JSON; the caller frees it.
+fn withAttributes(a: Allocator, attrs: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1\",\"search_attributes\":[{s}],\"start\":{{\"run\":\"@actions/x\",\"transitions\":{{\"success\":\"flo.Completed\"}}}}}}", .{attrs});
+}
+
+test "parseWorkflow: at most 16 search attributes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list: []const u8 = "";
+    for (0..MAX_SEARCH_ATTRIBUTES) |i| list = try std.fmt.allocPrint(a, "{s}{s}{{\"name\":\"n{d}\",\"from\":\"$.input\"}}", .{ list, if (i == 0) "" else ",", i });
+    const def = try parseWorkflow(a, try withAttributes(a, list), null);
+    try std.testing.expectEqual(MAX_SEARCH_ATTRIBUTES, def.search_attributes.len);
+    list = try std.fmt.allocPrint(a, "{s},{{\"name\":\"last\",\"from\":\"$.input\"}}", .{list});
+    try expectRefused(try withAttributes(a, list), ParseError.InvalidFieldType, "a workflow has at most 16 search attributes at search_attributes[16]");
+}
+
+test "parseWorkflow: a search attribute's name and path are held to their bounds" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n65: [65]u8 = @splat('n');
+    const p513 = "$.input." ++ @as([505]u8, @splat('p'));
+    const Case = struct { name: []const u8, from: []const u8, refused: ?[]const u8 };
+    for ([_]Case{
+        .{ .name = n65[0..64], .from = p513[0..512], .refused = null },
+        .{ .name = &n65, .from = "$.input", .refused = "a search attribute's name is 1 to 64 bytes, not 65" },
+        .{ .name = "", .from = "$.input", .refused = "a search attribute's name is 1 to 64 bytes, not 0" },
+        .{ .name = "a\\nb", .from = "$.input", .refused = "a search attribute's name can't have a control character" },
+        .{ .name = "a", .from = p513, .refused = "a search attribute's path is at most 512 bytes, not 513" },
+        .{ .name = "a", .from = "$.flo.run_id", .refused = null },
+        .{ .name = "a", .from = "$.flo.timestamp", .refused = null },
+        .{ .name = "a", .from = "$.steps.s.output", .refused = "search attribute \"a\" can read only $.input, a field of it, $.flo.run_id or $.flo.timestamp, not \"$.steps.s.output\"" },
+        .{ .name = "a", .from = "input.k", .refused = "search attribute \"a\" can read only $.input, a field of it, $.flo.run_id or $.flo.timestamp, not \"input.k\"" },
+    }) |c| {
+        errdefer std.debug.print("name {s}, from {s}\n", .{ c.name, c.from });
+        const text = try withAttributes(a, try std.fmt.allocPrint(a, "{{\"name\":\"{s}\",\"from\":\"{s}\"}}", .{ c.name, c.from }));
+        if (c.refused) |why| {
+            try expectRefused(text, ParseError.InvalidFieldType, try std.fmt.allocPrint(a, "{s} at search_attributes[0]", .{why}));
+        } else _ = try parseWorkflow(a, text, null);
+    }
+    try expectRefused(try withAttributes(a, "{\"name\":\"a\",\"from\":\"$.input\"},{\"name\":\"a\",\"from\":\"$.input.k\"}"), ParseError.InvalidFieldType, "two search attributes are named \"a\" at search_attributes[1]");
 }
 
 test "parser: a name a run's log couldn't keep whole is refused, and one at the bound isn't" {

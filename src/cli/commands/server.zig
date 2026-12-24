@@ -198,6 +198,11 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                         \\Only the entry the shard is halted at is skipped: the one its last
                         \\run halted at, or whose apply crashed it.
                         \\
+                        \\A skip settles a client's entry, or one message named with
+                        \\--seq. If the server made the entry (a trigger's, a schedule's
+                        \\or a child run's start), it may make it again, and the shard
+                        \\halts again until a fixed build runs.
+                        \\
                         \\Without --yes it prints the entry it would skip and stops.
                     )
                     .examples(&.{
@@ -233,6 +238,9 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\repair, or may, also sets every snapshot of the shard aside: one may
                     \\hold the repair's effect. A log that lost its end, as a snapshot past
                     \\it shows, has that done too.
+                    \\
+                    \\Where the entry after the cut was the server's own (a trigger's, a
+                    \\schedule's or a child run's start), the server may make it again.
                     \\
                     \\A snapshot of entries the log won't hold, or holds otherwise, keeps the
                     \\shard offline too. Those are renamed to end in .aside, never deleted.

@@ -222,6 +222,46 @@ test "e2e/salvage: a cut that drops a repair of an entry it keeps is refused unl
     try testing.expectEqualStrings("halted", try shardState(ctx.server.metrics_port, &state_buf));
 }
 
+test "e2e/salvage: a shard halted at a start it can't store comes up with the entries before it" {
+    const test_faults = @import("src").node.test_faults;
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .shards = 1, .durability = .sync, .metrics_enabled = true, .faults = true },
+    });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "kv", "set", "before", "kept" });
+    const path = try stdx.testing.writeTempYaml(testing.allocator, "kind: Workflow\nname: " ++ test_faults.RUN_TOO_LONG ++ "\nversion: 1.0.0\nstart:\n  run: \"@actions/none\"\n  transitions:\n    success: flo.Completed\n    failure: flo.Failed\n", "too-long.yaml");
+    defer stdx.testing.cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path });
+    {
+        var r = try ctx.execResult(&.{ "workflow", "start", test_faults.RUN_TOO_LONG, "{}", "--run-id", "long-1" });
+        defer r.deinit();
+    }
+    var state_buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("halted", try shardState(ctx.server.metrics_port, &state_buf));
+    const halt_index = blk: {
+        const http = try stdx.testing.HttpRunner.init(testing.allocator, "127.0.0.1", ctx.server.metrics_port);
+        defer http.deinit();
+        var resp = try http.get("/status");
+        defer resp.deinit();
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, resp.body, .{});
+        defer parsed.deinit();
+        break :blk parsed.value.object.get("shards").?.array.items[0].object.get("halt_index").?.integer;
+    };
+    ctx.server.stop();
+    var index_buf: [24]u8 = undefined;
+    {
+        var done = try salvage(ctx, try std.fmt.bufPrint(&index_buf, "{d}", .{halt_index - 1}), &.{"--yes"});
+        defer done.deinit();
+        try testing.expect(done.stdoutContains("Cleared the halt at entry"));
+    }
+    try ctx.restartServer();
+    try testing.expectEqualStrings("ok", try shardState(ctx.server.metrics_port, &state_buf));
+    try testing.expectEqualStrings("kept", try ctx.execCapture(&.{ "kv", "get", "before" }));
+    var gone = try ctx.execResult(&.{ "workflow", "status", "long-1" });
+    defer gone.deinit();
+    try testing.expectEqual(@as(u8, 1), gone.exit_code);
+}
+
 /// `flo server <args>` on the stopped server's data directory.
 fn offlineRun(ctx: *stdx.testing.TestContext, comptime args: []const []const u8) !stdx.testing.CommandResult {
     const offline = try CliRunner.init(testing.allocator, ctx.server.flo_binary, "127.0.0.1:1");

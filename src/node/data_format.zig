@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 94;
+pub const CURRENT: u32 = 95;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -383,6 +383,13 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // create is refused. A log from before holding one would halt where it
     // applies.
     .{ .format = 94, .segment_version = 52, .entries = 0xa6ce79292319b200 },
+    // What a run keeps of its search attributes is bounded, and one left out
+    // is `null` with an event in its history: a log from before could hold a
+    // start that applies differently, or halts. A definition's record keeps
+    // its attributes parsed, and one with more than 16, or a name or a path
+    // past its bound, no longer parses: its create is refused. No entry's
+    // layout moved, and the record's isn't in the hash.
+    .{ .format = 95, .segment_version = 52, .entries = 0xa6ce79292319b200 },
 };
 
 comptime {

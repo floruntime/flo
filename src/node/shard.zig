@@ -4896,7 +4896,7 @@ pub const Shard = struct {
                     var done = persistence_mod.Result{ .index = proposed.index };
                     return answer(self, conn, req.header.request_id, &done);
                 }
-                var buf: [320]u8 = undefined;
+                var buf: [PENDING_MESSAGE_MAX]u8 = undefined;
                 if (around != null) if (self.staleSkipMessage(&buf, proposed.index)) |why|
                     return self.sendRefusal(conn, req.header.request_id, .bad_request, proto.notRun(why));
                 const message = if (around == null) "shard is halted, and your write's entry can't be read back right now to say whether it took effect; do not resend" else self.pendingMessage(&buf, proposed.index);
@@ -6114,7 +6114,7 @@ pub const Shard = struct {
         // repair can skip alone (`flo cluster repair skip --seq`).
         const msg = if (e.header.entry_type == @backingInt(entry_mod.EntryType.channel_inbound)) self.defaultPartition().store.applying else null;
         var mb: [64]u8 = undefined;
-        const at = if (msg) |m| std.fmt.bufPrint(&mb, ", message {d} from shard {d}", .{ m.seq, m.from }) catch "" else "";
+        const at = if (msg) |m| std.fmt.bufPrint(&mb, replay.AT_MESSAGE, .{ m.seq, m.from }) catch "" else "";
         self.halted = Halt.init(e, "entry {d} ({s}){s}: " ++ fmt, .{ e.header.index, type_name, at } ++ args);
         self.halted.?.message = msg;
         const raft = self.raft_node;
@@ -6336,11 +6336,20 @@ pub const Shard = struct {
         return e.header.entry_type == @backingInt(entry_mod.EntryType.raft_config) or e.header.entry_type == @backingInt(entry_mod.EntryType.raft_noop);
     }
 
+    const HALTED_AT_YOURS = "shard {d} halted at your write (entry {d}): {s}. It has not applied; a repair skips it, so it will not run. Don't resend it unchanged";
+
+    /// Room for the longest answer `pendingMessage` gives: cut short, the
+    /// client would be told its write halted the shard and not why.
+    const PENDING_MESSAGE_MAX = blk: {
+        @setEvalBranchQuota(20_000);
+        break :blk std.fmt.comptimePrint(HALTED_AT_YOURS, .{ std.math.maxInt(u16), std.math.maxInt(u64), "" }).len + Halt.MAX;
+    };
+
     /// What a write committed at `index`, at or past the halt, is told.
     /// The write the shard halted at never runs: a repair skips that entry.
     fn pendingMessage(self: *const Shard, buf: []u8, index: u64) []const u8 {
         const h = &(self.halted orelse return "shard is halted; your write will apply when the shard resumes — do not resend");
-        if (index == h.index) return std.fmt.bufPrint(buf, "shard {d} halted at your write (entry {d}): {s}. It has not applied; a repair skips it, so it will not run. Don't resend it unchanged", .{ self.id, h.index, h.reason() }) catch "shard halted at your write; a repair skips it, so it will not run. Don't resend it unchanged";
+        if (index == h.index) return std.fmt.bufPrint(buf, HALTED_AT_YOURS, .{ self.id, h.index, h.reason() }) catch "shard halted at your write; a repair skips it, so it will not run. Don't resend it unchanged";
         return std.fmt.bufPrint(buf, "shard {d} is halted at entry {d}; your write is entry {d} and will apply when the shard resumes — do not resend", .{ self.id, h.index, index }) catch "shard is halted; your write will apply when the shard resumes — do not resend";
     }
 
@@ -6405,7 +6414,7 @@ pub const Shard = struct {
                 self.endPending(slot);
                 continue;
             }
-            var buf: [320]u8 = undefined;
+            var buf: [PENDING_MESSAGE_MAX]u8 = undefined;
             if (self.staleSkipMessage(&buf, slot.index)) |why| {
                 self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .bad_request, proto.notRun(why));
             } else self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .outcome_pending, .{ .reason = .shard_halted, .ran = .unknown, .message = self.pendingMessage(&buf, slot.index) });
@@ -7336,14 +7345,21 @@ pub const Shard = struct {
     const APPLY_PASS_NS: u64 = std.time.ns_per_ms;
     const ENTRY_COST_NS: u64 = 1_400;
     const OP_COST_NS: u64 = 2_500;
+    /// A byte of a workflow's start, which may read its input as JSON for the
+    /// run's search attributes: about 16 ns for a list of small objects and
+    /// 28 for a list of numbers, on x86-64. The entry doesn't say whether its
+    /// workflow has any, so every start is charged for it.
+    const START_BYTE_COST_NS: u64 = 25;
 
     /// What applying `e` charges a pass: a stand-in for its time, never the
     /// clock, so a pass ends at the same entry on every host and every
     /// replay. Calibrated from bench_write_path's backlog (on
     /// Apple M-series): an entry of one op about 1.4 µs, each further op of
     /// a transaction about 2.5 µs, and about 0.15 ns a byte. A pass can
-    /// overrun by its last entry, at most a full transaction.
+    /// overrun by its last entry, at most a full transaction or the largest
+    /// start.
     fn applyCost(e: *const entry_mod.Entry) u64 {
+        if (e.header.entry_type == @backingInt(entry_mod.EntryType.workflow_start)) return ENTRY_COST_NS + e.payload.len * START_BYTE_COST_NS;
         const op_count: u64 = if (e.header.entry_type == @backingInt(entry_mod.EntryType.kv_batch)) kv_entries.batchOpCount(e.payload) else 1;
         return ENTRY_COST_NS + (op_count -| 1) * OP_COST_NS + e.payload.len * 3 / 20;
     }
@@ -11719,6 +11735,9 @@ pub const ApplyResult = union(enum) {
     partition_reject: anyerror,
     /// Its registry applier could not apply it, and why.
     applier_failed: persistence_mod.ApplyError,
+    /// A record the entry makes is past what its schema holds: which, and by
+    /// how much (`TooLong.text`).
+    unencodable: []const u8,
     /// No applier owns its type.
     no_applier,
 };
@@ -11740,6 +11759,7 @@ fn verdictOf(counts: *silent_loss.Counts, shard_id: u16, now_ms: u64, entry: *co
             .{ .local = .notApplied(.partition_reject, entry, type_name, true) }
         else
             .{ .halt = "the partition refused it" },
+        .unencodable => |why| .{ .halt = why },
         .applier_failed => |err| if (err == error.Halt)
             .{ .halt = "its applier refused it as malformed" }
         else
@@ -11816,7 +11836,7 @@ fn applyEntryCoreWith(comptime machines: []const contract_machine.Machine, parti
         // was refused by it above; one it skips is a duplicate here, so it
         // is counted and answered as one.
         if (applied) |a| if (a.route == .skipped_already_applied) return .{ .partition_reject = error.IndexNotIncreasing };
-        contract_machine.applyEntry(m, &partition.store, &partition.apply_scratch, entry, out) catch |err| return .{ .applier_failed = err };
+        contract_machine.applyEntry(m, &partition.store, &partition.apply_scratch, entry, out) catch |err| return applyFailed(partition, err);
         return .applied;
     }
     if (listed(&APPLIES_NOTHING, etype)) return .applied;
@@ -11826,8 +11846,15 @@ fn applyEntryCoreWith(comptime machines: []const contract_machine.Machine, parti
     applyRaftConfig(raft orelse return .no_applier, entry) catch |err| return .{ .applier_failed = err };
     // The machines that follow this entry (a removed job's sinks, a child's
     // parent), after its owner, unless the owner refused it.
-    if (out.refused() == null) contract_machine.observeAll(machines, &partition.store, &partition.apply_scratch, entry) catch |err| return .{ .applier_failed = err };
+    if (out.refused() == null) contract_machine.observeAll(machines, &partition.store, &partition.apply_scratch, entry) catch |err| return applyFailed(partition, err);
     return .applied;
+}
+
+/// A machine's failed apply, with what the store says of a record it
+/// couldn't hold.
+fn applyFailed(partition: *const Partition, err: persistence_mod.ApplyError) ApplyResult {
+    if (err != error.Unencodable) return .{ .applier_failed = err };
+    return .{ .unencodable = if (partition.store.too_long) |*t| t.text() else "a record of it can't be stored" };
 }
 
 /// Every entry type has exactly one applier (a contract machine, or the
@@ -27653,6 +27680,47 @@ test "Shard: a backlog applies in passes, each ending at its budget" {
     try std.testing.expectEqual(n, queue_handler_mod.countQueue(&shard, .default, "q"));
 }
 
+test "Shard: a pass ends after one of the largest workflow starts, and takes several small ones" {
+    const pipe_fds = try @import("stdx").io.pipe();
+    defer _ = std.c.close(pipe_fds[0]);
+    defer _ = std.c.close(pipe_fds[1]);
+    var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+    defer shard.deinit();
+    shard.wireHandlerShardPtrs();
+    try std.testing.expect(shard.applyCommitted());
+    const raft = shard.raft_node;
+    const runs = @import("../workflow/runs_machine.zig");
+
+    const large = comptime "[" ++ @import("stdx").repeat("1,", 31_000) ++ "1]";
+    const STARTS = 3;
+    for ([_][]const u8{ large, "{}" }, 0..) |input, i| {
+        const from = raft.last_applied;
+        for (0..STARTS) |k| {
+            var ib: [16]u8 = undefined;
+            var kb: [64]u8 = undefined;
+            var vb: [persistence_mod.MAX_PERSIST_PAYLOAD]u8 = undefined;
+            var eb: [persistence_mod.MAX_PERSIST_PAYLOAD]u8 = undefined;
+            const key = try view_mod.idKey(&kb, .default, try std.fmt.bufPrint(&ib, "r{d}-{d}", .{ i, k }));
+            const value = (runs.Start{ .workflow = "wf", .version = "1", .status = .running, .event = "workflow_started", .idem = null, .input = input }).encode(&vb).?;
+            const e = entry_mod.buildCommandEntry(.workflow_start, entry_mod.Flags.NONE, 1, 1, 1, .default, key, value, &eb).?;
+            _ = try raft.propose(.workflow_start, entry_mod.Flags.NONE, e.payload);
+        }
+        try std.testing.expectEqual(from + STARTS, raft.commit_index);
+        shard.in_tick = true;
+        defer shard.in_tick = false;
+        const ticks: u64 = if (input.len == large.len) 3 else 1;
+        for (1..ticks + 1) |k| {
+            shard.apply_tick_spent = 0;
+            // The tick's second call finds a spent budget, or nothing left.
+            for (0..2) |_| {
+                _ = shard.applyCommitted();
+                try std.testing.expectEqual(from + k * STARTS / ticks, raft.last_applied);
+            }
+            try std.testing.expectEqual(k < ticks, shard.apply_behind);
+        }
+    }
+}
+
 test "Shard: a leader still applying earlier terms' entries refuses the reads it answers from memory" {
     const pipe_fds = try @import("stdx").io.pipe();
     defer _ = std.c.close(pipe_fds[0]);
@@ -35672,6 +35740,156 @@ test "a shard halted before a restart comes up halted at the same entry, with no
     try std.testing.expectEqual(@as(u64, DamageTest.ENQUEUES), DamageTest.queued(&shard));
     shard.applyDeferredTail();
     try std.testing.expectEqual(@as(u64, DamageTest.ENQUEUES), DamageTest.queued(&shard));
+}
+
+test "a start whose search attributes would outgrow their record applies, live and at every boot, and so does what is behind it" {
+    const allocator = std.testing.allocator;
+    const runs_machine = @import("../workflow/runs_machine.zig");
+    var t: DamageTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const yaml =
+        \\kind: Workflow
+        \\name: wf
+        \\version: "1"
+        \\
+        \\search_attributes:
+        \\  - name: a
+        \\    from: $.input
+        \\  - name: b
+        \\    from: $.input
+        \\
+        \\start:
+        \\  run: "@actions/a"
+        \\  transitions:
+        \\    success: flo.Completed
+        \\    failure: flo.Failed
+    ;
+    const input: [33_000]u8 = @splat('1');
+    {
+        var shard = try t.open();
+        defer shard.deinit();
+        _ = try persistence_mod.proposeEntryIn(&shard, .workflow_create, entry_mod.Flags.NONE, .default, wf_test_key(.default, "wf"), yaml);
+        const value_buf = try allocator.alloc(u8, input.len + 256);
+        defer allocator.free(value_buf);
+        const value = (runs_machine.Start{ .workflow = "wf", .version = "1", .status = .running, .event = "workflow_started", .idem = null, .input = &input }).encode(value_buf).?;
+        _ = try persistence_mod.proposeEntryIn(&shard, .workflow_start, entry_mod.Flags.NONE, .default, wf_test_key(.default, "r1"), value);
+        _ = try queue_handler_mod.proposeEnqueue(&shard, "q", &[_]u8{'Z'});
+        try std.testing.expect(shard.applyCommitted());
+        try shard.flushSegmentToDisk();
+    }
+    for (0..2) |_| {
+        var shard = try t.open();
+        defer shard.deinit();
+        try std.testing.expect(shard.offline == null and shard.halted == null);
+        const read: @import("../contract/view.zig").ReadView = .{ .store = &shard.defaultPartition().store };
+        const run = runs_machine.runOf(read, wf_test_key(.default, "r1")) orelse return error.RunGone;
+        try std.testing.expectEqualStrings("{\"a\":null,\"b\":null}", run.search_tags);
+        try std.testing.expectEqual(@as(u64, DamageTest.ENQUEUES + 1), DamageTest.queued(&shard));
+    }
+}
+
+/// Refuses any allocation of `from` bytes or more, and passes on the rest.
+const RefuseLargeAllocator = struct {
+    from: usize,
+    refused: usize = 0,
+
+    fn allocator(self: *RefuseLargeAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn fits(self: *RefuseLargeAllocator, len: usize) bool {
+        if (len < self.from) return true;
+        self.refused += 1;
+        return false;
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *RefuseLargeAllocator = @ptrCast(@alignCast(ctx));
+        return if (self.fits(len)) std.testing.allocator.rawAlloc(len, a, ra) else null;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *RefuseLargeAllocator = @ptrCast(@alignCast(ctx));
+        return self.fits(n) and std.testing.allocator.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *RefuseLargeAllocator = @ptrCast(@alignCast(ctx));
+        return if (self.fits(n)) std.testing.allocator.rawRemap(m, a, n, ra) else null;
+    }
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        std.testing.allocator.rawFree(m, a, ra);
+    }
+};
+
+test "no memory for a record that fits takes the shard offline with no marker, so no repair skips its entry; the next boot applies it" {
+    const allocator = std.testing.allocator;
+    const runs_machine = @import("../workflow/runs_machine.zig");
+    var t: DamageTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const shard_dir = try std.fmt.allocPrint(allocator, "{s}/00000", .{t.data_dir});
+    defer allocator.free(shard_dir);
+    const input: [33_000]u8 = @splat('1');
+    var start_at: u64 = 0;
+    var large: RefuseLargeAllocator = .{ .from = input.len };
+    {
+        var shard = try t.open();
+        defer shard.deinit();
+        const value_buf = try allocator.alloc(u8, input.len + 256);
+        defer allocator.free(value_buf);
+        // With no first event, only the run's record holds the input.
+        const value = (runs_machine.Start{ .workflow = "wf", .version = "1", .status = .running, .event = "", .idem = null, .input = &input }).encode(value_buf).?;
+        start_at = (try persistence_mod.proposeEntryIn(&shard, .workflow_start, entry_mod.Flags.NONE, .default, wf_test_key(.default, "r1"), value)).index;
+        const partition = shard.defaultPartition();
+        partition.apply_scratch.deinit();
+        partition.apply_scratch = .init(large.allocator());
+        try std.testing.expect(!shard.applyCommitted());
+        try std.testing.expect(large.refused > 0);
+        try std.testing.expect(shard.halted == null);
+        try std.testing.expect((shard.offline orelse return error.NotOffline).out_of_memory);
+        // The count moves on to an entry before it is tried, and going
+        // offline leaves it there: the store says whether it applied.
+        try std.testing.expectEqual(start_at, shard.raft_node.last_applied);
+        const read: @import("../contract/view.zig").ReadView = .{ .store = &partition.store };
+        try std.testing.expect(runs_machine.runOf(read, wf_test_key(.default, "r1")) == null);
+        try shard.flushSegmentToDisk();
+    }
+    const held = apply_marker.read(shard_dir, 0);
+    try std.testing.expect(held.halt == null and held.crash == null);
+    const buf = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(buf);
+    const entry = try offline_mod.entryAt(allocator, shard_dir, start_at, buf);
+    try std.testing.expectError(error.NotHalted, offline_mod.skippable(shard_dir, 0, &entry));
+
+    var shard = try t.open();
+    defer shard.deinit();
+    try std.testing.expect(shard.offline == null and shard.halted == null);
+    const read: @import("../contract/view.zig").ReadView = .{ .store = &shard.defaultPartition().store };
+    try std.testing.expect(runs_machine.runOf(read, wf_test_key(.default, "r1")) != null);
+}
+
+test "a record that can't be stored halts its shard, saying which and both sizes; short of memory is this node's alone" {
+    var losses: silent_loss.Counts = .{};
+    const e = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 1, 7, 1, "");
+    switch (verdictOf(&losses, 0, 0, &e, .{ .unencodable = "its x record can't be stored" })) {
+        .halt => |why| try std.testing.expectEqualStrings("its x record can't be stored", why),
+        else => return error.NotHalted,
+    }
+    try std.testing.expect(verdictOf(&losses, 0, 0, &e, .{ .applier_failed = error.OutOfMemory }).local.out_of_memory);
+}
+
+test "the client whose write halted its shard is told the longest reason whole" {
+    var t: DamageTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var shard = try t.open();
+    defer shard.deinit();
+    const long: [Halt.MAX]u8 = @splat('r');
+    shard.halted = .{ .index = std.math.maxInt(u64), .term = 1, .crc = 0, .len = long.len, .buf = long };
+    defer shard.halted = null;
+    var buf: [Shard.PENDING_MESSAGE_MAX]u8 = undefined;
+    const said = shard.pendingMessage(&buf, std.math.maxInt(u64));
+    try std.testing.expect(std.mem.indexOf(u8, said, &long) != null);
+    var refusal: [400]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, shard.haltedMessage(&refusal), &long) != null);
 }
 
 /// What a skip decides on a replica: whether the partition holds the skipped

@@ -38,6 +38,13 @@ const MAX_PERSIST_PAYLOAD = persistence.MAX_PERSIST_PAYLOAD;
 const log = @import("stdx").log;
 const plant = @import("../plant.zig");
 
+/// A run's search attribute: its name, and the path its value is read from.
+pub const Attribute = Record(&.{
+    .{ .name = "name", .T = Bytes(parser.MAX_SEARCH_ATTRIBUTE_NAME) },
+    .{ .name = "from", .T = Bytes(parser.MAX_SEARCH_ATTRIBUTE_PATH) },
+});
+pub const Attributes = schema.List(Attribute, parser.MAX_SEARCH_ATTRIBUTES);
+
 pub const Def = Record(&.{
     .{ .name = "name", .T = Bytes(MAX_PERSIST_PAYLOAD) },
     .{ .name = "version", .T = Bytes(MAX_PERSIST_PAYLOAD) },
@@ -52,6 +59,9 @@ pub const Def = Record(&.{
     .{ .name = "own_namespace", .T = Int(u8) },
     .{ .name = "enabled", .T = Int(u8) },
     .{ .name = "anchor_ms", .T = Int(i64) },
+    // What its create read of the definition's `search_attributes`, checked,
+    // so a start doesn't parse the definition again.
+    .{ .name = "attributes", .T = Attributes },
 });
 
 pub const DefFam = view_mod.Family(27, "workflow.def", .id, Stored(Def));
@@ -90,6 +100,16 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
     }
 }
 
+/// `defs` as a definition's record holds them.
+pub fn attributesOf(arena: std.mem.Allocator, defs: []const parser.SearchAttrDef) ApplyError!Attributes.Value {
+    var size: usize = 0;
+    for (defs) |a| size += Attribute.encodedSize(.{ .name = a.name, .from = a.from }) catch return error.Halt;
+    var b: Attributes.Builder = .init(try arena.alloc(u8, size));
+    // The parser held each to its bounds.
+    for (defs) |a| if (!(b.add(.{ .name = a.name, .from = a.from }) catch return error.Halt)) return error.Halt;
+    return b.value();
+}
+
 fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     const cmd = command(e) orelse return error.Halt;
     const stamp_ms: i64 = @intCast(e.header.timestamp_ns / std.time.ns_per_ms);
@@ -109,6 +129,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
                 return error.Halt;
             };
             defer def.deinit(view.arena);
+            const attributes = try attributesOf(view.arena, def.search_attributes);
             try view.put(DefFam, cmd.key, .{ .v = .{
                 .name = cmd.key[KEY_PREFIX..],
                 .version = def.version,
@@ -119,6 +140,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
                 .own_namespace = @intFromBool(e.header.flags & entry_mod.Flags.OWN_NAMESPACE != 0),
                 .enabled = if (plant.is(.defs_redefine_enables)) 1 else if (prev) |p| p.v.enabled else 1,
                 .anchor_ms = stamp_ms,
+                .attributes = attributes,
             } });
         },
         .workflow_enabled => {

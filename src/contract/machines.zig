@@ -291,3 +291,68 @@ test "an apply module may take a slot's owner from its Place, never from the rou
     };
     for (passed) |c| try std.testing.expect(routingViewIn(try codeOf(aa, c)) == null);
 }
+
+// A record that can't be encoded halts; one there is no memory for doesn't,
+// so a repair never drops an entry another node could apply. `View` alone
+// tells them apart, for every family.
+test "no machine calls an encoding error a lack of memory" {
+    const a = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const others = [_][]const u8{ "src/contract/view.zig", "src/contract/channels.zig", "src/contract/delivery.zig", "src/actions/calls_machine.zig", "src/stream/history_producer.zig", "src/budget/run_share.zig", "src/budget/history_quota.zig" };
+    var seen: usize = 0;
+    var in_view: usize = 0;
+    for (machine_files) |f| {
+        seen += 1;
+        try std.testing.expectEqual(@as(usize, 0), try encodeAsMemory(aa, f[1]));
+    }
+    for (others) |path| {
+        const n = try encodeAsMemory(aa, path);
+        if (std.mem.eql(u8, path, others[0])) in_view = n else try std.testing.expectEqual(@as(usize, 0), n);
+    }
+    // `View.encoded`, once the value's own schema has said it fits.
+    try std.testing.expectEqual(@as(usize, 1), in_view);
+    try std.testing.expect(seen > 10);
+
+    // The scan sees both ways of writing one, and not an error passed on.
+    try std.testing.expectEqual(@as(usize, 1), encodesAsMemory("    v.encode(&w) catch return error.OutOfMemory;\n"));
+    try std.testing.expectEqual(@as(usize, 1), encodesAsMemory("    v.encode(&w) catch {\n        x();\n        return error.OutOfMemory;\n    };\n"));
+    try std.testing.expectEqual(@as(usize, 0), encodesAsMemory("    v.encode(&w) catch {\n        x();\n    };\n    a.dupe(u8, b) catch return error.OutOfMemory;\n"));
+    try std.testing.expectEqual(@as(usize, 0), encodesAsMemory("    v.encode(&w) catch |err| switch (err) {\n        error.OutOfMemory => return error.OutOfMemory,\n        else => return error.Halt,\n    };\n"));
+}
+
+/// How often `path`'s code encodes and answers a failure as OutOfMemory.
+fn encodeAsMemory(a: std.mem.Allocator, path: []const u8) !usize {
+    const n = encodesAsMemory(try codeOf(a, try stdx.fs.readFileAlloc(a, path, 64 << 20)));
+    if (n > 0 and !std.mem.eql(u8, path, "src/contract/view.zig")) std.debug.print("{s} answers an encoding error as OutOfMemory\n", .{path});
+    return n;
+}
+
+fn encodesAsMemory(code: []const u8) usize {
+    var n: usize = 0;
+    var rest = code;
+    while (std.mem.indexOfScalar(u8, rest, '\n')) |end| {
+        const line = rest[0..end];
+        defer rest = rest[end + 1 ..];
+        const at = std.mem.indexOf(u8, line, "ncode") orelse continue;
+        const c = std.mem.indexOfPos(u8, line, at, " catch") orelse continue;
+        // What the catch does: the line's rest, or the block it opens, which
+        // ends at a `}` as far in as the line itself.
+        var what = line[c..];
+        if (std.mem.endsWith(u8, line, "{")) {
+            const in = line.len - std.mem.trimStart(u8, line, " ").len;
+            var close: usize = end + 1;
+            while (std.mem.indexOfScalarPos(u8, rest, close, '\n')) |e| {
+                const l = rest[close..e];
+                close = e + 1;
+                if (l.len > in and l[in] == '}' and std.mem.trimStart(u8, l[0..in], " ").len == 0) break;
+            }
+            what = rest[c..close];
+        }
+        if (std.mem.indexOf(u8, what, "return error.OutOfMemory") == null) continue;
+        if (std.mem.indexOf(u8, what, "error.OutOfMemory =>") != null) continue;
+        n += 1;
+    }
+    return n;
+}

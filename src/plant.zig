@@ -66,6 +66,8 @@ pub const Plant = enum {
     runs_ended_takes_step,
     /// A schedule start's slot replaces the fired slot, even an earlier one.
     runs_fired_moves_back,
+    /// A start keeps every search attribute's value, however long.
+    runs_attributes_unbounded,
     /// A start with an idempotency key doesn't record it.
     runs_idem_unwritten,
     /// A start doesn't look its idempotency key up, so a second run starts.

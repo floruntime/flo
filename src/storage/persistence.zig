@@ -52,6 +52,12 @@ pub const ApplyError = error{
     /// there and at boot on one that never ran it, so a change made before
     /// the halt would be on some replicas and not others.
     Halt,
+    /// A record the entry makes is past what its schema holds, so it can't
+    /// be stored: a bound missing where its value was made. Every node
+    /// fails the same way, so it halts as `Halt` does; the store says which
+    /// record and field (`Store.too_long`). Never a failed allocation, which
+    /// another node may not meet: a repair would drop a good entry.
+    Unencodable,
 };
 
 /// What applying one entry came to, for the client waiting on its index:

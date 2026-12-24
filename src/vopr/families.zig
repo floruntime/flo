@@ -909,7 +909,7 @@ pub const Actions = struct {
         // invoke here is direct.
         const share_over: bool = if (kind == .invoke and def_before != null and !quota_over) blk: {
             const p = ae.Invoke.decodeAll(e.payload, &diag) catch return error.Halt;
-            const reserve = try action_machine.invokeReserveOf(self.scratch.allocator(), p);
+            const reserve = action_machine.invokeReserveOf(p) catch return error.Halt;
             break :blk @import("../budget/run_share.zig").wouldRefuse(self.read(), .of(p.ns), reserve, .start) != null;
         } else false;
 

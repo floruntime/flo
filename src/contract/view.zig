@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const store_mod = @import("store.zig");
+const schema = @import("../protocol/schema.zig");
 const ApplyError = @import("../storage/persistence.zig").ApplyError;
 const log = @import("stdx").log;
 const plant = @import("../plant.zig");
@@ -369,9 +370,31 @@ pub const View = struct {
     }
 
     pub fn putOwn(self: *View, comptime F: type, k: []const u8, value: F.Value) ApplyError!void {
+        const bytes = try self.encoded(F, value);
+        try self.stage(.{ .fam = F.ID, .key = try self.arena.dupe(u8, k), .value = bytes });
+    }
+
+    /// `value` as its family stores it. One its schema can't hold is
+    /// `Unencodable`, whether or not there is memory for it: that is asked
+    /// of the value itself, once it has failed. Any other failure is memory.
+    /// A family with a codec of its own bounds nothing.
+    fn encoded(self: *View, comptime F: type, value: F.Value) ApplyError![]const u8 {
         var w: std.Io.Writer.Allocating = .init(self.arena);
-        value.encode(&w.writer) catch return error.OutOfMemory;
-        try self.stage(.{ .fam = F.ID, .key = try self.arena.dupe(u8, k), .value = w.written() });
+        value.encode(&w.writer) catch {
+            if (@hasDecl(F.Value, "Schema")) if (F.Value.Schema.overflow(value.v)) |o| return self.tooLong(F, o);
+            return error.OutOfMemory;
+        };
+        return w.written();
+    }
+
+    /// How many bytes `value` is as its family stores it.
+    pub fn encodedLen(self: *View, comptime F: type, value: F.Value) error{Unencodable}!usize {
+        return F.Value.Schema.encodedSize(value.v) catch return self.tooLong(F, F.Value.Schema.overflow(value.v) orelse .{ .field = "a field", .size = 0, .limit = 0 });
+    }
+
+    fn tooLong(self: *View, comptime F: type, o: schema.Overflow) error{Unencodable} {
+        self.store.too_long = .init(F.NAME, F.Value.Schema, o);
+        return error.Unencodable;
     }
 
     pub fn get(self: *View, comptime F: type, k: []const u8) ApplyError!?F.Value {
@@ -391,9 +414,8 @@ pub const View = struct {
 
     pub fn put(self: *View, comptime F: type, k: []const u8, value: F.Value) ApplyError!void {
         self.check(F.ID, k);
-        var w: std.Io.Writer.Allocating = .init(self.arena);
-        value.encode(&w.writer) catch return error.OutOfMemory;
-        try self.stage(.{ .fam = F.ID, .key = try self.arena.dupe(u8, k), .value = w.written() });
+        const bytes = try self.encoded(F, value);
+        try self.stage(.{ .fam = F.ID, .key = try self.arena.dupe(u8, k), .value = bytes });
     }
 
     pub fn delete(self: *View, comptime F: type, k: []const u8) ApplyError!void {

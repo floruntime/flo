@@ -126,6 +126,8 @@ pub const workflow = struct {
     pub const parser = @import("workflow/parser.zig");
     pub const definition = @import("workflow/definition.zig");
     pub const types = @import("workflow/types.zig");
+    pub const runs_machine = @import("workflow/runs_machine.zig");
+    pub const defs_machine = @import("workflow/defs_machine.zig");
 };
 
 // =============================================================================

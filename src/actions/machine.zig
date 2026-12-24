@@ -541,7 +541,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
             // budget full: a direct invoke refused, a call's told over_quota
             // and asking again later, as at the quota. Judged on its
             // reserve; charged once admitted.
-            const r = try invokeReserveOf(view.arena, p);
+            const r = reserveAt(p.action, p.run, try view.encodedLen(Runs, .{ .v = endedMost(p) }));
             if (try run_share.verdict(view, .of(p.ns), r, if (call) .call else .start)) |o| {
                 if (!call) return run_share.refuse(out, view, o);
                 try view.rollback(mark);
@@ -990,10 +990,8 @@ fn endRun(view: *View, ns: NamespaceId, id: []const u8, run: *Run.Value, status:
 /// change.
 fn completedBytes(view: *View, ns: NamespaceId, rk: []const u8, id: []const u8, run: *const Run.Value) ApplyError!u64 {
     const charge = run_share.recordCharge;
-    var w: std.Io.Writer.Allocating = .init(view.arena);
-    (Stored(Run){ .v = run.* }).encode(&w.writer) catch return error.OutOfMemory;
     var ab: RunAtBuf = undefined;
-    var total = charge(rk.len, w.written().len);
+    var total = charge(rk.len, try view.encodedLen(Runs, .{ .v = run.* }));
     total += charge((try idKey(view, ns, runAtKey(&ab, run.action, msOf(run.created_ns), id))).len, 0);
     total += charge((try idKey(view, ns, endedAtKey(&ab, run.action, msOf(run.completed_ns), id))).len, 0);
     return total + hm.endedRowCharge(run.action, id);
@@ -1013,10 +1011,8 @@ fn countEnded(view: *View, ns: NamespaceId, rk: []const u8, id: []const u8, run:
 /// what the invoke knows, a request key of `ae.MAX_REQUEST_KEY` at most,
 /// and previews of its outcome, result and error; its places in its
 /// action's lists; and its ended history row.
-pub fn invokeReserveOf(a: std.mem.Allocator, p: ae.Invoke.Value) error{OutOfMemory}!u64 {
-    var w: std.Io.Writer.Allocating = .init(a);
-    (Stored(Run){ .v = endedMost(p) }).encode(&w.writer) catch return error.OutOfMemory;
-    return reserveAt(p.action, p.run, w.written().len);
+pub fn invokeReserveOf(p: ae.Invoke.Value) schema.EncodeError!u64 {
+    return reserveAt(p.action, p.run, try Run.encodedSize(endedMost(p)));
 }
 
 comptime {
@@ -2915,7 +2911,7 @@ test "actions machine: past its namespace's limit a direct invoke is refused mem
     // limit, the whole budget, has no room for one more until it deletes.
     const own = completedOf(&t, .default);
     const direct: ae.Invoke.Value = .{ .ns = DEFAULT, .action = "send", .run = "d0", .input = "", .labels = null, .source = .direct, .caller_run = null, .caller_workflow = null };
-    const r_direct = try invokeReserveOf(arena.allocator(), direct);
+    const r_direct = try invokeReserveOf(direct);
     try settings.bindForTest(&t.store, (own + r_direct - 1) * 1000 / run_share.RUN_SHARE_PERMILLE);
     const rf = (try t.apply(.action_invoke, direct, 30 * ms)).refused().?;
     try testing.expectEqual(Reason.memory_share, rf.refusal.reason);
