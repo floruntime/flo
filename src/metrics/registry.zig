@@ -1115,7 +1115,7 @@ pub const ShardMetrics = struct {
 
     /// Labels for `connections_paused`: the shard's wait reasons, in order,
     /// then paused for unsent answers.
-    pub const PAUSE_REASONS = [_][]const u8{ "in_flight", "blocking_reads", "reply_capacity", "inbox", "namespace_ask", "unsent_answers" };
+    pub const PAUSE_REASONS = [_][]const u8{ "in_flight", "blocking_reads", "reply_capacity", "inbox", "namespace_ask", "earlier_write", "unsent_answers" };
 
     pub const CrossShardClass = enum(u2) { client_forward, engine, gather };
     pub const ReadMissOp = enum(u1) { stream_read, ts_read };
@@ -2538,7 +2538,7 @@ test "registry: register and export stream metrics" {
 
 test "registry: paused connections are exported by what they wait for" {
     var sm = ShardMetrics.init(3);
-    sm.setConnectionsPaused(.{ 1, 2, 3, 4, 5, 6 });
+    sm.setConnectionsPaused(.{ 1, 2, 3, 4, 5, 6, 7 });
     // Every shard metric, with room for more.
     var buf: [16384]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);

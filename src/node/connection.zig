@@ -323,6 +323,9 @@ pub const Connection = struct {
     pacing_off: bool = false,
     /// Queued on the shard's resume list; keeps it to one entry.
     resume_queued: bool = false,
+    /// Queued as its head's wait is over: that request runs alone, ahead of
+    /// all that is queued (`Shard.runResumed`).
+    head_alone: bool = false,
     /// The client closed its side: it is answered what it is owed, never
     /// read again, and closed (`Shard.notePeerClosed`). `peer_closed_at_ms`
     /// is when, on the monotonic clock, written once.
@@ -373,6 +376,17 @@ pub const Connection = struct {
     /// line (`Shard.holdForward`), when it next can — after a pause for its
     /// unsent answers, too, for it kept its place.
     has_turn: bool = false,
+    /// The write its head waited behind has applied: it waits behind no
+    /// other. Until the head goes.
+    order_met: bool = false,
+    /// The write its head waits behind didn't apply in time: the head is
+    /// refused, and nothing behind it for that.
+    refuse_head: bool = false,
+    /// The write such a head last waited behind, by log index, and how far
+    /// the shard had applied: what waits for no more than that, or with
+    /// nothing applied since, isn't given a wait of its own.
+    refused_index: u64 = 0,
+    refused_applied: ?u64 = null,
     /// Read interest is off for `waiting`; on again once the head goes or
     /// is refused (`Shard.processRequests`).
     reads_held: bool = false,
@@ -402,6 +416,8 @@ pub const Connection = struct {
         /// whether it writes.
         ns: u64 = 0,
         writes: bool = false,
+        /// For `earlier_write`: the write's log index.
+        index: u64 = 0,
     };
 
     pub const WaitReason = enum(u3) {
@@ -418,6 +434,9 @@ pub const Connection = struct {
         /// for `MAX_NS_NAMESPACES` others: it runs after, not before. Its
         /// target is not known until then.
         namespace_ask,
+        /// An earlier write of this connection's, to what this one names on
+        /// this shard, hasn't applied: run now, it would miss it.
+        earlier_write,
     };
 
     /// The most namespaces one connection's requests wait for at once.

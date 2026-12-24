@@ -51,6 +51,8 @@ const InboxMessage = @import("inbox.zig").Message;
 const dispatcher_mod = @import("dispatcher.zig");
 const run_mod = @import("run.zig");
 const op_class = @import("../protocol/op_class.zig");
+const op_order = @import("../protocol/op_order.zig");
+const last_writes_mod = @import("last_writes.zig");
 const table_run = @import("table_run.zig");
 const ops = @import("../protocol/ops.zig");
 const table = @import("../protocol/table.zig");
@@ -865,6 +867,40 @@ pub const Shard = struct {
     /// Set while a request's own apply runs: under sync durability its flush
     /// waits for the tick's apply pass, shared by every request read.
     hold_sync_flush: bool = false,
+    /// Set while a pass must reach its limit: the tick's apply budget
+    /// doesn't end it (`flushThrough`).
+    apply_past_budget: bool = false,
+    /// Each connection's last write to each thing here, so its later
+    /// requests don't run before it applies (`earlierWrite`).
+    last_writes: last_writes_mod.LastWrites,
+    /// Taken off the inbox and not yet run, oldest first from `batch_at`:
+    /// a drain that stops leaves them for the next, ahead of the inbox.
+    batch: [64]InboxMessage = undefined,
+    batch_at: usize = 0,
+    batch_len: usize = 0,
+    /// The first of them has given its sender's share back.
+    batch_share_back: bool = false,
+    /// Flushes made for requests behind their own writes since the last
+    /// drain began, but for the inbox's own.
+    order_flushes: u8 = 0,
+    /// Until when this drain flushes for the inbox's requests behind their
+    /// own writes: `inbox_order_ms` from when it began on the inbox.
+    inbox_order_until_ms: u64 = 0,
+    /// While a pass over this shard's own clients runs: when it stops
+    /// (`passOver`), and whether it is a short one.
+    pass_until_ms: ?u64 = null,
+    pass_short: bool = false,
+    /// The two passes' limits and the inbox's. Fields so tests can set them;
+    /// in one that doesn't, a slow machine never stops a pass.
+    pass_ms: u64 = if (builtin.is_test) 60_000 else PASS_MS,
+    pass_short_ms: u64 = PASS_SHORT_MS,
+    inbox_order_ms: u64 = INBOX_ORDER_MS,
+    /// Requests refused as an earlier write of their connection's had still
+    /// to apply (cumulative).
+    earlier_write_refused: u64 = 0,
+    earlier_write_warn_ms: u64 = 0,
+    /// Tests only: how much longer a flush that writes takes.
+    test_flush_ms: u64 = 0,
     /// Tests only: an index whose window opens with no snapshot behind it,
     /// as a test fault's entry does.
     test_bar: u64 = 0,
@@ -993,8 +1029,9 @@ pub const Shard = struct {
     /// stall check, `resumeWaiting`);
     /// their buffered requests run at the end of the tick. The end of the
     /// tick runs a swapped-out snapshot (`resume_running`), so what is
-    /// queued while it runs waits for the next tick: one entry per
-    /// connection at most, and both lists are reserved as above.
+    /// queued while it runs waits for the next tick, behind what the pass
+    /// had no time for: one live entry per connection at most, and both
+    /// lists are reserved as above.
     resume_fds: std.ArrayListUnmanaged(i32) = .empty,
     /// Reads one connection gets per event before the others' turn; the
     /// rest is read at the end of the tick. A field so tests can shrink it.
@@ -1369,6 +1406,8 @@ pub const Shard = struct {
         errdefer large_buffer.unmap(u8, read_buf);
         const parse_buf = try large_buffer.mapped(u8, MAX_REQUEST_SIZE);
         errdefer large_buffer.unmap(u8, parse_buf);
+        var last_writes = try last_writes_mod.LastWrites.init(allocator);
+        errdefer last_writes.deinit(allocator);
         const entry_buf = try large_buffer.mapped(u8, persistence_mod.MAX_PERSIST_PAYLOAD);
         errdefer large_buffer.unmap(u8, entry_buf);
         var scratch = try Scratch.init(allocator, SCRATCH_SIZE);
@@ -1747,6 +1786,7 @@ pub const Shard = struct {
             .apply_buf = apply_buf,
             .read_buf = read_buf,
             .parse_buf = parse_buf,
+            .last_writes = last_writes,
             .entry_buf = entry_buf,
             .scratch = scratch,
             .applying = false,
@@ -1819,7 +1859,10 @@ pub const Shard = struct {
     fn flushLog(self: *Shard, dl: *DurableLog) !void {
         try self.rebufferGap(dl.writer);
         const tip = dl.flushTip();
+        const written = dl.appends;
         try dl.flush(self.raft_node.commit_index);
+        const slow_ms = if (comptime build_options.test_faults) @max(self.test_flush_ms, @import("test_faults.zig").flushMs()) else self.test_flush_ms;
+        if (slow_ms > 0 and dl.appends > written) @import("stdx").time.sleep(slow_ms * std.time.ns_per_ms);
         // Flushes are reaching disk again: end the failing run.
         self.flushes_failing_since_ms = 0;
         self.flushed_index = @max(self.flushed_index, tip);
@@ -2533,6 +2576,7 @@ pub const Shard = struct {
         large_buffer.free(self.allocator, u8, self.apply_buf);
         large_buffer.unmap(u8, self.read_buf);
         large_buffer.unmap(u8, self.parse_buf);
+        self.last_writes.deinit(self.allocator);
         large_buffer.unmap(u8, self.entry_buf);
         self.scratch.deinit(self.allocator);
 
@@ -3103,7 +3147,8 @@ pub const Shard = struct {
                 const prev = shard.reentry;
                 shard.reentry = Reentry.of(conn, req.header.request_id, shard.merging_since_ms orelse nowMs(), self.auth.origin, .rerun);
                 defer shard.reentry = prev;
-                return if (home == shard.id) shard.dispatchLocal(conn, req, self.auth) else shard.forwardToShard(home, conn, req, self.auth);
+                if (home == shard.id) _ = shard.runFound(conn, req, self.auth) else shard.forwardToShard(home, conn, req, self.auth);
+                return;
             }
             var owner: ?u16 = null;
             for (bodies, 0..) |body, i| {
@@ -3122,9 +3167,62 @@ pub const Shard = struct {
             const prev = shard.reentry;
             shard.reentry = Reentry.of(conn, req.header.request_id, shard.merging_since_ms orelse nowMs(), self.auth.origin, .forward);
             defer shard.reentry = prev;
-            if (to == shard.id) shard.dispatchLocal(conn, req, self.auth) else shard.forwardToShard(to, conn, req, self.auth);
+            if (to == shard.id) _ = shard.runFound(conn, req, self.auth) else shard.forwardToShard(to, conn, req, self.auth);
         }
     };
+
+    /// Run here what `RunFind` placed on this shard. Its connection's head
+    /// was let go before any of its other requests under way were placed,
+    /// so one of those may have written since: this runs behind it. Past
+    /// the drain's flushes it is held for the tick's, and what its
+    /// connection has placed after it is held behind it; except a start,
+    /// which asks again and goes to the end.
+    ///
+    /// The gather being merged holds through the flush: every part has
+    /// answered, so nothing ends it but its caller, and its table never
+    /// moves.
+    ///
+    /// Returns whether it was answered as deferred without being parked
+    /// (`dispatchNoted`), where no dispatch around this notes it.
+    fn runFound(self: *Shard, conn: *Connection, req: proto.Request, auth: run_mod.Authorized) bool {
+        const id = req.header.request_id;
+        // Null for a proxy's: another shard's client is not held here.
+        const reentry = self.reentryFor(conn, id);
+        if (reentry) |ctx| if (!ctx.turn and conn.reentries_held > 0) {
+            self.holdReentry(conn, req, auth, @intCast(self.id), false, .earlier_write);
+            return false;
+        };
+        if (self.earlierWrite(conn.replyTo(), req, false)) |index| {
+            if (self.dispatching == null and self.applyCanMove() and self.order_flushes < ORDER_FLUSHES_MAX) {
+                self.order_flushes += 1;
+                // Marked by a part's answer, for this client's alone: the
+                // flush answers others.
+                const stale = proto.answering_stale;
+                proto.answering_stale = false;
+                defer proto.answering_stale = stale;
+                self.flushThrough(index);
+            }
+            // One of the answers may have found this client gone.
+            if (conn.closing) return false;
+            if (!self.appliedThrough(index)) {
+                if (reentry != null and !self.applyStopped() and !self.syncFlushFailing()) {
+                    self.holdReentry(conn, req, auth, @intCast(self.id), false, .earlier_write);
+                } else {
+                    self.noteEarlierWriteRefused();
+                    self.sendRefusal(conn, id, .overloaded, EARLIER_WRITE);
+                }
+                return false;
+            }
+        }
+        if (self.dispatching != null) {
+            self.dispatchLocal(conn, req, auth);
+            return false;
+        }
+        self.dispatching = .{ .reply_to = conn.replyTo(), .request_id = id };
+        defer self.dispatching = null;
+        self.dispatchLocal(conn, req, auth);
+        return self.dispatching.?.answered_deferred;
+    }
 
     const RUN_ID_TAKEN = "conflict: a run of another workflow has this id in this namespace; choose another";
     const RUN_ID_AMBIGUOUS = "conflict: runs of more than one workflow hold this id in this namespace, so it names none of them; choose run ids unique in a namespace";
@@ -3290,12 +3388,22 @@ pub const Shard = struct {
         // nothing first.
         if (table.isOp(req.header.op_code) and !table_run.decodes(req)) return null;
         if ((req.getBlockMs() orelse 0) > waiter_pool_mod.MAX_BLOCK_MS) return null;
-        const to: ForwardTo = self.forwardTarget(req) orelse if (blockingWait(req) != null) .{ .target = @intCast(self.id), .blocking = true } else return null;
+        const there = self.forwardTarget(req);
+        // Run here, or a run asked for here first and then on every shard:
+        // behind what its connection wrote here. Another shard looks at its
+        // own when it runs it.
+        if (!conn.order_met and self.raft_node.last_applied < self.raft_node.log.lastIndex()) {
+            const unplaced = self.runIdUnplaced(req) or self.startChoosesRunId(req) != null;
+            if (unplaced or there == null or there.?.target == self.id) if (self.earlierWrite(conn.replyTo(), req, unplaced)) |index|
+                return .{ .target = @intCast(self.id), .blocking = false, .reason = .earlier_write, .index = index };
+        }
+        const to: ForwardTo = there orelse if (blockingWait(req) != null) .{ .target = @intCast(self.id), .blocking = true } else return null;
         var why = self.stillWaits(conn, to, null);
-        // Behind connections already waiting for this target, unless this
-        // is the one request `resumeWaiting` let this connection send: room
-        // goes round, a request at a time.
-        if (why == null and !conn.has_turn and self.queued[@intFromBool(to.blocking)][to.target] > 0) why = .reply_capacity;
+        // Behind connections already waiting for this target, and those
+        // resumed that have yet to run, unless this is the one request
+        // `resumeWaiting` let this connection send: room goes round, a
+        // request at a time.
+        if (why == null and !conn.has_turn and (self.queued[@intFromBool(to.blocking)][to.target] > 0 or self.headLeft())) why = .reply_capacity;
         return .{ .target = to.target, .blocking = to.blocking, .reason = why orelse return null };
     }
 
@@ -3528,7 +3636,13 @@ pub const Shard = struct {
         if (req.ns_id == .invalid and namespaced(req.header.op_code) and needsNamespaceId(req))
             return self.sendRefusal(conn, req.header.request_id, .no_namespace, NO_NAMESPACE);
         if (internal_from_client) return answerUnknownOp(@ptrCast(self), @ptrCast(conn), req.header.request_id, req.header.op_code);
+        const before = self.raft_node.log.lastIndex();
+        // Read first: a request run again from inside this one takes the proxy.
+        // It has bytes of its own, and `parse_buf` is refilled only by the
+        // tick's loop, so `req` still reads as it did.
+        const reply_to = conn.replyTo();
         self.dispatcher.dispatch(auth, @ptrCast(self), @ptrCast(conn), req);
+        if (writes) self.noteLastWrite(reply_to, req, before);
     }
 
     /// A write whose namespace this node doesn't know: shard 0 creates it,
@@ -3757,7 +3871,7 @@ pub const Shard = struct {
         return conn.head_since_ms orelse now;
     }
 
-    const REENTRIES_FULL: proto.Refusal = .{ .reason = .shard_busy, .ran = .no, .message = "overloaded: too many requests are waiting here for room on other shards; this request was not run — retry" };
+    const REENTRIES_FULL: proto.Refusal = .{ .reason = .shard_busy, .ran = .no, .message = "overloaded: too many requests are waiting here for room on other shards, or for writes to apply; this request was not run — retry" };
     const SHARE_SPENT = "overloaded: shard {d} has not drained this shard's share of its inbox; this request was not run — back off and retry";
 
     /// What a request running again waits for before it can go to `target`,
@@ -3767,7 +3881,9 @@ pub const Shard = struct {
     /// is resumed with its turn.
     fn reentryWaits(self: *Shard, conn: *Connection, target: u16, blocking: bool, ctx: Reentry) ?Connection.WaitReason {
         if (!ctx.turn) {
-            if (conn.reentries_held > 0) return .inbox;
+            // For its connection's order, not `target`'s room: no one
+            // else is to line up behind it.
+            if (conn.reentries_held > 0) return .earlier_write;
             if (self.queued[@intFromBool(blocking)][target] > 0) return .reply_capacity;
         }
         if (blocking and self.blockingOut(conn) >= Connection.MAX_BLOCKING_IN_FLIGHT) return .blocking_reads;
@@ -3779,7 +3895,8 @@ pub const Shard = struct {
         return if (mailbox.hasShare(@intCast(self.id))) null else .inbox;
     }
 
-    /// Hold `req`, running again, until `target` has room for it. It stays
+    /// Hold `req`, running again, until `target` has room for it, or, with
+    /// this shard as the target, until what it waits for applies. It stays
     /// one of its connection's requests in flight, and its connection reads
     /// nothing more until it goes.
     fn holdReentry(self: *Shard, conn: *Connection, req: proto.Request, auth: ?run_mod.Authorized, target: u16, blocking: bool, why: Connection.WaitReason) void {
@@ -3856,6 +3973,13 @@ pub const Shard = struct {
             }
             if (conn.closing) continue; // dropped as it closes
             if (std.mem.indexOfScalar(i32, stuck[0..n_stuck], e.fd) != null) continue;
+            if (e.target == self.id) {
+                if (!self.resumeFound(conn, e, now)) {
+                    stuck[n_stuck] = e.fd;
+                    n_stuck += 1;
+                }
+                continue;
+            }
             const class: reply_pool_mod.Class = if (e.blocking) .blocking else .ordinary;
             const slots = &slot_room[@backingInt(class)][e.target];
             const inbox = &inbox_room[e.target];
@@ -3866,11 +3990,23 @@ pub const Shard = struct {
             // what room doesn't show (its connection's blocking reads, a
             // gather's slots) would otherwise run every tick.
             if (now -| e.since_ms >= ASK_WAIT_MS) {
-                self.refuseReentry(conn, e, if (slots.* <= 0) .target_busy else if (inbox.* <= 0) .share_spent else if (e.blocking and self.blockingOut(conn) >= Connection.MAX_BLOCKING_IN_FLIGHT) .blocking_reads else .target_busy);
+                const reads_out = e.blocking and self.blockingOut(conn) >= Connection.MAX_BLOCKING_IN_FLIGHT;
+                // Held for its connection's order, its target's room never
+                // asked for: that shard isn't to blame.
+                if (!e.counted and !reads_out) {
+                    self.refuseBehindWrite(conn, e);
+                    continue;
+                }
+                self.refuseReentry(conn, e, if (slots.* <= 0) .target_busy else if (inbox.* <= 0) .share_spent else if (reads_out) .blocking_reads else .target_busy);
                 continue;
             }
             if (slots.* <= 0 or inbox.* <= 0) {
                 if (inbox.* <= 0) mailbox.wantShare(@intCast(self.id));
+                // Held for its connection's order until now.
+                if (!e.counted) {
+                    e.counted = true;
+                    self.queued[@intFromBool(e.blocking)][e.target] += 1;
+                }
                 stuck[n_stuck] = e.fd;
                 n_stuck += 1;
                 continue;
@@ -3882,6 +4018,35 @@ pub const Shard = struct {
                 n_stuck += 1;
             }
         }
+    }
+
+    /// Run `e`, held for a write of its connection's here, unless what it
+    /// waits for still can't apply. False while it stays held.
+    fn resumeFound(self: *Shard, conn: *Connection, e: *reentry_mod.Entry, now: u64) bool {
+        if (now -| e.since_ms >= ASK_WAIT_MS) {
+            // It had the wait: its connection's next head gets none of its
+            // own before something applies.
+            conn.refused_applied = self.raft_node.last_applied;
+            self.refuseBehindWrite(conn, e);
+            return true;
+        }
+        // Where apply stopped or the disk refuses, it runs to be told so.
+        if (!self.applyCanMove() and !self.applyStopped() and !self.syncFlushFailing()) return false;
+        // What it writes, or waits for, applies at the next tick's flush.
+        self.more_work = true;
+        return self.runReentry(conn, e);
+    }
+
+    /// `e` waited too long behind what its connection sent before it:
+    /// refused, not run.
+    fn refuseBehindWrite(self: *Shard, conn: *Connection, e: *reentry_mod.Entry) void {
+        const bytes = self.unholdReentry(e, conn);
+        defer self.allocator.free(bytes);
+        const req = proto.Request.parse(bytes) catch unreachable; // serialized here
+        self.noteEarlierWriteRefused();
+        self.sendRefusal(conn, req.header.request_id, .overloaded, EARLIER_WRITE);
+        self.flushToClient(conn.fd);
+        if (conn.reentries_held == 0) self.queueResume(conn.fd, conn);
     }
 
     /// Run `e` again with its turn. False when it was held again (it keeps
@@ -3906,7 +4071,9 @@ pub const Shard = struct {
         switch (kind) {
             // Authorized again as it was where it came from.
             .forward => switch (run_mod.authorize(conn.principal, ctx.origin, req)) {
-                .ok => |auth| self.forwardToShard(target, conn, req, auth),
+                .ok => |auth| if (target == self.id) {
+                    answered_deferred = self.runFound(conn, req, auth);
+                } else self.forwardToShard(target, conn, req, auth),
                 .refused => |r| self.sendRefusal(conn, req.header.request_id, r.status, r.refusal),
             },
             .rerun => answered_deferred = self.dispatchNoted(conn, req, ctx.origin),
@@ -4301,6 +4468,197 @@ pub const Shard = struct {
         }
     }
 
+    // ─── A connection's requests in order ────────────────────────────────
+
+    /// What a request names here, for the order it runs in.
+    const Asked = struct {
+        name: ?last_writes_mod.Name,
+        waits: op_order.Waits,
+        marks: op_order.Marks,
+        /// The run a start chose the id of: named too, and changed.
+        run: ?last_writes_mod.Name = null,
+    };
+
+    fn askedOf(req: proto.Request) ?Asked {
+        const o = op_order.of(req.header.op_code) orelse return null;
+        var a: Asked = .{
+            .name = if (o.on == .none or req.key.len == 0) null else .{ .ns = req.ns_id, .on = o.on, .bytes = req.key },
+            .waits = o.waits,
+            .marks = o.marks,
+        };
+        switch (@as(proto.OpCode, @fromBackingInt(req.header.op_code))) {
+            // Hashed to a partition by the stream's count.
+            .stream_append => if (req.findOption(.partition) == null and req.findOption(.partition_key) != null) {
+                a.waits = .changes;
+            },
+            .workflow_start => if (WorkflowHandler.startChosenRunId(req.value)) |rid| {
+                a.run = .{ .ns = req.ns_id, .on = .workflow_run, .bytes = rid };
+            },
+            // In a transaction a write is checked against the state it reads.
+            else => if (o.on == .kv and o.waits != .all and table_run.txnId(req) != null) {
+                a.waits = .all;
+            },
+        }
+        return a;
+    }
+
+    /// The index that must apply here before `req`, from `reply_to`, runs:
+    /// its connection sent a write to the same thing before it, which hasn't
+    /// applied. Null when it may run now. With `unplaced`, it is taken to
+    /// name nothing: this shard doesn't know yet which run it is for.
+    ///
+    /// Null too for one `dispatchLocal` refuses whatever has applied: only
+    /// it says why, and a retry wouldn't help.
+    fn earlierWrite(self: *const Shard, reply_to: ReplyTo, req_in: proto.Request, unplaced: bool) ?u64 {
+        const applied = self.raft_node.last_applied;
+        // Nothing is unapplied: nearly always so, but under sync durability.
+        if (applied >= self.raft_node.log.lastIndex()) return null;
+        if (!unplaced and (self.offline != null or (self.halted != null and requestWrites(req_in)))) return null;
+        const who = last_writes_mod.Who.of(reply_to) orelse return null;
+        var req = req_in;
+        if (req.ns_id == .invalid) req.ns_id = self.namespaceIdOf(req);
+        const a = askedOf(req) orelse return null;
+        var index = self.last_writes.wait(if (unplaced) null else a.name, if (unplaced) .all else a.waits, who, applied);
+        if (a.run) |r| if (self.last_writes.wait(r, .all, who, applied)) |at| {
+            index = @max(index orelse 0, at);
+        };
+        const at = index orelse return null;
+        return if (self.appliedThrough(at)) null else at;
+    }
+
+    /// Whether `index` has applied, or was cut off the log's end since it
+    /// was noted.
+    fn appliedThrough(self: *const Shard, index: u64) bool {
+        return self.raft_node.last_applied >= @min(index, self.raft_node.log.lastIndex());
+    }
+
+    /// `req`, from `reply_to`, ran, and what it proposed is past `before`: its
+    /// connection's later requests to the same thing run behind it.
+    fn noteLastWrite(self: *Shard, reply_to: ReplyTo, req: proto.Request, before: u64) void {
+        const last = self.raft_node.log.lastIndex();
+        const applied = self.raft_node.last_applied;
+        if (last <= before or applied >= last) return;
+        const who = last_writes_mod.Who.of(reply_to) orelse return;
+        const a = askedOf(req) orelse return;
+        self.last_writes.note(a.name, a.marks, who, last, applied);
+        if (a.run) |r| self.last_writes.note(r, .changes, who, last, applied);
+    }
+
+    /// Whether the disk refuses what sync durability waits for: the tick
+    /// tries again, no request does.
+    fn syncFlushFailing(self: *const Shard) bool {
+        return self.durability == .sync and self.flushes_failing_since_ms != 0;
+    }
+
+    /// Whether what isn't applied stays so until an operator acts, or a
+    /// restart: no request waits for that.
+    fn applyStopped(self: *const Shard) bool {
+        return self.halted != null or self.offline != null or self.replica.diverged;
+    }
+
+    /// Whether the head behind the write at `index` is refused now: it had
+    /// its wait, or none it could have would end differently.
+    fn refusesHead(self: *const Shard, conn: *const Connection, index: u64) bool {
+        if (conn.refuse_head or self.syncFlushFailing() or self.applyStopped()) return true;
+        // Requests sent together behind such writes would otherwise wait
+        // `ASK_WAIT_MS` each, one after the other. Past the log's end, the
+        // index refused for was cut, and another write may be given it.
+        const waited_for = conn.refused_index <= self.raft_node.log.lastIndex() and index <= conn.refused_index;
+        return waited_for or conn.refused_applied == self.raft_node.last_applied;
+    }
+
+    /// Whether a flush now lets committed entries apply.
+    fn applyCanMove(self: *const Shard) bool {
+        return !self.applying and !self.applyStopped() and !self.read_blocked and self.snapshot_window == null and !self.gapHeld() and !self.syncFlushFailing();
+    }
+
+    /// Flush what the log holds and apply up to `index`, whatever the tick
+    /// has left of its apply budget. Never from inside a handler or an
+    /// apply: it answers other clients, through the proxies.
+    fn flushThrough(self: *Shard, index: u64) void {
+        std.debug.assert(!self.applying and self.dispatching == null and !self.hold_sync_flush);
+        self.apply_past_budget = true;
+        defer self.apply_past_budget = false;
+        _ = self.applyThrough(index);
+        // Committed with it and past `index`: the loop doesn't sleep on it.
+        if (self.raft_node.commit_index > self.raft_node.last_applied and self.applyCanMove()) self.apply_behind = true;
+    }
+
+    /// Unapplied entries, and their bytes, at which a flush doesn't wait for
+    /// the tick's: well below where the log refuses a proposal
+    /// (`raft_node_mod.MAX_OUTSTANDING`, `PROPOSAL_BYTES`), so a burst of
+    /// writes in one tick isn't refused for sharing its flush.
+    const EARLY_FLUSH_ENTRIES: u64 = raft_node_mod.MAX_OUTSTANDING / 2;
+    const EARLY_FLUSH_BYTES: u64 = 6 << 20;
+
+    /// Flush now if the log fills with what only a flush lets apply. Called
+    /// between requests.
+    fn flushEarly(self: *Shard) void {
+        if (self.earlyFlushDue()) self.flushThrough(self.raft_node.log.lastIndex());
+    }
+
+    /// Whether the log is that full, and a flush now would let it apply.
+    fn earlyFlushDue(self: *const Shard) bool {
+        if (self.durability != .sync) return false;
+        const raft = self.raft_node;
+        const last = raft.log.lastIndex();
+        if (last -| raft.last_applied < EARLY_FLUSH_ENTRIES and raft.pendingBytes() < EARLY_FLUSH_BYTES) return false;
+        // With voters to hear from, a flush alone applies nothing.
+        return raft.durable_index < last and raft.voterPeers() == 0 and self.applyCanMove();
+    }
+
+    // ─── The time this shard's own clients get in a tick ─────────────────
+
+    /// How long each of a tick's two passes over this shard's own clients
+    /// may take: the reactor's events, and the connections queued to run at
+    /// its end. The inbox runs between them, so other shards' requests wait
+    /// for two of these at most, however much the clients here send. Those
+    /// a pass has no time for are queued, never refused. One request is
+    /// never cut short.
+    const PASS_MS: u64 = 100;
+    /// While the inbox's last drain left requests behind, those are what
+    /// the time goes to.
+    const PASS_SHORT_MS: u64 = 5;
+    /// How long a drain goes on flushing for the inbox's requests that are
+    /// behind their own writes; one after that waits for the tick's flush.
+    const INBOX_ORDER_MS: u64 = 100;
+
+    fn beginPass(self: *Shard) void {
+        self.pass_short = self.batch_at < self.batch_len;
+        self.pass_until_ms = nowMs() + if (self.pass_short) self.pass_short_ms else self.pass_ms;
+    }
+
+    fn endPass(self: *Shard) void {
+        self.pass_until_ms = null;
+        self.pass_short = false;
+    }
+
+    /// Whether the pass running is to stop. A short one makes no early
+    /// flush, so it stops where one is due: the drain's or the tick's own
+    /// lets those writes apply. Never so outside a pass.
+    fn passOver(self: *const Shard) bool {
+        const until = self.pass_until_ms orelse return false;
+        return nowMs() >= until or (self.pass_short and self.earlyFlushDue());
+    }
+
+    const EARLIER_WRITE: proto.Refusal = .{ .reason = .earlier_write, .ran = .no, .message = "overloaded: an earlier write of this connection's, which this request might have to see, has not applied yet; this request was not run — retry" };
+
+    /// Count a request refused for its connection's earlier write, and say
+    /// so at most once an interval.
+    fn noteEarlierWriteRefused(self: *Shard) void {
+        self.earlier_write_refused += 1;
+        const now = nowMs();
+        if (now -| self.earlier_write_warn_ms < WARN_INTERVAL_MS) return;
+        self.earlier_write_warn_ms = now;
+        log.warn("shard {d}: refused a request sent behind a write of its connection's that has not applied ({d} refused so far; applied {d}, committed {d}, last {d})", .{ self.id, self.earlier_write_refused, self.raft_node.last_applied, self.raft_node.commit_index, self.raft_node.log.lastIndex() });
+    }
+
+    /// Flushes one tick makes for requests behind their own writes, by
+    /// replies or what was held; past it the rest wait for the tick's own.
+    /// The inbox has its own allowance (`INBOX_ORDER_MS`), or replies could
+    /// leave it none; with voters to hear from it shares this one.
+    const ORDER_FLUSHES_MAX = 4;
+
     // ─── Inbox draining ──────────────────────────────────────────────────
 
     /// Take the mailbox (called each reactor tick): the wakes, every reply,
@@ -4308,7 +4666,9 @@ pub const Shard = struct {
     /// not starve the shard's I/O and Raft heartbeats. What is left keeps the
     /// next tick from sleeping (`Mailbox.prepareSleep`). Replies go first and
     /// in full: each was reserved before its request was sent, so the ring
-    /// holds no more than this shard asked for.
+    /// holds no more than this shard asked for. A request behind its own
+    /// connection's unapplied write may stop the drain: it and what was
+    /// taken with it go first in the next one.
     pub fn drainInbox(self: *Shard) usize {
         const flags = self.mailbox.wake.take();
         // First, before replies and forwards: they authorize against it.
@@ -4317,6 +4677,10 @@ pub const Shard = struct {
         if (flags & mailbox_mod.Flag.action_invoked.bit() != 0) ActionsHandler.wakeFromPeer(self);
         if (flags & mailbox_mod.Flag.stream_disk_read.bit() != 0) self.streamDiskReadsBack();
 
+        // One allowance for what the replies place here and for what is
+        // held for this tick's apply; the inbox has its own, unless there
+        // are voters.
+        self.order_flushes = 0;
         var buf: [64]InboxMessage = undefined;
         while (true) {
             const count = self.mailbox.replies.drain(&buf);
@@ -4325,19 +4689,14 @@ pub const Shard = struct {
         }
 
         const inbox = &self.mailbox.inbox;
+        self.inbox_order_until_ms = nowMs() + self.inbox_order_ms;
         var total: usize = 0;
-        while (total < inbox.capacity) {
-            const count = inbox.drain(buf[0..@min(buf.len, inbox.capacity - total)]);
-            if (count == 0) break;
-            for (buf[0..count]) |msg| {
-                if (self.mailbox.returnShare(msg)) {
-                    if (self.peer_mailboxes) |peers| peers[msg.src_shard].wake.set(.share_returned);
-                }
-                self.handleInboxMessage(msg);
-                total += 1;
-            }
+        while (self.runBatch(&total) and total < inbox.capacity) {
+            self.batch_at = 0;
+            self.batch_len = inbox.drain(self.batch[0..@min(self.batch.len, inbox.capacity - total)]);
+            if (self.batch_len == 0) break;
         }
-        const left = inbox.pending();
+        const left = inbox.pending() + (self.batch_len - self.batch_at);
 
         self.inbox_messages_processed += total;
         if (self.shard_metrics) |sm| {
@@ -4345,6 +4704,30 @@ pub const Shard = struct {
             sm.setInboxPending(left);
         }
         return total;
+    }
+
+    /// Run what was taken off the inbox, counting it into `total`. False
+    /// when one must wait for the tick's flush: it and those after it stay.
+    fn runBatch(self: *Shard, total: *usize) bool {
+        while (self.batch_at < self.batch_len) {
+            const msg = self.batch[self.batch_at];
+            if (!self.batch_share_back and self.mailbox.returnShare(msg)) {
+                if (self.peer_mailboxes) |peers| peers[msg.src_shard].wake.set(.share_returned);
+            }
+            self.batch_share_back = false;
+            if (msg.tag == .forward_request) {
+                if (self.runForwardedRequest(msg) == .wait) {
+                    self.batch_share_back = true;
+                    return false;
+                }
+            } else self.handleInboxMessage(msg);
+            // Past it only now, as one that waits stays. A shutdown message
+            // only sets a flag, so what is left is refused once this has
+            // returned, and never the one just run.
+            self.batch_at += 1;
+            total.* += 1;
+        }
+        return true;
     }
 
     fn handleInboxMessage(self: *Shard, msg: InboxMessage) void {
@@ -4367,7 +4750,7 @@ pub const Shard = struct {
             },
             .channel => self.channelFrame(msg),
             .reply => self.deliverReply(msg),
-            .forward_request => self.runForwardedRequest(msg),
+            .forward_request => unreachable, // `runBatch` runs it; no reply is one
             .cancel_reads => {
                 const fd: i32 = @bitCast(@as(u32, @truncate(msg.sequence)));
                 const conn_id: u32 = @truncate(msg.sequence >> 32);
@@ -4542,11 +4925,16 @@ pub const Shard = struct {
     /// are then shipped back to the owner via `deliverDeferred`. Waiter-based
     /// (blocking) responses use the address captured at registration time
     /// and round-trip through `deliverDeferred`.
-    fn runForwardedRequest(self: *Shard, msg: InboxMessage) void {
-        const ptr = msg.payload_ptr orelse return;
+    ///
+    /// `.wait` when it is behind a write of its own connection's and this
+    /// drain's time for flushes is up: it did not run, and `msg` is still
+    /// whole.
+    fn runForwardedRequest(self: *Shard, msg: InboxMessage) enum { done, wait } {
+        const ptr = msg.payload_ptr orelse return .done;
         const data: [*]u8 = @ptrCast(ptr);
-        defer if (msg.payload_len > 0) self.allocator.free(data[0..msg.payload_len]);
-        if (msg.payload_len == 0) return;
+        var waits = false;
+        defer if (!waits and msg.payload_len > 0) self.allocator.free(data[0..msg.payload_len]);
+        if (msg.payload_len == 0) return .done;
 
         const bytes = data[0..msg.payload_len];
         const fd: i32 = @bitCast(@as(u32, @truncate(msg.sequence)));
@@ -4563,8 +4951,27 @@ pub const Shard = struct {
             // the server's, not the client's.
             const serialized = proto.Response.serializeRefusal(.internal_error, request_id, proto.notRun("internal error: another shard could not read this request"), &err_buf);
             self.deliverDeferred(reply_to, serialized);
-            return;
+            return .done;
         };
+
+        if (self.earlierWrite(reply_to, req, false)) |index| {
+            if (self.applyCanMove()) {
+                // With voters to hear from, a flush alone applies nothing
+                // and the request is refused after it: a few are enough.
+                const voters = self.raft_node.voterPeers() > 0;
+                if (if (voters) self.order_flushes >= ORDER_FLUSHES_MAX else nowMs() >= self.inbox_order_until_ms) {
+                    waits = true;
+                    return .wait;
+                }
+                if (voters) self.order_flushes += 1;
+                self.flushThrough(index);
+            }
+            if (!self.appliedThrough(index)) {
+                self.noteEarlierWriteRefused();
+                self.deliverDeferredRefusal(reply_to, req.header.request_id, .overloaded, EARLIER_WRITE);
+                return .done;
+            }
+        } else self.flushEarly();
 
         const proxy = self.forward_proxy;
         loadProxy(proxy, reply_to);
@@ -4573,8 +4980,11 @@ pub const Shard = struct {
         proxy.recordRequest();
         const answered_deferred = self.dispatchNoted(proxy, req, .shard);
         // As after a client's own request: what it proposed on its own
-        // account applies before the next.
+        // account applies before the next, and under sync durability its
+        // flush waits for the tick's, shared by every request drained.
+        self.hold_sync_flush = true;
         _ = self.applyCommitted();
+        self.hold_sync_flush = false;
 
         // Pull any queued direct response off the proxy and ship the bytes
         // back to the owner. If the handler deferred the response (e.g. a
@@ -4590,6 +5000,7 @@ pub const Shard = struct {
             const serialized = proto.Response.serializeRefusal(.internal_error, req.header.request_id, proto.unclassified(.internal_error, self.noAnswer(req)), &err_buf);
             self.deliverDeferred(reply_to, serialized);
         }
+        return .done;
     }
 
     /// Ready a proxy to run a request whose answer goes to `reply_to`. The
@@ -5237,6 +5648,17 @@ pub const Shard = struct {
         const origin: run_mod.Origin = if (f.admin) .held_admin else .held;
         self.dropForward(f);
         defer self.allocator.free(bytes);
+        // Only here, not in `runHeld`: an await run again comes from inside
+        // an apply, and ran behind its connection's writes the first time.
+        if (proto.Request.parse(bytes)) |req| {
+            if (self.earlierWrite(reply_to, req, false)) |index| {
+                if (self.applyCanMove()) self.flushThrough(index);
+                if (!self.appliedThrough(index)) {
+                    self.noteEarlierWriteRefused();
+                    return self.deliverDeferredRefusal(reply_to, request_id, .overloaded, EARLIER_WRITE);
+                }
+            } else self.flushEarly();
+        } else |_| {}
         self.runHeld(bytes, reply_to, request_id, origin);
     }
 
@@ -7265,7 +7687,7 @@ pub const Shard = struct {
             if (wr.busy()) wr.reap(nowMs());
         }
         const w = &(self.snapshot_window orelse return self.advanceSnapshot());
-        if (self.halted != null or self.offline != null or self.replica.diverged) {
+        if (self.applyStopped()) {
             log.warn("shard {d}: dropped the snapshot at bar {d}: the shard stopped applying", .{ self.id, w.s });
             self.endSnapshot(w, .dropped);
             self.snapshot_window = null;
@@ -7421,7 +7843,7 @@ pub const Shard = struct {
         self.apply_behind = false;
         drain: while (true) {
             while (raft.last_applied < @min(raft.commit_index, limit)) {
-                if (spent >= APPLY_PASS_NS) {
+                if (spent >= APPLY_PASS_NS and !self.apply_past_budget) {
                     self.apply_behind = true;
                     break :drain;
                 }
@@ -8382,10 +8804,13 @@ pub const Shard = struct {
         if (may_sleep) self.mailbox.wake.woke();
         if (self.shard_metrics) |sm| sm.recordReactorLoop();
 
-        // Process all I/O events
+        // Process all I/O events. Past the pass's time a client's requests
+        // are left for later; accepts, closes and writable sockets are not.
+        self.beginPass();
         for (events) |ev| {
             self.processEvent(ev);
         }
+        self.endPass();
 
         // Drain inbox each tick
         _ = self.drainInbox();
@@ -8495,7 +8920,7 @@ pub const Shard = struct {
     /// How long the next tick may sleep: 0 while there's work (counted
     /// when a due pipeline is all of it), else `sleepMs`.
     fn loopTimeoutMs(self: *Shard, slicing: bool) u32 {
-        const others = self.more_work or self.apply_behind or self.channel_behind or slicing or self.resume_fds.items.len > 0 or self.quotaWalkDue();
+        const others = self.more_work or self.batch_at < self.batch_len or self.apply_behind or self.channel_behind or slicing or self.resume_fds.items.len > 0 or self.quotaWalkDue();
         if (others) return 0;
         if (self.producers_due) {
             self.processing_unslept_ticks += 1;
@@ -8813,27 +9238,36 @@ pub const Shard = struct {
         // Stopping: what this shard would have handed back, it doesn't;
         // the next leader's expiry returns the records, counting a failure.
         self.dropHandBacks("the shard is stopping");
+        while (self.batch_at < self.batch_len) {
+            const msg = self.batch[self.batch_at];
+            self.batch_at += 1;
+            self.refuseUnrun(msg);
+        }
         var buf: [64]InboxMessage = undefined;
         while (true) {
             const count = self.mailbox.inbox.drain(&buf);
             if (count == 0) return;
-            for (buf[0..count]) |msg| switch (msg.tag) {
-                .forward_request => {
-                    const bytes = inboxPayload(msg);
-                    defer if (bytes.len > 0) self.allocator.free(bytes);
-                    const request_id: u64 = if (bytes.len >= 16) std.mem.readInt(u64, bytes[8..16], .little) else 0;
-                    const fd: i32 = @bitCast(@as(u32, @truncate(msg.sequence)));
-                    const held = msg.replySlot();
-                    const reply_to: ReplyTo = .{ .socket = .{ .shard = msg.src_shard, .fd = fd, .conn_id = @truncate(msg.sequence >> 32), .slot = held.slot, .gen = held.gen } };
-                    self.deliverDeferredRefusal(reply_to, request_id, .unavailable, proto.notRun(SHUTTING_DOWN_NOT_RUN));
-                },
-                .reply => self.deliverReply(msg),
-                .source_read, .source_page, .worker_report, .channel => {
-                    const bytes = inboxPayload(msg);
-                    if (bytes.len > 0) self.allocator.free(bytes);
-                },
-                .shutdown, .cancel_reads, .end_takes => {},
-            };
+            for (buf[0..count]) |msg| self.refuseUnrun(msg);
+        }
+    }
+
+    fn refuseUnrun(self: *Shard, msg: InboxMessage) void {
+        switch (msg.tag) {
+            .forward_request => {
+                const bytes = inboxPayload(msg);
+                defer if (bytes.len > 0) self.allocator.free(bytes);
+                const request_id: u64 = if (bytes.len >= 16) std.mem.readInt(u64, bytes[8..16], .little) else 0;
+                const fd: i32 = @bitCast(@as(u32, @truncate(msg.sequence)));
+                const held = msg.replySlot();
+                const reply_to: ReplyTo = .{ .socket = .{ .shard = msg.src_shard, .fd = fd, .conn_id = @truncate(msg.sequence >> 32), .slot = held.slot, .gen = held.gen } };
+                self.deliverDeferredRefusal(reply_to, request_id, .unavailable, proto.notRun(SHUTTING_DOWN_NOT_RUN));
+            },
+            .reply => self.deliverReply(msg),
+            .source_read, .source_page, .worker_report, .channel => {
+                const bytes = inboxPayload(msg);
+                if (bytes.len > 0) self.allocator.free(bytes);
+            },
+            .shutdown, .cancel_reads, .end_takes => {},
         }
     }
 
@@ -8846,6 +9280,11 @@ pub const Shard = struct {
     /// Whatever is still on this shard's rings once every shard has
     /// stopped: nothing will read it, so its heap copies are freed.
     fn freeUndelivered(self: *Shard) void {
+        for (self.batch[self.batch_at..self.batch_len]) |msg| {
+            const bytes = inboxPayload(msg);
+            if (bytes.len > 0) self.allocator.free(bytes);
+        }
+        self.batch_at = self.batch_len;
         var buf: [64]InboxMessage = undefined;
         for ([_]*@TypeOf(self.mailbox.inbox){ &self.mailbox.inbox, &self.mailbox.replies }) |ring| {
             while (true) {
@@ -9496,20 +9935,30 @@ pub const Shard = struct {
     /// Read data from a client socket, parse request(s), and dispatch.
     fn readFromClient(self: *Shard, fd: i32) void {
         const conn = self.getConnection(fd) orelse return;
+        // Its turn comes at the end of the tick, not ahead of the others
+        // queued. Whole requests may be left in its buffer, and they run
+        // before its end of stream is read.
+        if (conn.resume_queued) return;
         // A readable event comes when the socket changes, not while it holds
         // something (io_uring polls are multishot), and one report can cover
         // data and the client's close together. So the socket is left unread
         // only at EAGAIN, at a read of 0 (`notePeerClosed`), at a gate
         // (paused, waiting, holding reentries, peer-closed or closing; each
-        // lift queues a resume that reads again), or at the read cap with a
-        // resume queued. A short read is not one of them: the close may be
-        // queued behind it, and nothing would announce it again.
+        // lift queues a resume that reads again), or at the read cap or the
+        // end of the pass's time, with a resume queued. A short read is not
+        // one of them: the close may be queued behind it, and nothing would
+        // announce it again.
         var reads: u32 = 0;
         while (true) {
             // A readable event can still arrive after a pause (same poll batch,
             // or an interest change not yet submitted); what it would read
             // could not drain, and would look like one oversized request.
             if (conn.reads_paused or conn.closing or conn.peer_closed or conn.waiting != null or conn.reentries_held > 0) return;
+
+            // More may wait. It is read at the end of the tick, so one busy
+            // client doesn't hold the shard's others back, nor all of them
+            // the inbox.
+            if (reads >= self.reads_per_event or self.passOver()) return self.queueResume(fd, conn);
 
             // Read no more than the read buffer has room for: bytes read and
             // not kept would be requests silently lost.
@@ -9561,12 +10010,6 @@ pub const Shard = struct {
             // Every read that returned data counts, short or full: a client
             // whose bytes come a few at a time still gives way at the cap.
             reads += 1;
-            if (reads == self.reads_per_event) {
-                // More may wait. It is read at the end of the tick, so one
-                // busy client doesn't hold the shard's others back.
-                self.queueResume(fd, conn);
-                return;
-            }
         }
     }
 
@@ -9576,6 +10019,15 @@ pub const Shard = struct {
         if (conn.resume_queued) return;
         conn.resume_queued = true;
         self.resume_fds.appendAssumeCapacity(fd);
+        // Not read until its turn: its client isn't charged for that.
+        noteFrameClock(conn, nowMs());
+    }
+
+    /// Take `conn`, queued, off the resume list.
+    fn unqueueResume(self: *Shard, fd: i32, conn: *Connection) void {
+        const at = std.mem.indexOfScalar(i32, self.resume_fds.items, fd) orelse unreachable;
+        _ = self.resume_fds.orderedRemove(at);
+        conn.resume_queued = false;
     }
 
     /// Try to parse and dispatch request(s) from a connection's read buffer.
@@ -9607,7 +10059,13 @@ pub const Shard = struct {
             if (conn.closing) return;
             // Behind a request of its held for room: nothing later runs first.
             if (conn.reentries_held > 0) return self.holdReads(fd, conn);
+            // For a resumed head, `runResumed` just looked.
+            const over = !conn.head_alone and self.passOver();
+            // Before the pause is looked at: it may answer this client.
+            if (!over) self.flushEarly();
+            if (conn.closing) return;
             if (shouldPause(conn)) return self.pauseReads(fd, conn);
+            if (over) return self.queueResume(fd, conn);
             // We need contiguous bytes for parsing. Copy readable data out.
             const available = conn.read_buf.readable();
             const to_copy = @min(available, MAX_REQUEST_SIZE);
@@ -9660,7 +10118,12 @@ pub const Shard = struct {
             };
 
             const held = self.holdForward(conn, req);
-            if (held != null and conn.give_up_bytes == 0) return self.waitForward(fd, conn, held.?);
+            if (held) |w| {
+                // One behind its own write is refused alone: what is behind
+                // it may run.
+                const refuse = if (w.reason == .earlier_write) self.refusesHead(conn, w.index) else conn.give_up_bytes > 0;
+                if (!refuse) return self.waitForward(fd, conn, w);
+            }
             const waited: ?u64 = if (conn.head_since_ms) |t| nowMs() -| t else null;
 
             const consumed = header_size + req.header.payload_length;
@@ -9682,6 +10145,8 @@ pub const Shard = struct {
             // own clock at the back of the line.
             conn.head_since_ms = null;
             conn.has_turn = false;
+            conn.order_met = false;
+            conn.refuse_head = false;
 
             // If handler didn't queue any response, check if it was deferred.
             // An answer refused because the client let 4 MiB of answers pile
@@ -9698,6 +10163,8 @@ pub const Shard = struct {
 
             // Try to flush writes immediately
             self.flushToClient(fd);
+            // What is behind a resumed head runs after the others' heads.
+            if (conn.head_alone) return;
         }
     }
 
@@ -9840,8 +10307,13 @@ pub const Shard = struct {
         conn.recordRequest();
         if (self.metrics_registry) |m| m.server.recordCommand();
         if (self.shard_metrics) |sm| sm.recordCommand();
+        if (w.reason == .earlier_write) {
+            self.noteEarlierWriteRefused();
+            return self.sendRefusal(conn, req.header.request_id, .overloaded, EARLIER_WRITE);
+        }
         var msg_buf: [160]u8 = undefined;
         const message = switch (w.reason) {
+            .earlier_write => unreachable, // refused above
             .in_flight => std.fmt.bufPrint(&msg_buf, "overloaded: {d} requests on this connection are still waiting on other shards (the oldest on shard {d}); this request was not run — back off and retry", .{ Connection.MAX_FORWARDS_IN_FLIGHT, blamed }),
             .blocking_reads => std.fmt.bufPrint(&msg_buf, BLOCKING_READS_OUT, .{Connection.MAX_BLOCKING_IN_FLIGHT}),
             .reply_capacity => if (w.blocking)
@@ -9862,6 +10334,7 @@ pub const Shard = struct {
         if (now -| last.* < WARN_INTERVAL_MS) return;
         last.* = now;
         const why = switch (w.reason) {
+            .earlier_write => unreachable, // refused above
             .in_flight => std.fmt.comptimePrint("its connection had {d} requests unanswered, the oldest on that shard", .{Connection.MAX_FORWARDS_IN_FLIGHT}),
             .blocking_reads => std.fmt.comptimePrint("its connection had {d} blocking reads out", .{Connection.MAX_BLOCKING_IN_FLIGHT}),
             .reply_capacity => if (w.blocking) "that shard held its share of this shard's blocking reads" else "that shard held its share of this shard's requests",
@@ -9880,6 +10353,10 @@ pub const Shard = struct {
     /// the back.
     fn resumeWaiting(self: *Shard) void {
         if (self.waiting_fds.items.len == 0) return;
+        // Heads resumed last tick that the pass had no time for: the room
+        // is theirs before anyone else is resumed for it.
+        if (self.headLeft()) return;
+        var resumed: usize = 0;
         const now = nowMs();
         const MAX = @import("../config/server.zig").MAX_SHARDS;
         // Room per target this pass, worked out when first needed.
@@ -9907,8 +10384,11 @@ pub const Shard = struct {
             // connection's earlier requests, then for its target's room
             // through `holdForward` like any head.
             const ns_wait = w.reason == .namespace_ask;
+            const order_wait = w.reason == .earlier_write;
             var why: ?Connection.WaitReason = if (ns_wait)
                 (if (namespaceAskOver(conn, w)) null else .namespace_ask)
+            else if (order_wait)
+                (if (self.appliedThrough(w.index)) null else .earlier_write)
             else
                 self.stillWaits(conn, .{ .target = w.target, .blocking = w.blocking }, w.reason);
             const slots = &slot_room[@backingInt(class)][w.target];
@@ -9929,7 +10409,7 @@ pub const Shard = struct {
                 }
             }
             if (why) |r| {
-                if (now -| conn.head_since_ms.? < ASK_WAIT_MS) {
+                if (now -| conn.head_since_ms.? < ASK_WAIT_MS and !(order_wait and (self.syncFlushFailing() or self.applyStopped()))) {
                     self.setReason(conn, r);
                     self.waiting_fds.items[kept] = entry;
                     kept += 1;
@@ -9950,21 +10430,40 @@ pub const Shard = struct {
                     slots.* -= 1;
                     inbox.* -= 1;
                 }
-                conn.has_turn = !ns_wait;
+                conn.has_turn = !ns_wait and !order_wait;
+                // Behind that write only: not behind one another connection
+                // made to the same name since.
+                if (order_wait) conn.order_met = true;
+            } else if (order_wait) {
+                conn.refuse_head = true;
+                conn.refused_index = w.index;
+                conn.refused_applied = self.raft_node.last_applied;
             } else {
                 conn.give_up_bytes = conn.read_buf.readable();
                 conn.give_up_blame = null;
             }
-            if (!conn.resume_queued) {
-                conn.resume_queued = true;
-                self.resume_fds.appendAssumeCapacity(entry.fd);
-            }
+            // Its clock runs on, so it goes ahead of all that is queued.
+            if (conn.resume_queued) self.unqueueResume(entry.fd, conn);
+            self.queueResume(entry.fd, conn);
+            conn.head_alone = true;
+            resumed += 1;
             // Should its head lose the room it was resumed for this tick, it
             // waits again here, in its place.
             self.waiting_fds.items[kept] = entry;
             kept += 1;
         }
         self.waiting_fds.shrinkRetainingCapacity(kept);
+        std.mem.rotate(i32, self.resume_fds.items, self.resume_fds.items.len - resumed);
+    }
+
+    /// Whether a connection resumed for room has yet to run: those are at
+    /// the queue's front, behind at most what closed connections left there.
+    fn headLeft(self: *Shard) bool {
+        for (self.resume_fds.items) |fd| {
+            const conn = self.getConnection(fd) orelse continue;
+            if (conn.resume_queued) return conn.head_alone;
+        }
+        return false;
     }
 
     /// Whether the socket reports a reset or failure with nothing queued
@@ -10026,19 +10525,7 @@ pub const Shard = struct {
         if (self.pending_cancels.items.len > 0) self.sendPendingCancels();
         self.resumeReentries();
         self.resumeWaiting();
-        std.mem.swap(std.ArrayListUnmanaged(i32), &self.resume_fds, &self.resume_running);
-        var ran = false;
-        for (self.resume_running.items) |fd| {
-            const conn = self.getConnection(fd) orelse continue;
-            conn.resume_queued = false;
-            if (conn.closing or conn.reads_paused or conn.waiting != null or conn.reentries_held > 0) continue;
-            ran = true;
-            self.processRequests(fd, conn);
-            // Bytes left in the socket while it waited or was paused get no
-            // event of their own on Linux: read them now.
-            self.readFromClient(fd);
-        }
-        self.resume_running.clearRetainingCapacity();
+        const ran = self.runResumed();
         // What they proposed goes out at the next tick's pump; that tick
         // must not sleep first.
         if (ran and self.raft_node.role == .leader) self.more_work = true;
@@ -10052,11 +10539,69 @@ pub const Shard = struct {
         self.countPaused();
     }
 
+    /// Run the queued connections, in order, until the pass's time is up;
+    /// those left go in front of what was queued meanwhile. Whether any ran.
+    fn runResumed(self: *Shard) bool {
+        std.mem.swap(std.ArrayListUnmanaged(i32), &self.resume_fds, &self.resume_running);
+        const fds = self.resume_running.items;
+        defer self.resume_running.clearRetainingCapacity();
+        if (fds.len == 0) return false;
+        self.beginPass();
+        defer self.endPass();
+        var ran = false;
+        // First the heads that waited (`resumeWaiting`), each alone; what is
+        // behind them goes last.
+        var heads: usize = 0;
+        while (heads < fds.len) : (heads += 1) {
+            const conn = self.getConnection(fds[heads]) orelse continue;
+            if (!conn.head_alone) break;
+            if (self.passOver()) {
+                std.mem.rotate(i32, fds, heads);
+                self.resume_fds.insertSliceAssumeCapacity(0, fds);
+                return ran;
+            }
+            if (!runsQueued(conn)) {
+                conn.head_alone = false;
+                continue;
+            }
+            ran = true;
+            self.processRequests(conn.fd, conn);
+            conn.head_alone = false;
+        }
+        std.mem.rotate(i32, fds, heads);
+        for (fds, 0..) |fd, i| {
+            // One that closed since; its number may be another's now, which
+            // is queued for itself or not at all.
+            const conn = self.getConnection(fd) orelse continue;
+            if (!conn.resume_queued) continue;
+            if (self.passOver()) {
+                self.resume_fds.insertSliceAssumeCapacity(0, fds[i..]);
+                return ran;
+            }
+            conn.resume_queued = false;
+            // A head behind an entry left by a closed connection.
+            conn.head_alone = false;
+            if (!runsQueued(conn)) continue;
+            ran = true;
+            self.processRequests(fd, conn);
+            // Bytes left in the socket while it waited or was paused get no
+            // event of their own on Linux: read them now.
+            self.readFromClient(fd);
+        }
+        return ran;
+    }
+
+    /// Whether a queued connection's requests may run: one paused, waiting
+    /// or holding requests is queued again when that lifts.
+    fn runsQueued(conn: *const Connection) bool {
+        return !conn.closing and !conn.reads_paused and conn.waiting == null and conn.reentries_held == 0;
+    }
+
     /// Keep `conn`'s receive clock: it counts only while the head of its
     /// read buffer is an incomplete request and its reads are on, so time
-    /// it spends paused or held for its own whole requests is never
-    /// charged to it. The walk calls it too, so a state no caller noted is
-    /// put right within a pass.
+    /// it spends paused, queued for its turn or held for its own whole
+    /// requests is never charged to it. The walk calls it too, so a state no
+    /// caller noted is put right within a pass.
     fn noteFrameClock(conn: *Connection, now: u64) void {
         const partial = conn.read_buf.readable() > 0 and !holdsWholeRequest(conn);
         if (!partial) {
@@ -10065,7 +10610,7 @@ pub const Shard = struct {
             return;
         }
         const gated = conn.reads_paused or conn.reads_held or conn.waiting != null or
-            conn.reentries_held > 0 or conn.peer_closed or conn.closing;
+            conn.reentries_held > 0 or conn.peer_closed or conn.closing or conn.resume_queued;
         if (conn.frame_since_ms) |since| {
             if (gated) {
                 conn.frame_spent_ms +|= now -| since;
@@ -13899,7 +14444,7 @@ test "Shard: a forwarded request that cannot be parsed is answered, and a large 
     const junk = try std.testing.allocator.alloc(u8, 40);
     @memset(junk, 0xee);
     std.mem.writeInt(u64, junk[8..16], 77, .little);
-    shard.runForwardedRequest(.{ .tag = .forward_request, .src_shard = 0, .payload_len = @intCast(junk.len), .sequence = seq, .payload_ptr = junk.ptr });
+    _ = shard.runForwardedRequest(.{ .tag = .forward_request, .src_shard = 0, .payload_len = @intCast(junk.len), .sequence = seq, .payload_ptr = junk.ptr });
     var out: [512]u8 = undefined;
     const n = try readAnswer(pair[1], &shard, conn.fd, &out, @sizeOf(proto.ResponseHeader));
     const resp = try proto.Response.parse(out[0..n]);
@@ -13921,7 +14466,7 @@ test "Shard: a forwarded request that cannot be parsed is answered, and a large 
     _ = try readAnswer(pair[1], &shard, conn.fd, &drain_buf, 1);
 
     const get = try Shard.serializeRequest(std.testing.allocator, testReq(.kv_get, 2, "", "big", "", ""));
-    shard.runForwardedRequest(.{ .tag = .forward_request, .src_shard = 0, .payload_len = @intCast(get.len), .sequence = seq, .payload_ptr = get.ptr });
+    _ = shard.runForwardedRequest(.{ .tag = .forward_request, .src_shard = 0, .payload_len = @intCast(get.len), .sequence = seq, .payload_ptr = get.ptr });
     const big_out = try std.testing.allocator.alloc(u8, 300 * 1024);
     defer std.testing.allocator.free(big_out);
     const got = try readAnswer(pair[1], &shard, conn.fd, big_out, @sizeOf(proto.ResponseHeader) + value.len);
@@ -14137,6 +14682,7 @@ fn testBody(buf: []u8, op: proto.OpCode, value: []const u8, options: []const u8)
             w.put(&.{0}) catch unreachable; // no txn
             return w.written();
         },
+        .kv_scan => return table_run.op("kv.scan").request.encodeInto(buf, .{ .limit = 100, .cursor = "" }) catch unreachable,
         // The namespace ops' bodies are empty records.
         .namespace_create, .namespace_delete, .namespace_info, .namespace_ensure => return "",
         // An await's body as given, its wait taken from `block_ms` if set.
@@ -14734,14 +15280,22 @@ fn NodeShards(comptime count: u16) type {
 
         /// With the node's access hub, as the runtime boots its shards.
         fn initWith(self: *Self, data_dir: ?[]const u8, access: ?*access_hub_mod.Hub) !void {
-            return self.initFrom(data_dir, access, .off);
+            return self.initAs(data_dir, access, .async_flush, .off);
+        }
+
+        fn initDurable(self: *Self, data_dir: ?[]const u8, access: ?*access_hub_mod.Hub, durability: Durability) !void {
+            return self.initAs(data_dir, access, durability, .off);
         }
 
         fn initFrom(self: *Self, data_dir: ?[]const u8, access: ?*access_hub_mod.Hub, snapshots: @import("../config/server.zig").Snapshots) !void {
+            return self.initAs(data_dir, access, .async_flush, snapshots);
+        }
+
+        fn initAs(self: *Self, data_dir: ?[]const u8, access: ?*access_hub_mod.Hub, durability: Durability, snapshots: @import("../config/server.zig").Snapshots) !void {
             self.namespaces = try @import("../namespace/table.zig").Table.create(std.testing.allocator);
             for (&self.pipes, 0..) |*p, i| {
                 p.* = try @import("stdx").io.pipe();
-                self.shards[i] = try Shard.init(std.testing.allocator, @intCast(i), count, p[0], data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{ .namespaces = self.namespaces, .access = access, .snapshots = snapshots });
+                self.shards[i] = try Shard.init(std.testing.allocator, @intCast(i), count, p[0], data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, durability, 1, .single, .{ .self_counts_when_durable = durability == .sync }, .{ .namespaces = self.namespaces, .access = access, .snapshots = snapshots });
             }
             for (0..count) |i| {
                 self.mailboxes[i] = self.shards[i].mailbox;
@@ -21950,6 +22504,8 @@ fn feedClient(client_fd: std.posix.fd_t, shard: *Shard, conn_fd: i32, data: []co
             const n = std.c.write(client_fd, data[sent..].ptr, data.len - sent);
             if (n > 0) sent += @intCast(n);
         }
+        // Stopped at the read cap, it goes on here, not at a tick's end.
+        if (shard.getConnection(conn_fd)) |c| if (c.resume_queued) shard.unqueueResume(conn_fd, c);
         shard.readFromClient(conn_fd);
         const conn = shard.getConnection(conn_fd) orelse break;
         if (conn.closing or conn.reads_paused or conn.waiting != null or conn.reentries_held > 0) break;
@@ -29670,9 +30226,10 @@ test "Shard: a request begun before its reads were paused isn't charged for the 
     DeadlineTest.walkAt(&t, 3 * DeadlineTest.timeout(&t));
     try std.testing.expect(!t.conn.closing);
     t.shard.resumeReads(fd, t.conn);
-    try std.testing.expect(t.conn.frame_since_ms != null);
-    // Resumed, it is read again before the walk counts it.
+    // Resumed, it is read again before anything is counted.
+    try std.testing.expect(t.conn.frame_since_ms == null);
     t.shard.settleConnections();
+    try std.testing.expect(t.conn.frame_since_ms != null);
     DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t));
     try std.testing.expect(t.conn.closing);
 }
@@ -29852,13 +30409,23 @@ const SyncAlone = struct {
     conn: *Connection,
 
     fn init(self: *SyncAlone, tmp: *std.testing.TmpDir) !void {
-        self.data_dir = try testDataDir(tmp);
+        return self.initWith(tmp, .sync);
+    }
+
+    fn initWith(self: *SyncAlone, tmp: *std.testing.TmpDir, durability: Durability) !void {
+        return self.open(try testDataDir(tmp), durability, .off);
+    }
+
+    /// Takes `data_dir`, from the testing allocator.
+    fn open(self: *SyncAlone, data_dir: []const u8, durability: Durability, snapshots: @import("../config/server.zig").Snapshots) !void {
+        self.data_dir = data_dir;
         self.segs_z = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/00000/segs", .{self.data_dir}, 0);
         self.pipe_fds = try @import("stdx").io.pipe();
-        self.shard = try Shard.init(std.testing.allocator, 0, 1, self.pipe_fds[0], self.data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .sync, 1, .single, .{ .self_counts_when_durable = true }, .{});
+        self.shard = try Shard.init(std.testing.allocator, 0, 1, self.pipe_fds[0], self.data_dir, Partition.DEFAULT_UAL_CAPACITY, 0, 0, durability, 1, .single, .{ .self_counts_when_durable = durability == .sync }, .{ .snapshots = snapshots });
         self.shard.wireHandlerShardPtrs();
         try std.testing.expect(self.shard.applyCommitted());
         try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &self.pair));
+        try @import("stdx").net.sysFcntlSetNonblocking(self.pair[0]);
         self.conn = try self.shard.addConnection(self.pair[0]);
     }
 
@@ -29870,6 +30437,128 @@ const SyncAlone = struct {
         _ = std.c.close(self.pipe_fds[1]);
         std.testing.allocator.free(self.segs_z);
         std.testing.allocator.free(self.data_dir);
+    }
+
+    /// One more request in the client's read buffer, as it pipelines them.
+    fn queue(self: *SyncAlone, op: proto.OpCode, id: u64, key: []const u8, value: []const u8) !void {
+        const wire = try testRequest(op, id, key, value);
+        defer std.testing.allocator.free(wire);
+        try std.testing.expectEqual(wire.len, self.conn.read_buf.write(wire));
+    }
+
+    /// Run what is queued, as reading it off the socket does.
+    fn run(self: *SyncAlone) void {
+        self.shard.processRequests(self.conn.fd, self.conn);
+    }
+
+    /// A tick's pass, and what waited for it.
+    fn settle(self: *SyncAlone) void {
+        _ = self.shard.drainInbox();
+        _ = self.shard.applyCommitted();
+        self.shard.settleConnections();
+    }
+
+    /// The same request, as another shard forwards it for this client.
+    fn forward(self: *SyncAlone, op: proto.OpCode, id: u64, key: []const u8, value: []const u8) !void {
+        return self.forwardFor(self.conn, op, id, key, value, "");
+    }
+
+    fn forwardFor(self: *SyncAlone, conn: *const Connection, op: proto.OpCode, id: u64, key: []const u8, value: []const u8, options: []const u8) !void {
+        const wire = try testRequestWith(op, id, key, value, options);
+        const seq: u64 = (@as(u64, conn.id) << 32) | @as(u32, @bitCast(conn.fd));
+        try std.testing.expect(self.shard.mailbox.sendOnShare(.{ .tag = .forward_request, .src_shard = 0, .payload_len = @intCast(wire.len), .sequence = seq, .payload_ptr = wire.ptr }));
+    }
+
+    const Step = struct { proto.OpCode, []const u8, []const u8, proto.StatusCode };
+
+    /// `steps` sent together, on the client's shard or as forwarded, and
+    /// each answered with its status; nothing refused for order.
+    fn expectSteps(self: *SyncAlone, forwarded: bool, buf: []u8, comptime n: usize, steps: [n]Step) ![n]proto.Response {
+        for (steps, 1..) |s, id| if (forwarded) try self.forward(s[0], id, s[1], s[2]) else try self.queue(s[0], id, s[1], s[2]);
+        self.run();
+        for (0..n + 2) |_| self.settle();
+        const all = try self.answers(buf, n);
+        var out: [n]proto.Response = undefined;
+        for (steps, &out, 1..) |s, *o, id| {
+            o.* = try answerOf(&all, id);
+            std.testing.expectEqual(s[3], o.getStatus()) catch |err| {
+                std.debug.print("step {d} ({t}, forwarded {}): {s}\n", .{ id, s[0], forwarded, o.data });
+                return err;
+            };
+        }
+        try std.testing.expectEqual(@as(u64, 0), self.shard.earlier_write_refused);
+        return out;
+    }
+
+    const GATE =
+        \\{"kind":"Workflow","name":"gate","version":"1.0.0",
+        \\"start":{"wait_for_signal":{"type":"go"},"transitions":{"success":"flo.Completed"}}}
+    ;
+    /// A start's body, choosing run id "r1" or under idempotency key "key".
+    const CHOOSES_R1 = "\x00\x00" ++ "\x00" ++ "\x01\x02\x00r1";
+    const KEYED = "\x00\x00" ++ "\x01\x03\x00key" ++ "\x00";
+
+    /// Exactly these requests answered, each found by its id.
+    fn answers(self: *SyncAlone, buf: []u8, comptime n: usize) ![n]proto.Response {
+        var r: [n]proto.Response = undefined;
+        try ParkTest.responses(&self.shard, self.conn, self.pair[1], buf, &r);
+        return r;
+    }
+
+    fn answerOf(all: []const proto.Response, id: u64) !proto.Response {
+        for (all) |one| if (one.header.request_id == id) return one;
+        return error.TestExpectedEqual;
+    }
+
+    /// While a snapshot holds apply: a write, a read of its key and a read
+    /// of another, sent together. The read of its key sees the write once
+    /// `close` has ended the hold, or is refused; it is never answered
+    /// without the write.
+    fn expectOwnWriteReadAcrossHold(self: *SyncAlone, forwarded: bool, close: *const fn (*Shard) anyerror!void) !void {
+        var buf: [2048]u8 = undefined;
+        const before = self.shard.durable_log.?.appends;
+        const steps = [_]struct { proto.OpCode, []const u8, []const u8 }{ .{ .kv_put, "k", "value" }, .{ .kv_get, "k", "" }, .{ .kv_get, "other", "" } };
+        for (steps, 2..) |step, id| {
+            if (forwarded) try self.forward(step[0], id, step[1], step[2]) else try self.queue(step[0], id, step[1], step[2]);
+        }
+        self.run();
+        for (0..5) |_| self.settle();
+        // The write's own at most: the read behind it asked for none.
+        try std.testing.expect(self.shard.durable_log.?.appends - before <= 1);
+        if (forwarded) {
+            const r = try self.answers(&buf, 2);
+            try SyncAlone.expectRefusedForEarlier(try SyncAlone.answerOf(&r, 3));
+            try std.testing.expectEqual(proto.StatusCode.not_found, (try SyncAlone.answerOf(&r, 4)).getStatus());
+        } else {
+            try std.testing.expectEqual(Connection.WaitReason.earlier_write, (self.conn.waiting orelse return error.TestExpectedWait).reason);
+            _ = try self.answers(&buf, 0);
+        }
+
+        try close(&self.shard);
+        // What was refused ran nothing, so asking again is safe.
+        if (forwarded) try self.forward(.kv_get, 3, "k", "");
+        for (0..3) |_| self.settle();
+        if (forwarded) {
+            for (try self.answers(&buf, 2)) |one| {
+                try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+                if (one.header.request_id == 3) try std.testing.expect(std.mem.indexOf(u8, one.data, "value") != null);
+            }
+        } else {
+            const r = try self.answers(&buf, 3);
+            try std.testing.expectEqual(proto.StatusCode.ok, (try SyncAlone.answerOf(&r, 2)).getStatus());
+            const got = try SyncAlone.answerOf(&r, 3);
+            try std.testing.expectEqual(proto.StatusCode.ok, got.getStatus());
+            try std.testing.expect(std.mem.indexOf(u8, got.data, "value") != null);
+            try std.testing.expectEqual(proto.StatusCode.not_found, (try SyncAlone.answerOf(&r, 4)).getStatus());
+        }
+        try std.testing.expectEqual(@as(u64, @intFromBool(forwarded)), self.shard.earlier_write_refused);
+    }
+
+    fn expectRefusedForEarlier(r: proto.Response) !void {
+        try std.testing.expectEqual(proto.StatusCode.overloaded, r.getStatus());
+        const why = try proto.Refusal.decode(r.data);
+        try std.testing.expectEqual(proto.Reason.earlier_write, why.reason);
+        try std.testing.expectEqual(proto.Ran.no, why.ran);
     }
 
     /// The answer borrows from `buf`.
@@ -29938,6 +30627,1705 @@ test "Shard: alone with sync durability, the writes a tick parks share one flush
     var r: [3]proto.Response = undefined;
     try ParkTest.responses(&s.shard, s.conn, s.pair[1], &buf, &r);
     for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+}
+
+test "Shard: alone with sync durability, each read pipelined behind a write to its key sees that write, on the client's shard and forwarded" {
+    for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        const steps = [_]struct { proto.OpCode, []const u8 }{ .{ .kv_put, "first" }, .{ .kv_get, "" }, .{ .kv_put, "second" }, .{ .kv_get, "" } };
+        for (steps, 1..) |step, id| {
+            if (forwarded) try s.forward(step[0], id, "k", step[1]) else try s.queue(step[0], id, "k", step[1]);
+        }
+        s.run();
+        for (0..3) |_| s.settle();
+        var buf: [2048]u8 = undefined;
+        const r = try s.answers(&buf, 4);
+        for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+        try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&r, 2)).data, "first") != null);
+        try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&r, 4)).data, "second") != null);
+        try std.testing.expectEqual(@as(u64, 0), s.shard.earlier_write_refused);
+    }
+}
+
+test "Shard: alone with sync durability, a dequeue pipelined behind an enqueue gets its message, on the client's shard and forwarded" {
+    for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        if (forwarded) {
+            try s.forward(.queue_enqueue, 1, "q", "m");
+            try s.forward(.queue_dequeue, 2, "q", "");
+        } else {
+            try s.queue(.queue_enqueue, 1, "q", "m");
+            try s.queue(.queue_dequeue, 2, "q", "");
+        }
+        s.run();
+        // The enqueue applies, then the take the dequeue proposed.
+        for (0..4) |_| s.settle();
+        var buf: [2048]u8 = undefined;
+        const r = try s.answers(&buf, 2);
+        for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+        var diag: schema.Diagnostic = .{};
+        const got = try table_run.op("queue.dequeue").response.decodeAll((try SyncAlone.answerOf(&r, 2)).data, &diag);
+        try std.testing.expectEqual(1, got.messages.count);
+    }
+}
+
+test "Shard: alone with sync durability, more writes in one tick than may be outstanding are all taken, with one flush for each half of the room" {
+    for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        const dl = s.shard.durable_log.?;
+        const appends = dl.appends;
+        const before = s.shard.raft_node.log.lastIndex();
+        const n = raft_node_mod.MAX_OUTSTANDING + 100;
+        for (0..n) |i| {
+            var kbuf: [16]u8 = undefined;
+            const key = try std.fmt.bufPrint(&kbuf, "k{d}", .{i});
+            if (forwarded) {
+                try s.forward(.kv_put, 1 + i, key, "v");
+                _ = s.shard.drainInbox();
+            } else {
+                try s.queue(.kv_put, 1 + i, key, "v");
+                s.run();
+            }
+        }
+        // Each is in the log; one refused for want of room isn't.
+        try std.testing.expect(s.shard.raft_node.log.lastIndex() - before >= n);
+        try std.testing.expect(dl.appends - appends <= 2);
+    }
+}
+
+test "Shard: alone with sync durability, forwarded writes drained together share one flush, and none is answered before it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    const dl = s.shard.durable_log.?;
+    const before = dl.appends;
+    for (0..8) |i| {
+        var kbuf: [8]u8 = undefined;
+        // To one key too: each is decided where it applies, so none waits.
+        try s.forward(.kv_put, 1 + i, try std.fmt.bufPrint(&kbuf, "f{d}", .{i / 2}), "v");
+    }
+    try std.testing.expectEqual(@as(usize, 8), s.shard.drainInbox());
+    try std.testing.expectEqual(before, dl.appends);
+    var none: [1]u8 = undefined;
+    try std.testing.expect(std.c.recv(s.pair[1], &none, none.len, std.c.MSG.DONTWAIT) <= 0);
+    _ = s.shard.applyCommitted();
+    try std.testing.expectEqual(before + 1, dl.appends);
+    var buf: [4096]u8 = undefined;
+    for (try s.answers(&buf, 8)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+}
+
+test "Shard: alone with sync durability, a run whose id its start chose is there for what is pipelined behind the start, and a deleted run's id may start again" {
+    for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        var buf: [8192]u8 = undefined;
+        _ = try s.expectSteps(forwarded, &buf, 5, .{
+            .{ .workflow_create, "gate", SyncAlone.GATE, .ok },
+            .{ .workflow_start, "gate", SyncAlone.CHOOSES_R1, .ok },
+            .{ .workflow_status, "r1", "", .ok },
+            .{ .workflow_signal, "r1", "\x05\x00other", .ok },
+            .{ .workflow_cancel, "r1", "", .ok },
+        });
+        _ = try s.expectSteps(forwarded, &buf, 3, .{
+            .{ .workflow_run_delete, "r1", "", .ok },
+            .{ .workflow_start, "gate", SyncAlone.CHOOSES_R1, .ok },
+            .{ .workflow_status, "r1", "", .ok },
+        });
+    }
+}
+
+test "Shard: alone with sync durability, two starts pipelined with one idempotency key are one run, and two choosing one run id a run and a conflict" {
+    for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        var buf: [8192]u8 = undefined;
+        _ = try s.expectSteps(forwarded, &buf, 1, .{.{ .workflow_create, "gate", SyncAlone.GATE, .ok }});
+        const flushes = s.shard.durable_log.?.appends;
+        const keyed = try s.expectSteps(forwarded, &buf, 2, .{
+            .{ .workflow_start, "gate", SyncAlone.KEYED, .ok },
+            .{ .workflow_start, "gate", SyncAlone.KEYED, .ok },
+        });
+        try std.testing.expectEqualStrings(keyed[0].data, keyed[1].data);
+        // Decided where the second applies: it waited for no flush.
+        try std.testing.expectEqual(flushes + 1, s.shard.durable_log.?.appends);
+        _ = try s.expectSteps(forwarded, &buf, 2, .{
+            .{ .workflow_start, "gate", SyncAlone.CHOOSES_R1, .ok },
+            .{ .workflow_start, "gate", SyncAlone.CHOOSES_R1, .conflict },
+        });
+        try std.testing.expectEqual(@as(usize, 2), s.shard.workflow_handler.runCount());
+    }
+}
+
+test "Shard: alone with sync durability, a start behind its workflow's disable and an invoke behind its action's delete are refused" {
+    for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        var buf: [8192]u8 = undefined;
+        const r = try s.expectSteps(forwarded, &buf, 6, .{
+            .{ .workflow_create, "gate", SyncAlone.GATE, .ok },
+            .{ .action_register, "act", "", .ok },
+            .{ .workflow_disable, "gate", "", .ok },
+            .{ .workflow_start, "gate", SyncAlone.KEYED, .bad_request },
+            .{ .action_delete, "act", "", .ok },
+            .{ .action_invoke, "act", "\x00", .not_found },
+        });
+        try std.testing.expect(std.mem.indexOf(u8, r[3].data, "workflow is disabled") != null);
+        try std.testing.expectEqual(@as(usize, 0), s.shard.workflow_handler.runCount());
+    }
+}
+
+test "Shard: alone with sync durability, an append with a partition key behind its stream's create goes by the partitions the create gave it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    // A key the four partitions don't put in the first, where one would.
+    var kbuf: [8]u8 = undefined;
+    const key, const part = for (0..64) |i| {
+        const k = try std.fmt.bufPrint(&kbuf, "user-{d}", .{i});
+        const p = std.hash.Wyhash.hash(0, k) % 4;
+        if (p != 0) break .{ k, p };
+    } else return error.TestUnexpectedResult;
+    var obuf: [64]u8 = undefined;
+    var ob = proto.OptionsBuilder.init(&obuf);
+    try ob.addBytes(.partition_key, key);
+
+    try s.queue(.stream_create, 1, "s", "\x04\x00\x00\x00");
+    const wire = try testRequestWith(.stream_append, 2, "s", "\x01\x00\x00\x00" ++ "\x01\x00\x00\x00" ++ "r" ++ "\x00\x00", ob.getOptions());
+    defer std.testing.allocator.free(wire);
+    try std.testing.expectEqual(wire.len, s.conn.read_buf.write(wire));
+    s.run();
+    for (0..4) |_| s.settle();
+    var buf: [2048]u8 = undefined;
+    for (try s.answers(&buf, 2)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+    const at = entryAt(&s.shard, .stream_append, 1).?;
+    const stored = stream_mod.appendAt(s.shard.raft_node.log.getEntry(at).?.payload, 0).?;
+    try std.testing.expectEqual(part, stored.partition_index);
+}
+
+test "Shard: alone with sync durability, reports on one group record sent together are decided in order: a nack behind an ack finds it settled, an ack behind a touch settles it" {
+    for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        var buf: [8192]u8 = undefined;
+        const rec = "\x01\x00\x00\x00" ++ "\x01\x00\x00\x00" ++ "r" ++ "\x00\x00";
+        const consumer = "\x01\x00" ++ "g" ++ "\x01\x00" ++ "c";
+        for ([_][2]proto.OpCode{ .{ .stream_group_ack, .stream_group_nack }, .{ .stream_group_touch, .stream_group_ack } }) |pair| {
+            const got = (try s.expectSteps(forwarded, &buf, 2, .{
+                .{ .stream_append, "s", rec, .ok },
+                .{ .stream_group_read, "s", consumer, .ok },
+            }))[1].data;
+            try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, got[24..28], .little));
+            // [group][consumer][term][index][count:u32], the record as
+            // [ms][seq][deliveries:u32], and a nack's [error_len:u16].
+            var body: [consumer.len + 42]u8 = @splat(0);
+            @memcpy(body[0..consumer.len], consumer);
+            const b = body[consumer.len..];
+            @memcpy(b[0..16], got[0..16]);
+            std.mem.writeInt(u32, b[16..20], 1, .little);
+            @memcpy(b[20..28], got[36..44]);
+            @memcpy(b[28..36], got[28..36]);
+            std.mem.writeInt(u32, b[36..40], 1, .little);
+
+            const flushes = s.shard.durable_log.?.appends;
+            const r = try s.expectSteps(forwarded, &buf, 2, .{
+                .{ pair[0], "s", &body, .ok },
+                .{ pair[1], "s", &body, .ok },
+            });
+            // One flush for both: neither waited for the other's.
+            try std.testing.expectEqual(flushes + 1, s.shard.durable_log.?.appends);
+            // [applied:u32][refused:u32], after a touch's expiry.
+            const first = if (pair[0] == .stream_group_touch) r[0].data[8..] else r[0].data;
+            try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, first[0..4], .little));
+            const second: u32 = if (pair[1] == .stream_group_ack) 1 else 0;
+            try std.testing.expectEqual(second, std.mem.readInt(u32, r[1].data[0..4], .little));
+            try std.testing.expectEqual(1 - second, std.mem.readInt(u32, r[1].data[4..8], .little));
+        }
+    }
+}
+
+test "Shard: a drain flushes for each request behind its own write while its time lasts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    s.shard.inbox_order_ms = 60_000;
+    const dl = s.shard.durable_log.?;
+    const before = dl.appends;
+    const pairs = 6;
+    for (0..pairs) |i| {
+        try s.forward(.kv_put, 10 + i, "k", "v");
+        try s.forward(.kv_get, 20 + i, "k", "");
+    }
+    try std.testing.expectEqual(@as(usize, 2 * pairs), s.shard.drainInbox());
+    try std.testing.expectEqual(@as(u64, pairs), dl.appends - before);
+    var buf: [4096]u8 = undefined;
+    for (try s.answers(&buf, 2 * pairs)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+}
+
+test "Shard: past its time for flushes for requests behind their own writes, a drain keeps the rest in order for the next, awake; a stop answers what is kept" {
+    for ([_]bool{ false, true }) |stop| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        const dl = s.shard.durable_log.?;
+        const before = dl.appends;
+        s.shard.inbox_order_ms = 0;
+        const pairs = 2;
+        for (0..pairs) |i| {
+            var vbuf: [8]u8 = undefined;
+            try s.forward(.kv_put, 10 + i, "k", try std.fmt.bufPrint(&vbuf, "value{d}", .{i}));
+            try s.forward(.kv_get, 20 + i, "k", "");
+        }
+        // The first pair's read waits already.
+        try std.testing.expectEqual(@as(usize, 1), s.shard.drainInbox());
+        try std.testing.expectEqual(before, dl.appends);
+        try std.testing.expectEqual(@as(usize, 3), s.shard.batch_len - s.shard.batch_at);
+        try std.testing.expectEqual(@as(u32, 0), s.shard.loopTimeoutMs(false));
+        // The one that waits is off its sender's share; the two behind it
+        // aren't yet.
+        const unread = &s.shard.mailbox.shares[0].unread;
+        try std.testing.expectEqual(@as(u16, 2), unread.load(.seq_cst));
+        // Replies drained meanwhile, of no request, take none of its room.
+        for (0..s.shard.batch.len) |_| try std.testing.expect(s.shard.mailbox.replies.send(.{ .tag = .reply, .src_shard = 0 }));
+        if (stop) {
+            s.shard.refuseUnrunRequests();
+            try std.testing.expectEqual(s.shard.batch_len, s.shard.batch_at);
+            _ = s.shard.applyCommitted();
+        } else {
+            for (0..3) |_| s.settle();
+            try std.testing.expectEqual(@as(u16, 0), unread.load(.seq_cst));
+        }
+        var buf: [4096]u8 = undefined;
+        const r = try s.answers(&buf, 2 * pairs);
+        for (0..pairs) |i| {
+            const got = try SyncAlone.answerOf(&r, 20 + i);
+            if (stop) {
+                try std.testing.expectEqual(proto.StatusCode.unavailable, got.getStatus());
+                continue;
+            }
+            var vbuf: [8]u8 = undefined;
+            try std.testing.expect(std.mem.indexOf(u8, got.data, try std.fmt.bufPrint(&vbuf, "value{d}", .{i})) != null);
+        }
+    }
+}
+
+test "Shard: while apply can't move, a forwarded read behind its own write is refused as not run at once, with no flush of its own; others run" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    s.shard.read_blocked = true;
+    s.shard.read_retry_at_ms = std.math.maxInt(u64);
+    const before = s.shard.durable_log.?.appends;
+    try s.forward(.kv_put, 1, "k", "v");
+    try s.forward(.kv_get, 2, "k", "");
+    try s.forward(.kv_get, 3, "other", "");
+    try std.testing.expectEqual(@as(usize, 3), s.shard.drainInbox());
+    try std.testing.expectEqual(before, s.shard.durable_log.?.appends);
+    var buf: [1024]u8 = undefined;
+    const r = try s.answers(&buf, 2);
+    try SyncAlone.expectRefusedForEarlier(try SyncAlone.answerOf(&r, 2));
+    try std.testing.expectEqual(proto.StatusCode.not_found, (try SyncAlone.answerOf(&r, 3)).getStatus());
+    // Apply moves again: the write is there, for the retry.
+    s.shard.read_retry_at_ms = 0;
+    s.shard.read_blocked = false;
+    s.settle();
+    try s.forward(.kv_get, 4, "k", "");
+    s.settle();
+    const later = try s.answers(&buf, 2);
+    for (later) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+}
+
+test "Shard: a read held behind its own write on the client's shard is refused alone once it has waited, and what is behind it runs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    s.shard.read_blocked = true;
+    s.shard.read_retry_at_ms = std.math.maxInt(u64);
+    try s.queue(.kv_put, 1, "k", "v");
+    try s.queue(.kv_get, 2, "k", "");
+    try s.queue(.kv_get, 3, "other", "");
+    s.run();
+    try std.testing.expectEqual(Connection.WaitReason.earlier_write, (s.conn.waiting orelse return error.TestExpectedWait).reason);
+    // Not yet: it waits, and nothing behind it runs.
+    s.settle();
+    try std.testing.expect(s.conn.waiting != null);
+    s.conn.head_since_ms = Shard.nowMs() - Shard.ASK_WAIT_MS;
+    s.settle();
+    try std.testing.expect(s.conn.waiting == null);
+    try std.testing.expectEqual(@as(usize, 0), s.conn.give_up_bytes);
+    var buf: [1024]u8 = undefined;
+    const r = try s.answers(&buf, 2);
+    try SyncAlone.expectRefusedForEarlier(try SyncAlone.answerOf(&r, 2));
+    try std.testing.expectEqual(proto.StatusCode.not_found, (try SyncAlone.answerOf(&r, 3)).getStatus());
+    // Left as it was for the shard's end.
+    s.shard.read_blocked = false;
+}
+
+test "Shard: requests sent together behind writes that can't apply are refused after one wait between them, and at once when the shard has stopped applying" {
+    const Why = enum { blocked, halted, diverged, offline };
+    for (std.enums.values(Why)) |why| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        const reads = 20;
+        s.shard.read_blocked = true;
+        s.shard.read_retry_at_ms = std.math.maxInt(u64);
+        // Left as it was for the shard's end.
+        defer s.shard.read_blocked = false;
+        defer s.shard.halted = null;
+        defer s.shard.offline = null;
+        defer s.shard.replica.diverged = false;
+        try s.queue(.kv_put, 1, "k", "v");
+        for (0..reads) |i| try s.queue(.kv_get, 10 + i, "k", "");
+        // Behind a write of its own, later than the one they waited for.
+        try s.queue(.kv_put, 2, "j", "v");
+        try s.queue(.kv_get, 10 + reads, "j", "");
+        // A write that waits behind its connection's too.
+        try s.queue(.workflow_cancel, 3, "none", "");
+        s.run();
+        try std.testing.expectEqual(Connection.WaitReason.earlier_write, (s.conn.waiting orelse return error.TestExpectedWait).reason);
+        switch (why) {
+            .blocked => s.conn.head_since_ms = Shard.nowMs() - Shard.ASK_WAIT_MS,
+            .halted => s.shard.halted = .{ .index = 1, .term = 1, .crc = 0 },
+            .diverged => s.shard.replica.diverged = true,
+            .offline => s.shard.offline = silent_loss.Damage.init(.applier_failed, "test", .{}),
+        }
+        s.shard.settleConnections();
+        try std.testing.expect(s.conn.waiting == null);
+        try std.testing.expectEqual(@as(usize, 0), s.conn.read_buf.readable());
+        var buf: [16 * 1024]u8 = undefined;
+        if (why == .halted or why == .offline) {
+            // Writes, and on an offline shard reads, are told what an
+            // operator must see to. On a halted one the last read is behind
+            // no write, as the second was refused, and is answered.
+            const r = try s.answers(&buf, reads + 3);
+            for (0..reads) |i| {
+                const got = try SyncAlone.answerOf(&r, 10 + i);
+                if (why == .halted) try SyncAlone.expectRefusedForEarlier(got) else try std.testing.expectEqual(proto.StatusCode.unavailable, got.getStatus());
+            }
+            for ([_]u64{ 2, 3 }) |id| {
+                const got = try SyncAlone.answerOf(&r, id);
+                try std.testing.expectEqual(proto.StatusCode.unavailable, got.getStatus());
+                if (why == .halted) try std.testing.expectEqual(proto.Reason.shard_halted, (try got.refused()).reason);
+            }
+            try std.testing.expectEqual(@as(u64, if (why == .halted) reads else 0), s.shard.earlier_write_refused);
+            continue;
+        }
+        const r = try s.answers(&buf, reads + 2);
+        for (r) |one| try SyncAlone.expectRefusedForEarlier(one);
+        try std.testing.expectEqual(@as(u64, reads + 2), s.shard.earlier_write_refused);
+        if (why == .diverged) continue;
+
+        // Once something applies, a request behind a later write waits anew.
+        s.shard.read_retry_at_ms = 0;
+        s.shard.read_blocked = false;
+        s.settle();
+        for (try s.answers(&buf, 2)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+        s.shard.read_blocked = true;
+        s.shard.read_retry_at_ms = std.math.maxInt(u64);
+        try s.queue(.kv_put, 5, "k", "v2");
+        try s.queue(.kv_get, 4, "k", "");
+        s.run();
+        try std.testing.expectEqual(Connection.WaitReason.earlier_write, (s.conn.waiting orelse return error.TestExpectedWait).reason);
+        s.shard.read_retry_at_ms = 0;
+        s.shard.read_blocked = false;
+        for (0..2) |_| s.settle();
+        const later = try s.answers(&buf, 2);
+        try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&later, 4)).data, "v2") != null);
+    }
+}
+
+test "Shard: with sync durability, a log filling with large writes is flushed once before the next request, each client given its own answers, and not at all while a snapshot holds apply" {
+    for ([_]bool{ false, true }) |held| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        const other = try TestClient.open(&s.shard);
+        defer _ = std.c.close(other.pair[1]);
+        var buf: [16 * 1024]u8 = undefined;
+        if (held) s.shard.test_bar = s.shard.raft_node.log.lastIndex() + 1;
+        try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(1, "a", &buf)).getStatus());
+        try std.testing.expectEqual(held, s.shard.snapshot_window != null);
+
+        const value = try std.testing.allocator.alloc(u8, 128 * 1024);
+        defer std.testing.allocator.free(value);
+        @memset(value, 'v');
+        // The last of these takes the log past the bytes that ask for one.
+        const writes = Shard.EARLY_FLUSH_BYTES / (128 * 1024);
+        const dl = s.shard.durable_log.?;
+        const before = dl.appends;
+        for (0..writes) |i| {
+            try s.forward(.kv_put, 100 + i, "big", value);
+            _ = s.shard.drainInbox();
+        }
+        try std.testing.expectEqual(before, dl.appends);
+        // The other client's next requests, run in the same drain.
+        for (0..4) |i| try s.forwardFor(other.conn, .kv_get, 7 + i, "a", "", "");
+        try std.testing.expectEqual(@as(usize, 4), s.shard.drainInbox());
+        try std.testing.expectEqual(before + @intFromBool(!held), dl.appends);
+        var theirs: [4]proto.Response = undefined;
+        var other_buf: [1024]u8 = undefined;
+        try ParkTest.responses(&s.shard, other.conn, other.pair[1], &other_buf, &theirs);
+        for (0..4) |i| try std.testing.expectEqual(proto.StatusCode.ok, (try SyncAlone.answerOf(&theirs, 7 + i)).getStatus());
+        if (held) {
+            _ = try s.answers(&buf, 0);
+            try stepWindowClosed(&s.shard);
+            for (0..3) |_| s.settle();
+        }
+        const r = try s.answers(&buf, writes);
+        for (0..writes) |i| try std.testing.expectEqual(proto.StatusCode.ok, (try SyncAlone.answerOf(&r, 100 + i)).getStatus());
+        try std.testing.expectEqual(@as(u64, 0), s.shard.earlier_write_refused);
+    }
+}
+
+test "Shard: a drain that stops keeps the cancel, channel frame and shutdown behind the request that waits, for the next drain or the stop" {
+    for ([_]bool{ false, true }) |stop| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        var opts: [8]u8 = undefined;
+        var ob = proto.OptionsBuilder.init(&opts);
+        try ob.addU32(.block_ms, 60_000);
+        try s.forwardFor(s.conn, .kv_get, 1, "never", "", ob.getOptions());
+        const pairs = 1;
+        s.shard.inbox_order_ms = 0;
+        try s.forward(.kv_put, 10, "k", "v");
+        try s.forward(.kv_get, 20, "k", "");
+        const inbox = &s.shard.mailbox.inbox;
+        const seq: u64 = (@as(u64, s.conn.id) << 32) | @as(u32, @bitCast(s.conn.fd));
+        try std.testing.expect(s.shard.mailbox.sendOnShare(.{ .tag = .cancel_reads, .src_shard = 0, .sequence = seq }));
+        // Not a frame any channel sends: it is dropped, and its bytes freed.
+        const frame = try std.testing.allocator.dupe(u8, "x");
+        try std.testing.expect(inbox.send(.{ .tag = .channel, .src_shard = 0, .payload_len = @intCast(frame.len), .payload_ptr = frame.ptr }));
+        try std.testing.expect(inbox.send(.{ .tag = .shutdown, .src_shard = 0 }));
+
+        try std.testing.expectEqual(@as(usize, 2 * pairs), s.shard.drainInbox());
+        try std.testing.expectEqual(@as(usize, 4), s.shard.batch_len - s.shard.batch_at);
+        try std.testing.expect(!s.shard.stop_requested.load(.acquire));
+        try std.testing.expectEqual(1, s.shard.waiter_pool.countFor(0, s.conn.fd, s.conn.id));
+        if (stop) s.shard.refuseUnrunRequests() else {
+            s.shard.inbox_order_ms = 60_000;
+            try std.testing.expectEqual(@as(usize, 4), s.shard.drainInbox());
+            try std.testing.expect(s.shard.stop_requested.load(.acquire));
+            try std.testing.expectEqual(0, s.shard.waiter_pool.countFor(0, s.conn.fd, s.conn.id));
+            try std.testing.expectEqual(@as(u16, 0), s.shard.mailbox.shares[0].unread.load(.seq_cst));
+        }
+        try std.testing.expectEqual(s.shard.batch_len, s.shard.batch_at);
+        _ = s.shard.applyCommitted();
+        var buf: [4096]u8 = undefined;
+        const r = try s.answers(&buf, 2 * pairs);
+        try std.testing.expectEqual(if (stop) proto.StatusCode.unavailable else .ok, (try SyncAlone.answerOf(&r, 20 + pairs - 1)).getStatus());
+    }
+}
+
+test "Shard: a request held for a leader and run here once this node is one sees its connection's earlier write, or is refused as not run" {
+    for ([_]bool{ false, true }) |blocked| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        try s.queue(.kv_put, 1, "k", "value");
+        s.run();
+        try std.testing.expect(s.shard.raft_node.last_applied < s.shard.raft_node.log.lastIndex());
+        s.shard.read_blocked = blocked;
+        defer s.shard.read_blocked = false;
+        if (blocked) s.shard.read_retry_at_ms = std.math.maxInt(u64);
+        const f = &s.shard.forwards[0];
+        f.* = .{ .active = true, .id = 1, .reply_to = s.conn.replyTo(), .request_id = 2, .bytes = try testRequest(.kv_get, 2, "k", ""), .read = true, .op = @backingInt(proto.OpCode.kv_get) };
+        s.shard.forward_count += 1;
+        s.shard.runHeldLocally(f);
+        try std.testing.expectEqual(@as(u32, 0), s.shard.forward_count);
+        var buf: [1024]u8 = undefined;
+        if (blocked) {
+            try SyncAlone.expectRefusedForEarlier((try s.answers(&buf, 1))[0]);
+            continue;
+        }
+        const r = try s.answers(&buf, 2);
+        try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&r, 2)).data, "value") != null);
+    }
+}
+
+test "Shard: alone with sync durability, a read behind a write whose flush failed is refused, never answered from before it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    var buf: [1024]u8 = undefined;
+    // As a flush that failed leaves it: unapplied, its client told.
+    try s.queue(.kv_put, 1, "k", "v");
+    s.run();
+    s.shard.flushes_failing_since_ms = Shard.nowMs();
+    try s.queue(.kv_get, 2, "k", "");
+    s.run();
+    try std.testing.expect(s.conn.waiting == null);
+    try s.forward(.kv_get, 3, "k", "");
+    _ = s.shard.drainInbox();
+    for (try s.answers(&buf, 2)) |one| try SyncAlone.expectRefusedForEarlier(one);
+}
+
+test "Shard: while a snapshot holds apply, a read behind its own write waits for the hold's end on the client's shard, and forwarded is refused at once, whatever the durability" {
+    for ([_]Durability{ .sync, .async_flush }) |durability| for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.initWith(&tmp, durability);
+        defer s.deinit();
+        var buf: [2048]u8 = undefined;
+        s.shard.test_bar = s.shard.raft_node.log.lastIndex() + 1;
+        try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(1, "a", &buf)).getStatus());
+        try std.testing.expect(s.shard.snapshot_window != null);
+
+        try s.expectOwnWriteReadAcrossHold(forwarded, stepWindowClosed);
+    };
+}
+
+test "Shard: alone with async_flush, reads pipelined behind writes to their key wait for no flush and no tick" {
+    for ([_]bool{ false, true }) |forwarded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.initWith(&tmp, .async_flush);
+        defer s.deinit();
+        const before = s.shard.durable_log.?.appends;
+        const pairs = 16;
+        for (0..pairs) |i| {
+            var vbuf: [8]u8 = undefined;
+            const value = try std.fmt.bufPrint(&vbuf, "value{d:0>2}", .{i});
+            if (forwarded) {
+                try s.forward(.kv_put, 100 + i, "k", value);
+                try s.forward(.kv_get, 200 + i, "k", "");
+            } else {
+                try s.queue(.kv_put, 100 + i, "k", value);
+                try s.queue(.kv_get, 200 + i, "k", "");
+            }
+        }
+        // One pass: nothing may be left for a second.
+        if (forwarded) try std.testing.expectEqual(@as(usize, 2 * pairs), s.shard.drainInbox()) else s.run();
+        try std.testing.expect(s.conn.waiting == null);
+        try std.testing.expectEqual(before, s.shard.durable_log.?.appends);
+        var buf: [8192]u8 = undefined;
+        const r = try s.answers(&buf, 2 * pairs);
+        for (0..pairs) |i| {
+            var vbuf: [8]u8 = undefined;
+            const got = try SyncAlone.answerOf(&r, 200 + i);
+            try std.testing.expect(std.mem.indexOf(u8, got.data, try std.fmt.bufPrint(&vbuf, "value{d:0>2}", .{i})) != null);
+        }
+        try std.testing.expectEqual(@as(u64, 0), s.shard.earlier_write_refused);
+    }
+}
+
+test "Shard: alone with async_flush, a read behind a write that couldn't be staged for disk waits for it, and then sees it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: GapAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    try @import("stdx").net.sysFcntlSetNonblocking(s.pair[0]);
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqual(proto.StatusCode.ok, (try s.put(1, "k0", &buf)).getStatus());
+    try s.settleEmpty();
+    try s.openGap(2, "k1");
+
+    const wire = try testRequest(.kv_get, 3, "k1", "");
+    defer std.testing.allocator.free(wire);
+    try std.testing.expectEqual(wire.len, s.conn.read_buf.write(wire));
+    s.shard.processRequests(s.conn.fd, s.conn);
+    try std.testing.expectEqual(Connection.WaitReason.earlier_write, (s.conn.waiting orelse return error.TestExpectedWait).reason);
+    var none: [0]proto.Response = undefined;
+    try ParkTest.responses(&s.shard, s.conn, s.pair[1], &buf, &none);
+
+    try s.shard.flushSegmentToDisk();
+    _ = s.shard.applyCommitted();
+    s.shard.settleConnections();
+    var r: [2]proto.Response = undefined;
+    try ParkTest.responses(&s.shard, s.conn, s.pair[1], &buf, &r);
+    for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+    _ = try SyncAlone.answerOf(&r, 2);
+    _ = try SyncAlone.answerOf(&r, 3);
+}
+
+/// Four shards of one node, their logs under a temporary directory, and a
+/// client on each.
+const SyncFour = struct {
+    const N = 4;
+    tmp: std.testing.TmpDir,
+    data_dir: []const u8,
+    node: NodeShards(N),
+    clients: [N]TestClient,
+
+    fn init(self: *SyncFour) !void {
+        return self.initWith(.sync);
+    }
+
+    fn initWith(self: *SyncFour, durability: Durability) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.data_dir = try testDataDir(&self.tmp);
+        try self.node.initDurable(self.data_dir, null, durability);
+        for (&self.node.shards) |*s| {
+            s.wireHandlerShardPtrs();
+            // As the runtime does; without it no shard lists its keys.
+            s.dispatcher.setWalkContext(.kv_scan, @ptrCast(&s.defaultPartition().kv));
+        }
+        self.node.settle();
+        for (&self.clients, 0..) |*c, i| c.* = try TestClient.open(&self.node.shards[i]);
+    }
+
+    fn deinit(self: *SyncFour) void {
+        self.node.deinit();
+        for (self.clients) |c| _ = std.c.close(c.pair[1]);
+        std.testing.allocator.free(self.data_dir);
+        self.tmp.cleanup();
+    }
+
+    /// One more request in client `c`'s read buffer, as it pipelines them.
+    fn queue(self: *SyncFour, c: usize, op: proto.OpCode, id: u64, key: []const u8, value: []const u8) !void {
+        const wire = try testRequest(op, id, key, value);
+        defer std.testing.allocator.free(wire);
+        try std.testing.expectEqual(wire.len, self.clients[c].conn.read_buf.write(wire));
+    }
+
+    /// The same with `body` as the op's table encodes it.
+    fn queueBody(self: *SyncFour, c: usize, op: proto.OpCode, id: u64, key: []const u8, body: []const u8) !void {
+        const wire = try Shard.serializeRequest(std.testing.allocator, .{ .header = proto.RequestHeader.init(op, id), .namespace = "", .key = key, .value = body });
+        defer std.testing.allocator.free(wire);
+        try std.testing.expectEqual(wire.len, self.clients[c].conn.read_buf.write(wire));
+    }
+
+    fn run(self: *SyncFour, c: usize) void {
+        const conn = self.clients[c].conn;
+        self.node.shards[c].processRequests(conn.fd, conn);
+    }
+
+    /// Ticks' passes, enough for a head that waits a few times over.
+    fn settle(self: *SyncFour) void {
+        for (0..16) |_| {
+            self.node.settle();
+            for (&self.node.shards) |*s| s.settleConnections();
+        }
+    }
+
+    fn answers(self: *SyncFour, c: usize, buf: []u8, comptime n: usize) ![n]proto.Response {
+        var r: [n]proto.Response = undefined;
+        try ParkTest.responses(&self.node.shards[c], self.clients[c].conn, self.clients[c].pair[1], buf, &r);
+        return r;
+    }
+
+    fn appends(self: *SyncFour) [N]u64 {
+        var out: [N]u64 = undefined;
+        for (&self.node.shards, &out) |*s, *o| o.* = s.durable_log.?.appends;
+        return out;
+    }
+
+    /// A client on the shard of workflow "gate", with a run "r1" there: it
+    /// cancels it, which can't apply, and sends `more` with it, all held.
+    /// Its number, as its shard's.
+    fn holdBehindCancel(self: *SyncFour, more: []const SyncAlone.Step) !u16 {
+        const home = self.node.shards[0].router.hashToShard(node_router.routeNsKey(.default, "gate"));
+        const owner = &self.node.shards[home];
+        try self.queue(home, .workflow_create, 1, "gate", SyncAlone.GATE);
+        self.run(home);
+        self.settle();
+        try self.queue(home, .workflow_start, 2, "gate", SyncAlone.CHOOSES_R1);
+        self.run(home);
+        self.settle();
+        var buf: [1024]u8 = undefined;
+        for (try self.answers(home, &buf, 2)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+        owner.read_blocked = true;
+        owner.read_retry_at_ms = std.math.maxInt(u64);
+        try self.queue(home, .workflow_cancel, 3, "r1", "");
+        for (more, 4..) |step, id| try self.queue(home, step[0], id, step[1], step[2]);
+        self.run(home);
+        self.settle();
+        try std.testing.expectEqual(more.len, owner.reentries.count);
+        _ = try self.answers(home, &buf, 0);
+        return home;
+    }
+
+    /// Shard `home` applies again.
+    fn unblock(self: *SyncFour, home: u16) void {
+        self.node.shards[home].read_retry_at_ms = 0;
+        self.node.shards[home].read_blocked = false;
+    }
+
+    fn expectNoneRefused(self: *SyncFour) !void {
+        for (&self.node.shards) |*s| try std.testing.expectEqual(@as(u64, 0), s.earlier_write_refused);
+    }
+};
+
+test "Shard: with sync durability on four shards, each read one connection pipelines behind a write sees that write, whichever shard owns the key" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    const each = 4;
+    const before = f.appends();
+    for (0..each) |j| for (0..SyncFour.N) |shard| {
+        var pbuf: [16]u8 = undefined;
+        var kbuf: [32]u8 = undefined;
+        const key = try nameOn(&f.node.shards[0], .default, @intCast(shard), try std.fmt.bufPrint(&pbuf, "s{d}-{d}-", .{ shard, j }), &kbuf);
+        const base = 10 * (j * SyncFour.N + shard);
+        try f.queue(0, .kv_put, base + 1, key, "first");
+        try f.queue(0, .kv_get, base + 2, key, "");
+        try f.queue(0, .kv_put, base + 3, key, "second");
+        try f.queue(0, .kv_get, base + 4, key, "");
+    };
+    f.run(0);
+    f.settle();
+    var buf: [16 * 1024]u8 = undefined;
+    const r = try f.answers(0, &buf, 4 * each * SyncFour.N);
+    for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+    for (0..each * SyncFour.N) |i| {
+        try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&r, 10 * i + 2)).data, "first") != null);
+        try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&r, 10 * i + 4)).data, "second") != null);
+    }
+    try f.expectNoneRefused();
+    // One flush for each read that waited at most, and one to spare.
+    for (before, f.appends()) |b, a| try std.testing.expect(a > b and a - b <= 2 * each + 1);
+}
+
+test "Shard: with sync durability on four shards, a dequeue pipelined behind an enqueue gets its message, and a scan behind writes lists them all" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    for (0..SyncFour.N) |shard| {
+        var qbuf: [32]u8 = undefined;
+        const q = try nameOn(&f.node.shards[0], .default, @intCast(shard), "q", &qbuf);
+        try f.queue(0, .queue_enqueue, 10 + shard, q, "m");
+        try f.queue(0, .queue_dequeue, 20 + shard, q, "");
+        var kbuf: [32]u8 = undefined;
+        try f.queue(0, .kv_put, 30 + shard, try nameOn(&f.node.shards[0], .default, @intCast(shard), "scanned", &kbuf), "v");
+    }
+    try f.queue(0, .kv_scan, 40, "scanned", "");
+    f.run(0);
+    f.settle();
+    var buf: [8192]u8 = undefined;
+    const r = try f.answers(0, &buf, 3 * SyncFour.N + 1);
+    for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+    var diag: schema.Diagnostic = .{};
+    for (0..SyncFour.N) |shard| {
+        const got = try table_run.op("queue.dequeue").response.decodeAll((try SyncAlone.answerOf(&r, 20 + shard)).data, &diag);
+        try std.testing.expectEqual(1, got.messages.count);
+    }
+    const page = try table_run.op("kv.scan").response.decodeAll((try SyncAlone.answerOf(&r, 40)).data, &diag);
+    try std.testing.expectEqual(SyncFour.N, page.names.count);
+    try f.expectNoneRefused();
+}
+
+test "Shard: with one of four shards unable to apply, only the read behind a write there is refused; the same connection's requests to the others go on" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    const stuck = &f.node.shards[2];
+    stuck.read_blocked = true;
+    stuck.read_retry_at_ms = std.math.maxInt(u64);
+    const before = stuck.durable_log.?.appends;
+    // The stuck shard first, the client's own last.
+    for ([_]u16{ 2, 1, 3, 0 }) |shard| {
+        var kbuf: [16]u8 = undefined;
+        const key = try keyOn(&f.node.shards[0], .default, shard, &kbuf);
+        try f.queue(0, .kv_put, 10 + shard, key, "value");
+        try f.queue(0, .kv_get, 20 + shard, key, "");
+    }
+    f.run(0);
+    f.settle();
+    var buf: [4096]u8 = undefined;
+    const r = try f.answers(0, &buf, 7);
+    try SyncAlone.expectRefusedForEarlier(try SyncAlone.answerOf(&r, 22));
+    for ([_]u64{ 0, 1, 3 }) |shard| {
+        try std.testing.expectEqual(proto.StatusCode.ok, (try SyncAlone.answerOf(&r, 10 + shard)).getStatus());
+        try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&r, 20 + shard)).data, "value") != null);
+    }
+    try std.testing.expect(stuck.durable_log.?.appends - before <= 1);
+    // The write there wasn't lost: it is answered once the shard applies.
+    stuck.read_retry_at_ms = 0;
+    stuck.read_blocked = false;
+    f.settle();
+    const late = try f.answers(0, &buf, 1);
+    try std.testing.expectEqual(@as(u64, 12), late[0].header.request_id);
+    try std.testing.expectEqual(proto.StatusCode.ok, late[0].getStatus());
+}
+
+test "Shard: while a snapshot holds one of four shards, two clients' commits there refuse nothing of a client that wrote nothing: its get, scan and await run, there and forwarded" {
+    for ([_]Durability{ .sync, .async_flush }) |durability| {
+        var f: SyncFour = undefined;
+        try f.initWith(durability);
+        defer f.deinit();
+        const held = &f.node.shards[2];
+        var buf: [8192]u8 = undefined;
+        var kbuf: [16]u8 = undefined;
+        const key = try keyOn(held, .default, 2, &kbuf);
+        held.test_bar = held.raft_node.log.lastIndex() + 1;
+        try f.queue(0, .kv_put, 1, key, "old");
+        f.run(0);
+        f.settle();
+        try std.testing.expectEqual(proto.StatusCode.ok, (try f.answers(0, &buf, 1))[0].getStatus());
+        try std.testing.expect(held.snapshot_window != null);
+
+        for (0..2) |c| {
+            const txn = try held.kv_handler.txn_table.begin(node_router.routeNsKey(.default, key), .default);
+            var body: [128]u8 = undefined;
+            try f.queueBody(c, .kv_put, 2, key, try table_run.op("kv.set").request.encodeInto(&body, .{ .value = "new", .ttl_ms = null, .condition = .always, .cas_version = null, .txn = txn }));
+            try f.queueBody(c, .kv_commit_txn, 3, "", try table_run.op("kv.txn.commit").request.encodeInto(&body, .{ .txn = txn }));
+            f.run(c);
+            f.settle();
+            // The write is buffered; the commit waits for the hold's end.
+            const r = try f.answers(c, &buf, 1);
+            try std.testing.expectEqual(@as(u64, 2), r[0].header.request_id);
+            try std.testing.expectEqual(proto.StatusCode.ok, r[0].getStatus());
+        }
+        try std.testing.expect(held.raft_node.last_applied < held.raft_node.log.lastIndex());
+
+        var wbuf: [32]u8 = undefined;
+        const worker = try nameOn(held, .default, 2, "worker", &wbuf);
+        // On the held shard itself, then forwarded to it.
+        for ([_]usize{ 2, 3 }) |c| {
+            var abuf: [128]u8 = undefined;
+            try f.queue(c, .kv_get, 4, key, "");
+            try f.queue(c, .kv_scan, 5, "k", "");
+            try f.queue(c, .action_await, 6, worker, try ActionsHandler.for_tests.awaitBody(&abuf, &.{"act"}, 0, null));
+            f.run(c);
+            f.settle();
+            const r = try f.answers(c, &buf, 3);
+            for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+            try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&r, 4)).data, "old") != null);
+        }
+        try f.expectNoneRefused();
+        try std.testing.expect(held.snapshot_window != null);
+        try stepWindowClosed(held);
+        f.settle();
+        for (0..2) |c| try std.testing.expectEqual(proto.StatusCode.ok, (try f.answers(c, &buf, 1))[0].getStatus());
+    }
+}
+
+test "Shard: with sync durability on four shards, one run id chosen twice is a run and a conflict, and what is pipelined to a run by its id runs in order" {
+    // One of the clients is on the shard the runs are on, the rest aren't.
+    for (0..SyncFour.N) |c| {
+        var f: SyncFour = undefined;
+        try f.init();
+        defer f.deinit();
+        var buf: [8192]u8 = undefined;
+        const Step = struct { proto.OpCode, []const u8, []const u8, proto.StatusCode };
+        const rounds = [_][]const Step{
+            &.{.{ .workflow_create, "gate", SyncAlone.GATE, .ok }},
+            &.{ .{ .workflow_start, "gate", SyncAlone.CHOOSES_R1, .ok }, .{ .workflow_start, "gate", SyncAlone.CHOOSES_R1, .conflict } },
+            // A run that hasn't ended isn't deleted: this sees the cancel.
+            &.{ .{ .workflow_cancel, "r1", "", .ok }, .{ .workflow_run_delete, "r1", "", .ok }, .{ .workflow_status, "r1", "", .not_found } },
+        };
+        inline for (0..rounds.len) |i| {
+            const steps = rounds[i];
+            for (steps, 1..) |step, id| try f.queue(c, step[0], id, step[1], step[2]);
+            f.run(c);
+            f.settle();
+            const r = try f.answers(c, &buf, rounds[i].len);
+            for (steps, 1..) |step, id| try std.testing.expectEqual(step[3], (try SyncAlone.answerOf(&r, id)).getStatus());
+        }
+        try f.expectNoneRefused();
+    }
+}
+
+test "Shard: a request placed by its run's id on the client's own shard, behind a write there that can't apply, waits its time and is refused as not run, and the next at once" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try f.holdBehindCancel(&.{ .{ .workflow_run_delete, "r1", "", .overloaded }, .{ .workflow_status, "r1", "", .overloaded } });
+    defer f.unblock(home);
+    const owner = &f.node.shards[home];
+    var buf: [4096]u8 = undefined;
+    for (&owner.reentries.entries) |*e| if (e.active) {
+        e.since_ms -= Shard.ASK_WAIT_MS;
+    };
+    owner.settleConnections();
+    try std.testing.expectEqual(@as(u32, 0), owner.reentries.count);
+    const r = try f.answers(home, &buf, 2);
+    for ([_]u64{ 4, 5 }) |id| try SyncAlone.expectRefusedForEarlier(try SyncAlone.answerOf(&r, id));
+    // Nothing has applied since: no wait of its own.
+    try f.queue(home, .workflow_status, 6, "r1", "");
+    f.run(home);
+    try std.testing.expect(f.clients[home].conn.waiting == null);
+    try SyncAlone.expectRefusedForEarlier((try f.answers(home, &buf, 1))[0]);
+    // The cancel is answered once it applies.
+    f.unblock(home);
+    f.settle();
+    const late = try f.answers(home, &buf, 1);
+    try std.testing.expectEqual(@as(u64, 3), late[0].header.request_id);
+    try std.testing.expectEqual(proto.StatusCode.ok, late[0].getStatus());
+}
+
+test "Shard: a start by a chosen run id, and a request for a run on another shard, held behind a write that can't apply both run once it does, or are refused for that write, and take no other client's room" {
+    for ([_]bool{ false, true }) |late| {
+        var f: SyncFour = undefined;
+        try f.init();
+        defer f.deinit();
+        var buf: [4096]u8 = undefined;
+        // A run on the shard after the one "gate" is on.
+        const there: u16 = (f.node.shards[0].router.hashToShard(node_router.routeNsKey(.default, "gate")) + 1) % SyncFour.N;
+        var nbuf: [32]u8 = undefined;
+        const far = try nameOn(&f.node.shards[0], .default, there, "far", &nbuf);
+        var dbuf: [256]u8 = undefined;
+        try f.queue(there, .workflow_create, 1, far, try std.fmt.bufPrint(&dbuf,
+            \\{{"kind":"Workflow","name":"{s}","version":"1.0.0",
+            \\"start":{{"wait_for_signal":{{"type":"go"}},"transitions":{{"success":"flo.Completed"}}}}}}
+        , .{far}));
+        f.run(there);
+        f.settle();
+        try f.queue(there, .workflow_start, 2, far, "\x00\x00" ++ "\x00" ++ "\x01\x02\x00r9");
+        f.run(there);
+        f.settle();
+        for (try f.answers(there, &buf, 2)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+
+        const more = [_]SyncAlone.Step{
+            .{ .workflow_run_delete, "r1", "", .ok },
+            .{ .workflow_start, "gate", "\x00\x00" ++ "\x00" ++ "\x01\x02\x00r2", .ok },
+            .{ .workflow_cancel, "r9", "", .ok },
+        };
+        const home = try f.holdBehindCancel(&more);
+        defer f.unblock(home);
+        const owner = &f.node.shards[home];
+        try std.testing.expectEqual(@as(u32, 0), owner.queued[0][there]);
+        if (late) {
+            for (&owner.reentries.entries) |*e| if (e.active) {
+                e.since_ms -= Shard.ASK_WAIT_MS;
+            };
+            owner.settleConnections();
+            try std.testing.expectEqual(@as(u32, 0), owner.reentries.count);
+            for (try f.answers(home, &buf, more.len)) |one| try SyncAlone.expectRefusedForEarlier(one);
+            continue;
+        }
+        f.unblock(home);
+        f.settle();
+        try std.testing.expectEqual(@as(u32, 0), owner.reentries.count);
+        const r = try f.answers(home, &buf, 1 + more.len);
+        for (0..1 + more.len) |i| try std.testing.expectEqual(proto.StatusCode.ok, (try SyncAlone.answerOf(&r, 3 + i)).getStatus());
+        try std.testing.expect(!owner.workflow_handler.holdsRun(.default, "r1"));
+        try std.testing.expect(owner.workflow_handler.holdsRun(.default, "r2"));
+        try f.expectNoneRefused();
+    }
+}
+
+test "Shard: what is held behind a write that can't apply is answered at once when the shard halts" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try f.holdBehindCancel(&.{ .{ .workflow_run_delete, "r1", "", .unavailable }, .{ .workflow_status, "r1", "", .overloaded } });
+    defer f.unblock(home);
+    const owner = &f.node.shards[home];
+    owner.halted = .{ .index = 1, .term = 1, .crc = 0 };
+    // Left as it was for the shard's end.
+    defer owner.halted = null;
+    owner.settleConnections();
+    try std.testing.expectEqual(@as(u32, 0), owner.reentries.count);
+    try std.testing.expectEqual(@as(u16, 0), f.clients[home].conn.reentries_held);
+    var buf: [4096]u8 = undefined;
+    const r = try f.answers(home, &buf, 2);
+    // The write is told why; the read would have missed the cancel.
+    const write = try SyncAlone.answerOf(&r, 4);
+    try std.testing.expectEqual(proto.StatusCode.unavailable, write.getStatus());
+    try std.testing.expectEqual(proto.Reason.shard_halted, (try write.refused()).reason);
+    try SyncAlone.expectRefusedForEarlier(try SyncAlone.answerOf(&r, 5));
+}
+
+test "Shard: a connection that closes while its requests are held behind its own write leaves none held, and none of them runs" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try f.holdBehindCancel(&.{ .{ .workflow_run_delete, "r1", "", .ok }, .{ .workflow_run_delete, "r1", "", .ok } });
+    defer f.unblock(home);
+    const owner = &f.node.shards[home];
+    owner.closeConnection(f.clients[home].conn.fd);
+    try std.testing.expectEqual(@as(u32, 0), owner.reentries.count);
+    f.unblock(home);
+    f.settle();
+    // The cancel had reached the log; the deletes hadn't run.
+    try std.testing.expect(owner.workflow_handler.holdsRun(.default, "r1"));
+    try std.testing.expect(owner.raft_node.last_applied == owner.raft_node.log.lastIndex());
+}
+
+test "Shard: with sync durability, many runs cancelled at once by ids their client chose, from the shard they are on, are all cancelled in order, a few flushes a tick" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    var buf: [32 * 1024]u8 = undefined;
+    const home = f.node.shards[0].router.hashToShard(node_router.routeNsKey(.default, "gate"));
+    const owner = &f.node.shards[home];
+    try f.queue(home, .workflow_create, 1, "gate", SyncAlone.GATE);
+    f.run(home);
+    f.settle();
+    _ = try f.answers(home, &buf, 1);
+    const runs = 64;
+    for (0..runs) |i| {
+        var body: [16]u8 = undefined;
+        try f.queue(home, .workflow_start, 100 + i, "gate", try std.fmt.bufPrint(&body, "\x00\x00\x00\x01\x03\x00c{d:0>2}", .{i}));
+        f.run(home);
+        f.settle();
+        const r = try f.answers(home, &buf, 1);
+        try std.testing.expectEqual(proto.StatusCode.ok, r[0].getStatus());
+    }
+    const dl = owner.durable_log.?;
+    // A run that hasn't ended isn't deleted: the second round sees the
+    // first's cancels.
+    for ([_]proto.OpCode{ .workflow_cancel, .workflow_run_delete }) |op| {
+        // The second half's places are answered a tick after the first's,
+        // some of which are held then: none overtakes them.
+        for (0..2) |half| {
+            for (half * runs / 2..(half + 1) * runs / 2) |i| {
+                var kbuf: [8]u8 = undefined;
+                try f.queue(home, op, 200 + i, try std.fmt.bufPrint(&kbuf, "c{d:0>2}", .{i}), "");
+            }
+            f.run(home);
+            if (half == 0) for (&f.node.shards) |*s| if (s != owner) {
+                _ = s.drainInbox();
+            };
+        }
+        var most_held: u32 = 0;
+        var ticks: usize = 0;
+        while (owner.gathers.inUse() > 0 or owner.reentries.count > 0) : (ticks += 1) {
+            try std.testing.expect(ticks < runs);
+            const before = dl.appends;
+            _ = owner.drainInbox();
+            const drained = dl.appends;
+            for (&f.node.shards) |*s| if (s != owner) {
+                _ = s.drainInbox();
+            };
+            // The tick's own flush, not counted.
+            for (&f.node.shards) |*s| _ = s.applyCommitted();
+            const applied = dl.appends;
+            for (&f.node.shards) |*s| s.settleConnections();
+            try std.testing.expect(drained - before + (dl.appends - applied) <= Shard.ORDER_FLUSHES_MAX);
+            most_held = @max(most_held, owner.reentries.count);
+            if (owner.reentries.count > 0) try std.testing.expectEqual(@as(u32, 0), owner.loopTimeoutMs(false));
+        }
+        f.settle();
+        try std.testing.expect(most_held > 0);
+        const r = try f.answers(home, &buf, runs);
+        for (r, 0..) |one, i| {
+            try std.testing.expectEqual(@as(u64, 200 + i), one.header.request_id);
+            try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+        }
+    }
+    try f.expectNoneRefused();
+}
+
+/// A client of the shard that has sent more writes at once than an early
+/// flush waits for, then a ping, which is still in its socket.
+const Flood = struct {
+    client: TestClient,
+    got: []u8,
+    len: usize = 0,
+
+    const WRITES = Shard.EARLY_FLUSH_ENTRIES + 8;
+
+    fn open(shard: *Shard) !Flood {
+        const self: Flood = .{ .client = try TestClient.open(shard), .got = try std.testing.allocator.alloc(u8, 64 * 1024) };
+        const conn = self.client.conn;
+        try shard.reactor.addSource(.{ .fd = conn.fd, .tag = .client_read, .interests = .{ .readable = true } });
+        for (0..WRITES) |i| {
+            const wire = try testRequest(.kv_put, 1 + i, "k", "v");
+            defer std.testing.allocator.free(wire);
+            try std.testing.expectEqual(wire.len, conn.read_buf.write(wire));
+        }
+        const ping = try testRequest(.ping, 1 + WRITES, "", "");
+        defer std.testing.allocator.free(ping);
+        try std.testing.expectEqual(@as(isize, @intCast(ping.len)), std.c.write(self.client.pair[1], ping.ptr, ping.len));
+        return self;
+    }
+
+    fn close(self: *Flood) void {
+        _ = std.c.close(self.client.pair[1]);
+        std.testing.allocator.free(self.got);
+    }
+
+    /// Read what came; how many answers there are, each of them ok.
+    fn answered(self: *Flood) !usize {
+        while (true) {
+            const n = std.c.recv(self.client.pair[1], self.got[self.len..].ptr, self.got.len - self.len, std.c.MSG.DONTWAIT);
+            if (n <= 0) break;
+            self.len += @intCast(n);
+        }
+        var off: usize = 0;
+        var n: usize = 0;
+        while (proto.Response.parse(self.got[off..self.len])) |one| : (n += 1) {
+            try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+            off += @sizeOf(proto.ResponseHeader) + one.data.len;
+        } else |_| {}
+        return n;
+    }
+
+    /// Ticks until each of `floods` has every answer.
+    fn finish(shard: *Shard, floods: []Flood) !void {
+        for (0..5_000) |_| {
+            _ = try shard.tick(0);
+            var done: usize = 0;
+            for (floods) |*f| done += @intFromBool(try f.answered() == WRITES + 1);
+            if (done == floods.len) return;
+        }
+        return error.TestNotAnswered;
+    }
+};
+
+test "Shard: past their time in a tick its own clients are left for later, so another shard's request runs in it; none is refused" {
+    // Read as their events come, or queued already for the tick's end.
+    for ([_]bool{ false, true }) |queued| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        var floods: [16]Flood = undefined;
+        for (&floods) |*f| f.* = try Flood.open(&s.shard);
+        defer for (&floods) |*f| f.close();
+        // Each client's writes take a flush at least, so a pass has time
+        // for a few clients at most.
+        s.shard.test_flush_ms = 20;
+        s.shard.pass_ms = 50;
+        var sent: usize = 0;
+        if (queued) {
+            for (&floods) |*f| s.shard.queueResume(f.client.conn.fd, f.client.conn);
+            s.shard.settleConnections();
+        } else {
+            // The first tick may only arm the polls.
+            while (sent < 20 and s.shard.resume_fds.items.len == 0) {
+                sent += 1;
+                try s.forward(.kv_put, sent, "other", "v");
+                _ = try s.shard.tick(0);
+                try std.testing.expectEqual(@as(usize, 0), s.shard.mailbox.inbox.pending());
+                try std.testing.expectEqual(s.shard.batch_len, s.shard.batch_at);
+            }
+        }
+        try std.testing.expect(s.shard.resume_fds.items.len > 0);
+        for (s.shard.resume_fds.items) |fd| try std.testing.expect(s.shard.getConnection(fd).?.resume_queued);
+        try std.testing.expectEqual(@as(u32, 0), s.shard.loopTimeoutMs(false));
+        s.shard.test_flush_ms = 0;
+        s.shard.pass_ms = Shard.PASS_MS;
+        try Flood.finish(&s.shard, &floods);
+        var buf: [4096]u8 = undefined;
+        var theirs: [20]proto.Response = undefined;
+        try ParkTest.responses(&s.shard, s.conn, s.pair[1], &buf, theirs[0..sent]);
+        for (theirs[0..sent]) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+    }
+}
+
+test "Shard: clients a pass had no time for go ahead of the one it stopped in, in their order" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    var floods: [3]Flood = undefined;
+    for (&floods) |*f| f.* = try Flood.open(&s.shard);
+    defer for (&floods) |*f| f.close();
+    s.shard.test_flush_ms = 300;
+    s.shard.pass_ms = 200;
+    for (&floods) |*f| s.shard.queueResume(f.client.conn.fd, f.client.conn);
+    s.shard.settleConnections();
+    try std.testing.expectEqualSlices(i32, &.{ floods[1].client.conn.fd, floods[2].client.conn.fd, floods[0].client.conn.fd }, s.shard.resume_fds.items);
+    s.shard.test_flush_ms = 0;
+    try Flood.finish(&s.shard, &floods);
+}
+
+test "Shard: a client that closes its side while its requests are left for later still has every one run" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    var floods: [1]Flood = .{try Flood.open(&s.shard)};
+    defer floods[0].close();
+    const conn = floods[0].client.conn;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(floods[0].client.pair[1], std.c.SHUT.WR));
+    s.shard.test_flush_ms = 300;
+    s.shard.pass_ms = 200;
+    s.shard.beginPass();
+    s.shard.readFromClient(conn.fd);
+    s.shard.endPass();
+    // Stopped after the flush, whole requests still in its buffer.
+    try std.testing.expect(conn.resume_queued);
+    try std.testing.expect(!conn.peer_closed);
+    try std.testing.expect(conn.read_buf.readable() > 0);
+    s.shard.test_flush_ms = 0;
+    try Flood.finish(&s.shard, &floods);
+    try std.testing.expectEqual(@as(u64, 0), s.shard.peer_closed_dropped);
+}
+
+test "Shard: while the inbox's last drain left requests behind, its own clients make no early flush: they wait where one is due, unrefused" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    var floods: [2]Flood = undefined;
+    for (&floods) |*f| f.* = try Flood.open(&s.shard);
+    defer for (&floods) |*f| f.close();
+    s.shard.inbox_order_ms = 0;
+    s.shard.pass_ms = 60_000;
+    s.shard.pass_short_ms = 60_000;
+    try s.forward(.kv_put, 1, "other", "v");
+    try s.forward(.kv_get, 2, "other", "");
+    try std.testing.expectEqual(@as(usize, 1), s.shard.drainInbox());
+    const before = s.shard.durable_log.?.appends;
+    const untouched = floods[1].client.conn.read_buf.readable();
+    for (&floods) |*f| s.shard.queueResume(f.client.conn.fd, f.client.conn);
+    s.shard.settleConnections();
+    try std.testing.expectEqual(before, s.shard.durable_log.?.appends);
+    // The one that filled the log, and the one that never began.
+    try std.testing.expectEqualSlices(i32, &.{ floods[1].client.conn.fd, floods[0].client.conn.fd }, s.shard.resume_fds.items);
+    try std.testing.expectEqual(untouched, floods[1].client.conn.read_buf.readable());
+    s.shard.inbox_order_ms = Shard.INBOX_ORDER_MS;
+    try Flood.finish(&s.shard, &floods);
+    var buf: [256]u8 = undefined;
+    for (try s.answers(&buf, 2)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+}
+
+test "Shard: a queued client's new event doesn't run it ahead of its turn, and its pass's end leaves a paused or holding one as it was" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    t.shard.queueResume(fd, t.conn);
+    try t.sendGet(1);
+    const before = t.shard.requests_dispatched;
+    t.shard.readFromClient(fd);
+    try std.testing.expectEqual(before, t.shard.requests_dispatched);
+    try std.testing.expectEqual(@as(usize, 1), try t.answers(1));
+
+    t.shard.pass_ms = 0;
+    t.shard.beginPass();
+    defer t.shard.endPass();
+    t.shard.pauseReads(fd, t.conn);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.reads_paused and !t.conn.resume_queued);
+    t.shard.resumeReads(fd, t.conn);
+    t.shard.unqueueResume(fd, t.conn);
+    t.conn.reentries_held = 1;
+    t.shard.readFromClient(fd);
+    try std.testing.expect(!t.conn.resume_queued);
+    t.conn.reentries_held = 0;
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.resume_queued);
+}
+
+test "Shard: under async_flush too a pass past its time runs no one, and the next runs them" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.sendGet(1);
+    t.shard.queueResume(t.conn.fd, t.conn);
+    t.shard.pass_ms = 0;
+    for (0..3) |_| t.shard.settleConnections();
+    try std.testing.expect(t.conn.resume_queued);
+    try std.testing.expectEqual(@as(usize, 1), t.shard.resume_fds.items.len);
+    t.shard.pass_ms = 60_000;
+    try std.testing.expectEqual(@as(usize, 1), try t.answers(1));
+}
+
+test "Shard: a request sent in part isn't charged for the time its connection is queued" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(1), 10);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expect(t.conn.frame_since_ms != null);
+    t.shard.queueResume(t.conn.fd, t.conn);
+    try std.testing.expect(t.conn.frame_since_ms == null);
+    t.shard.settleConnections();
+    try std.testing.expect(t.conn.frame_since_ms != null);
+}
+
+test "Shard: a queued connection's entry, left when it closed, runs nothing for the next one on its fd" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const fd = t.conn.fd;
+    t.shard.queueResume(fd, t.conn);
+    t.shard.closeConnection(fd);
+    var again: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &again));
+    // Either end may have the number already.
+    if (again[1] == fd) std.mem.swap(std.posix.fd_t, &again[0], &again[1]);
+    defer _ = std.c.close(again[1]);
+    if (again[0] != fd) {
+        try std.testing.expectEqual(fd, std.c.dup2(again[0], fd));
+        _ = std.c.close(again[0]);
+    }
+    try @import("stdx").net.sysFcntlSetNonblocking(fd);
+    const next = try t.shard.addConnection(fd);
+    const ping = try testRequest(.ping, 7, "", "");
+    defer std.testing.allocator.free(ping);
+    _ = next.read_buf.write(ping);
+    // Queued for itself as well, it still runs once, and no entry is left.
+    for ([_]bool{ false, true }) |own| {
+        if (own) {
+            t.shard.queueResume(fd, next);
+            t.shard.resume_fds.insertAssumeCapacity(0, fd);
+        }
+        const before = t.shard.requests_dispatched;
+        t.shard.settleConnections();
+        try std.testing.expectEqual(before + @intFromBool(own), t.shard.requests_dispatched);
+        try std.testing.expectEqual(@as(usize, 0), t.shard.resume_fds.items.len);
+    }
+}
+
+test "Shard: a head whose wait is over goes ahead of the clients queued, and while it has yet to run nobody else is given room" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    var key_buf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &key_buf);
+    var tickets: std.ArrayListUnmanaged(ReplyPool.Ticket) = .empty;
+    defer tickets.deinit(std.testing.allocator);
+    while (a.reply_pool.take(.ordinary, 1, -1, 0, 0, false, Shard.nowMs(), Shard.nowMs(), 3000, 0)) |t| try tickets.append(std.testing.allocator, t) else |_| {}
+    var clients: [3]TestClient = undefined;
+    for (&clients) |*cl| cl.* = try TestClient.open(a);
+    defer for (clients) |cl| {
+        _ = std.c.close(cl.pair[1]);
+    };
+    const get = try testRequest(.kv_get, 910, key, "");
+    defer std.testing.allocator.free(get);
+    for (clients[1..]) |cl| try std.testing.expectEqual(get.len, feedClient(cl.pair[1], a, cl.conn.fd, get));
+    // Queued already when its wait ends, it is moved, not queued twice.
+    a.queueResume(clients[1].conn.fd, clients[1].conn);
+    a.queueResume(clients[0].conn.fd, clients[0].conn);
+
+    a.pass_ms = 0;
+    _ = a.reply_pool.release(tickets.pop().?, 1);
+    a.settleConnections();
+    try std.testing.expectEqualSlices(i32, &.{ clients[1].conn.fd, clients[0].conn.fd }, a.resume_fds.items);
+    _ = a.reply_pool.release(tickets.pop().?, 1);
+    a.settleConnections();
+    try std.testing.expect(clients[2].conn.waiting != null);
+
+    // In front, an entry whose number is a connection's that isn't queued.
+    const later = try TestClient.open(a);
+    defer _ = std.c.close(later.pair[1]);
+    a.resume_fds.insertAssumeCapacity(0, later.conn.fd);
+    a.pass_ms = 60_000;
+    a.settleConnections();
+    try std.testing.expectEqual(@as(u16, 1), clients[1].conn.forwards_in_flight);
+    try std.testing.expect(!clients[1].conn.head_alone);
+    a.settleConnections();
+    try std.testing.expectEqual(@as(u16, 1), clients[2].conn.forwards_in_flight);
+    try std.testing.expectEqual(@as(u64, 0), a.forwards_refused);
+    while (two.shards[1].drainInbox() > 0) {}
+    _ = a.drainInbox();
+}
+
+test "Shard: a client whose request comes while a resumed one has yet to run doesn't take its room" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    var key_buf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &key_buf);
+    var tickets: std.ArrayListUnmanaged(ReplyPool.Ticket) = .empty;
+    defer tickets.deinit(std.testing.allocator);
+    while (a.reply_pool.take(.ordinary, 1, -1, 0, 0, false, Shard.nowMs(), Shard.nowMs(), 3000, 0)) |t| try tickets.append(std.testing.allocator, t) else |_| {}
+    var clients: [2]TestClient = undefined;
+    for (&clients) |*cl| cl.* = try TestClient.open(a);
+    defer for (clients) |cl| {
+        _ = std.c.close(cl.pair[1]);
+    };
+    const get = try testRequest(.kv_get, 930, key, "");
+    defer std.testing.allocator.free(get);
+    try std.testing.expectEqual(get.len, feedClient(clients[0].pair[1], a, clients[0].conn.fd, get));
+    a.pass_ms = 0;
+    _ = a.reply_pool.release(tickets.pop().?, 1);
+    a.settleConnections();
+    try std.testing.expect(clients[0].conn.head_alone and clients[0].conn.waiting == null);
+
+    // Room for one, and nobody counted as waiting for it.
+    try std.testing.expectEqual(get.len, feedClient(clients[1].pair[1], a, clients[1].conn.fd, get));
+    try std.testing.expect(clients[1].conn.waiting != null);
+    a.pass_ms = 60_000;
+    a.settleConnections();
+    try std.testing.expectEqual(@as(u16, 1), clients[0].conn.forwards_in_flight);
+    try std.testing.expect(clients[1].conn.waiting != null);
+    _ = a.reply_pool.release(tickets.pop().?, 1);
+    a.settleConnections();
+    try std.testing.expectEqual(@as(u16, 1), clients[1].conn.forwards_in_flight);
+    try std.testing.expectEqual(@as(u64, 0), a.forwards_refused);
+    while (two.shards[1].drainInbox() > 0) {}
+    _ = a.drainInbox();
+}
+
+test "Shard: with voters to hear from, a drain makes few flushes for requests behind their own writes, however much time it has" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    s.shard.inbox_order_ms = 60_000;
+    s.shard.raft_node.addPeer(2);
+    const before = s.shard.durable_log.?.appends;
+    for (0..Shard.ORDER_FLUSHES_MAX + 2) |i| {
+        try s.forward(.kv_put, 10 + i, "k", "v");
+        try s.forward(.kv_get, 20 + i, "k", "");
+    }
+    _ = s.shard.drainInbox();
+    try std.testing.expectEqual(@as(u64, Shard.ORDER_FLUSHES_MAX), s.shard.durable_log.?.appends - before);
+    try std.testing.expectEqual(@as(u64, Shard.ORDER_FLUSHES_MAX), s.shard.earlier_write_refused);
+    try std.testing.expect(s.shard.batch_at < s.shard.batch_len);
+    s.shard.refuseUnrunRequests();
+}
+
+test "Shard: a short pass puts nobody off for a flush that would apply nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    var floods: [1]Flood = .{try Flood.open(&s.shard)};
+    defer floods[0].close();
+    const conn = floods[0].client.conn;
+    s.shard.raft_node.addPeer(2);
+    s.shard.pass_short_ms = 60_000;
+    s.shard.beginPass();
+    s.shard.pass_short = true;
+    s.shard.processRequests(conn.fd, conn);
+    try std.testing.expect(s.shard.raft_node.log.lastIndex() - s.shard.raft_node.last_applied >= Shard.EARLY_FLUSH_ENTRIES);
+    s.shard.endPass();
+    try std.testing.expect(!conn.resume_queued);
+    try std.testing.expectEqual(@as(usize, 0), conn.read_buf.readable());
+}
+
+test "Shard: the pass after a drain that left requests behind is a short one" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.sendGet(1);
+    t.shard.pass_short_ms = 0;
+    t.shard.batch_len = t.shard.batch_at + 1;
+    t.shard.beginPass();
+    t.shard.readFromClient(t.conn.fd);
+    t.shard.endPass();
+    t.shard.batch_len = t.shard.batch_at;
+    try std.testing.expect(t.conn.resume_queued);
+    try std.testing.expectEqual(@as(usize, 1), try t.answers(1));
+}
+
+test "Shard: heads whose waits are over each run before what is behind any of them, so none loses its room to another's next request" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    var key_buf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &key_buf);
+    var tickets: std.ArrayListUnmanaged(ReplyPool.Ticket) = .empty;
+    defer tickets.deinit(std.testing.allocator);
+    while (a.reply_pool.take(.ordinary, 1, -1, 0, 0, false, Shard.nowMs(), Shard.nowMs(), 3000, 0)) |t| try tickets.append(std.testing.allocator, t) else |_| {}
+    var clients: [2]TestClient = undefined;
+    for (&clients) |*cl| cl.* = try TestClient.open(a);
+    defer for (clients) |cl| {
+        _ = std.c.close(cl.pair[1]);
+    };
+    const get = try testRequest(.kv_get, 920, key, "");
+    defer std.testing.allocator.free(get);
+    const both = try std.mem.concat(std.testing.allocator, u8, &.{ get, get });
+    defer std.testing.allocator.free(both);
+    try std.testing.expectEqual(both.len, feedClient(clients[0].pair[1], a, clients[0].conn.fd, both));
+    try std.testing.expectEqual(get.len, feedClient(clients[1].pair[1], a, clients[1].conn.fd, get));
+    for (0..2) |_| _ = a.reply_pool.release(tickets.pop().?, 1);
+    a.settleConnections();
+    for (clients) |cl| try std.testing.expectEqual(@as(u16, 1), cl.conn.forwards_in_flight);
+    try std.testing.expect(clients[0].conn.waiting != null);
+    try std.testing.expect(clients[1].conn.waiting == null);
+    while (two.shards[1].drainInbox() > 0) {}
+    _ = a.drainInbox();
+}
+
+test "Shard: with sync durability, answers that use up their flushes leave the inbox its own" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    var buf: [32 * 1024]u8 = undefined;
+    const home = f.node.shards[0].router.hashToShard(node_router.routeNsKey(.default, "gate"));
+    const owner = &f.node.shards[home];
+    const other: usize = if (home == 0) 1 else 0;
+    try f.queue(home, .workflow_create, 1, "gate", SyncAlone.GATE);
+    f.run(home);
+    f.settle();
+    _ = try f.answers(home, &buf, 1);
+    const runs = 16;
+    for (0..runs) |i| {
+        var body: [16]u8 = undefined;
+        try f.queue(home, .workflow_start, 100 + i, "gate", try std.fmt.bufPrint(&body, "\x00\x00\x00\x01\x03\x00c{d:0>2}", .{i}));
+        f.run(home);
+        f.settle();
+        _ = try f.answers(home, &buf, 1);
+    }
+    for (0..runs) |i| {
+        var kbuf: [8]u8 = undefined;
+        try f.queue(home, .workflow_cancel, 200 + i, try std.fmt.bufPrint(&kbuf, "c{d:0>2}", .{i}), "");
+    }
+    f.run(home);
+    for (&f.node.shards) |*s| if (s != owner) {
+        _ = s.drainInbox();
+    };
+    // From another shard's client, reads behind their own writes.
+    var pairs: usize = 0;
+    var k: usize = 0;
+    while (pairs < 4) : (k += 1) {
+        var kbuf: [16]u8 = undefined;
+        const key = try std.fmt.bufPrint(&kbuf, "own{d}", .{k});
+        if (owner.router.hashToShard(node_router.routeNsKey(.default, key)) != home) continue;
+        try f.queue(other, .kv_put, 10 + pairs, key, "v");
+        try f.queue(other, .kv_get, 20 + pairs, key, "");
+        pairs += 1;
+    }
+    f.run(other);
+    try std.testing.expect(owner.mailbox.inbox.pending() >= 8);
+    owner.inbox_order_ms = 60_000;
+    _ = owner.drainInbox();
+    try std.testing.expectEqual(@as(u8, Shard.ORDER_FLUSHES_MAX), owner.order_flushes);
+    try std.testing.expectEqual(owner.batch_len, owner.batch_at);
+    try std.testing.expectEqual(@as(usize, 0), owner.mailbox.inbox.pending());
+    f.settle();
+    for (try f.answers(other, &buf, 8)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+    for (try f.answers(home, &buf, runs)) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+    try f.expectNoneRefused();
+}
+
+test "Shard: with sync durability on four shards, a get of many keys pipelined behind their writes answers every value written" {
+    var f: SyncFour = undefined;
+    try f.init();
+    defer f.deinit();
+    var kbufs: [SyncFour.N][16]u8 = undefined;
+    var keys: [SyncFour.N][]const u8 = undefined;
+    for (&keys, &kbufs, 0..) |*key, *kbuf, shard| {
+        key.* = try keyOn(&f.node.shards[0], .default, @intCast(shard), kbuf);
+        var vbuf: [16]u8 = undefined;
+        try f.queue(0, .kv_put, 10 + shard, key.*, try std.fmt.bufPrint(&vbuf, "value-{d}", .{shard}));
+    }
+    var body: [256]u8 = undefined;
+    try f.queueBody(0, .kv_mget, 20, "", try mget_mod.pieceBody(&body, &keys));
+    f.run(0);
+    f.settle();
+    var buf: [4096]u8 = undefined;
+    const r = try f.answers(0, &buf, SyncFour.N + 1);
+    for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+    for (0..SyncFour.N) |shard| {
+        var vbuf: [16]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, (try SyncAlone.answerOf(&r, 20)).data, try std.fmt.bufPrint(&vbuf, "value-{d}", .{shard})) != null);
+    }
+    try f.expectNoneRefused();
+}
+
+test "Shard: with sync durability, two connections on two shards writing one key of a third each read their own write or one logged after it" {
+    // Whichever of the two is sent first.
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        var f: SyncFour = undefined;
+        try f.init();
+        defer f.deinit();
+        const values = [_][]const u8{ "from-client-0", "from-client-1" };
+        const owner = &f.node.shards[2];
+        const from = owner.raft_node.log.lastIndex() + 1;
+        var kbuf: [16]u8 = undefined;
+        const key = try keyOn(owner, .default, 2, &kbuf);
+        for ([_]proto.OpCode{ .kv_put, .kv_get }, 1..) |op, id| for (order) |c| {
+            try f.queue(c, op, id, key, if (op == .kv_put) values[c] else "");
+            f.run(c);
+        };
+        f.settle();
+        // Where each write is in the owner's log.
+        var at: [2]u64 = @splat(0);
+        for (from..owner.raft_node.log.lastIndex() + 1) |i| {
+            const e = owner.raft_node.log.getEntry(i) orelse continue;
+            for (values, &at) |v, *a| if (std.mem.indexOf(u8, e.payload, v) != null) {
+                a.* = i;
+            };
+        }
+        try std.testing.expect(at[0] != 0 and at[1] != 0);
+        var bufs: [2][1024]u8 = undefined;
+        for (&bufs, 0..) |*buf, c| {
+            const r = try f.answers(c, buf, 2);
+            for (r) |one| try std.testing.expectEqual(proto.StatusCode.ok, one.getStatus());
+            const data = (try SyncAlone.answerOf(&r, 2)).data;
+            const read: usize = if (std.mem.indexOf(u8, data, values[0]) != null) 0 else 1;
+            errdefer std.debug.print("client {d} read client {d}'s write; client 0's is at {d}, client 1's at {d}\n", .{ c, read, at[0], at[1] });
+            try std.testing.expect(std.mem.indexOf(u8, data, values[read]) != null);
+            try std.testing.expect(at[read] >= at[c]);
+        }
+        try f.expectNoneRefused();
+    }
+}
+
+test "Shard: a write to wait for that was cut off the log's end holds nothing back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    const last = s.shard.raft_node.log.lastIndex();
+    try std.testing.expectEqual(last, s.shard.raft_node.last_applied);
+    try std.testing.expect(s.shard.appliedThrough(last + 5));
+}
+
+test "Shard: what a request waits behind is its own: a keyed append, a write in a transaction, a start that chooses its run's id" {
+    const keyed = testReq(.stream_append, 1, "", "s", "", "");
+    try std.testing.expectEqual(op_order.Waits.nothing, Shard.askedOf(keyed).?.waits);
+    var obuf: [64]u8 = undefined;
+    var b = proto.OptionsBuilder.init(&obuf);
+    try b.addBytes(.partition_key, "user-1");
+    var with_key = keyed;
+    with_key.options = b.getOptions();
+    try std.testing.expectEqual(op_order.Waits.changes, Shard.askedOf(with_key).?.waits);
+
+    var vbuf: [64]u8 = undefined;
+    const set = table_run.op("kv.set").request;
+    var in_txn = testReq(.kv_put, 1, "", "k", "v", "");
+    try std.testing.expectEqual(op_order.Waits.nothing, Shard.askedOf(in_txn).?.waits);
+    in_txn.value = try set.encodeInto(&vbuf, .{ .value = "v", .ttl_ms = null, .condition = .always, .cas_version = null, .txn = 7 });
+    try std.testing.expectEqual(op_order.Waits.all, Shard.askedOf(in_txn).?.waits);
+
+    const minted = testReq(.workflow_start, 1, "", "wf", "\x00\x00" ++ "\x00" ++ "\x00" ++ "{}", "");
+    try std.testing.expect(Shard.askedOf(minted).?.run == null);
+    const chosen = Shard.askedOf(testReq(.workflow_start, 1, "", "wf", "\x00\x00" ++ "\x00" ++ "\x01\x05\x00run-1" ++ "{}", "")).?;
+    try std.testing.expectEqualStrings("run-1", chosen.run.?.bytes);
+    try std.testing.expectEqual(op_order.Thing.workflow_run, chosen.run.?.on);
+    try std.testing.expectEqualStrings("wf", chosen.name.?.bytes);
+    // A request with no key names nothing.
+    try std.testing.expect(Shard.askedOf(testReq(.kv_get, 1, "", "", "", "")).?.name == null);
 }
 
 test "Shard: an entry the writer could not buffer is buffered again from the log before the flush" {
@@ -44102,6 +46490,9 @@ test "Shard: a workflow named longer than its runs' history may name is refused 
 /// batch stays in flight until then.
 const BulkHoldTest = struct {
     t: ActionsTest,
+    /// A second client: a request of the first's own runs behind its batch,
+    /// so only another's finds the batch in flight.
+    other: TestClient,
     rn: RaftNetwork,
     arena: std.heap.ArenaAllocator,
 
@@ -44112,11 +46503,18 @@ const BulkHoldTest = struct {
         h.rn = try RaftNetwork.init(std.testing.allocator, 1, 0, 9000, .{ 127, 0, 0, 1 }, "s");
         h.t.shard.raft_network = &h.rn;
         try ParkTest.joinPeer(&h.t.shard);
+        h.other = try TestClient.open(&h.t.shard);
         h.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    }
+
+    /// What is sent and read next is the other client's.
+    fn swapClient(h: *BulkHoldTest) void {
+        std.mem.swap(TestClient, &h.t.c, &h.other);
     }
 
     fn deinit(h: *BulkHoldTest) void {
         h.arena.deinit();
+        _ = std.c.close(h.other.pair[1]);
         h.t.deinit();
         h.rn.deinit();
     }
@@ -44142,8 +46540,11 @@ const BulkHoldTest = struct {
         return Op.request.encodeInto(buf, .{ .ended_before_ms = before, .limit = 63, .orphans_cursor = cursor });
     }
 
-    /// Sent; its answer read now (one that doesn't wait on a commit).
+    /// Sent by the other client; its answer read now (one that doesn't wait
+    /// on a commit).
     fn now(h: *BulkHoldTest, owner: []const u8, before: i64, cursor: []const u8) !Op.response.Value {
+        h.swapClient();
+        defer h.swapClient();
         const resp = try h.t.ok(.action_runs_delete, owner, try h.body(before, cursor));
         var diag: schema.Diagnostic = .{};
         return Op.response.decodeAll(try h.arena.allocator().dupe(u8, resp.data), &diag);
@@ -44237,11 +46638,33 @@ test "actions: a bulk delete's in-flight mark goes when its batch applies, and a
     _ = try h.inFlight("act", std.math.maxInt(i64));
     try std.testing.expectEqual(@as(usize, 1), h.marks());
     // Another owner's goes ahead.
+    h.swapClient();
     _ = try h.inFlight("bct", std.math.maxInt(i64));
     try std.testing.expectEqual(@as(usize, 2), h.marks());
     // Both answered from their applies; both marks gone with them.
     try ParkTest.ack(&h.t.shard);
     try std.testing.expectEqual(@as(usize, 0), h.marks());
+}
+
+test "actions: a client's own second bulk delete, sent while its first is in flight, runs once the first applies" {
+    var h: BulkHoldTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o1", 10);
+    try BulkHoldTest.plant(&h.t.shard, a, "act", "o2", 50);
+    const first = try h.inFlight("act", 20);
+    try h.t.feed(.action_runs_delete, "act", try h.body(std.math.maxInt(i64), ""));
+    try std.testing.expectEqual(Connection.WaitReason.earlier_write, (h.t.c.conn.waiting orelse return error.TestExpectedWait).reason);
+    try std.testing.expectEqual(first, h.t.shard.raft_node.log.lastIndex());
+    var got = try h.acked();
+    try std.testing.expect(!got.in_progress);
+    // Its own batch now: what the first left.
+    for (0..2) |_| h.t.shard.settleConnections();
+    try std.testing.expect(h.t.c.conn.waiting == null);
+    try std.testing.expectEqual(first + 1, h.t.shard.raft_node.log.lastIndex());
+    got = try h.acked();
+    try std.testing.expect(!got.in_progress);
 }
 
 test "actions: a bulk delete whose propose fails sets no mark, and the next call proposes" {
@@ -44299,9 +46722,8 @@ test "actions: a bulk delete's mark from an earlier term is dropped when the sam
     const r = h.t.shard.raft_node;
     r.current_term += 1;
     r.ready_index = r.last_applied;
-    const last = r.log.lastIndex();
-    try h.t.feed(.action_runs_delete, "act", try h.body(std.math.maxInt(i64), ""));
-    try std.testing.expectEqual(last + 1, r.log.lastIndex());
+    h.swapClient();
+    _ = try h.inFlight("act", std.math.maxInt(i64));
 }
 
 test "actions: a bulk delete's mark whose release never ran is dropped once its entry applies" {
@@ -45491,6 +47913,24 @@ test "Shard: started from a snapshot, a shard holds what replaying its whole log
         try std.testing.expect(!std.mem.eql(u64, &after.sums, &whole.sums));
         try std.testing.expectEqualDeep(try Started.of(&t, .off, &from), after);
     }
+}
+
+test "Shard: started from a snapshot, a client that writes and reads its write in one go while the next snapshot holds apply never misses it" {
+    for ([_]Durability{ .sync, .async_flush }) |durability| for ([_]bool{ false, true }) |forwarded| {
+        var t: SnapTest = undefined;
+        try t.init();
+        defer t.deinit();
+        const at = try twoSnapshots(&t, durability);
+        var s: SyncAlone = undefined;
+        try s.open(try std.testing.allocator.dupe(u8, t.data_dir), durability, .on);
+        defer s.deinit();
+        try std.testing.expectEqual(at[1], s.shard.start.index);
+
+        const next = (try t.writeToBar(&s.shard, 60)) orelse return error.TestExpectedWindow;
+        try std.testing.expect(s.shard.snapshot_window.?.writing);
+        try s.expectOwnWriteReadAcrossHold(forwarded, SnapTest.finish);
+        try std.testing.expectEqual(next, s.shard.snapshot_writer.?.last_root);
+    };
 }
 
 test "Shard: a damaged snapshot falls back to the one before it, then the whole log, and the state is the same" {

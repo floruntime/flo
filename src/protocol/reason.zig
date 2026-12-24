@@ -135,6 +135,10 @@ pub const Reason = enum(u16) {
     /// it changed nothing: the message says what it found. Ask again before
     /// relying on either.
     unsaved = 44,
+    /// This connection sent a write before this request that it might have
+    /// to see, and the write hasn't applied yet, so this request was not
+    /// run. Back off and retry. The write itself is answered on its own.
+    earlier_write = 45,
 };
 
 /// Whether a refused request took effect.

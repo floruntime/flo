@@ -125,9 +125,9 @@ test "e2e/shutdown: SIGTERM under load stops the server promptly, and every ackn
     var threads: [CLIENTS]std.Thread = undefined;
     for (&threads, 0..) |*t, c| t.* = try std.Thread.spawn(.{}, putUntilClosed, .{ ctx.getPort(), c, &acked[c] });
     const pid = ctx.server.process.?.id;
-    // Load is every client being answered, however slow the disk was to its
-    // first writes: a flush of seconds would otherwise spend the 2 s below
-    // and leave a client with nothing acknowledged to read back.
+    // Load is every client being answered. The clients start together and
+    // each write waits for its sync, so a first answer can take a while; a
+    // client still waiting for one has nothing acknowledged to read back.
     const first = longestFirstAck(30_000) orelse {
         // The log as the server stands, then what each client saw.
         ctx.dumpServerLogs();
