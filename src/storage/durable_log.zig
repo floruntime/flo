@@ -1558,7 +1558,7 @@ test "durable log: creating a segment, writing its mark and sealing it each coun
 
     // One at a time, not in a flush: there the entries' own write and sync
     // count too, and would hide one of these that didn't.
-    const Call = enum { create_fails, create, mark, seal_fails, seal };
+    const Call = enum { create_fails, create_ok, mark, seal_fails, seal_ok };
     for (std.enums.values(Call)) |call| {
         errdefer std.debug.print("call: {s}\n", .{@tagName(call)});
         const from = stdx.time.monotonicNs();
@@ -1569,14 +1569,14 @@ test "durable log: creating a segment, writing its mark and sealing it each coun
                 defer dl.test_create_stop = null;
                 try testing.expectError(error.NoSpaceLeft, dl.createActive(1, 1));
             },
-            .create => try dl.createActive(1, 1),
+            .create_ok => try dl.createActive(1, 1),
             .mark => try dl.writeMark(&dl.active.?),
             .seal_fails => {
                 dl.test_seal_error = error.InputOutput;
                 defer dl.test_seal_error = null;
                 try testing.expectError(error.InputOutput, dl.sealActive());
             },
-            .seal => try dl.sealActive(),
+            .seal_ok => try dl.sealActive(),
         }
         const counted = dl.disk_ns - before;
         try testing.expect(counted > 0);
