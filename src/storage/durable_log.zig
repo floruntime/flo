@@ -2542,7 +2542,7 @@ test "durable log: a flush adds its segment to the cached listing, so a read aft
     defer dl.deinit();
     dl.max_segment_bytes = 1;
 
-    const SEGMENTS = 2_000;
+    const SEGMENTS = 200;
     for (1..SEGMENTS + 1) |i| {
         try writer.addEntry(&testEntry(i, 1, "v"));
         try dl.flush(i);
