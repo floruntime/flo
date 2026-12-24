@@ -19,12 +19,11 @@ If you're trying to understand why a KV put eventually lands on disk, or how a q
   - [KV Projection](#kv-projection)
   - [Queues](#queues)
   - [Stream Projection](#stream-projection)
-  - [Time-Series Projection](#time-series-projection)
+  - [Time Series](#time-series)
   - [Projection Router](#projection-router)
 - [Snapshots](#snapshots)
-  - [The Problem with RAM-Only State](#the-problem-with-ram-only-state)
-  - [Snapshot Format](#snapshot-format)
-  - [Lifecycle](#lifecycle)
+  - [On disk](#on-disk)
+  - [Starting from one](#starting-from-one)
   - [Crash Safety](#crash-safety)
 - [Recovery](#recovery)
 - [Directory Layout](#directory-layout)
@@ -218,7 +217,7 @@ The data directory's permissions are what protect a snapshot. Its checksums find
 |---|---|---|
 | Crash during UAL append | The uncommitted entry | It wasn't acknowledged to the client |
 | Crash during snapshot write | The in-progress snapshot | Previous snapshot is still valid |
-| Power loss under `async_flush` | Up to about a second of acknowledged entries | Segments flush once a second; use `sync` durability where that isn't acceptable |
+| Killed, or power loss, under `async_flush` | Up to about a second of acknowledged entries | Segments flush once a second; use `sync` durability where that isn't acceptable |
 
 ---
 

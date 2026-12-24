@@ -11,20 +11,20 @@
 
 ---
 
-Flo is a distributed runtime that unifies **streams**, **key-value storage**, **queues**, **durable actions**, and **workflow orchestration** in a single binary. Instead of stitching together separate systems for each concern, Flo provides all five as primitives over one Raft-replicated log — with a single connection, consistent durability, and zero integration overhead.
+Flo is a distributed runtime that unifies **streams**, **key-value storage**, **queues**, **durable actions**, and **workflow orchestration** in a single binary. Instead of stitching together separate systems for each concern, Flo provides all five as primitives over one kind of log — with a single connection, consistent durability, and zero integration overhead.
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │             Layer 3: Orchestration                          │
-│   Workflows · Plans · Signals · Timers                      │
+│   Workflows · Plans · Signals · Schedules                   │
 ├─────────────────────────────────────────────────────────────┤
 │             Layer 2: Durable Execution + Processing         │
-│   Actions · Workers · Stream Processing · WASM Operators    │
+│   Actions · Workers · Stream Processing                     │
 ├─────────────────────────────────────────────────────────────┤
 │             Layer 1: Core Primitives                        │
 │   Streams · KV · Queues · Time-Series                       │
 ├─────────────────────────────────────────────────────────────┤
-│             Layer 0: Unified Append Log + Raft Consensus    │
+│             Layer 0: Unified Append Log, ordered by Raft    │
 │   The log IS the database                                   │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -33,20 +33,22 @@ Flo is a distributed runtime that unifies **streams**, **key-value storage**, **
 
 Modern backends tend to accumulate a separate system for every concern — an event log here, a cache there, a job queue, a workflow engine. Each one brings its own connection pool, failure mode, and consistency model. Developers end up spending as much time wiring infrastructure together as building the actual product.
 
-Flo takes a different approach. All five primitives share one Raft consensus log as their storage engine. Streams expose the log directly. KV and Queues are deterministic state machines that consume it. Because everything lives in the same replication path, there are no dual-write race conditions, no cross-system sync issues, and one fewer thing to operate.
+Flo takes a different approach. All five primitives are stored the same way: in a log ordered by Raft, one for each shard. Streams expose the log directly. KV and Queues are deterministic state machines that consume it. Because everything on a shard goes through the same log, there's no second system to keep in step, and one fewer thing to operate.
 
 ## Features
 
-- **Streams** — Partitioned, append-only commit log with consumer groups, configurable storage tiers, and exactly-once delivery
-- **Key-Value** — Versioned storage with compare-and-swap (CAS), TTL, blocking gets, and prefix scans; writes are replicated before they're acknowledged
+- **Streams** — Partitioned, append-only logs with retention by age or count, and consumer groups with at-least-once delivery
+- **Key-Value** — Versioned storage with compare-and-swap (CAS), TTL, blocking gets, and prefix scans
 - **Queues** — Priority queues with competing consumers, leases and dead letters; delivery is at-least-once: a message comes back unless it is completed within its lease. A dequeue with `ack` is at-most-once: a client that disconnects before reading the message loses it
-- **Time-Series** — Columnar write buffers with block index, InfluxDB line protocol ingest, and FloQL query language
-- **Actions** — Durable execution of external business logic with automatic retries, timeouts, and dead-letter handling
-- **Stream Processing** — Continuous YAML pipelines (filter, map, keyed aggregates, KV enrichment) over streams and time-series — no separate cluster needed
-- **Workflows** — Multi-step orchestration with YAML definitions, signals, timers, circuit breakers, and health-weighted routing
-- **Thread-per-Core** — Shared-nothing architecture with io_uring/kqueue per core. No locks, no GC pauses
-- **Raft Consensus** — Writes in one log order, tiered storage (hot RAM → warm disk), automatic leader election
-- **Built-in Dashboard** — Real-time web UI for monitoring streams, keys, queues, and cluster health
+- **Time-Series** — Points with tags and fields, windowed aggregates, InfluxDB line protocol through the CLI, and the FloQL query language
+- **Actions** — Your code run by your workers, with the run kept in Flo's log: leases, retries up to a limit, and a status and result to read back
+- **Stream Processing** — Continuous YAML pipelines (filter, map, keyed aggregates, KV enrichment) over streams and time-series — no separate cluster needed. Aggregates are kept in memory and start over after a restart
+- **Workflows** — Multi-step orchestration with YAML definitions, signals, cron and interval schedules, circuit breakers, and routing to the healthiest executor first
+- **Thread-per-Core** — Each core runs its own shard, with its own io_uring/kqueue loop; shards pass messages instead of sharing state. No garbage collector
+- **One Log** — Writes apply in log order: recent entries are read from memory, older ones from disk. When a write is on disk depends on `durability`: with `sync`, before it is acknowledged; with `async_flush`, the default, about a second after, so a crash can lose that second
+- **Built-in Dashboard** — Web UI for streams, keys, queues, workflows, and the node's health
+
+Flo v0.2 is for one node. Clustering (replication, leader election, failover) is in development: a cluster runs a single shard today, and isn't ready for production.
 
 ## Quick Start
 
@@ -134,7 +136,7 @@ flo ts floql 'cpu{host=web-01}[1h] | window(5m) | avg()'
 
 ## Architecture
 
-Flo is built on a **log-native, shard-per-core** architecture. Every CPU core runs an independent shard with its own event loop, memory, and partitions — zero cross-thread contention.
+Flo is built on a **log-native, shard-per-core** architecture. Every CPU core runs an independent shard with its own event loop, memory, and partitions; shards pass messages rather than share state.
 
 ```
 ┌───────────────────────────────────────────────────────────────┐
@@ -158,7 +160,7 @@ Client → Acceptor → Shard (correct one) → Dispatcher
   → Handler parses proto.Request
   → Raft propose (if write)
   → Raft commit → UAL append
-  → ProjectionRouter fans out to KV/Queue/TS/Stream Projection
+  → Applied to stored state (KV, queues, streams, time-series, ...)
   → Response to client
 ```
 
@@ -166,7 +168,7 @@ Client → Acceptor → Shard (correct one) → Dispatcher
 
 ```
 Client → Shard → Dispatcher → Handler
-  → Query Projection directly (no Raft needed for reads)
+  → Read the shard's state directly (reads don't go through the log)
   → If cross-shard: request on the owner's inbox → answer on the asker's reply ring
   → Response to client
 ```
@@ -180,8 +182,8 @@ Client → Shard → Dispatcher → Handler
 | **Dispatcher** | Table-driven opcode→handler routing (~300 lines). Handlers self-register |
 | **Router** | Hash-based routing: `hash(key) → partition → shard` |
 | **Mailbox** | Per shard: an inbox for other shards' requests, a reply ring for answers to its own, and wake flags; MPSC rings of 32-byte envelopes |
-| **UAL** | Unified Append Log — hot ring buffer (mmap) + disk segments. The Raft log IS the UAL |
-| **Projections** | Derived views rebuilt from UAL on recovery: KV (hash+MVCC), Queue (heaps+leases), Stream (offsets+groups), TS (columnar blocks) |
+| **UAL** | Unified Append Log — hot ring buffer in memory + disk segments. The Raft log IS the UAL |
+| **Stored state** | What the log's entries add up to: keys, queues, streams, series, runs. Kept in memory and rebuilt at start: from the log, or with `snapshots = "on"` from a snapshot and the log after it |
 
 ### Storage: "Log is Data"
 
@@ -190,19 +192,7 @@ All writes go through the **Unified Append Log (UAL)**. The Raft consensus log a
 | Tier | Medium | Latency | Purpose |
 |------|--------|---------|---------|
 | Hot | RAM ring buffer | ~µs | Recent entries, active reads |
-| Warm | Local disk segments | ~ms | Historical data, memory-mapped I/O |
-
-### Performance
-
-Benchmarked on the new architecture (Apple M-series, single core). These figures predate today's bench build, on Zig 0.15.2, and their build mode is unverified:
-
-| Benchmark | Throughput | Latency |
-|-----------|-----------|--------|
-| UAL append | 12.9M ops/sec | 77 ns/op |
-| KV put | 4.4M ops/sec | 225 ns/op |
-| KV get | 11.9M ops/sec | 84 ns/op |
-| KV scan | 6.0M ops/sec | 165 ns/op |
-| Inbox SPSC | 28.5M msg/sec | 35 ns/msg |
+| Warm | Local disk segments | ~ms | Older entries |
 
 ## SDK Examples
 
@@ -301,7 +291,7 @@ func main() {
 
 ## Actions & Workers
 
-Actions provide durable execution of external business logic. Register a handler, and Flo manages dispatch, retries, timeouts, and dead-letter handling.
+Actions provide durable execution of external business logic. Register a handler, and Flo manages dispatch, retries, and timeouts.
 
 ```typescript
 import { FloClient } from '@floruntime/node';
@@ -329,7 +319,7 @@ flo action status <run-id>
 
 ## Stream Processing
 
-Flo includes a built-in stream processing engine for continuous pipelines over streams and time-series. A job is a YAML definition — sources, a chain of operators, sinks — and runs inside the node that owns its source; the source cursor is persisted, so a restarted job resumes where it stopped.
+Flo includes a built-in stream processing engine for continuous pipelines over streams and time-series. A job is a YAML definition — sources, a chain of operators, sinks — and runs inside the node that owns its source; the source cursor is persisted, so a restarted job resumes where it stopped. Aggregates aren't: their totals start over.
 
 ```yaml
 kind: Processing
@@ -458,78 +448,22 @@ secret. The CLI reads `FLO_ENDPOINT`, `FLO_PORT` and `FLO_NAMESPACE` when
 
 ```
 src/
-├── main.zig                 # Entry point
-├── lib.zig                  # Public API for tests
-├── stdx.zig                 # Standard library extensions
-├── log.zig                  # Structured logging
-│
-├── protocol/                # Wire protocol (binary)
-│   ├── proto.zig            #   OpCode enum, headers, TLV encoding
-│   ├── request_builder.zig  #   Request construction helper
-│   └── result.zig           #   CommandResult response types
-│
-├── node/                    # Node layer (shard-per-core)
-│   ├── acceptor.zig         #   TCP accept + routing hand-off
-│   ├── reactor.zig          #   Unified event loop (kqueue/io_uring)
-│   ├── shard.zig            #   Shard — owns everything on its core
-│   ├── dispatcher.zig       #   Opcode → handler routing table
-│   ├── router.zig           #   hash → partition → shard
-│   ├── inbox.zig            #   MPSC ring for cross-shard messages
-│   ├── mailbox.zig          #   Inbox, reply ring and wake flags per shard
-│   ├── reply_pool.zig       #   Room for answers to requests sent to other shards
-│   ├── slab.zig             #   Slab allocator (not yet used for cross-shard payloads)
-│   ├── connection.zig       #   Connection + protocol detection
-│   ├── shard_walker.zig     #   ShardWalker(T) for list/scan
-│   ├── runtime.zig          #   Boot sequence, thread spawning
-│   └── task_scheduler.zig   #   Cooperative background tasks
-│
-├── storage/                 # Storage layer
-│   ├── ual/                 #   Unified Append Log
-│   │   ├── entry.zig        #     Entry format (CRC, term, index, opcode, key, value)
-│   │   ├── ual.zig          #     Hot ring buffer
-│   │   ├── segment.zig      #     Disk segment format
-│   │   ├── writer.zig       #     Segment writer
-│   │   └── reader.zig       #     Segment reader
-│   ├── partition.zig        #   Partition (Raft + UAL + Projections)
-│   ├── snapshot.zig         #   Snapshot manager
-│   └── memory.zig           #   Shard memory controller
-│
-├── raft/                    # Raft consensus
-│   ├── node.zig             #   State machine (Leader/Follower/Candidate)
-│   ├── log.zig              #   Raft log backed by UAL
-│   ├── election.zig         #   Leader election + pre-vote
-│   ├── replication.zig      #   Log replication (pipelined)
-│   ├── transport.zig        #   Per-shard TCP transport
-│   └── snapshot.zig         #   InstallSnapshot RPC
-│
-├── projection/              # Projection engines (derived views from UAL)
-│   ├── router.zig           #   Fans committed entries to projections
-│   ├── kv.zig               #   KVProjection (hash table + MVCC)
-│   ├── queue.zig            #   QueueProjection (heaps + leases)
-│   ├── stream.zig           #   StreamProjection (offsets + groups)
-│   └── ts.zig               #   TSProjection (columnar blocks)
-│
-├── kv/handler.zig           # KV opcodes → KVProjection
-├── stream/handler.zig       # Stream opcodes → StreamProjection
-├── queue/handler.zig        # Queue opcodes → QueueProjection
-├── ts/handler.zig           # TS opcodes → TSProjection
-├── actions/handler.zig      # Actions + WASM execution
-├── workflow/handler.zig     # Workflow orchestration
-├── processing/              # Stream processing engine
-│
-├── cluster/                 # Clustering
-│   ├── coordinator.zig      #   Controller Raft on Shard 0
-│   └── partition_table.zig  #   Partition → Node mapping (not yet used for routing)
-│
-├── cli/                     # CLI client
-├── config/                  # Configuration (flo.toml)
-├── metrics/                 # Prometheus metrics
-├── dashboard/               # REST API for web UI
-└── testing/                 # Test infrastructure
+├── protocol/                       # Wire protocol
+├── node/                           # Shards, event loop, routing between shards, dashboard server
+├── contract/                       # How an entry changes stored state: the store, its views, and the state machines' shared rules
+├── storage/                        # The log: ring buffer in memory, segments on disk
+├── raft/                           # Log order, elections, replication
+├── kv/ stream/ queue/ ts/          # The core primitives
+├── actions/ workflow/ processing/  # Actions, workflows, stream processing
+├── projection/                     # Stream and time-series reads
+├── vopr/                           # Simulation testing
+├── cli/                            # CLI client
+├── config/                         # Configuration (flo.toml)
+└── metrics/                        # Prometheus metrics
 
-web/                         # React dashboard
-tests/                       # E2E and integration tests
-bench/                       # Benchmarks
+web/                                # React dashboard
+tests/                              # E2E and integration tests
+bench/                              # Benchmarks
 ```
 
 ## Building from Source
@@ -576,12 +510,7 @@ zig build bench                        # Build benchmarks (ReleaseSafe)
 ## Documentation
 
 - [Architecture Overview](docs/architecture/OVERVIEW.md) — Shard-per-core design, data flow, storage model
-- [Node & Network Design](docs/architecture/NODE_NETWORK_DESIGN.md) — Acceptor, Reactor, Dispatcher, Inbox
-- [Unified Storage Design](docs/architecture/UNIFIED_STORAGE_DESIGN.md) — UAL, Projections, Memory Controller
-- [Primitives Design](docs/architecture/PRIMITIVES_DESIGN.md) — Streams, KV, Queues internals
-- [Actions Design](docs/architecture/ACTIONS_DESIGN.md) — Durable execution layer
-- [Processing Design](docs/architecture/PROCESSING_DESIGN.md) — Stream processing engine
-- [Workflow Design](docs/architecture/WORKFLOW_DESIGN.md) — Orchestration and resilience
+- [Storage](docs/architecture/STORAGE.md) — The log, the state built from it, and crash safety
 
 ## Project Status
 
@@ -591,18 +520,16 @@ Flo is in **active development**. The core runtime has been rewritten from the g
 |---|---|
 | Shard-per-core runtime (Acceptor, Reactor, Dispatcher) | ✅ Complete |
 | Unified Append Log (UAL) | ✅ Complete |
-| Raft consensus (election, replication, snapshots) | ✅ Complete |
-| Projection engines (KV, Queue, Stream, TS) | ✅ Complete |
+| State rebuilt from the log (KV, queues, streams, time-series) | ✅ Complete |
 | Streams (append, read, consumer groups) | ✅ Complete |
 | Key-Value (get, set, delete, scan, CAS, blocking get) | ✅ Complete |
 | Queues (push, pop, ack, dead-letter) | ✅ Complete |
 | Time-Series (write, query, FloQL) | ✅ Complete |
-| Actions (register, invoke, WASM) | ✅ Complete |
-| Workflows (YAML, signals, timers) | ✅ Complete |
+| Actions (register, invoke, workers) | ✅ Complete |
+| Workflows (YAML, signals, schedules) | ✅ Complete |
 | Stream Processing (operators, keyed and count-window aggregates) | ✅ Complete |
 | Web Dashboard | ✅ Complete |
-| Cluster membership by the replicated log | ✅ Complete |
-| Writes forwarded to the leader | ✅ Complete |
+| Clustering (replication, election, failover) | 🚧 In development, one shard |
 
 ## Contributing
 
