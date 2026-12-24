@@ -3,8 +3,12 @@
 //! and logged, rate-limited per path, so none of them is silent any more.
 
 const std = @import("std");
+const Entry = @import("../storage/ual/entry.zig").Entry;
 
 const log = @import("stdx").log;
+
+/// As much of a reason as /status keeps.
+pub const REASON_MAX = @import("health.zig").REASON_MAX;
 
 pub const Path = enum {
     /// The partition refused the entry (the hot ring could not take it).
@@ -93,8 +97,18 @@ pub const Damage = struct {
     /// The file itself may be whole: it can't be read for its permissions,
     /// or a disk that fails.
     unread: bool = false,
-    /// As much as /status keeps of a reason.
-    buf: [@import("health.zig").REASON_MAX]u8 = undefined,
+    /// The entry whose own apply failed here, 0 for any other damage.
+    at: u64 = 0,
+    /// That entry's term and checksum.
+    term: u64 = 0,
+    entry_crc: u32 = 0,
+    /// Cutting the log before `at` is worth suggesting: it never applied
+    /// here, so no write after it was acknowledged.
+    cut: bool = false,
+    /// A snapshot taken at or past `at`, which this node doesn't start
+    /// from: 0 for none.
+    snapshot: u64 = 0,
+    buf: [REASON_MAX]u8 = undefined,
     len: usize = 0,
 
     pub fn init(path: Path, comptime fmt: []const u8, args: anytype) Damage {
@@ -104,18 +118,70 @@ pub const Damage = struct {
         return d;
     }
 
+    /// This node could not apply `e`, and another may.
+    pub fn notApplied(path: Path, e: *const Entry, type_name: []const u8, out_of_memory: bool) Damage {
+        var d = init(path, "entry {d} ({s}) could not be applied on this node: {s}", .{ e.header.index, type_name, if (out_of_memory) "out of memory" else "a disk write failed" });
+        d.at = e.header.index;
+        d.term = e.header.term;
+        d.entry_crc = e.header.crc32c;
+        d.out_of_memory = out_of_memory;
+        return d;
+    }
+
     /// What is wrong, for the log and the client's `unavailable` answer.
     pub fn reason(self: *const Damage) []const u8 {
         return self.buf[0..self.len];
     }
 
-    /// What an operator can do about it.
-    pub fn remedy(self: *const Damage) []const u8 {
-        if (self.out_of_memory) return "its log is intact: restart the node once memory is free";
-        if (self.unsalvageable) return "no salvage can repair it: copy out what the other shards hold, then move the data directory aside and keep it: this shard's snapshots, if it has any, may still hold its state";
-        return "the data directory needs repair";
+    /// What an operator can do about it, for every place that says so.
+    /// `data_dir` null leaves it to the reader: a client isn't told it.
+    pub fn advice(self: *const Damage, shard: u16, data_dir: ?[]const u8) Advice {
+        return .{ .damage = self, .shard = shard, .data_dir = data_dir };
     }
 };
+
+pub const Advice = struct {
+    damage: *const Damage,
+    shard: u16,
+    data_dir: ?[]const u8,
+
+    pub fn format(self: Advice, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const d = self.damage;
+        if (d.unsalvageable) return w.writeAll("No salvage can repair it: copy out what the other shards hold, then move the data directory aside and keep it: this shard's snapshots, if it has any, may still hold its state");
+        if (d.at == 0 and !d.out_of_memory) return w.writeAll("The data directory needs repair");
+        try w.writeAll(if (d.out_of_memory)
+            "The log is intact: restart the node with memory free, or give it more, which drops nothing"
+        else
+            "The log is intact: restart the node once the disk is well, which drops nothing");
+        if (d.snapshot > 0) try w.print(". The snapshot at entry {d} holds this one's effect: a start with [storage] snapshots = \"on\" may get past it", .{d.snapshot});
+        if (d.cut) try w.print(". If it stops here again, cut the log before this entry, which loses the writes from it on: {f}", .{SalvageCommand{ .data_dir = self.data_dir, .shard = self.shard, .after = d.at - 1 }});
+    }
+};
+
+/// The salvage to run, whole, as a shell takes it.
+pub const SalvageCommand = struct {
+    data_dir: ?[]const u8,
+    shard: u16,
+    after: u64,
+    undo: bool = false,
+
+    pub fn format(n: SalvageCommand, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll("`flo server salvage --data-dir ");
+        if (n.data_dir) |dir| try writeShellWord(w, dir) else try w.writeAll("<its data dir>");
+        try w.print(" --shard {d} --truncate-after {d}{s}`", .{ n.shard, n.after, if (n.undo) " --undo-repairs" else "" });
+    }
+};
+
+/// `word` as a shell reads it back: quoted only where it needs to be.
+fn writeShellWord(w: *std.Io.Writer, word: []const u8) std.Io.Writer.Error!void {
+    const plain = for (word) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "/._-+,:@%=", c) == null) break false;
+    } else word.len > 0;
+    if (plain) return w.writeAll(word);
+    try w.writeByte('\'');
+    for (word) |c| if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+    try w.writeByte('\'');
+}
 
 test "silent loss: every loss is counted, and a path speaks at most once per interval" {
     var c: Counts = .{};

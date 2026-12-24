@@ -99,6 +99,27 @@ pub fn census(a: Allocator, shard_dir: []const u8, last: u64, writes: bool) Cens
     return said;
 }
 
+/// The newest snapshot at or past entry `index`, 0 for none: the shard had
+/// applied that entry when it was taken. Changes nothing.
+pub fn holding(a: Allocator, shard_dir: []const u8, index: u64) error{CantTell}!u64 {
+    var open = switch (listing(a, shard_dir)) {
+        .found => |o| o,
+        .refuse => return error.CantTell,
+        else => return 0,
+    };
+    defer open.deinit(a);
+    var newest: u64 = 0;
+    for (open.list) |f| {
+        if (f.s < index) continue;
+        switch (f.root) {
+            .rooted => newest = @max(newest, f.s),
+            .none => {},
+            else => return error.CantTell,
+        }
+    }
+    return newest;
+}
+
 /// `.none`, `.found` or `.refuse`.
 fn listing(a: Allocator, shard_dir: []const u8) Census {
     var wrong: Reader.Wrong = .{};

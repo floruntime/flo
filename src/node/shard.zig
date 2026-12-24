@@ -650,6 +650,11 @@ pub const Shard = struct {
     /// Where a crash in apply is recorded, and the entry the last one, on
     /// this build, crashed on: it halts there rather than crash again.
     marker: apply_marker.Marker = .{},
+    /// The log's last entry when this run started: one past it is this
+    /// run's own.
+    booted_last: u64 = 0,
+    /// Whether this shard would start from a snapshot, had it one.
+    starts_from_snapshots: bool = false,
     /// The entries the log's committed repair skips name: each applies
     /// nothing here, as on every replica.
     skips: repair.Skips = .{},
@@ -1378,13 +1383,9 @@ pub const Shard = struct {
             // Owner-only, as the root is (`runtime.tightenDataDir`).
             dir_tightened = @import("runtime.zig").tightenDataDir(shard_dir);
 
-            marker = apply_marker.Marker.open(shard_dir, shard_id) catch |err| m: {
-                // Opened empty, a crash it records would be lost: a resource
-                // failure refuses the boot instead, as a segment's does.
-                if (bootRefuses(err)) return refuseBlockedRead(shard_id, apply_marker.FILENAME, err);
-                log.warn("shard {d}: cannot open {s}/{s} ({s}); a crash in apply will not be recorded", .{ shard_id, shard_dir, apply_marker.FILENAME, @errorName(err) });
-                break :m .{};
-            };
+            marker = apply_marker.Marker.open(shard_dir, shard_id) catch |err|
+                return if (err == error.MarkerBlocked) error.BootReadBlocked else err;
+            marker.lone = cluster_role == .single;
 
             const segs_dir_path = try std.fmt.allocPrint(allocator, "{s}/segs", .{shard_dir});
             defer allocator.free(segs_dir_path);
@@ -1497,6 +1498,8 @@ pub const Shard = struct {
                     if (boot_damage) |*d| d.unsalvageable = snapshot_at == 0 and raft_node.log.isEmpty() and !d.unread;
                     boot_halt = replayed.halt;
                     raft_node.last_applied = replayed.applied_through;
+                    marker.passed(replayed.applied_through);
+                    if (boot_damage) |*d| offline_mod.advise(allocator, d, marker.offline, shard_dir, false, boot.snapshots == .on);
                     replayed_stamp = replayed.last_stamp;
                 } else |err| {
                     if (log_files.badHeaderSegment().len == 0) return err;
@@ -1530,6 +1533,10 @@ pub const Shard = struct {
                 marker.halted(h.index, h.term, h.crc);
                 log.err("shard {d} comes up halted at {s}, as it was before the restart. It applies nothing past it and takes no writes until a repair", .{ shard_id, h.reason() });
             }
+
+            // Nothing is served yet, so nothing is lost by not starting; once
+            // it is, the record could suggest cutting acknowledged writes.
+            if (marker.clear_owed) return refuseUncleared(shard_id, shard_dir);
 
             start.note(snapshots_bad.items);
             if (boot_damage != null) {
@@ -1604,11 +1611,13 @@ pub const Shard = struct {
         if (boot_damage) |*damage| {
             losses.note(damage.path, nowMs(), shard_id, "{s}", .{damage.reason()});
             if (cluster_role == .single) {
-                log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. A restart may help if the cause was memory; otherwise {s}. Its data directory is {s}", .{ shard_id, damage.reason(), if (damage.unsalvageable) damage.remedy() else "the data directory needs repair", data_dir orelse "(none)" });
+                log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. {f}. Its data directory is {s}", .{ shard_id, damage.reason(), damage.advice(shard_id, data_dir), data_dir orelse "(none)" });
             } else {
                 log.err("shard {d}: {s}. This node's copy can no longer be trusted and it takes no part in the group. Stop it, move its data directory aside, and start it again with --join <a live member>", .{ shard_id, damage.reason() });
             }
-        } else {
+        }
+        const booted_last = raft_node.log.lastIndex();
+        if (boot_damage == null) {
             try bringUpGroup(raft_node, cluster_role, apply_buf, shard_id, node_id, had_hard_state, config_mark, snapshot_config);
         }
 
@@ -1689,6 +1698,8 @@ pub const Shard = struct {
             .diverged_damage = if (cluster_role != .single) boot_damage else null,
             .halted = boot_halt,
             .marker = marker,
+            .booted_last = booted_last,
+            .starts_from_snapshots = boot.snapshots == .on,
             .skips = skips,
             .offline_published = .init(cluster_role == .single and boot_damage != null),
             .losses = losses,
@@ -1793,6 +1804,7 @@ pub const Shard = struct {
         // Flushes are reaching disk again: end the failing run.
         self.flushes_failing_since_ms = 0;
         self.flushed_index = @max(self.flushed_index, tip);
+        self.marker.clearOwed();
         // A snapshot whose pieces are down may have waited for this.
         self.snapshot_flushes += 1;
         self.advanceSnapshot();
@@ -2304,6 +2316,14 @@ pub const Shard = struct {
         // cumulative count stays.
         writer.buffer_failing_since_ms = 0;
         writer.gap_open_since_ms = 0;
+    }
+
+    /// `applyDeferredTail`, before the shard's thread starts: nothing is
+    /// served yet, so a start that can't clear the record of an entry it is
+    /// past is refused here too.
+    pub fn finishBoot(self: *Shard) error{MarkerUnusable}!void {
+        self.applyDeferredTail();
+        if (self.marker.clear_owed) return refuseUncleared(self.id, self.shard_data_dir orelse "");
     }
 
     /// Start applying what replay loaded into the log above the commit
@@ -6379,8 +6399,8 @@ pub const Shard = struct {
         if (self.raft_network == null) {
             self.offline = damage;
             self.offline_published.store(true, .release);
-            const what = if (damage.out_of_memory) "Its log is intact: restart the node once memory is free" else "The data directory needs repair";
-            log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. {s}", .{ self.id, damage.reason(), what });
+            const data_dir = if (self.shard_data_dir) |d| std.fs.path.dirname(d) else null;
+            log.err("shard {d} is offline on this node: {s}. Its requests are refused; the other shards serve. {f}", .{ self.id, damage.reason(), damage.advice(self.id, data_dir) });
             var buf: [OFFLINE_MESSAGE_MAX]u8 = undefined;
             self.stopTakingPart(self.offlineMessage(&buf));
             return;
@@ -6804,7 +6824,7 @@ pub const Shard = struct {
     /// What an offline shard answers every request with.
     fn offlineMessage(self: *const Shard, buf: []u8) []const u8 {
         const damage = &(self.offline orelse return "unavailable: shard is offline on this node");
-        return std.fmt.bufPrint(buf, "unavailable: shard {d} is offline on this node: {s}; {s}", .{ self.id, damage.reason(), damage.remedy() }) catch "unavailable: shard is offline on this node";
+        return std.fmt.bufPrint(buf, "unavailable: shard {d} is offline on this node: {s}. {f}", .{ self.id, damage.reason(), damage.advice(self.id, null) }) catch "unavailable: shard is offline on this node";
     }
 
     /// Lead nothing, and answer what was in flight with `message`.
@@ -7429,6 +7449,7 @@ pub const Shard = struct {
                             };
                             // Its client is told it didn't run; the shard is
                             // as the repair wants it.
+                            self.marker.passed(next_idx);
                             self.answerPending(next_idx, e.header.term, false, &self.last_result);
                             self.queue_handler.skipped(self, &e);
                             group_handler.skipped(self, &e);
@@ -7451,8 +7472,12 @@ pub const Shard = struct {
                                 all_applied = false;
                                 break :drain;
                             },
-                            .local => |damage| {
+                            .local => |failed| {
                                 self.last_entry_applied = false;
+                                var damage = failed;
+                                const ours = next_idx > self.booted_last;
+                                self.marker.wentOffline(&e, damage.out_of_memory, ours);
+                                if (self.shard_data_dir) |dir| offline_mod.advise(self.allocator, &damage, self.marker.offline, dir, ours, self.starts_from_snapshots);
                                 self.answerPending(next_idx, e.header.term, false, &self.last_result);
                                 self.damaged(damage);
                                 all_applied = false;
@@ -7460,6 +7485,8 @@ pub const Shard = struct {
                             },
                         }
                         raft.noteApplied(e.header.timestamp_ns);
+                        // Before anything past it is acknowledged.
+                        self.marker.passed(next_idx);
                         const applied = verdict == .applied;
                         // A bug in an applier, never a valid request's doing:
                         // every answer is sized for the longest key.
@@ -11659,13 +11686,13 @@ fn verdictOf(counts: *silent_loss.Counts, shard_id: u16, now_ms: u64, entry: *co
             counts.noteDuplicate(now_ms, shard_id, index, type_name);
             break :blk .duplicate;
         } else if (err == error.OutOfMemory)
-            .{ .local = outOfMemory(silent_loss.Damage.init(.partition_reject, "entry {d} ({s}) could not be held: the partition is out of memory", .{ index, type_name })) }
+            .{ .local = .notApplied(.partition_reject, entry, type_name, true) }
         else
             .{ .halt = "the partition refused it" },
         .applier_failed => |err| if (err == error.Halt)
             .{ .halt = "its applier refused it as malformed" }
         else
-            .{ .local = localDamage(err, silent_loss.Damage.init(.applier_failed, "entry {d} ({s}) could not be applied on this node: {s}", .{ index, type_name, applyErrorName(err) })) },
+            .{ .local = .notApplied(.applier_failed, entry, type_name, err == error.OutOfMemory) },
         .no_applier => .{ .halt = "no applier on this build takes its type" },
     };
 }
@@ -11699,6 +11726,9 @@ pub fn applyEntryCore(partition: *Partition, raft: ?*RaftNode, entry: *const ent
     return applyEntryCoreWith(&contract_machines.list, partition, raft, entry, out);
 }
 
+/// In a test, the entry applying runs out of memory at: 0 for none.
+threadlocal var test_no_memory_at: u64 = 0;
+
 /// `applyEntryCore` over `machines`. A machine reads the partition's
 /// streams as this entry finds them: every entry below it applied, in
 /// index order, through this same function.
@@ -11706,9 +11736,11 @@ fn applyEntryCoreWith(comptime machines: []const contract_machine.Machine, parti
     if (comptime build_options.test_faults) {
         if (@import("test_faults.zig").of(entry)) |f| {
             if (f == .halt) return .{ .applier_failed = error.Halt };
+            if (f == .no_memory) return .{ .applier_failed = error.OutOfMemory };
             @import("test_faults.zig").crash(f);
         }
     }
+    if (builtin.is_test and test_no_memory_at != 0 and test_no_memory_at == entry.header.index) return .{ .applier_failed = error.OutOfMemory };
     const etype: entry_mod.EntryType = @fromBackingInt(@intCast(entry.header.entry_type));
     // The messages an inbound applied are this entry's alone: one skipped
     // as applied already, or any other, must not find the last one's.
@@ -11745,14 +11777,6 @@ fn applyEntryCoreWith(comptime machines: []const contract_machine.Machine, parti
     // parent), after its owner, unless the owner refused it.
     if (out.refused() == null) contract_machine.observeAll(machines, &partition.store, &partition.apply_scratch, entry) catch |err| return .{ .applier_failed = err };
     return .applied;
-}
-
-fn applyErrorName(err: persistence_mod.ApplyError) []const u8 {
-    return switch (err) {
-        error.OutOfMemory => "out of memory",
-        error.Io => "a disk write failed",
-        error.Halt => "it breaks what the log holds true",
-    };
 }
 
 /// Every entry type has exactly one applier (a contract machine, or the
@@ -11800,6 +11824,11 @@ fn listDurable(dl: *DurableLog) ![]const durable_log_mod.SegmentFile {
 fn refuseBlockedRead(shard_id: u16, name: []const u8, err: anyerror) error{BootReadBlocked} {
     log.err("shard {d}: {s} could not be read at boot ({s}), a resource failure. A restart may succeed; the node will not start until it can read it", .{ shard_id, name, @errorName(err) });
     return error.BootReadBlocked;
+}
+
+fn refuseUncleared(shard_id: u16, dir: []const u8) error{MarkerUnusable} {
+    log.err("shard {d}: {s}/{s} still names an entry the shard is past, and could not be written; the node will not start until it can", .{ shard_id, dir, apply_marker.FILENAME });
+    return error.MarkerUnusable;
 }
 
 /// Whether a read that failed at boot refuses the boot rather than being
@@ -11900,6 +11929,8 @@ const PartitionReplay = struct {
         defer apply_marker.end(prev);
         self.result.reset(entry);
         const verdict = verdictOf(self.losses, self.shard_id, Shard.nowMs(), entry, applyEntryCore(self.partition, self.raft, entry, &self.result));
+        // In the log at boot: an earlier run may have applied it.
+        if (verdict == .local) self.marker.wentOffline(entry, verdict.local.out_of_memory, false);
         return verdict;
     }
 
@@ -34381,7 +34412,7 @@ test "a segment shorter than its header takes its shard offline, the newest too,
         defer shard.deinit();
         try std.testing.expectEqual(silent_loss.Path.segment_header_unreadable, shard.offline.?.path);
         var msg: [320]u8 = undefined;
-        const want = if (n == 0) "no salvage can repair it: copy out" else "the data directory needs repair";
+        const want = if (n == 0) "No salvage can repair it: copy out" else "The data directory needs repair";
         try std.testing.expect(std.mem.indexOf(u8, shard.offlineMessage(&msg), want) != null);
     }
 }
@@ -34412,7 +34443,7 @@ test "a first segment that is missing or damaged says no salvage can help; a lat
         var shard = try t.open();
         defer shard.deinit();
         var msg: [320]u8 = undefined;
-        const said = std.mem.indexOf(u8, shard.offlineMessage(&msg), "no salvage can repair it") != null;
+        const said = std.mem.indexOf(u8, shard.offlineMessage(&msg), "No salvage can repair it") != null;
         try std.testing.expectEqual(n == 0 and case != .denied, said);
     };
 }
@@ -34798,7 +34829,7 @@ test "a shard that runs out of memory applying an entry is told to restart once 
         var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
         defer shard.deinit();
         shard.damaged(oom);
-        try std.testing.expect(std.mem.indexOf(u8, shard.offlineMessage(&buf), "restart the node once memory is free") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shard.offlineMessage(&buf), "The log is intact: restart the node with memory free") != null);
     }
     {
         var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
@@ -45361,7 +45392,14 @@ test "Shard: a snapshot's refusal reaches a client and /status whole, way out an
     longest.unsalvageable = true;
     sh.offline = longest;
     var buf: [Shard.OFFLINE_MESSAGE_MAX]u8 = undefined;
-    try std.testing.expect(std.mem.endsWith(u8, sh.offlineMessage(&buf), longest.remedy()));
+    var says: [512]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, sh.offlineMessage(&buf), try std.fmt.bufPrint(&says, "{f}", .{longest.advice(0, null)})));
+    // An entry this node could not apply, with all there is to say of it.
+    const last = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 1, most, 1, "");
+    var stopped: silent_loss.Damage = .notApplied(.applier_failed, &last, "processing_checkpoint_begin", true);
+    stopped.cut = true;
+    sh.offline = stopped;
+    try std.testing.expect(std.mem.endsWith(u8, sh.offlineMessage(&buf), try std.fmt.bufPrint(&says, "{f}", .{stopped.advice(0, null)})));
 }
 
 test "Shard: a snapshot past the log's end takes the shard offline whatever the setting, and stays" {
@@ -45724,6 +45762,307 @@ fn deleteSegments(t: *SnapTest) !void {
     const segs = try std.fmt.allocPrint(std.testing.allocator, "{s}/00000/segs", .{t.data_dir});
     defer std.testing.allocator.free(segs);
     try @import("stdx").fs.deleteTree(segs);
+}
+
+/// What a lone node's shard says of an entry it could not apply.
+const WentOfflineTest = struct {
+    t: SnapTest,
+    dir: []const u8,
+
+    fn init(self: *WentOfflineTest) !void {
+        try self.t.init();
+        self.dir = try std.fmt.allocPrint(std.testing.allocator, "{s}/00000", .{self.t.data_dir});
+    }
+
+    fn deinit(self: *WentOfflineTest) void {
+        test_no_memory_at = 0;
+        std.testing.allocator.free(self.dir);
+        self.t.deinit();
+    }
+
+    fn put(sh: *Shard, key: []const u8) !bool {
+        _ = try @import("../kv/handler.zig").KVHandler.testProposePut(sh, key, "v");
+        return sh.applyCommitted();
+    }
+
+    /// The shard is offline at `at`; the client, the shard and salvage say
+    /// the same, and suggest a cut only if `cut`.
+    fn expectStopped(self: *WentOfflineTest, sh: *Shard, at: u64, cut: bool, starts: bool) !void {
+        const d = &(sh.offline orelse return error.NotOffline);
+        try std.testing.expectEqual(at, d.at);
+        try std.testing.expectEqual(cut, d.cut);
+        const offline = offline_mod.stoppedAt(std.testing.allocator, self.dir, 0, starts) orelse return error.NotRecorded;
+        try std.testing.expectEqualStrings(d.reason(), offline.reason());
+        var a: [1024]u8 = undefined;
+        var b: [1024]u8 = undefined;
+        const says = try std.fmt.bufPrint(&a, "{f}", .{d.advice(0, null)});
+        try std.testing.expectEqualStrings(says, try std.fmt.bufPrint(&b, "{f}", .{offline.advice(0, null)}));
+        var msg: [Shard.OFFLINE_MESSAGE_MAX]u8 = undefined;
+        try std.testing.expect(std.mem.endsWith(u8, sh.offlineMessage(&msg), says));
+        try std.testing.expect(std.mem.startsWith(u8, says, "The log is intact: restart the node with memory free, or give it more, which drops nothing"));
+        var want: [96]u8 = undefined;
+        const command = try std.fmt.bufPrint(&want, "`flo server salvage --data-dir <its data dir> --shard 0 --truncate-after {d}`", .{at - 1});
+        try std.testing.expectEqual(cut, std.mem.indexOf(u8, says, command) != null);
+        try std.testing.expectEqual(cut, std.mem.indexOf(u8, says, "salvage") != null);
+    }
+};
+
+test "Shard: an entry this run wrote and could not apply is worth cutting at, live and at each start after; the cut as named brings the shard up" {
+    var s: WentOfflineTest = undefined;
+    try s.init();
+    defer s.deinit();
+    var at: u64 = 0;
+    {
+        var sh = try s.t.open(.sync, .off);
+        defer sh.deinit();
+        try std.testing.expect(try WentOfflineTest.put(&sh, "kept"));
+        at = sh.raft_node.log.lastIndex() + 1;
+        test_no_memory_at = at;
+        try std.testing.expect(!try WentOfflineTest.put(&sh, "stops"));
+        try s.expectStopped(&sh, at, true, false);
+    }
+    for (0..2) |_| {
+        var sh = try s.t.open(.sync, .off);
+        defer sh.deinit();
+        sh.applyDeferredTail();
+        try s.expectStopped(&sh, at, true, false);
+    }
+    test_no_memory_at = 0;
+    _ = try salvageTo(&s.t, at - 1);
+    try std.testing.expect(apply_marker.read(s.dir, 0).offline == null);
+    var sh = try s.t.open(.sync, .off);
+    defer sh.deinit();
+    sh.applyDeferredTail();
+    try std.testing.expect(sh.offline == null and sh.halted == null);
+    try std.testing.expect(try WentOfflineTest.put(&sh, "after"));
+}
+
+test "Shard: an entry an earlier run may have applied is never worth cutting at, below the commit mark or above it" {
+    for ([_]bool{ true, false }) |below| {
+        var s: WentOfflineTest = undefined;
+        try s.init();
+        defer s.deinit();
+        var at: u64 = 0;
+        {
+            var sh = try s.t.open(.sync, .off);
+            defer sh.deinit();
+            try std.testing.expect(try WentOfflineTest.put(&sh, "before"));
+            _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "one", "v");
+            at = sh.raft_node.log.lastIndex();
+            // On disk before it is applied, as a flush ahead of its commit
+            // leaves it: the mark is the entry before.
+            if (!below) {
+                try sh.rebufferGap(sh.durable_log.?.writer);
+                try sh.durable_log.?.flush(at - 1);
+            }
+            try std.testing.expect(sh.applyCommitted());
+            try std.testing.expectEqual(at, sh.raft_node.last_applied);
+        }
+        test_no_memory_at = at;
+        for (0..2) |start| {
+            var sh = try s.t.open(.sync, .off);
+            defer sh.deinit();
+            // Replay stops there, or the pass over the tail does. That start
+            // commits the tail, so replay meets it at the next.
+            try std.testing.expectEqual(below or start > 0, sh.offline != null);
+            sh.applyDeferredTail();
+            try s.expectStopped(&sh, at, false, false);
+        }
+        // With memory again the shard gets past it, and forgets it.
+        test_no_memory_at = 0;
+        var sh = try s.t.open(.sync, .off);
+        defer sh.deinit();
+        sh.applyDeferredTail();
+        try std.testing.expect(sh.offline == null and sh.marker.offline == null and !sh.marker.clear_owed);
+        try std.testing.expect(apply_marker.read(s.dir, 0).offline == null);
+    }
+}
+
+test "Shard: a snapshot past an entry this node could not apply proves it did once: no cut, and a start from it is suggested where the node doesn't" {
+    var s: WentOfflineTest = undefined;
+    try s.init();
+    defer s.deinit();
+    const at = (try twoSnapshots(&s.t, .sync))[0] - 1;
+    var e_buf: [1024]u8 = undefined;
+    var e: entry_mod.Entry = undefined;
+    {
+        var sh = try s.t.open(.sync, .off);
+        defer sh.deinit();
+        e = sh.raft_node.log.getEntryCopy(at, &e_buf).?;
+    }
+    {
+        // A record a failed clear left, wrong by now.
+        var m = try apply_marker.Marker.open(s.dir, 0);
+        defer m.close();
+        m.lone = true;
+        m.wentOffline(&e, true, true);
+    }
+    test_no_memory_at = at;
+    {
+        var sh = try s.t.open(.sync, .write);
+        defer sh.deinit();
+        try s.expectStopped(&sh, at, false, false);
+        try std.testing.expect(sh.offline.?.snapshot > at);
+        var msg: [Shard.OFFLINE_MESSAGE_MAX]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, sh.offlineMessage(&msg), "snapshots = \"on\" may get past it") != null);
+        // A node that starts from them isn't told to.
+        try std.testing.expectEqual(@as(u64, 0), offline_mod.stoppedAt(std.testing.allocator, s.dir, 0, true).?.snapshot);
+    }
+    var sh = try s.t.open(.sync, .on);
+    defer sh.deinit();
+    sh.applyDeferredTail();
+    try std.testing.expect(sh.offline == null);
+    try std.testing.expect(apply_marker.read(s.dir, 0).offline == null);
+}
+
+test "Shard: past an entry it went offline at, a start that can't clear the record is refused, and so is one that can't read it" {
+    var s: WentOfflineTest = undefined;
+    try s.init();
+    defer s.deinit();
+    var at: u64 = 0;
+    {
+        var sh = try s.t.open(.sync, .off);
+        defer sh.deinit();
+        try std.testing.expect(try WentOfflineTest.put(&sh, "kept"));
+        at = sh.raft_node.log.lastIndex() + 1;
+        test_no_memory_at = at;
+        try std.testing.expect(!try WentOfflineTest.put(&sh, "stops"));
+    }
+    {
+        // This start commits the tail, so that the next replays it.
+        var sh = try s.t.open(.sync, .off);
+        defer sh.deinit();
+        sh.applyDeferredTail();
+        try s.expectStopped(&sh, at, true, false);
+    }
+    test_no_memory_at = 0;
+    {
+        apply_marker.test_clear_fails = true;
+        defer apply_marker.test_clear_fails = false;
+        try std.testing.expectError(error.MarkerUnusable, s.t.open(.sync, .off));
+    }
+    try std.testing.expectEqual(at, apply_marker.read(s.dir, 0).offline.?.index);
+    // Can't be opened: refused too, not started with no record.
+    var b: [2][std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&b[0], "{s}/{s}", .{ s.dir, apply_marker.FILENAME }, 0);
+    const kept = try std.fmt.bufPrintSentinel(&b[1], "{s}/kept", .{s.dir}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.rename(path, kept));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(path, 0o700));
+    try std.testing.expectError(error.MarkerUnusable, s.t.open(.sync, .off));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.rmdir(path));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.rename(kept, path));
+    var sh = try s.t.open(.sync, .off);
+    defer sh.deinit();
+    try std.testing.expect(sh.offline == null and apply_marker.read(s.dir, 0).offline == null);
+}
+
+test "Shard: a shard that gets past the entry in service clears the record then, or at a later flush, whatever its durability" {
+    for ([_]Durability{ .sync, .async_flush }) |durability| for ([_]bool{ false, true }) |fails| {
+        var s: WentOfflineTest = undefined;
+        try s.init();
+        defer s.deinit();
+        var at: u64 = 0;
+        {
+            var sh = try s.t.open(durability, .off);
+            defer sh.deinit();
+            try std.testing.expect(try WentOfflineTest.put(&sh, "kept"));
+            _ = try @import("../kv/handler.zig").KVHandler.testProposePut(&sh, "stops", "v");
+            at = sh.raft_node.log.lastIndex();
+            // Above the mark, so the next start replays all but it.
+            try sh.rebufferGap(sh.durable_log.?.writer);
+            try sh.durable_log.?.flush(at - 1);
+            test_no_memory_at = at;
+            try std.testing.expect(!sh.applyCommitted());
+            try s.expectStopped(&sh, at, true, false);
+        }
+        test_no_memory_at = 0;
+        var sh = try s.t.open(durability, .off);
+        defer sh.deinit();
+        try std.testing.expectEqual(at, sh.marker.offline.?.index);
+        {
+            apply_marker.test_clear_fails = fails;
+            defer apply_marker.test_clear_fails = false;
+            // Before it serves, that refuses the start; from then on it is
+            // owed.
+            if (fails) try std.testing.expectError(error.MarkerUnusable, sh.finishBoot()) else try sh.finishBoot();
+        }
+        try std.testing.expect(sh.offline == null and sh.marker.offline == null);
+        try std.testing.expectEqual(fails, sh.marker.clear_owed);
+        try std.testing.expectEqual(fails, apply_marker.read(s.dir, 0).offline != null);
+        try sh.flushSegmentToDisk();
+        try std.testing.expect(!sh.marker.clear_owed and apply_marker.read(s.dir, 0).offline == null);
+    };
+}
+
+test "Shard: an entry past the snapshot a start came from is worth cutting at, and the cut keeps the snapshot" {
+    var s: WentOfflineTest = undefined;
+    try s.init();
+    defer s.deinit();
+    const newest = (try twoSnapshots(&s.t, .sync))[1];
+    var at: u64 = 0;
+    {
+        var sh = try s.t.open(.sync, .on);
+        defer sh.deinit();
+        sh.applyDeferredTail();
+        at = sh.raft_node.log.lastIndex() + 1;
+        test_no_memory_at = at;
+        try std.testing.expect(!try WentOfflineTest.put(&sh, "stops"));
+        try s.expectStopped(&sh, at, true, true);
+    }
+    {
+        var sh = try s.t.open(.sync, .on);
+        defer sh.deinit();
+        sh.applyDeferredTail();
+        try s.expectStopped(&sh, at, true, true);
+    }
+    test_no_memory_at = 0;
+    try std.testing.expectEqual(@as(usize, 0), try salvageTo(&s.t, at - 1));
+    try std.testing.expect(try s.t.exists("/{d:0>20}/root", .{newest}));
+    var sh = try s.t.open(.sync, .on);
+    defer sh.deinit();
+    sh.applyDeferredTail();
+    try std.testing.expect(sh.offline == null and sh.halted == null);
+}
+
+test "Shard: an entry that halts after it ran out of memory is repaired by a skip, and the record of going offline is gone after both" {
+    var s: WentOfflineTest = undefined;
+    try s.init();
+    defer s.deinit();
+    var at: u64 = 0;
+    var e_buf: [1024]u8 = undefined;
+    var e: entry_mod.Entry = undefined;
+    {
+        var sh = try s.t.open(.sync, .off);
+        defer sh.deinit();
+        at = sh.raft_node.log.lastIndex() + 1;
+        test_no_memory_at = at;
+        try std.testing.expect(!try WentOfflineTest.put(&sh, "stops"));
+        e = sh.raft_node.log.getEntryCopy(at, &e_buf).?;
+    }
+    try std.testing.expectError(error.NotHalted, offline_mod.skippable(s.dir, 0, &e));
+    test_no_memory_at = 0;
+    try apply_marker.writeCrashForTest(s.dir, 0, &e, apply_marker.build_name);
+    {
+        var sh = try s.t.open(.sync, .off);
+        defer sh.deinit();
+        sh.applyDeferredTail();
+        try std.testing.expectEqual(at, sh.halted.?.index);
+    }
+    try std.testing.expect(apply_marker.read(s.dir, 0).offline == null);
+    try offline_mod.skippable(s.dir, 0, &e);
+    var sum = try offline_mod.summarizeDir(std.testing.allocator, s.dir);
+    _ = try offline_mod.repairSkip(std.testing.allocator, s.dir, 0, &sum, &e, 0, "");
+    {
+        var m = try apply_marker.Marker.open(s.dir, 0);
+        defer m.close();
+        m.lone = true;
+        m.wentOffline(&e, true, true);
+    }
+    var sh = try s.t.open(.sync, .off);
+    defer sh.deinit();
+    sh.applyDeferredTail();
+    try std.testing.expect(sh.offline == null and sh.halted == null);
+    try std.testing.expect(apply_marker.read(s.dir, 0).offline == null);
 }
 
 test "Shard: a salvage below a snapshot sets it aside before it cuts, and the shard starts from the one before" {
@@ -46422,7 +46761,7 @@ test "Shard: damage at the first entry after the snapshot started from isn't sai
         try std.testing.expectEqual(silent_loss.Path.segment_unreadable, sh.offline.?.path);
         try std.testing.expectEqual(how == .on, sh.raft_node.log.isEmpty());
         var msg: [320]u8 = undefined;
-        try std.testing.expect(std.mem.indexOf(u8, sh.offlineMessage(&msg), "the data directory needs repair") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sh.offlineMessage(&msg), "The data directory needs repair") != null);
     }
     _ = try salvageTo(&t, s);
     var sh = try t.open(.sync, .on);
@@ -46638,7 +46977,8 @@ test "Shard: a log whose first segment is missing is offline and says no salvage
             var sh = try t.open(.sync, how);
             defer sh.deinit();
             try std.testing.expectEqual(silent_loss.Path.index_hole, sh.offline.?.path);
-            try std.testing.expect(std.mem.startsWith(u8, sh.offline.?.remedy(), "no salvage can repair it"));
+            var says: [512]u8 = undefined;
+            try std.testing.expect(std.mem.startsWith(u8, try std.fmt.bufPrint(&says, "{f}", .{sh.offline.?.advice(0, null)}), "No salvage can repair it"));
         }
         // Which is so.
         var db: [std.fs.max_path_bytes]u8 = undefined;

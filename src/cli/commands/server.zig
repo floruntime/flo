@@ -22,6 +22,8 @@ const cluster_config = @import("../../config/cluster.zig");
 const Runtime = @import("../../node/runtime.zig").Runtime;
 const runtime_mod = @import("../../node/runtime.zig");
 const offline = @import("../../node/offline.zig");
+const silent_loss = @import("../../node/silent_loss.zig");
+const SalvageCommand = silent_loss.SalvageCommand;
 const data_format = @import("../../node/data_format.zig");
 const membership = @import("../../raft/membership.zig");
 const RuntimeConfig = @import("../../node/runtime.zig").RuntimeConfig;
@@ -237,7 +239,16 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\Where they are all that is wrong, name the log's last entry, or 0 for a
                     \\shard whose log is gone: they are set aside and nothing is cut.
                     \\
-                    \\Without --truncate-after it names the highest entry it can keep.
+                    \\On shard 0, which holds the keys and grants, a cut can bring access
+                    \\back, and so can entries already gone: a key revoked, a principal
+                    \\disabled, or a grant withdrawn or lowered in them works again from
+                    \\the moment the shard starts. Salvage names those it can read. Look at
+                    \\`flo auth list` before clients can reach the node, and take them away
+                    \\again. Do it before making a key or principal: a new one may get the
+                    \\id of one that was dropped.
+                    \\
+                    \\Without --truncate-after it names the highest entry it can keep, or
+                    \\says what to do about the entry the shard went offline applying.
                     \\Without --yes it prints what it would drop, and the highest entry it can
                     \\keep (the last before the damage), and stops.
                 )
@@ -997,7 +1008,9 @@ fn runRepairSkip(ctx: *commander.Context) commander.Error!void {
     };
     const type_name = std.enums.tagName(@import("../../storage/ual/entry.zig").EntryType, @fromBackingInt(halted.header.entry_type)) orelse "unknown";
     ctx.print("\nshard {d}, entry {d}: {s}, term {d}, {d} bytes{s}\n", .{ shard, index, type_name, halted.header.term, halted.payload.len, if (index > sum.commit) " (not committed as last flushed)" else "" });
-    offline.skippable(dir, shard, &halted) catch |err| return skipRefusal(ctx, err, shard, index, &halted);
+    const stopped = offline.stoppedAt(ctx.allocator, dir, shard, config.snapshots == .on);
+    const stop: ?*const silent_loss.Damage = if (stopped) |*d| d else null;
+    offline.skippable(dir, shard, &halted) catch |err| return skipRefusal(ctx, err, data_dir, shard, index, &halted, stop);
     // A channel inbound: one message of it or all, the operator's explicit
     // choice (offline, which message halted it isn't known here: the
     // shard's /status said, as halt_message).
@@ -1024,44 +1037,54 @@ fn runRepairSkip(ctx: *commander.Context) commander.Error!void {
         return;
     }
     const at = offline.repairSkip(ctx.allocator, dir, shard, &sum, &halted, seq, ctx.getString("reason") orelse "") catch |err| switch (err) {
-        error.IsSkip, error.NotSkippable, error.NamespaceEntry, error.NotHalted => return skipRefusal(ctx, err, shard, index, &halted),
+        error.IsSkip, error.NotSkippable, error.NamespaceEntry, error.NotHalted => return skipRefusal(ctx, err, data_dir, shard, index, &halted, stop),
         else => return outcome.localRefusal(ctx, "cannot write the repair: {}", .{err}),
     };
     ctx.print("Entry {d} is skipped (repair at index {d}). Start the server: shard {d} comes up past it.\n", .{ index, at, shard });
 }
 
-fn skipRefusal(ctx: *commander.Context, err: anyerror, shard: u16, index: u64, halted: *const @import("../../storage/ual/entry.zig").Entry) commander.Error!void {
+/// `text` with its first letter a capital, to start a sentence.
+fn capital(buf: *[silent_loss.REASON_MAX]u8, text: []const u8) []const u8 {
+    @memcpy(buf[0..text.len], text);
+    if (text.len > 0) buf[0] = std.ascii.toUpper(buf[0]);
+    return buf[0..text.len];
+}
+
+fn skipRefusal(ctx: *commander.Context, err: anyerror, data_dir: []const u8, shard: u16, index: u64, halted: *const @import("../../storage/ual/entry.zig").Entry, stop: ?*const silent_loss.Damage) commander.Error!void {
+    var reason_buf: [silent_loss.REASON_MAX]u8 = undefined;
     return switch (err) {
         error.IsSkip => outcome.localRefusal(ctx, "entry {d} is itself a repair; a skip is never skipped", .{index}),
         error.NotSkippable => outcome.localRefusal(ctx, "entry {d} is a config or a term's no-op, which a shard applies even while halted; it is never skipped", .{index}),
         error.NamespaceEntry => outcome.localRefusal(ctx, "entry {d} creates a namespace, and the writes behind it carry its id: skipped, they would land under an id another namespace may take. It is never skipped; cut the log before it instead (flo server salvage --data-dir <its data dir> --shard {d} --truncate-after {d}), which with --yes drops those writes with it", .{ index, shard, index -| 1 }),
-        else => outcome.localRefusal(ctx, "shard {d} is not halted at entry {d} (term {d}): only the entry a shard halted at is skipped. Start the server to see where it halts", .{ shard, index, halted.header.term }),
+        else => {
+            if (stop) |d| if (d.at == index) return outcome.localRefusal(ctx, "shard {d} went offline at entry {d}, it didn't halt there: a repair skips only what no node can apply. {s}. {f}", .{ shard, index, capital(&reason_buf, d.reason()), d.advice(shard, data_dir) });
+            return outcome.localRefusal(ctx, "shard {d} is not halted at entry {d} (term {d}): only the entry a shard halted at is skipped{s}", .{ shard, index, halted.header.term, if (stop == null) ". Start the server to see where it halts" else "" });
+        },
     };
 }
 
-/// The salvage to run next, whole, on the directory this one was given.
-const NextSalvage = struct {
-    data_dir: []const u8,
-    shard: u16,
-    after: u64,
-    undo: bool = false,
-
-    pub fn format(n: NextSalvage, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.writeAll("`flo server salvage --data-dir ");
-        try writeShellWord(w, n.data_dir);
-        try w.print(" --shard {d} --truncate-after {d}{s}`", .{ n.shard, n.after, if (n.undo) " --undo-repairs" else "" });
+/// What to do about the entry the shard went offline at: nothing is cut
+/// without a number.
+fn adviseStopped(ctx: *commander.Context, data_dir: []const u8, shard: u16, r: *const offline.Readable, d: *const silent_loss.Damage) commander.Error!void {
+    var reason_buf: [silent_loss.REASON_MAX]u8 = undefined;
+    ctx.print("offline at:  entry {d}\n", .{d.at});
+    if (d.cut) {
+        var loss_buf: [400]u8 = undefined;
+        ctx.print("\nCut before entry {d}, {s}\n", .{ d.at, offline.lossText(&loss_buf, r, d.at - 1, shard) });
+        for (r.skips.items) |sk| if (sk.at >= d.at and sk.skipped < d.at)
+            ctx.print("It would also drop the repair at entry {d}, which skips entry {d}: it needs --undo-repairs, and the shard may halt at entry {d} again.\n", .{ sk.at, sk.skipped, sk.skipped });
     }
-};
+    return outcome.usage(ctx, "nothing was cut. {s}. {f}{s}", .{ capital(&reason_buf, d.reason()), d.advice(shard, data_dir), if (d.cut) "" else ". To cut the log anyway, give the last entry to keep with --truncate-after" });
+}
 
-/// `word` as a shell reads it back: quoted only where it needs to be.
-fn writeShellWord(w: *std.Io.Writer, word: []const u8) std.Io.Writer.Error!void {
-    const plain = for (word) |c| {
-        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "/._-+,:@%=", c) == null) break false;
-    } else word.len > 0;
-    if (plain) return w.writeAll(word);
-    try w.writeByte('\'');
-    for (word) |c| if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
-    try w.writeByte('\'');
+/// Shard 0 holds the principals, keys and grants. What was taken away after
+/// the cut is back once the shard starts, whatever else the cut does, so
+/// this is said whether or not the lost entries read. All that read are
+/// named: once cut, nothing else says what they were.
+fn warnAccess(ctx: *commander.Context, r: *const offline.Readable, after: u64, asides: []const offline.Aside) void {
+    ctx.print("access:      shard 0 holds the keys and grants. A key revoked, a principal disabled, or a grant withdrawn or lowered after entry {d} may work again from the moment the shard starts. Before clients can reach the node, look at `flo auth list` and take away again what shouldn't be there. Do it before making a key or principal: a new one may get an id named here\n", .{after});
+    for (r.removals.items) |x| if (x.at > after) ctx.print("access:      {f}\n", .{x});
+    if (r.removalsUnread(asides)) ctx.print("access:      entries the log no longer holds, or that won't read, can't be named\n", .{});
 }
 
 fn runSalvage(ctx: *commander.Context) commander.Error!void {
@@ -1116,9 +1139,16 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     if (r.damage()) |why| ctx.print("damage:      {s}\n", .{why});
     ctx.print("committed:   through {d} (as last flushed)\n", .{r.commit});
     if (r.pending_cut) |j| ctx.print("note:        a cut after {d} is pending\n", .{j});
+    // Damage below the entry stops the next start first, and a cut below it
+    // is already decided: then that is what there is to say.
+    const stop = if (offline.stoppedAt(ctx.allocator, dir, shard, config.snapshots == .on)) |d|
+        (if (d.at <= r.through and d.at <= (r.pending_cut orelse d.at)) d else null)
+    else
+        null;
     const after = ctx.getChangedUint("truncate-after") orelse {
+        if (stop) |*d| return adviseStopped(ctx, data_dir, shard, &r, d);
         const most = @min(r.through, r.pending_cut orelse r.through);
-        return outcome.usage(ctx, "--truncate-after is required: the last entry to keep. The highest shard {d} can keep is {d}: {f} shows what it would drop; with --yes it does", .{ shard, most, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = most } });
+        return outcome.usage(ctx, "--truncate-after is required: the last entry to keep. The highest shard {d} can keep is {d}: {f} shows what it would drop; with --yes it does", .{ shard, most, SalvageCommand{ .data_dir = data_dir, .shard = shard, .after = most } });
     };
 
     const asides: []const offline.Aside = switch (offline.snapshotsToSetAside(ctx.allocator, dir, shard, &r, after) catch |err|
@@ -1135,12 +1165,12 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     defer ctx.allocator.free(asides);
     const what = offline.checkSalvage(&r, after, asides.len > 0) catch |err| return switch (err) {
         error.NoLog => outcome.localRefusal(ctx, "shard {d} has no log; there is nothing to salvage", .{shard}),
-        error.NoLogButSnapshots => outcome.localRefusal(ctx, "shard {d} has no log, and snapshots that say it had one: they keep it offline. {f} shows what it would set aside; with --yes it does, and the shard starts empty", .{ shard, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = 0 } }),
-        error.EndsBelowSnapshots => outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}, below {d}, and snapshots that don't fit it keep the shard offline. {f} shows what it would set aside; with --yes it does", .{ shard, r.last_index, after, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = r.last_index } }),
+        error.NoLogButSnapshots => outcome.localRefusal(ctx, "shard {d} has no log, and snapshots that say it had one: they keep it offline. {f} shows what it would set aside; with --yes it does, and the shard starts empty", .{ shard, SalvageCommand{ .data_dir = data_dir, .shard = shard, .after = 0 } }),
+        error.EndsBelowSnapshots => outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}, below {d}, and snapshots that don't fit it keep the shard offline. {f} shows what it would set aside; with --yes it does", .{ shard, r.last_index, after, SalvageCommand{ .data_dir = data_dir, .shard = shard, .after = r.last_index } }),
         error.KeepsNothing => outcome.localRefusal(ctx, "--truncate-after 0 keeps nothing; salvage keeps entry 1 at least. With nothing worth keeping, move the data directory aside instead", .{}),
-        error.PendingCutLower => outcome.localRefusal(ctx, "a cut after entry {d} is already pending on shard {d}, and it drops more than this would: start and stop the server once to finish it, or cut there or lower. {f} shows what it would drop; with --yes it does", .{ r.pending_cut.?, shard, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = r.pending_cut.? } }),
+        error.PendingCutLower => outcome.localRefusal(ctx, "a cut after entry {d} is already pending on shard {d}, and it drops more than this would: start and stop the server once to finish it, or cut there or lower. {f} shows what it would drop; with --yes it does", .{ r.pending_cut.?, shard, SalvageCommand{ .data_dir = data_dir, .shard = shard, .after = r.pending_cut.? } }),
         error.PastReadable => if (r.damage() != null)
-            outcome.localRefusal(ctx, "entry {d} is past the damage: the highest entry shard {d} can keep is {d}. {f} shows what it would drop; with --yes it does", .{ after, shard, r.through, NextSalvage{ .data_dir = data_dir, .shard = shard, .after = r.through } })
+            outcome.localRefusal(ctx, "entry {d} is past the damage: the highest entry shard {d} can keep is {d}. {f} shows what it would drop; with --yes it does", .{ after, shard, r.through, SalvageCommand{ .data_dir = data_dir, .shard = shard, .after = r.through } })
         else
             outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}; there is nothing after {d} to drop", .{ shard, r.last_index, after }),
         error.NothingToCut => outcome.localRefusal(ctx, "shard {d}'s log ends at entry {d}; there is nothing after {d} to drop", .{ shard, r.last_index, after }),
@@ -1154,8 +1184,15 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     if (r.unreadable_headers > 0) ctx.print("repair:      past the damage, a segment's header won't read and it may hold a repair: an entry it skipped may apply again\n", .{});
     if (r.mayUndo(after) and !ctx.getBool("undo-repairs")) {
         // Where even the highest cut may undo one, keeping more is no way out.
-        return outcome.localRefusal(ctx, "the cut would undo a repair, or may (above). {f} shows what it would do anyway; with --yes it does{s}", .{ NextSalvage{ .data_dir = data_dir, .shard = shard, .after = after, .undo = true }, if (r.mayUndo(r.through)) "" else ". Or keep more with a higher --truncate-after" });
+        return outcome.localRefusal(ctx, "the cut would undo a repair, or may (above). {f} shows what it would do anyway; with --yes it does{s}", .{ SalvageCommand{ .data_dir = data_dir, .shard = shard, .after = after, .undo = true }, if (r.mayUndo(r.through)) "" else ". Or keep more with a higher --truncate-after" });
     }
+    if (stop) |d| if (after >= d.at) {
+        // Its number, taken as given: less the cut it isn't making.
+        var kept = d;
+        kept.cut = false;
+        ctx.print("note:        this keeps entry {d}, which the shard went offline at: {s}. {f}\n", .{ d.at, d.reason(), kept.advice(shard, data_dir) });
+    };
+    if (shard == 0) warnAccess(ctx, &r, after, asides);
     for (asides) |x| switch (x.why) {
         .past_cut => ctx.print("snapshot:    the one at entry {d} holds the state through it, which the log won't: set aside, not deleted\n", .{x.s}),
         .changed => ctx.print("snapshot:    the one at entry {d} was taken of another entry than the log holds there: set aside, not deleted\n", .{x.s}),
@@ -1182,6 +1219,7 @@ fn runSalvage(ctx: *commander.Context) commander.Error!void {
     };
     if (cleared.crash) |c| ctx.print("Cleared the crash on entry {d}, which the cut dropped.\n", .{c.index});
     if (cleared.halt) |h| ctx.print("Cleared the halt at entry {d}, which the cut dropped.\n", .{h.index});
+    if (cleared.offline) |o| ctx.print("Cleared the record that the shard went offline at entry {d}, which the cut dropped.\n", .{o.index});
     if (asides.len > 0) ctx.print("Set {d} snapshot(s) aside, renamed to end in .aside under {s}/snapshots. Delete them once nothing in them is wanted.\n", .{ asides.len, dir });
     ctx.print("\nShard {d}'s log now ends at entry {d}. Start the server: the shard comes up with the entries through it.\n", .{ shard, after });
 }
@@ -1616,7 +1654,7 @@ test "create server command" {
 
 test "salvage: the command it names carries its data directory, quoted where a shell would split it" {
     var buf: [256]u8 = undefined;
-    for ([_]struct { NextSalvage, []const u8 }{
+    for ([_]struct { SalvageCommand, []const u8 }{
         .{ .{ .data_dir = "/var/lib/flo", .shard = 3, .after = 18233 }, "`flo server salvage --data-dir /var/lib/flo --shard 3 --truncate-after 18233`" },
         .{ .{ .data_dir = "/a b/it's", .shard = 65535, .after = 0, .undo = true }, "`flo server salvage --data-dir '/a b/it'\\''s' --shard 65535 --truncate-after 0 --undo-repairs`" },
     }) |x| try std.testing.expectEqualStrings(x[1], try std.fmt.bufPrint(&buf, "{f}", .{x[0]}));

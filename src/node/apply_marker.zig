@@ -20,6 +20,11 @@
 //! again writes it again). Nothing at boot reads it: it tells the offline
 //! repair which entry this shard is halted at, so that repair skips only
 //! that one.
+//!
+//! The third is the entry a lone node's shard went offline at: its own
+//! apply failed here, for want of memory say, and may work at a later
+//! start. It only chooses the words an operator reads. Nothing skips, stops
+//! or cuts by it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -27,12 +32,14 @@ const build_options = @import("build_options");
 const entry_mod = @import("../storage/ual/entry.zig");
 const checksum = @import("../util/checksum.zig");
 
-const log = std.log.scoped(.apply_marker);
+const log = @import("stdx").log;
 
 pub const FILENAME = "apply.marker";
 
 const MAGIC: u32 = 0x4d4f4c46; // "FLOM"
 const RECORD_SIZE = 128;
+const HALT_AT = RECORD_SIZE;
+const OFFLINE_AT = 2 * RECORD_SIZE;
 const BUILD_MAX = 64;
 
 /// This build, as a crash names it. A release always builds from a clean
@@ -63,6 +70,12 @@ pub const Crash = struct {
     entry_crc: u32,
     build_buf: [BUILD_MAX]u8 = @splat(0),
     build_len: u8 = 0,
+    /// Only of the entry a shard went offline at: why it could not apply.
+    out_of_memory: bool = false,
+    /// The same: the run that wrote the entry went offline at it, so it
+    /// never applied here and nothing after it was acknowledged. Unset, an
+    /// earlier run may have applied it, and a cut would drop good writes.
+    never_applied: bool = false,
 
     pub fn build(self: *const Crash) []const u8 {
         return self.build_buf[0..self.build_len];
@@ -78,6 +91,7 @@ pub const Crash = struct {
         std.mem.writeInt(u32, out[0..4], MAGIC, .little);
         std.mem.writeInt(u16, out[8..10], self.shard, .little);
         out[10] = self.build_len;
+        out[11] = @as(u8, @intFromBool(self.out_of_memory)) | @as(u8, @intFromBool(self.never_applied)) << 1;
         std.mem.writeInt(u32, out[12..16], self.entry_crc, .little);
         std.mem.writeInt(u64, out[16..24], self.index, .little);
         std.mem.writeInt(u64, out[24..32], self.term, .little);
@@ -91,6 +105,8 @@ pub const Crash = struct {
         var c: Crash = .{
             .shard = std.mem.readInt(u16, bytes[8..10], .little),
             .build_len = bytes[10],
+            .out_of_memory = bytes[11] & 1 != 0,
+            .never_applied = bytes[11] & 2 != 0,
             .entry_crc = std.mem.readInt(u32, bytes[12..16], .little),
             .index = std.mem.readInt(u64, bytes[16..24], .little),
             .term = std.mem.readInt(u64, bytes[24..32], .little),
@@ -101,27 +117,59 @@ pub const Crash = struct {
     }
 };
 
-/// A shard's marker file, and the crash it held at boot.
+/// A shard's marker file, and the crash and the offline entry it held at
+/// boot.
 pub const Marker = struct {
     fd: std.posix.fd_t = -1,
     shard: u16 = 0,
     /// The crash to halt at, from this build; cleared once a different
     /// entry is found at its index.
     crashed: ?Crash = null,
+    /// The entry the shard went offline at, in this run or an earlier one,
+    /// until the shard gets past it.
+    offline: ?Crash = null,
+    /// The shard is past the entry the file still names: clearing it failed.
+    clear_owed: bool = false,
+    /// Only a node alone records going offline: a member is rejoined.
+    lone: bool = false,
 
     /// Open `<shard_dir>/apply.marker` and take what it records. A crash
     /// another build recorded is cleared, so this build tries the entry
     /// again: it may carry the fix.
+    ///
+    /// Where it can't be opened or read, the shard may not start: a crash it
+    /// records would be tried again, and the record of an entry this run gets
+    /// past would stay, to suggest cutting that entry and every write
+    /// acknowledged after it. `MarkerBlocked` for want of resources, which a
+    /// restart may find; `MarkerUnusable` for anything else.
     pub fn open(shard_dir: []const u8, shard: u16) !Marker {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ shard_dir, FILENAME }, 0);
         const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
-        if (fd < 0) return error.MarkerOpenFailed;
+        if (fd < 0) return unusable(shard, "open", path);
         var m: Marker = .{ .fd = fd, .shard = shard };
+        errdefer m.close();
+        var recs: [3 * RECORD_SIZE]u8 = undefined;
+        var n: usize = 0;
+        while (n < recs.len) {
+            const got = std.c.pread(fd, recs[n..].ptr, recs.len - n, @intCast(n));
+            if (got < 0) return unusable(shard, "read", path);
+            if (got == 0) break;
+            n += @intCast(got);
+        }
         m.resumed();
-        var rec: [RECORD_SIZE]u8 = undefined;
-        if (std.c.pread(fd, &rec, rec.len, 0) != rec.len) return m;
-        const c = Crash.decode(&rec) orelse return m;
+        if (n == recs.len) {
+            if (Crash.decode(recs[OFFLINE_AT..][0..RECORD_SIZE])) |o| if (o.shard == shard) {
+                m.offline = o;
+            };
+        } else if (n > OFFLINE_AT) {
+            // Cut short in the third: it names nothing, and is made to.
+            m.clear_owed = true;
+            m.clearOwed();
+            if (m.clear_owed) return unusable(shard, "write", path);
+        }
+        if (n < RECORD_SIZE) return m;
+        const c = Crash.decode(recs[0..RECORD_SIZE]) orelse return m;
         if (c.shard != shard) {
             m.clear();
         } else if (!std.mem.eql(u8, c.build(), build_name)) {
@@ -131,6 +179,15 @@ pub const Marker = struct {
             m.crashed = c;
         }
         return m;
+    }
+
+    fn unusable(shard: u16, what: []const u8, path: []const u8) error{ MarkerBlocked, MarkerUnusable } {
+        const e = std.posix.errno(@as(c_int, -1));
+        log.err("shard {d}: cannot {s} {s} ({t}): it says which entry this node crashed or went offline at, so the node will not start until it can", .{ shard, what, path, e });
+        return switch (e) {
+            .MFILE, .NFILE, .NOMEM => error.MarkerBlocked,
+            else => error.MarkerUnusable,
+        };
     }
 
     pub fn close(self: *Marker) void {
@@ -175,14 +232,57 @@ pub const Marker = struct {
         @memcpy(h.build_buf[0..build_name.len], build_name);
         var rec: [RECORD_SIZE]u8 = undefined;
         h.encode(&rec);
-        _ = std.c.pwrite(self.fd, &rec, rec.len, RECORD_SIZE);
+        _ = std.c.pwrite(self.fd, &rec, rec.len, HALT_AT);
+        // A halt is every replica's: a repair is what helps now.
+        self.passed(index);
     }
 
     /// The shard is halted no more.
     pub fn resumed(self: *Marker) void {
         if (self.fd < 0) return;
         const zero: [RECORD_SIZE]u8 = @splat(0);
-        _ = std.c.pwrite(self.fd, &zero, zero.len, RECORD_SIZE);
+        _ = std.c.pwrite(self.fd, &zero, zero.len, HALT_AT);
+    }
+
+    /// The shard went offline at `e`, whose own apply failed here.
+    /// `never_applied`: this run wrote it. A record already naming `e` is
+    /// left alone: a later start meets the entry in its log, and would lose
+    /// that. With no fsync, as the others: lost, it reads as none.
+    pub fn wentOffline(self: *Marker, e: *const entry_mod.Entry, out_of_memory: bool, never_applied: bool) void {
+        if (self.fd < 0 or !self.lone) return;
+        if (self.offline) |*o| if (o.names(e)) return;
+        var c: Crash = .{ .shard = self.shard, .index = e.header.index, .term = e.header.term, .entry_crc = e.header.crc32c, .build_len = @intCast(build_name.len), .out_of_memory = out_of_memory, .never_applied = never_applied };
+        @memcpy(c.build_buf[0..build_name.len], build_name);
+        var rec: [RECORD_SIZE]u8 = undefined;
+        c.encode(&rec);
+        if (std.c.pwrite(self.fd, &rec, rec.len, OFFLINE_AT) != rec.len) return;
+        self.offline = c;
+        self.clear_owed = false;
+    }
+
+    /// The shard is past every entry through `index`, or halted there: the
+    /// record of one it went offline at is wrong from here on. Synced: back
+    /// after a power cut, it could suggest cutting an entry that has applied
+    /// since, and every write acknowledged after it. That is one fsync, and
+    /// only on a shard that holds a record.
+    pub fn passed(self: *Marker, index: u64) void {
+        const o = &(self.offline orelse return);
+        if (o.index > index) return;
+        const at = o.index;
+        self.offline = null;
+        self.clear_owed = true;
+        self.clearOwed();
+        if (self.clear_owed) log.warn("shard {d}: could not clear the record that it went offline at entry {d}, which it is past now", .{ self.shard, at });
+    }
+
+    /// Clear a record `passed` could not: at each flush, until it is.
+    pub fn clearOwed(self: *Marker) void {
+        if (!self.clear_owed) return;
+        if (builtin.is_test and test_clear_fails) return;
+        const zero: [RECORD_SIZE]u8 = @splat(0);
+        if (std.c.pwrite(self.fd, &zero, zero.len, OFFLINE_AT) != zero.len) return;
+        if (std.c.fsync(self.fd) != 0) return;
+        self.clear_owed = false;
     }
 
     fn clear(self: *Marker) void {
@@ -193,8 +293,9 @@ pub const Marker = struct {
 };
 
 /// What a stopped shard's marker holds, read without changing it: the
-/// crash, from any build, and the entry it was halted at.
-pub const Held = struct { crash: ?Crash = null, halt: ?Crash = null };
+/// crash, from any build, the entry it was halted at, and the one it went
+/// offline at.
+pub const Held = struct { crash: ?Crash = null, halt: ?Crash = null, offline: ?Crash = null };
 
 pub fn read(shard_dir: []const u8, shard: u16) Held {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -202,41 +303,43 @@ pub fn read(shard_dir: []const u8, shard: u16) Held {
     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return .{};
     defer _ = std.c.close(fd);
-    var recs: [2 * RECORD_SIZE]u8 = undefined;
+    var recs: [3 * RECORD_SIZE]u8 = undefined;
     const n = std.c.pread(fd, &recs, recs.len, 0);
     var held: Held = .{};
-    if (n >= RECORD_SIZE) held.crash = Crash.decode(recs[0..RECORD_SIZE]);
-    if (n == recs.len) held.halt = Crash.decode(recs[RECORD_SIZE..]);
-    if (held.crash) |c| if (c.shard != shard) {
-        held.crash = null;
-    };
-    if (held.halt) |h| if (h.shard != shard) {
-        held.halt = null;
-    };
+    // Each by its own end: a file cut short in one still holds those before.
+    inline for (.{ "crash", "halt", "offline" }, 0..) |name, i| {
+        if (n >= (i + 1) * RECORD_SIZE) {
+            if (Crash.decode(recs[i * RECORD_SIZE ..][0..RECORD_SIZE])) |c| {
+                if (c.shard == shard) @field(held, name) = c;
+            }
+        }
+    }
     return held;
 }
 
 /// Zero the records of a stopped shard's marker that name an entry above
-/// `index`, which a salvage dropped: neither is an entry the shard holds
-/// any more. Returns what it cleared.
+/// `index`, which a salvage dropped: none is an entry the shard holds any
+/// more. Returns what it cleared.
 pub fn clearAbove(shard_dir: []const u8, shard: u16, index: u64) !Held {
     const held = read(shard_dir, shard);
     var cleared: Held = .{};
-    if (held.crash) |c| if (c.index > index) {
-        cleared.crash = c;
-    };
-    if (held.halt) |h| if (h.index > index) {
-        cleared.halt = h;
-    };
-    if (cleared.crash == null and cleared.halt == null) return cleared;
+    var any = false;
+    inline for (.{ "crash", "halt", "offline" }) |name| {
+        if (@field(held, name)) |c| if (c.index > index) {
+            @field(cleared, name) = c;
+            any = true;
+        };
+    }
+    if (!any) return cleared;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ shard_dir, FILENAME }, 0);
     const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
     if (fd < 0) return error.MarkerOpenFailed;
     defer _ = std.c.close(fd);
     const zero: [RECORD_SIZE]u8 = @splat(0);
-    if (cleared.crash != null and std.c.pwrite(fd, &zero, zero.len, 0) != zero.len) return error.MarkerWriteFailed;
-    if (cleared.halt != null and std.c.pwrite(fd, &zero, zero.len, RECORD_SIZE) != zero.len) return error.MarkerWriteFailed;
+    inline for (.{ "crash", "halt", "offline" }, 0..) |name, i| {
+        if (@field(cleared, name) != null and std.c.pwrite(fd, &zero, zero.len, i * RECORD_SIZE) != zero.len) return error.MarkerWriteFailed;
+    }
     if (std.c.fsync(fd) != 0) return error.MarkerWriteFailed;
     return cleared;
 }
@@ -283,6 +386,9 @@ pub fn recordCrash() void {
 }
 
 const testing = std.testing;
+
+/// Tests only: this thread's clears of the third record fail.
+pub threadlocal var test_clear_fails: bool = false;
 
 fn testEntry(index: u64, term: u64) entry_mod.Entry {
     var e = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, term, index, 1, "x");
@@ -566,4 +672,128 @@ test "apply marker: a salvage clears the records above its cut and keeps those a
     cleared = try clearAbove(dir, 0, 3);
     try testing.expectEqual(@as(u64, 4), cleared.halt.?.index);
     try testing.expect(read(dir, 0).halt == null);
+}
+
+test "apply marker: the entry a shard went offline at is kept across starts, whatever stops there again, until the shard is past it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpPath(&tmp, &pbuf);
+    const e = testEntry(7, 3);
+    {
+        // A member is rejoined, never salvaged: nothing to record.
+        var m = try Marker.open(dir, 2);
+        defer m.close();
+        m.wentOffline(&e, true, true);
+        try testing.expect(read(dir, 2).offline == null);
+        m.lone = true;
+        m.wentOffline(&e, true, true);
+    }
+    var m = try Marker.open(dir, 2);
+    defer m.close();
+    m.lone = true;
+    // Met in the log at this start, it still never applied.
+    m.wentOffline(&e, true, false);
+    m.passed(6);
+    const held = read(dir, 2);
+    try testing.expect(held.offline.?.names(&e) and held.offline.?.never_applied and held.offline.?.out_of_memory);
+    try testing.expect(held.halt == null and held.crash == null);
+    // Another entry there, or anywhere, is another record.
+    m.wentOffline(&testEntry(7, 4), false, false);
+    try testing.expect(!read(dir, 2).offline.?.never_applied and !read(dir, 2).offline.?.out_of_memory);
+
+    // A clear that fails is tried again, and only then done.
+    const fd = m.fd;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    m.fd = std.c.open(try std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}", .{ dir, FILENAME }, 0), .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    m.passed(7);
+    try testing.expect(m.clear_owed and read(dir, 2).offline != null);
+    m.clearOwed();
+    try testing.expect(m.clear_owed);
+    _ = std.c.close(m.fd);
+    m.fd = fd;
+    m.clearOwed();
+    try testing.expect(!m.clear_owed and read(dir, 2).offline == null);
+
+    // A halt there is past it too: a repair helps then, and no cut.
+    m.wentOffline(&e, true, true);
+    m.halted(7, 3, e.header.crc32c);
+    try testing.expect(read(dir, 2).offline == null and read(dir, 2).halt.?.names(&e));
+}
+
+test "apply marker: a file that ends in a record still gives those before it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpPath(&tmp, &pbuf);
+    const e = testEntry(7, 3);
+    var m = try Marker.open(dir, 0);
+    defer m.close();
+    m.lone = true;
+    m.halted(7, 3, e.header.crc32c);
+    // Two records, as an older build leaves them.
+    try testing.expect(read(dir, 0).halt.?.names(&e) and read(dir, 0).offline == null);
+    const later = testEntry(9, 3);
+    m.wentOffline(&later, true, true);
+    try testing.expect(read(dir, 0).halt.?.names(&e) and read(dir, 0).offline.?.names(&later));
+    try testing.expectEqual(@as(c_int, 0), std.c.ftruncate(m.fd, OFFLINE_AT + 40));
+    try testing.expect(read(dir, 0).halt.?.names(&e) and read(dir, 0).offline == null);
+}
+
+test "apply marker: one that can't be opened or read is refused, never taken as empty; one cut short in its last record is made whole" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpPath(&tmp, &pbuf);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}", .{ dir, FILENAME }, 0);
+    // A directory won't open for writing.
+    try testing.expectEqual(@as(c_int, 0), std.c.mkdir(path, 0o700));
+    try testing.expectError(error.MarkerUnusable, Marker.open(dir, 0));
+    try testing.expectEqual(@as(c_int, 0), std.c.rmdir(path));
+    // A pipe opens, and has no offset to read at.
+    try testing.expectEqual(@as(c_int, 0), mkfifo(path, 0o600));
+    try testing.expectError(error.MarkerUnusable, Marker.open(dir, 0));
+    try testing.expectEqual(@as(c_int, 0), std.c.unlink(path));
+
+    const e = testEntry(7, 3);
+    {
+        var m = try Marker.open(dir, 0);
+        defer m.close();
+        m.lone = true;
+        m.wentOffline(&e, true, true);
+        try testing.expectEqual(@as(c_int, 0), std.c.ftruncate(m.fd, OFFLINE_AT + 40));
+    }
+    try writeCrashForTest(dir, 0, &e, build_name);
+    // That opened it, and left nothing of the third.
+    var last: [RECORD_SIZE]u8 = undefined;
+    var m = try Marker.open(dir, 0);
+    defer m.close();
+    try testing.expect(m.offline == null and !m.clear_owed and m.crashed.?.names(&e));
+    try testing.expectEqual(@as(isize, RECORD_SIZE), std.c.pread(m.fd, &last, last.len, OFFLINE_AT));
+    try testing.expect(std.mem.allEqual(u8, &last, 0));
+    // One that can't be is refused.
+    try testing.expectEqual(@as(c_int, 0), std.c.ftruncate(m.fd, OFFLINE_AT + 40));
+    test_clear_fails = true;
+    defer test_clear_fails = false;
+    try testing.expectError(error.MarkerUnusable, Marker.open(dir, 0));
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "apply marker: a salvage clears a record of going offline above its cut, alone in the file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpPath(&tmp, &pbuf);
+    const e = testEntry(7, 3);
+    {
+        var m = try Marker.open(dir, 0);
+        defer m.close();
+        m.lone = true;
+        m.wentOffline(&e, true, true);
+    }
+    try testing.expect((try clearAbove(dir, 0, 7)).offline == null);
+    try testing.expect((try clearAbove(dir, 0, 6)).offline.?.names(&e));
+    try testing.expect(read(dir, 0).offline == null);
 }

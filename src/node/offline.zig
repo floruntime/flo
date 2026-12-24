@@ -17,6 +17,8 @@ const apply_marker = @import("apply_marker.zig");
 const snapshot_boot = @import("snapshot_boot.zig");
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const data_format = @import("data_format.zig");
+const silent_loss = @import("silent_loss.zig");
+const access_entries = @import("../protocol/access_entries.zig");
 
 const Entry = entry_mod.Entry;
 
@@ -256,6 +258,42 @@ pub fn repairSkip(allocator: std.mem.Allocator, dir: []const u8, shard: u16, sum
     return index;
 }
 
+// ─── The entry a shard went offline at ───────────────────────────────────────
+
+/// Say of `d`, an entry this node could not apply, what else an operator
+/// needs: whether a cut before it is worth suggesting, and the snapshot that
+/// would get past it. `rec` is what the shard's marker holds. `this_run`:
+/// this run wrote the entry, so no snapshot can hold it. `starts`: the node
+/// starts from snapshots.
+pub fn advise(allocator: std.mem.Allocator, d: *silent_loss.Damage, rec: ?apply_marker.Crash, dir: []const u8, this_run: bool, starts: bool) void {
+    const r = rec orelse return;
+    // One of another entry that was there says nothing of this one.
+    if (d.at == 0 or r.index != d.at or r.term != d.term or r.entry_crc != d.entry_crc) return;
+    // One at or past the entry proves this node applied it. Where that
+    // can't be told, no cut is suggested.
+    const held = if (this_run) 0 else snapshot_boot.holding(allocator, dir, d.at) catch return;
+    if (held > 0) {
+        if (!starts) d.snapshot = held;
+        return;
+    }
+    // Salvage keeps entry 1 at least.
+    d.cut = r.never_applied and d.at > 1;
+}
+
+/// The entry the stopped shard `shard` in `dir` went offline at, with what
+/// to do about it, if its log still holds that entry.
+pub fn stoppedAt(allocator: std.mem.Allocator, dir: []const u8, shard: u16, starts: bool) ?silent_loss.Damage {
+    const rec = apply_marker.read(dir, shard).offline orelse return null;
+    const arena = allocator.alloc(u8, 4 * 1024 * 1024) catch return null;
+    defer allocator.free(arena);
+    const e = entryAt(allocator, dir, rec.index, arena) catch return null;
+    if (!rec.names(&e)) return null;
+    const type_name = std.enums.tagName(entry_mod.EntryType, @fromBackingInt(e.header.entry_type)) orelse "unknown";
+    var d: silent_loss.Damage = .notApplied(.applier_failed, &e, type_name, rec.out_of_memory);
+    advise(allocator, &d, rec, dir, false, starts);
+    return d;
+}
+
 // ─── Salvage ─────────────────────────────────────────────────────────────────
 
 /// What a stopped shard's log holds, read as far as it reads: the walk
@@ -293,12 +331,56 @@ pub const Readable = struct {
     /// No segment holds some entries below ones that are held: what they
     /// were, a repair perhaps, is unknown.
     hole: bool = false,
+    /// Every entry read that takes access away, on shard 0.
+    removals: std.ArrayListUnmanaged(Removal) = .empty,
+    /// The role each principal's pattern was last given: an entry that
+    /// gives a lower one takes access away too. Keys are `roleKey`'s.
+    roles: std.StringHashMapUnmanaged(access_entries.Role) = .empty,
+
+    /// An entry a cut may undo, and what it took away.
+    pub const Removal = struct {
+        at: u64,
+        what: union(enum) {
+            key_revoked: u64,
+            principal_disabled: u64,
+            grant_removed: struct { principal: u64, pattern: Pattern },
+            grant_lowered: struct { principal: u64, from: access_entries.Role, to: access_entries.Role, pattern: Pattern },
+        },
+
+        const Pattern = struct {
+            buf: [access_entries.Pattern.bound]u8 = undefined,
+            len: usize = 0,
+
+            fn of(p: []const u8) Pattern {
+                var out: Pattern = .{ .len = p.len };
+                @memcpy(out.buf[0..p.len], p);
+                return out;
+            }
+
+            fn text(self: *const Pattern) []const u8 {
+                return self.buf[0..self.len];
+            }
+        };
+
+        pub fn format(self: Removal, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            switch (self.what) {
+                .key_revoked => |id| try w.print("entry {d} revoked key {d}", .{ self.at, id }),
+                .principal_disabled => |id| try w.print("entry {d} disabled principal {d}", .{ self.at, id }),
+                .grant_removed => |*g| try w.print("entry {d} removed principal {d}'s grant on {s}", .{ self.at, g.principal, g.pattern.text() }),
+                .grant_lowered => |*g| try w.print("entry {d} lowered principal {d} from {t} to {t} on {s}", .{ self.at, g.principal, g.from, g.to, g.pattern.text() }),
+            }
+        }
+    };
 
     /// A skip at index `at` of the entry at `skipped`.
     pub const SkipAt = struct { at: u64, skipped: u64 };
 
     pub fn deinit(self: *Readable, allocator: std.mem.Allocator) void {
         self.skips.deinit(allocator);
+        self.removals.deinit(allocator);
+        var keys = self.roles.keyIterator();
+        while (keys.next()) |k| allocator.free(k.*);
+        self.roles.deinit(allocator);
     }
 
     /// The skips a cut after `after` drops while keeping the entry they
@@ -337,8 +419,80 @@ pub const Readable = struct {
         switch (etype) {
             .raft_config => self.saw_config = true,
             .repair_skip => if (repair.Skip.decode(e)) |sk| try self.skips.append(allocator, .{ .at = e.header.index, .skipped = sk.index }),
+            else => try self.noteAccess(allocator, e, etype),
+        }
+    }
+
+    /// Note what `e` takes away of who may use the node.
+    fn noteAccess(self: *Readable, allocator: std.mem.Allocator, e: *const Entry, etype: entry_mod.EntryType) !void {
+        var diag: @import("../protocol/schema.zig").Diagnostic = .{};
+        const at = e.header.index;
+        switch (etype) {
+            .access_key_revoke => {
+                const k = access_entries.KeyRevoke.decodeAll(e.payload, &diag) catch return;
+                try self.removals.append(allocator, .{ .at = at, .what = .{ .key_revoked = k.key_id } });
+            },
+            .access_principal_enable => {
+                const p = access_entries.Enable.decodeAll(e.payload, &diag) catch return;
+                if (!p.enabled) try self.removals.append(allocator, .{ .at = at, .what = .{ .principal_disabled = p.principal_id } });
+            },
+            .access_ungrant => {
+                const g = access_entries.Ungrant.decodeAll(e.payload, &diag) catch return;
+                try self.removals.append(allocator, .{ .at = at, .what = .{ .grant_removed = .{ .principal = g.principal_id, .pattern = .of(g.pattern) } } });
+                var kb: [ROLE_KEY_MAX]u8 = undefined;
+                if (self.roles.fetchRemove(roleKey(&kb, g.principal_id, g.pattern))) |kv| allocator.free(kv.key);
+            },
+            .access_grant => {
+                const g = access_entries.GrantSet.decodeAll(e.payload, &diag) catch return;
+                const before = try self.setRole(allocator, g.principal_id, g.pattern, g.role) orelse return;
+                if (before.level() > g.role.level()) try self.removals.append(allocator, .{ .at = at, .what = .{ .grant_lowered = .{ .principal = g.principal_id, .from = before, .to = g.role, .pattern = .of(g.pattern) } } });
+            },
+            .access_principal_create => {
+                const p = access_entries.PrincipalCreate.decodeAll(e.payload, &diag) catch return;
+                var it = p.grants.iterator();
+                while (it.next() catch return) |g| {
+                    const before = try self.setRole(allocator, p.principal_id, g.pattern, g.role) orelse continue;
+                    // A pattern named twice here keeps its higher role.
+                    if (before.level() > g.role.level()) _ = try self.setRole(allocator, p.principal_id, g.pattern, before);
+                }
+            },
+            .access_auth_init => {
+                const a = access_entries.AuthInit.decodeAll(e.payload, &diag) catch return;
+                _ = try self.setRole(allocator, a.principal_id, "*", .admin);
+            },
             else => {},
         }
+    }
+
+    /// Whether entries this shard once held are not among those read, so that
+    /// `removals` may lack some: the log is damaged, a pending cut hides its
+    /// end, or a snapshot in `asides` is of an entry the log doesn't hold.
+    pub fn removalsUnread(self: *const Readable, asides: []const Aside) bool {
+        if (self.damage() != null or self.pending_cut != null) return true;
+        for (asides) |x| if (x.s > self.last_index or x.why == .changed) return true;
+        return false;
+    }
+
+    const ROLE_KEY_MAX = 8 + access_entries.Pattern.bound;
+
+    fn roleKey(buf: *[ROLE_KEY_MAX]u8, principal: u64, pattern: []const u8) []const u8 {
+        std.mem.writeInt(u64, buf[0..8], principal, .big);
+        @memcpy(buf[8..][0..pattern.len], pattern);
+        return buf[0 .. 8 + pattern.len];
+    }
+
+    /// The role it replaces, if there was one.
+    fn setRole(self: *Readable, allocator: std.mem.Allocator, principal: u64, pattern: []const u8, role: access_entries.Role) !?access_entries.Role {
+        var kb: [ROLE_KEY_MAX]u8 = undefined;
+        const key = roleKey(&kb, principal, pattern);
+        if (self.roles.getPtr(key)) |r| {
+            defer r.* = role;
+            return r.*;
+        }
+        const owned = try allocator.dupe(u8, key);
+        errdefer allocator.free(owned);
+        try self.roles.put(allocator, owned, role);
+        return null;
     }
 };
 
@@ -399,6 +553,9 @@ pub fn readable(allocator: std.mem.Allocator, dir: []const u8) !Readable {
     r.first_index = files[0].first_index;
     // Nothing drops a log's start, a snapshot's neither, so one that doesn't
     // begin at 1 was damaged. A start refuses it, snapshot or not.
+    // Were a log's start ever dropped, a salvage of one must also say that a
+    // grant lowered after the cut may go unnamed: the role it had before is
+    // in none of the entries left (`noteAccess`).
     if (r.first_index > 1) return error.LogStartsAfterOne;
 
     var next: u64 = r.first_index;
@@ -1141,4 +1298,158 @@ test "offline: a newest segment cut short in its header is a loss of unknown siz
     try testing.expectEqual(Salvage.cut, try checkSalvage(&r, r.through, false));
     var buf: [400]u8 = undefined;
     try testing.expectEqualStrings("a segment's header can't be read, so an unknown number of entries from index 4 on are lost from shard 0, committed ones possibly among them.", lossText(&buf, &r, r.through, 0));
+}
+
+test "offline: the entry a shard went offline at is its log's own, and entry 1 is never worth cutting at" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, testing.allocator, ".");
+    defer testing.allocator.free(dir);
+    const es = kvEntries(1, 3);
+    try writeLog(dir, &es, 3);
+    var gone = es[1];
+    gone.header.term += 1;
+    for ([_]struct { *const Entry, bool, bool }{
+        .{ &es[1], true, true },
+        .{ &es[0], true, false },
+        // The log holds another entry there now.
+        .{ &gone, false, false },
+    }) |x| {
+        {
+            var m = try apply_marker.Marker.open(dir, 0);
+            defer m.close();
+            m.lone = true;
+            m.wentOffline(x[0], true, true);
+        }
+        const d = stoppedAt(testing.allocator, dir, 0, false);
+        try testing.expectEqual(x[1], d != null);
+        if (d) |s| {
+            try testing.expectEqual(x[0].header.index, s.at);
+            try testing.expectEqual(x[2], s.cut);
+        }
+    }
+}
+
+test "offline: a record of another entry at the index suggests no cut" {
+    const es = kvEntries(1, 2);
+    var other = es[1];
+    other.header.term += 1;
+    var crc = es[1];
+    crc.header.crc32c +%= 1;
+    for ([_]struct { *const Entry, bool }{ .{ &es[1], true }, .{ &other, false }, .{ &crc, false } }) |x| {
+        const h = &x[0].header;
+        const rec: apply_marker.Crash = .{ .shard = 0, .index = h.index, .term = h.term, .entry_crc = h.crc32c, .never_applied = true };
+        var d: silent_loss.Damage = .notApplied(.applier_failed, &es[1], "kv_put", true);
+        advise(testing.allocator, &d, rec, "", true, false);
+        try testing.expectEqual(x[1], d.cut);
+    }
+}
+
+test "offline: a salvage names what took access away, a lowered grant with its old role, and not one that adds, raises or follows a removal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, testing.allocator, ".");
+    defer testing.allocator.free(dir);
+    const Set = access_entries.GrantSet;
+    var bufs: [11][512]u8 = undefined;
+    var es = [_]Entry{
+        entry_mod.buildEntry(.access_auth_init, entry_mod.Flags.NONE, 1, 1, 1, try access_entries.AuthInit.encodeInto(&bufs[0], .{ .principal_id = 1, .key_id = 1, .sha256 = &@as([32]u8, @splat(7)) })),
+        entry_mod.buildEntry(.access_grant, entry_mod.Flags.NONE, 1, 2, 2, try Set.encodeInto(&bufs[1], .{ .principal_id = 2, .role = .writer, .pattern = "team-*" })),
+        entry_mod.buildEntry(.access_grant, entry_mod.Flags.NONE, 1, 3, 3, try Set.encodeInto(&bufs[2], .{ .principal_id = 2, .role = .reader, .pattern = "team-*" })),
+        entry_mod.buildEntry(.access_grant, entry_mod.Flags.NONE, 1, 4, 4, try Set.encodeInto(&bufs[3], .{ .principal_id = 1, .role = .reader, .pattern = "*" })),
+        entry_mod.buildEntry(.access_ungrant, entry_mod.Flags.NONE, 1, 5, 5, try access_entries.Ungrant.encodeInto(&bufs[4], .{ .principal_id = 2, .pattern = "team-*" })),
+        entry_mod.buildEntry(.access_key_revoke, entry_mod.Flags.NONE, 1, 6, 6, try access_entries.KeyRevoke.encodeInto(&bufs[5], .{ .key_id = 9, .principal_id = 2 })),
+        entry_mod.buildEntry(.access_principal_enable, entry_mod.Flags.NONE, 1, 7, 7, try access_entries.Enable.encodeInto(&bufs[6], .{ .principal_id = 2, .enabled = false })),
+        entry_mod.buildEntry(.access_grant, entry_mod.Flags.NONE, 1, 8, 8, try Set.encodeInto(&bufs[7], .{ .principal_id = 3, .role = .reader, .pattern = "x" })),
+        entry_mod.buildEntry(.access_grant, entry_mod.Flags.NONE, 1, 9, 9, try Set.encodeInto(&bufs[8], .{ .principal_id = 3, .role = .writer, .pattern = "x" })),
+        entry_mod.buildEntry(.access_ungrant, entry_mod.Flags.NONE, 1, 10, 10, try access_entries.Ungrant.encodeInto(&bufs[9], .{ .principal_id = 3, .pattern = "x" })),
+        // Lower than the one removed, but it takes nothing away.
+        entry_mod.buildEntry(.access_grant, entry_mod.Flags.NONE, 1, 11, 11, try Set.encodeInto(&bufs[10], .{ .principal_id = 3, .role = .reader, .pattern = "x" })),
+    };
+    for (&es) |*e| e.header.crc32c = e.computeCrc();
+    try writeLog(dir, &es, 11);
+    var r = try readable(testing.allocator, dir);
+    defer r.deinit(testing.allocator);
+    const want = [_][]const u8{
+        "entry 3 lowered principal 2 from writer to reader on team-*",
+        "entry 4 lowered principal 1 from admin to reader on *",
+        "entry 5 removed principal 2's grant on team-*",
+        "entry 6 revoked key 9",
+        "entry 7 disabled principal 2",
+        "entry 10 removed principal 3's grant on x",
+    };
+    try testing.expectEqual(want.len, r.removals.items.len);
+    var buf: [256]u8 = undefined;
+    for (want, r.removals.items) |w, x| try testing.expectEqualStrings(w, try std.fmt.bufPrint(&buf, "{f}", .{x}));
+}
+
+test "offline: a pattern a principal is made with twice keeps its higher role, so a lower one later is named" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, testing.allocator, ".");
+    defer testing.allocator.free(dir);
+    var bufs: [3][512]u8 = undefined;
+    var w: @import("../protocol/schema.zig").Writer = .{ .buf = &bufs[2] };
+    for ([_]access_entries.Role{ .writer, .reader }) |role| try access_entries.Grant.encode(&w, .{ .role = role, .pattern = "x" });
+    var es = [_]Entry{
+        entry_mod.buildEntry(.access_principal_create, entry_mod.Flags.NONE, 1, 1, 1, try access_entries.PrincipalCreate.encodeInto(&bufs[0], .{ .principal_id = 2, .name = "ci", .grants = .{ .bytes = w.written(), .count = 2 } })),
+        entry_mod.buildEntry(.access_grant, entry_mod.Flags.NONE, 1, 2, 2, try access_entries.GrantSet.encodeInto(&bufs[1], .{ .principal_id = 2, .role = .reader, .pattern = "x" })),
+    };
+    for (&es) |*e| e.header.crc32c = e.computeCrc();
+    try writeLog(dir, &es, 2);
+    var r = try readable(testing.allocator, dir);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), r.removals.items.len);
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("entry 2 lowered principal 2 from writer to reader on x", try std.fmt.bufPrint(&buf, "{f}", .{r.removals.items[0]}));
+}
+
+test "offline: a salvage says some removals can't be named wherever the log lost entries, damaged or not" {
+    var r: Readable = .{ .first_index = 1, .through = 5, .last_index = 5 };
+    // Whole, with a snapshot only the cut is below.
+    try testing.expect(!r.removalsUnread(&.{}));
+    try testing.expect(!r.removalsUnread(&.{ .{ .s = 5, .why = .past_cut }, .{ .s = 2, .why = .repair_undone } }));
+    // Its end is gone, or it holds another entry than it did.
+    try testing.expect(r.removalsUnread(&.{.{ .s = 6, .why = .past_cut }}));
+    try testing.expect(r.removalsUnread(&.{.{ .s = 3, .why = .changed }}));
+    r.pending_cut = 5;
+    try testing.expect(r.removalsUnread(&.{}));
+    r.pending_cut = null;
+    r.stop("segment {s} is unreadable", .{"x"});
+    try testing.expect(r.removalsUnread(&.{}));
+}
+
+test "offline: no cut is suggested where a snapshot can't be read, since it may prove the entry applied here" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, testing.allocator, ".");
+    defer testing.allocator.free(dir);
+    const es = kvEntries(1, 3);
+    try writeLog(dir, &es, 3);
+    {
+        var m = try apply_marker.Marker.open(dir, 0);
+        defer m.close();
+        m.lone = true;
+        m.wentOffline(&es[1], true, true);
+    }
+    try testing.expect(stoppedAt(testing.allocator, dir, 0, false).?.cut);
+
+    var bufs: [3][std.fs.max_path_bytes]u8 = undefined;
+    const all = try std.fmt.bufPrintSentinel(&bufs[0], "{s}/snapshots", .{dir}, 0);
+    const one = try std.fmt.bufPrintSentinel(&bufs[1], "{s}/{d:0>20}", .{ all, 3 }, 0);
+    const root = try std.fmt.bufPrintSentinel(&bufs[2], "{s}/root", .{one}, 0);
+    for ([_][:0]const u8{ all, one }) |p| try testing.expectEqual(@as(c_int, 0), std.c.mkdir(p, 0o700));
+    // With no root yet, it was never finished.
+    try testing.expect(stoppedAt(testing.allocator, dir, 0, false).?.cut);
+    // Not the node's own file.
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink("elsewhere", root));
+    var d = stoppedAt(testing.allocator, dir, 0, false).?;
+    try testing.expect(!d.cut and d.snapshot == 0);
+    // One that is, past the entry: it did apply.
+    try testing.expectEqual(@as(c_int, 0), std.c.unlink(root));
+    const fd = std.c.open(root, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+    try testing.expect(fd >= 0);
+    _ = std.c.close(fd);
+    d = stoppedAt(testing.allocator, dir, 0, false).?;
+    try testing.expect(!d.cut and d.snapshot == 3);
 }

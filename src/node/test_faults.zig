@@ -32,6 +32,8 @@ pub const Fault = enum {
     /// that applies it, so a test can damage one segment among several, as
     /// it could before segments were appended to.
     seal_each_flush,
+    /// Applies as if this node were out of memory: the shard goes offline.
+    no_memory,
 
     pub fn key(f: Fault) []const u8 {
         return switch (f) {
@@ -43,6 +45,7 @@ pub const Fault = enum {
             .panic_answering_waiter => "flo-test-fault-panic-answering-waiter",
             .snapshot_window => "flo-test-fault-snapshot-window",
             .seal_each_flush => "flo-test-fault-seal-each-flush",
+            .no_memory => "flo-test-fault-no-memory",
         };
     }
 };
@@ -88,6 +91,6 @@ pub fn crash(f: Fault) void {
             const p: *allowzero volatile u8 = @ptrFromInt(0);
             p.* = 1;
         },
-        .halt, .panic_after_apply, .panic_leader_step, .panic_answering_waiter, .snapshot_window, .seal_each_flush => {},
+        .halt, .panic_after_apply, .panic_leader_step, .panic_answering_waiter, .snapshot_window, .seal_each_flush, .no_memory => {},
     }
 }

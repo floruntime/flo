@@ -205,12 +205,16 @@ The shard takes the newest snapshot whose root, log entry and pieces all check o
 
 Two things are not passed over:
 
-- **A snapshot the log disagrees with.** One past the log's end, or taken of another entry than the log now holds, says the log lost writes it had. The shard goes offline rather than start without them. A snapshot past the end is looked for whatever `snapshots` is set to; another entry is seen only by a start with `on`, and only down to the first snapshot it can use. `flo server salvage` renames such a snapshot out of the way, and never deletes it. A salvage that undoes a repair, or may, does so to every snapshot of the shard, since one may hold the repair's effect. It may where a segment is missing or won't read, or a snapshot past the log's end says its tail is gone.
+- **A snapshot the log disagrees with.** One past the log's end, or taken of another entry than the log now holds, says the log lost writes it had. The shard goes offline rather than start without them. A snapshot past the end is looked for whatever `snapshots` is set to; another entry is seen only by a start with `on`, and only down to the first snapshot it can use. `flo server salvage` renames such a snapshot out of the way, and never deletes it. A salvage that undoes a repair, or may, does so to every snapshot of the shard, since one may hold the repair's effect. It may where a segment is missing or won't read, or a snapshot past the log's end says its tail is gone. On shard 0, which holds the keys and grants, any salvage that drops entries, or finds them gone, can bring access back: a key revoked, a principal disabled, or a grant withdrawn or lowered in those entries works again from the moment the shard starts. Salvage says so and names what it can read. Look at `flo auth list` before clients can reach the node, and take them away again. Do it before making a key or principal: a new one may get the id of one that was dropped.
 - **A file that isn't the node's own.** A link, another owner, or a file other users can open stops a node that writes snapshots from starting. With `off` it is a warning, and `/status` says `"snapshots": {"unread": true}`. Every start looks at `snapshots/`, each snapshot's directory and its `root` file; only one with `on` reads a root or opens a piece, so only it finds a piece that isn't the node's own.
 
 The sealed segments at or below the snapshot aren't checked at such a start: damage there is found when something reads it. The segment still being written to always is.
 
 The data directory's permissions are what protect a snapshot. Its checksums find corruption; they are no proof against someone who can write to the directory.
+
+### A shard that runs out of memory
+
+An entry this node has no memory to apply takes its shard offline on a single node. The log is whole: a restart with more memory applies the entry and loses nothing. The shard's `apply.marker` keeps which entry it was, so the server's log, the answer clients get and `flo server salvage` all say what helps. A cut before the entry is suggested only when the run that wrote it stopped there: then it never applied, and no write after it was acknowledged. An entry met in the log at a start may have applied before. Once the shard is past the entry the record is cleared. A start that can't open, read or clear `apply.marker` is refused and the server's log names the error: a record left behind could later suggest cutting writes that were acknowledged.
 
 ### Crash Safety
 
