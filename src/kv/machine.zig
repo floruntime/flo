@@ -614,27 +614,22 @@ fn jsonPatch(view: *View, q: Key, path: []const u8, document: ?[]const u8, at: S
     const cur = try view.get(Values, valueKey(q));
     const live = if (cur) |c| !c.tombstone and !c.expiredAt(at.ns) else false;
     const whole = std.mem.eql(u8, path, "$");
-    if (document) |doc| {
-        const merged = if (live)
-            json_path.jsonPathSet(view.arena, cur.?.value, path, doc) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return refusedPatch(out, err),
-            }
-        else if (whole) doc else return refusedPatch(out, error.NotFound);
-        // The merge may grow the document past what a key holds.
-        if (merged.len > kv_ops.MAX_VALUE) return refusedPatch(out, error.TooLarge);
-        return put(view, q, merged, .json, at, 0);
-    }
-    if (!live) return refusedPatch(out, error.NotFound);
-    if (whole) {
+    if (!live and (document == null or !whole)) return refusedPatch(out, error.NotFound);
+    if (whole and document == null) {
         _ = try delete(view, q, at);
         return 0;
     }
-    const rest = json_path.jsonPathDel(view.arena, cur.?.value, path) catch |err| switch (err) {
+    const merged = if (!live) document.? else (if (document) |doc|
+        json_path.jsonPathSet(view.arena, cur.?.value, path, doc)
+    else
+        json_path.jsonPathDel(view.arena, cur.?.value, path)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refusedPatch(out, err),
     };
-    return put(view, q, rest, .json, at, 0);
+    // A value past what a key holds couldn't be read back. A backstop for a
+    // delete, whose result is never longer than the document it read.
+    if (merged.len > kv_ops.MAX_VALUE) return refusedPatch(out, error.TooLarge);
+    return put(view, q, merged, .json, at, 0);
 }
 
 /// Refuse a patch for its own failure, answering 0; any other error is

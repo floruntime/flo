@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 92;
+pub const CURRENT: u32 = 93;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -373,6 +373,11 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // no longer parses: its create is refused. A log from before holding one,
     // or a signal of such a type, would halt where it applies.
     .{ .format = 92, .segment_version = 52, .entries = 0xa6ce79292319b200 },
+    // A JSON patch keeps every number as it was written, and a delete keeps
+    // the other fields' order; and a patch whose merge is short of memory
+    // fails its entry, never refuses it. A log from before applies
+    // differently.
+    .{ .format = 93, .segment_version = 52, .entries = 0xa6ce79292319b200 },
 };
 
 comptime {

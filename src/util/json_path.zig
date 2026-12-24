@@ -30,6 +30,21 @@ pub const PathError = error{
     TooDeep,
 };
 
+/// A number stays the text it was written as: read as a float, `1e308` is
+/// written back as 309 digits and `0.10` as `0.1`, in parts of the document
+/// no path named. So a result is at most the bytes given, plus what
+/// `jsonPathSet` writes around a field it adds: its name, escaped, and its
+/// punctuation. `jsonPathDel` never gives back more than it read, but for
+/// `$`, where it gives `null`.
+fn parse(allocator: Allocator, json_bytes: []const u8) PathError!std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{ .parse_numbers = false }) catch |err| switch (err) {
+        // Short of memory says nothing of the document: a merge at apply
+        // must not refuse on one replica what another takes.
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidJson,
+    };
+}
+
 /// A single segment of a parsed path.
 const Segment = union(enum) {
     field: []const u8,
@@ -102,8 +117,7 @@ fn walk(root: std.json.Value, segments: []const Segment) PathError!std.json.Valu
 /// freshly allocated JSON text. Caller owns the returned slice.
 pub fn jsonPathGet(allocator: Allocator, json_bytes: []const u8, path: []const u8) PathError![]u8 {
     if (!json_depth.within(json_bytes)) return error.TooDeep;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch
-        return error.InvalidJson;
+    const parsed = try parse(allocator, json_bytes);
     defer parsed.deinit();
 
     const segments = try parsePath(allocator, path);
@@ -124,8 +138,7 @@ pub fn jsonPathSet(
 ) PathError![]u8 {
     if (!json_depth.within(json_bytes)) return error.TooDeep;
     // Validate replacement is parseable JSON.
-    const new_parsed = std.json.parseFromSlice(std.json.Value, allocator, value_json, .{}) catch
-        return error.InvalidJson;
+    const new_parsed = try parse(allocator, value_json);
     defer new_parsed.deinit();
 
     const segments = try parsePath(allocator, path);
@@ -139,8 +152,7 @@ pub fn jsonPathSet(
         return std.json.Stringify.valueAlloc(allocator, new_parsed.value, .{}) catch return error.OutOfMemory;
     }
 
-    var root_parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch
-        return error.InvalidJson;
+    var root_parsed = try parse(allocator, json_bytes);
     defer root_parsed.deinit();
 
     // Walk to parent then mutate the leaf in-place. We must walk via pointer
@@ -202,8 +214,7 @@ pub fn jsonPathDel(
     }
     if (!json_depth.within(json_bytes)) return error.TooDeep;
 
-    var root_parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch
-        return error.InvalidJson;
+    var root_parsed = try parse(allocator, json_bytes);
     defer root_parsed.deinit();
 
     // Pointer-walk so mutations apply to the real document.
@@ -230,7 +241,8 @@ pub fn jsonPathDel(
     switch (leaf) {
         .field => |name| switch (parent_ptr.*) {
             .object => |*obj| {
-                if (!obj.swapRemove(name)) return error.PathNotFound;
+                // The other fields keep their order.
+                if (!obj.orderedRemove(name)) return error.PathNotFound;
             },
             else => return error.NotAnObject,
         },
@@ -327,6 +339,35 @@ test "jsonPathDel: remove array element" {
     const result = try jsonPathDel(std.testing.allocator, "{\"xs\":[10,20,30]}", "$.xs[1]");
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings("{\"xs\":[10,30]}", result);
+}
+
+test "json_path: a get, set or delete keeps every number as it was written, and a delete keeps the other fields' order" {
+    const a = std.testing.allocator;
+    const doc = "{\"a\":1e308,\"b\":[0.10,1E+2,-0.0,12345678901234567890123,1e400],\"c\":2,\"d\":1.0}";
+    const got = try jsonPathGet(a, doc, "$.b");
+    defer a.free(got);
+    try std.testing.expectEqualStrings("[0.10,1E+2,-0.0,12345678901234567890123,1e400]", got);
+    const set = try jsonPathSet(a, doc, "$.c", "5e307");
+    defer a.free(set);
+    try std.testing.expectEqualStrings("{\"a\":1e308,\"b\":[0.10,1E+2,-0.0,12345678901234567890123,1e400],\"c\":5e307,\"d\":1.0}", set);
+    const whole = try jsonPathSet(a, doc, "$", "[1e308, 1.50]");
+    defer a.free(whole);
+    try std.testing.expectEqualStrings("[1e308,1.50]", whole);
+    const del = try jsonPathDel(a, doc, "$.a");
+    defer a.free(del);
+    try std.testing.expectEqualStrings("{\"b\":[0.10,1E+2,-0.0,12345678901234567890123,1e400],\"c\":2,\"d\":1.0}", del);
+}
+
+test "json_path: short of memory at any point is OutOfMemory, never a document that isn't JSON" {
+    const Run = struct {
+        fn all(a: Allocator) !void {
+            const doc = "{\"a\":[1,2.5,\"x\\n\"],\"b\":{\"c\":null}}";
+            a.free(try jsonPathGet(a, doc, "$.a"));
+            a.free(try jsonPathSet(a, doc, "$.b.d", "{\"e\":1}"));
+            a.free(try jsonPathDel(a, doc, "$.b.c"));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.all, .{});
 }
 
 test "jsonPathGet/Del: a document nested 128 levels is read; 129 and 300 are refused" {
