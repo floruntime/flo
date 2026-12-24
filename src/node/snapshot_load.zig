@@ -34,6 +34,11 @@ pub const Refusal = enum {
     /// Its root names another index than the place it was found.
     wrong_place,
     piece_missing,
+    /// The disk wouldn't give its directory or its root.
+    unreadable,
+    /// The log's entry at its index can't be read, so there is nothing to
+    /// hold the root against.
+    log_unreadable,
     /// A piece isn't the one the root names, or the pieces aren't together
     /// the state it sums.
     piece_corrupt,
@@ -56,6 +61,8 @@ pub const Refusal = enum {
             .other_format => "its records are in another data format",
             .wrong_place => "its root names another index than its directory",
             .piece_missing => "a piece of it is missing or can't be read",
+            .unreadable => "the disk can't read it",
+            .log_unreadable => "the log can't be read at its index",
             .piece_corrupt => "a piece of it is damaged",
             .above_log => "it reaches past the end of the log",
             .other_log => "the log holds another entry at its index",
@@ -81,7 +88,17 @@ pub const Source = struct {
     /// what it can, and an empty `out` asks for the length alone.
     read: *const fn (ctx: *anyopaque, number: u32, out: []u8) ReadError!u64,
 
-    pub const ReadError = error{Unreadable};
+    pub const ReadError = error{
+        /// Not there, or the disk won't give it.
+        Unreadable,
+        /// No descriptors or memory left: a later start may read it, so it
+        /// says nothing about the snapshot.
+        Blocked,
+        /// The file isn't one this node made.
+        NotOurs,
+        /// The node is stopping.
+        Cancelled,
+    };
 };
 
 /// Whose snapshot a root is.
@@ -131,8 +148,10 @@ fn seedable(root: *const Root) bool {
 /// Whether the snapshot can stand for the log through its index: the log
 /// reaches it with the same entry there, no repair since skips what it may
 /// have applied, and every piece is there and whole. `skips` are the log's
-/// committed ones, all of them. Reads every piece, one at a time. Null when it can. Changes nothing.
-pub fn check(a: Allocator, root: *const Root, log: LogAt, skips: *const repair.Skips, source: Source) Allocator.Error!?Refusal {
+/// committed ones, all of them. Reads every piece, one at a time. Null when
+/// it can. Changes nothing. An error is none of the snapshot's: no older one
+/// would do better, so the caller stops.
+pub fn check(a: Allocator, root: *const Root, log: LogAt, skips: *const repair.Skips, source: Source) CheckError!?Refusal {
     if (root.s > log.last) return .above_log;
     const at = log.entry orelse return .other_log;
     if (at.term != root.term or at.crc != root.entry_crc) return .other_log;
@@ -144,7 +163,7 @@ pub fn check(a: Allocator, root: *const Root, log: LogAt, skips: *const repair.S
     defer file.deinit(a);
     for (0..root.pieces.len) |i| {
         const body = readPiece(a, root, source, @intCast(i), &file) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.Blocked, error.NotOurs, error.Cancelled => |e| return e,
             error.Unreadable => return .piece_missing,
             error.Corrupt => return .piece_corrupt,
         };
@@ -156,6 +175,8 @@ pub fn check(a: Allocator, root: *const Root, log: LogAt, skips: *const repair.S
     v.finish() catch return .piece_corrupt;
     return null;
 }
+
+pub const CheckError = error{ OutOfMemory, Blocked, NotOurs, Cancelled };
 
 fn readPiece(a: Allocator, root: *const Root, source: Source, number: u32, file: *std.ArrayListUnmanaged(u8)) (Source.ReadError || error{ Corrupt, OutOfMemory })![]const u8 {
     const body = root.pieces[number].len;
@@ -169,16 +190,20 @@ fn readPiece(a: Allocator, root: *const Root, source: Source, number: u32, file:
     return snapshot.pieceBody(root, number, file.items);
 }
 
+/// Fails a fill once its first piece is in.
+pub threadlocal var test_fill_fails: bool = false;
+
 /// Fills `store`, which holds nothing, from pieces `check` passed. Each is
 /// read again, and against its checksum again. After an error the store
 /// holds part of a state: the caller stops, it doesn't fall back.
-pub fn fill(store: *store_mod.Store, root: *const Root, source: Source) error{ Unreadable, Corrupt, OutOfMemory }!void {
+pub fn fill(store: *store_mod.Store, root: *const Root, source: Source) (Source.ReadError || error{ Corrupt, OutOfMemory })!void {
     std.debug.assert(store.encodedBytes() == 0);
     const a = store.allocator;
     var file: std.ArrayListUnmanaged(u8) = .empty;
     defer file.deinit(a);
     for (0..root.pieces.len) |i| {
         try snapshot.fill(store, try readPiece(a, root, source, @intCast(i), &file));
+        if (@import("builtin").is_test and test_fill_fails) return error.OutOfMemory;
     }
 }
 
