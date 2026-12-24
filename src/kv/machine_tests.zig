@@ -617,9 +617,65 @@ test "kv machine: a JSON patch whose merge outgrows a value is refused and chang
     _ = try kv.apply(&testEntry(buf, .kv_json_patch, .{ .key = dk("doc"), .path = "$", .document = doc }, kv.index + 1, STAMP));
     const field = doc[5 .. doc.len - 1];
     const r = try kv.apply(&testEntry(buf, .kv_json_patch, .{ .key = dk("doc"), .path = "$.b", .document = field }, kv.index + 1, STAMP));
-    try testing.expectEqual(proto.Reason.field_too_long, r.refused().?.refusal.reason);
+    try testing.expectEqual(proto.Reason.field_too_long, (r.refused() orelse return error.TestExpectedRefusal).refusal.reason);
     try testing.expectEqual(@as(u64, 1), kv.state().get(dk("doc")).?.version);
     try testing.expectEqual(doc.len, kv.state().get(dk("doc")).?.value.len);
+}
+
+test "kv machine: a patch or delete at one path leaves a full document of short, large numbers no longer than it was" {
+    var kv = TestKv.init(testing.allocator);
+    defer kv.deinit();
+    const gpa = testing.allocator;
+    const buf = try gpa.alloc(u8, kv_ops.MAX_DOCUMENT + kv_ops.MAX_PATH + 256);
+    defer gpa.free(buf);
+    // As floats, each would be written back as 309 digits.
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    try doc.appendSlice(gpa, "{\"a\":1,\"b\":2,\"n\":[1e308");
+    while (doc.items.len + ",1e308]}".len <= kv_ops.MAX_DOCUMENT) try doc.appendSlice(gpa, ",1e308");
+    try doc.appendSlice(gpa, "]}");
+    _ = try kv.apply(&testEntry(buf, .kv_json_patch, .{ .key = dk("doc"), .path = "$", .document = doc.items }, kv.index + 1, STAMP));
+    try testing.expect((try patch(&kv, dk("doc"), "$.a", null)).refused() == null);
+    try testing.expectEqualStrings("{\"b\":2,\"n\":[1e308", kv.state().get(dk("doc")).?.value[0..17]);
+    try testing.expectEqual(doc.items.len - "\"a\":1,".len, kv.state().get(dk("doc")).?.value.len);
+    try testing.expect((try patch(&kv, dk("doc"), "$.b", "3")).refused() == null);
+    try testing.expectEqual(doc.items.len - "\"a\":1,".len, kv.state().get(dk("doc")).?.value.len);
+}
+
+test "kv machine: a JSON patch short of memory at any point fails the entry, never refuses it, and applies whole once there is memory" {
+    const gpa = testing.allocator;
+    // Large enough that the merge asks the entry's scratch for memory many times.
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    try doc.appendSlice(gpa, "{\"a\":1,\"n\":[0");
+    for (0..4000) |i| try doc.print(gpa, ",{d}", .{i});
+    try doc.appendSlice(gpa, "]}");
+    for ([_]?[]const u8{ "2", null }) |change| {
+        var kv = TestKv.init(gpa);
+        defer kv.deinit();
+        try kv.put(dk("doc"), doc.items, STAMP);
+        const own = kv.scratch;
+        defer kv.scratch = own;
+        var failed: usize = 0;
+        while (true) : (failed += 1) {
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = failed });
+            kv.scratch = std.heap.ArenaAllocator.init(failing.allocator());
+            defer kv.scratch.deinit();
+            const index = kv.index;
+            const r = patch(&kv, dk("doc"), "$.a", change) catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expectEqualStrings(doc.items, kv.state().get(dk("doc")).?.value);
+                kv.index = index;
+                continue;
+            };
+            try testing.expect(r.refused() == null);
+            break;
+        }
+        // The parse and the write each came up short at least once.
+        try testing.expect(failed > 3);
+        const want = if (change == null) "{\"n\":[0,0,1," else "{\"a\":2,\"n\":[0,0,1,";
+        try testing.expectEqualStrings(want, kv.state().get(dk("doc")).?.value[0..want.len]);
+    }
 }
 
 /// A patch stamped `stamp`.
@@ -631,7 +687,7 @@ fn patchAt(kv: *TestKv, key: []const u8, path: []const u8, document: ?[]const u8
 const mixed_doc = "{ \"z\" : 1, \"a\": [1, 2.5, -0, -0.0, 1e3, 0.1, 12345678901234567890123, 1e400, 9007199254740993],\n \"s\": \"tab\\t quote\\\" uni\\u00e9 \\u2028 slash\\/ ctrl\\u0001 emoji\\ud83d\\ude00\", \"m\": {\"y\": null, \"x\": true, \"w\": false} }";
 const mixed_ops = [_]struct { path: []const u8, doc: ?[]const u8 }{
     .{ .path = "$.m.v", .doc = "{\"q\": 1.5e-7, \"p\": [ ]}" },
-    .{ .path = "$.z", .doc = null }, // swapRemove: reorders keys
+    .{ .path = "$.z", .doc = null }, // the other keys keep their order
     .{ .path = "$.a[2]", .doc = "-1.0E+2" },
     .{ .path = "$.a[0]", .doc = null },
     .{ .path = "$.n", .doc = "\"\\u0000\\b\\f\"" },
