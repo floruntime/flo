@@ -7767,11 +7767,9 @@ pub const Shard = struct {
     const APPLY_PASS_NS: u64 = std.time.ns_per_ms;
     const ENTRY_COST_NS: u64 = 1_400;
     const OP_COST_NS: u64 = 2_500;
-    /// A byte of a workflow's start, which may read its input as JSON for the
-    /// run's search attributes: about 16 ns for a list of small objects and
-    /// 28 for a list of numbers, on x86-64. The entry doesn't say whether its
-    /// workflow has any, so every start is charged for it.
-    const START_BYTE_COST_NS: u64 = 25;
+    /// A byte an apply reads as JSON: about 16 ns for a list of small objects
+    /// and 28 for a list of numbers, on x86-64.
+    const PARSED_BYTE_COST_NS: u64 = 25;
 
     /// What applying `e` charges a pass: a stand-in for its time, never the
     /// clock, so a pass ends at the same entry on every host and every
@@ -7779,11 +7777,17 @@ pub const Shard = struct {
     /// Apple M-series): an entry of one op about 1.4 µs, each further op of
     /// a transaction about 2.5 µs, and about 0.15 ns a byte. A pass can
     /// overrun by its last entry, at most a full transaction or the largest
-    /// start.
+    /// one that is parsed.
     fn applyCost(e: *const entry_mod.Entry) u64 {
-        if (e.header.entry_type == @backingInt(entry_mod.EntryType.workflow_start)) return ENTRY_COST_NS + e.payload.len * START_BYTE_COST_NS;
-        const op_count: u64 = if (e.header.entry_type == @backingInt(entry_mod.EntryType.kv_batch)) kv_entries.batchOpCount(e.payload) else 1;
-        return ENTRY_COST_NS + (op_count -| 1) * OP_COST_NS + e.payload.len * 3 / 20;
+        return ENTRY_COST_NS + switch (std.enums.fromInt(entry_mod.EntryType, e.header.entry_type) orelse .raft_noop) {
+            // A start's input, for the run's search attributes: the entry
+            // doesn't say whether its workflow has any, so every start is
+            // charged. A create's or a submit's definition takes half as
+            // long, and the leader reads it a second time.
+            .workflow_start, .workflow_create, .processing_submit => e.payload.len * PARSED_BYTE_COST_NS,
+            .kv_batch => (kv_entries.batchOpCount(e.payload) -| 1) * OP_COST_NS + e.payload.len * 3 / 20,
+            else => e.payload.len * 3 / 20,
+        };
     }
 
     /// `applyCommitted`, stopping after index `limit`.
@@ -28236,7 +28240,7 @@ test "Shard: a backlog applies in passes, each ending at its budget" {
     try std.testing.expectEqual(n, queue_handler_mod.countQueue(&shard, .default, "q"));
 }
 
-test "Shard: a pass ends after one of the largest workflow starts, and takes several small ones" {
+test "Shard: a pass ends after one of the largest entries whose apply parses it, and takes several small ones" {
     const pipe_fds = try @import("stdx").io.pipe();
     defer _ = std.c.close(pipe_fds[0]);
     defer _ = std.c.close(pipe_fds[1]);
@@ -28247,32 +28251,50 @@ test "Shard: a pass ends after one of the largest workflow starts, and takes sev
     const raft = shard.raft_node;
     const runs = @import("../workflow/runs_machine.zig");
 
-    const large = comptime "[" ++ @import("stdx").repeat("1,", 31_000) ++ "1]";
-    const STARTS = 3;
-    for ([_][]const u8{ large, "{}" }, 0..) |input, i| {
+    const repeat = @import("stdx").repeat;
+    const list = comptime "[" ++ repeat("1,", 31_000) ++ "1]";
+    const comment = comptime "#" ++ repeat("x", 62_000) ++ "\n";
+    const workflow = "kind: Workflow\nname: wf\nversion: \"1\"\nstart:\n  wait_for_signal:\n    type: never\n  transitions:\n    success: flo.Completed\n";
+    // Its status, batch size and an empty home; a job that won't parse is
+    // stored as failed.
+    const job = "\x00\x01\x00\x00\x00\x00\x00kind: Nothing\n";
+    var sb: [2][persistence_mod.MAX_PERSIST_PAYLOAD]u8 = undefined;
+    var start: runs.Start = .{ .workflow = "wf", .version = "1", .status = .running, .event = "workflow_started", .idem = null, .input = list };
+    const large_start = start.encode(&sb[0]).?;
+    start.input = "{}";
+    const small_start = start.encode(&sb[1]).?;
+
+    const ENTRIES = 3;
+    for ([_]struct { entry_mod.EntryType, []const u8, u64 }{
+        .{ .workflow_create, workflow ++ comment, ENTRIES },
+        .{ .workflow_create, workflow, 1 },
+        .{ .workflow_start, large_start, ENTRIES },
+        .{ .workflow_start, small_start, 1 },
+        .{ .processing_submit, job ++ comment, ENTRIES },
+        .{ .processing_submit, job, 1 },
+    }, 0..) |c, i| {
+        const etype, const value, const passes = c;
         const from = raft.last_applied;
-        for (0..STARTS) |k| {
+        for (0..ENTRIES) |k| {
             var ib: [16]u8 = undefined;
             var kb: [64]u8 = undefined;
-            var vb: [persistence_mod.MAX_PERSIST_PAYLOAD]u8 = undefined;
             var eb: [persistence_mod.MAX_PERSIST_PAYLOAD]u8 = undefined;
-            const key = try view_mod.idKey(&kb, .default, try std.fmt.bufPrint(&ib, "r{d}-{d}", .{ i, k }));
-            const value = (runs.Start{ .workflow = "wf", .version = "1", .status = .running, .event = "workflow_started", .idem = null, .input = input }).encode(&vb).?;
-            const e = entry_mod.buildCommandEntry(.workflow_start, entry_mod.Flags.NONE, 1, 1, 1, .default, key, value, &eb).?;
-            _ = try raft.propose(.workflow_start, entry_mod.Flags.NONE, e.payload);
+            const id = try std.fmt.bufPrint(&ib, "e{d}-{d}", .{ i, k });
+            const key = if (etype == .processing_submit) id else try view_mod.idKey(&kb, .default, id);
+            const e = entry_mod.buildCommandEntry(etype, entry_mod.Flags.NONE, 1, 1, 1, .default, key, value, &eb).?;
+            _ = try raft.propose(etype, entry_mod.Flags.NONE, e.payload);
         }
-        try std.testing.expectEqual(from + STARTS, raft.commit_index);
+        try std.testing.expectEqual(from + ENTRIES, raft.commit_index);
         shard.in_tick = true;
         defer shard.in_tick = false;
-        const ticks: u64 = if (input.len == large.len) 3 else 1;
-        for (1..ticks + 1) |k| {
+        for (1..passes + 1) |k| {
             shard.apply_tick_spent = 0;
             // The tick's second call finds a spent budget, or nothing left.
             for (0..2) |_| {
-                _ = shard.applyCommitted();
-                try std.testing.expectEqual(from + k * STARTS / ticks, raft.last_applied);
+                try std.testing.expect(shard.applyCommitted());
+                try std.testing.expectEqual(from + k * ENTRIES / passes, raft.last_applied);
             }
-            try std.testing.expectEqual(k < ticks, shard.apply_behind);
+            try std.testing.expectEqual(k < passes, shard.apply_behind);
         }
     }
 }

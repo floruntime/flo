@@ -136,6 +136,7 @@ pub const workflow = struct {
 pub const processing = struct {
     pub const parser = @import("processing/parser.zig");
     pub const definition = @import("processing/definition.zig");
+    pub const sinks_machine = @import("processing/sinks_machine.zig");
 };
 
 // =============================================================================

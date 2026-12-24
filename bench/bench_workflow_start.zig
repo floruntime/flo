@@ -3,7 +3,8 @@
 //! By default, the machines' apply alone: each start is timed by itself,
 //! over definitions and inputs of a few bytes and of nearly an entry, with
 //! and without search attributes. Then how many such starts one apply pass
-//! takes, and the parse of one input by itself. It reads no disk.
+//! takes, the apply of a create and of a job's submit, and the parse of one
+//! input by itself. It reads no disk.
 //!
 //! With FLO_BENCH_ENDPOINT (host:port) it instead fills that server's log
 //! with FLO_BENCH_STARTS starts (500 unless set) of the largest definition,
@@ -183,7 +184,7 @@ const Applier = struct {
     }
 };
 
-/// `Shard.applyCost`'s figures for a start, and a pass's budget.
+/// `Shard.applyCost`'s figures for what this times, and a pass's budget.
 /// Keep them the same as `src/node/shard.zig`'s, which are private.
 const PASS_NS = std.time.ns_per_ms;
 fn cost(payload: usize) u64 {
@@ -221,6 +222,56 @@ fn startCase(a: Allocator, c: Case) !void {
         c.format,                         def.len, c.attrs,              c.input, input.len, p50 / 1000, times[STARTS - 1] / 1000,
         b.scratch.queryCapacity() / 1024, in_pass, in_pass * p50 / 1000,
     });
+}
+
+/// A job of one source and sink, and one `classify` with rules up to `size`
+/// bytes: of what a job may hold, the most text to read per byte.
+fn job(a: Allocator, format: Format, size: usize) ![]u8 {
+    var out: List = .empty;
+    // As a submit logs it: running, a batch of 100 and no home namespace.
+    try out.appendSlice(a, "\x00\x64\x00\x00\x00\x00\x00");
+    try out.appendSlice(a, switch (format) {
+        .json => "{\"kind\":\"Processing\",\"name\":\"j\",\"sources\":[{\"stream\":{\"name\":\"in\"}}],\"sinks\":[{\"stream\":{\"name\":\"out\"}}],\"operators\":[{\"type\":\"classify\",\"rules\":[",
+        .yaml => "kind: Processing\nname: j\nsources:\n  - stream:\n      name: in\nsinks:\n  - stream:\n      name: out\noperators:\n  - type: classify\n    rules:\n",
+    });
+    var i: usize = 0;
+    while (i == 0 or out.items.len + 60 < size) : (i += 1) switch (format) {
+        .json => try out.appendSlice(a, if (i > 0) "," ++ JSON_RULE else JSON_RULE),
+        .yaml => try out.appendSlice(a, "      - condition: not_empty\n        tag: t\n"),
+    };
+    if (format == .json) try out.appendSlice(a, "]}]}");
+    return out.toOwnedSlice(a);
+}
+
+const JSON_RULE = "{\"condition\":\"not_empty\",\"tag\":\"t\"}";
+
+/// The apply of an entry that holds a definition, a create or a submit. Its
+/// leader reads the definition once more after it, which this doesn't time.
+fn definitionCase(a: Allocator, m: *const contract.machine.Machine, t: entry_mod.EntryType, format: Format, value: []const u8) !void {
+    var b = try Applier.init(a);
+    defer b.deinit(a);
+    var times: [STARTS]u64 = undefined;
+    for (&times) |*took| took.* = try b.apply(m, t, "d", value);
+    std.mem.sortUnstable(u64, &times, {}, std.sort.asc(u64));
+    const p50 = times[STARTS / 2];
+    const in_pass = std.math.divCeil(u64, PASS_NS, cost(b.payload)) catch unreachable;
+    std.debug.print("  {t:<17} {t} {d:>6} B  p50 {d:>7} us  {d:>4} ns a byte  max {d:>7} us  scratch {d:>7} KiB  pass of {d:>4}: {d:>8} us\n", .{
+        t, format, value.len, p50 / 1000, p50 / value.len, times[STARTS - 1] / 1000, b.scratch.queryCapacity() / 1024, in_pass, in_pass * p50 / 1000,
+    });
+}
+
+/// Says so where a job wouldn't parse: it would be stored as failed, and the
+/// time be of that.
+fn jobCase(a: Allocator, format: Format, size: usize) !void {
+    const value = try job(a, format, size);
+    defer a.free(value);
+    var diag: src.processing.parser.Diagnostic = .{};
+    var def = src.processing.parser.parseJobDefinitionWithNamespace(a, value[7..], "", &diag) catch |err| {
+        std.debug.print("a job doesn't parse: {s}\n", .{diag.message()});
+        return err;
+    };
+    def.deinit(a);
+    try definitionCase(a, &src.processing.sinks_machine.machine, .processing_submit, format, value);
 }
 
 /// One parse into a tree, as an attribute's path into the input does.
@@ -298,6 +349,14 @@ pub fn main() !void {
         .{ .format = .yaml, .def = LARGE, .attrs = MOST, .input = .numbers },
         .{ .format = .yaml, .def = LARGE, .attrs = MOST, .input = .objects },
     }) |c| try startCase(a, c);
+
+    std.debug.print("\n=== One create's and one submit's apply ({d} each) ===\n\n", .{STARTS});
+    for ([_]Format{ .json, .yaml }) |f| for ([_]usize{ 0, LARGE }) |size| {
+        const def = try definition(a, f, size, MOST, .fields);
+        defer a.free(def);
+        try definitionCase(a, &defs.machine, .workflow_create, f, def);
+        try jobCase(a, f, size);
+    };
 
     std.debug.print("\n=== One parse of an input ===\n\n", .{});
     for ([_]Shape{ .numbers, .objects, .text, .text_wide }) |s| try parseCase(a, s);
