@@ -161,6 +161,9 @@ pub fn realpathAlloc(allocator: std.mem.Allocator, pathname: []const u8) ![]u8 {
 /// literal `~` directory under the current working directory.
 pub fn expandTilde(allocator: std.mem.Allocator, sub_path: []const u8) ![]u8 {
     if (sub_path.len > 0 and sub_path[0] == '~') {
+        // The default data dir is one: a test that names none would run on
+        // the data of whoever runs it.
+        if (@import("builtin").is_test) return error.HomeDirectoryInATest;
         const home = io_mod.getenv("HOME") orelse return error.NoHomeDirectory;
         if (sub_path.len == 1) {
             return allocator.dupe(u8, home);
@@ -170,6 +173,13 @@ pub fn expandTilde(allocator: std.mem.Allocator, sub_path: []const u8) ![]u8 {
         }
     }
     return allocator.dupe(u8, sub_path);
+}
+
+test "expandTilde: a test is refused the home directory" {
+    try std.testing.expectError(error.HomeDirectoryInATest, expandTilde(std.testing.allocator, "~/.flo/data"));
+    const plain = try expandTilde(std.testing.allocator, "/tmp/data");
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualStrings("/tmp/data", plain);
 }
 
 /// Get the canonical absolute path for `pathname` resolved against `dir`.
