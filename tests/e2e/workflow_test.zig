@@ -2434,6 +2434,136 @@ test "e2e/workflow: E2E-15 persistence survives server restart" {
     try stdx.testing.assertSucceeded(post_status);
 }
 
+/// Three steps, each calling an action on another shard than the workflow's
+/// (on a node of 4), the third taking the outputs of the first two.
+const Killed = struct {
+    const WF = "killed-wf";
+    const RUN = "killed-run";
+    ctx: *stdx.testing.TestContext,
+    bufs: [3][32]u8 = undefined,
+    actions: [3][]const u8 = undefined,
+
+    fn begin(k: *Killed) !void {
+        for (&k.actions, &k.bufs, [_][]const u8{ "killed-a", "killed-b", "killed-c" }) |*action, *buf, prefix| {
+            action.* = try actionPlaced(buf, prefix, WF, false);
+            try k.ctx.exec(&.{ "action", "register", action.* });
+        }
+        const yaml = try std.fmt.allocPrint(testing.allocator,
+            \\kind: Workflow
+            \\name: {s}
+            \\version: "1.0.0"
+            \\start:
+            \\  run: "@actions/{s}"
+            \\  transitions:
+            \\    success: second
+            \\    failure: flo.Failed
+            \\steps:
+            \\  second:
+            \\    run: "@actions/{s}"
+            \\    transitions:
+            \\      success: third
+            \\      failure: flo.Failed
+            \\  third:
+            \\    run: "@actions/{s}"
+            \\    input_mapping: '{{"one": "$.steps.start.output", "two": "$.steps.second.output"}}'
+            \\    transitions:
+            \\      success: flo.Completed
+            \\      failure: flo.Failed
+        , .{ WF, k.actions[0], k.actions[1], k.actions[2] });
+        defer testing.allocator.free(yaml);
+        const path = try writeTempYaml(testing.allocator, yaml, "killed-wf.yaml");
+        defer cleanupTempFile(testing.allocator, path);
+        try k.ctx.exec(&.{ "workflow", "create", "-f", path });
+        try k.ctx.exec(&.{ "workflow", "start", WF, "{}", "--run-id", RUN });
+    }
+
+    /// Takes step `i`'s task, on its first attempt; owned by the caller.
+    fn take(k: *Killed, i: usize) ![]u8 {
+        var taken = try k.ctx.cli.run(&.{ "worker", "await", k.actions[i], "--worker-id", "killed-w", "--block", "15000" });
+        defer taken.deinit();
+        const id = extractTaskId(taken.stdoutTrimmed()) orelse {
+            std.debug.print("step {d} has no task: {s}{s}\n", .{ i, taken.stdout, taken.stderr });
+            return error.NoTask;
+        };
+        try stdx.testing.assertContains(taken, "Attempt: 1\n");
+        if (i == 2) {
+            try stdx.testing.assertContains(taken, "from-0");
+            try stdx.testing.assertContains(taken, "from-1");
+        }
+        return testing.allocator.dupe(u8, id);
+    }
+
+    /// Reports `task`, step `i`'s, done. `exec` fails on a refused report.
+    fn complete(k: *Killed, i: usize, task: []const u8) !void {
+        var rb: [32]u8 = undefined;
+        const result = try std.fmt.bufPrint(&rb, "{{\"said\":\"from-{d}\"}}", .{i});
+        try k.ctx.exec(&.{ "worker", "complete", task, "--worker-id", "killed-w", "--result", result });
+    }
+
+    fn step(k: *Killed, i: usize) !void {
+        const task = try k.take(i);
+        defer testing.allocator.free(task);
+        try k.complete(i, task);
+    }
+
+    /// Kills the server as `kill -9` does, and starts it on the same data.
+    fn crash(k: *Killed) !void {
+        k.ctx.server.kill();
+        try k.ctx.restartServer();
+    }
+
+    /// Step `i`'s action has nothing to take.
+    fn expectNoTask(k: *Killed, i: usize) !void {
+        const out = try k.ctx.execCapture(&.{ "worker", "await", k.actions[i], "--worker-id", "other-w", "--block", "1000" });
+        try testing.expectEqualStrings("(no tasks)", std.mem.trim(u8, out, &std.ascii.whitespace));
+    }
+
+    /// The run completed, each of its steps called and answered once.
+    fn finish(k: *Killed) !void {
+        try k.step(2);
+        try awaitRunStatus(k.ctx, RUN, "completed", 15_000);
+        const history = try k.ctx.execCapture(&.{ "workflow", "history", RUN, "--limit", "1000" });
+        for ([_][]const u8{ "step_started", "action_completed" }) |event| {
+            if (std.mem.count(u8, history, event) == 3) continue;
+            std.debug.print("not three {s}:\n{s}\n", .{ event, history });
+            return error.StepTakenAgain;
+        }
+        for (0..3) |i| try k.expectNoTask(i);
+    }
+};
+
+test "e2e/workflow: with sync durability, on 1 shard and on 4, a run killed after its second step goes on at its third, the first two not called again" {
+    for ([_]u8{ 1, 4 }) |shards| {
+        var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .durability = .sync } });
+        defer ctx.deinit();
+        var k: Killed = .{ .ctx = ctx };
+        try k.begin();
+        try k.step(0);
+        // Killed as soon as the second's report is answered: whether or not
+        // the run had taken it yet, it must not be lost.
+        try k.step(1);
+        try k.crash();
+        try k.finish();
+    }
+}
+
+test "e2e/workflow: with sync durability, on 1 shard and on 4, a run killed while a worker holds its step goes on once that worker reports, after the restart" {
+    for ([_]u8{ 1, 4 }) |shards| {
+        var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = shards, .durability = .sync } });
+        defer ctx.deinit();
+        var k: Killed = .{ .ctx = ctx };
+        try k.begin();
+        try k.step(0);
+        const held = try k.take(1);
+        defer testing.allocator.free(held);
+        try k.crash();
+        // Held still, so no other worker is given it.
+        try k.expectNoTask(1);
+        try k.complete(1, held);
+        try k.finish();
+    }
+}
+
 // =============================================================================
 // E2E-16: Dashboard API Endpoints
 // =============================================================================
