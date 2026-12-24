@@ -14,6 +14,39 @@ const TS_LATE_EDGES = @import("../ts/machine.zig").LATE_EDGE_NAMES;
 const SenderBug = @import("../contract/store.zig").SenderBug;
 const SENDER_BUGS = @import("../contract/store.zig").SENDER_BUGS;
 
+/// `bytes` as a label's value between its quotes, escaped as Prometheus's
+/// text format asks. Print it with `{f}`. Every name goes through it, also one
+/// whose own rules leave nothing to escape.
+pub fn labelValue(bytes: []const u8) LabelValue {
+    return .{ .bytes = bytes };
+}
+
+pub const LabelValue = struct {
+    bytes: []const u8,
+
+    /// A label's value is UTF-8: a byte that isn't reads as `\xNN`, as it does
+    /// in the log, so that names differing in such bytes stay two series.
+    pub fn format(self: LabelValue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var i: usize = 0;
+        while (i < self.bytes.len) {
+            const c = self.bytes[i];
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n == 0 or i + n > self.bytes.len or !std.unicode.utf8ValidateSlice(self.bytes[i..][0..n])) {
+                try w.print("\\\\x{x:0>2}", .{c});
+                i += 1;
+                continue;
+            }
+            switch (c) {
+                '\\' => try w.writeAll("\\\\"),
+                '"' => try w.writeAll("\\\""),
+                '\n' => try w.writeAll("\\n"),
+                else => try w.writeAll(self.bytes[i..][0..n]),
+            }
+            i += n;
+        }
+    }
+};
+
 // =============================================================================
 // Queue Metrics — imported from src/queue/metrics.zig
 // =============================================================================
@@ -801,9 +834,7 @@ pub const LogTop = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (!self.published) return;
-        // Names print unescaped: a namespace name is `[a-z0-9_-]`, which
-        // needs none in a label. A wider charset must add escaping here.
-        for (self.rows[0..self.len]) |r| try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"{s}\"}} {d}\n", .{ shard_id, r.name[0..r.name_len], r.bytes });
+        for (self.rows[0..self.len]) |r| try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"{f}\"}} {d}\n", .{ shard_id, labelValue(r.name[0..r.name_len]), r.bytes });
         try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"" ++ REST ++ "\"}} {d}\n", .{ shard_id, self.other });
     }
 };
@@ -1939,8 +1970,8 @@ pub const MetricsRegistry = struct {
             // Format labels
             const labels = try std.fmt.allocPrint(
                 allocator,
-                "namespace=\"{s}\",topic=\"{s}\",partition=\"{d}\"",
-                .{ entry.namespace, entry.topic, entry.partition },
+                "namespace=\"{f}\",topic=\"{f}\",partition=\"{d}\"",
+                .{ labelValue(entry.namespace), labelValue(entry.topic), entry.partition },
             );
             defer allocator.free(labels);
 
@@ -1954,8 +1985,8 @@ pub const MetricsRegistry = struct {
             const kv_snapshot = entry.*.metrics.snapshot();
             const kv_labels = try std.fmt.allocPrint(
                 allocator,
-                "namespace=\"{s}\"",
-                .{entry.*.namespace},
+                "namespace=\"{f}\"",
+                .{labelValue(entry.*.namespace)},
             );
             defer allocator.free(kv_labels);
             try writeKVMetrics(writer, kv_snapshot, kv_labels);
@@ -1977,8 +2008,8 @@ pub const MetricsRegistry = struct {
 
             const q_labels = try std.fmt.allocPrint(
                 allocator,
-                "namespace=\"{s}\",queue=\"{s}\"",
-                .{ entry.namespace, entry.queue },
+                "namespace=\"{f}\",queue=\"{f}\"",
+                .{ labelValue(entry.namespace), labelValue(entry.queue) },
             );
             defer allocator.free(q_labels);
 
@@ -2930,4 +2961,75 @@ test "metrics: a namespace named other and the remainder are two series, never o
         if (std.mem.startsWith(u8, line, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"other\"}")) seen += 1;
     }
     try testing.expectEqual(@as(usize, 1), seen);
+}
+
+/// The value of label `name` in a series `line`, its escapes undone, as a
+/// Prometheus parser reads it.
+fn labelForTest(buf: []u8, line: []const u8, comptime name: []const u8) ![]const u8 {
+    var i = (std.mem.indexOf(u8, line, name ++ "=\"") orelse return error.NoLabel) + name.len + 2;
+    var n: usize = 0;
+    while (i < line.len) : (i += 1) {
+        var c = line[i];
+        if (c == '"') {
+            if (i + 1 >= line.len or (line[i + 1] != ',' and line[i + 1] != '}')) return error.EndsEarly;
+            return if (std.unicode.utf8ValidateSlice(buf[0..n])) buf[0..n] else error.NotUtf8;
+        }
+        if (c == '\\') {
+            i += 1;
+            c = switch (if (i < line.len) line[i] else 0) {
+                '\\' => '\\',
+                '"' => '"',
+                'n' => '\n',
+                else => return error.UnknownEscape,
+            };
+        }
+        buf[n] = c;
+        n += 1;
+    }
+    return error.Unclosed;
+}
+
+test "metrics: a name reads back as it was given from every series it labels" {
+    const allocator = testing.allocator;
+    for ([_][2][]const u8{
+        .{ "a\"b", "a\"b" },
+        .{ "a\\", "a\\" },
+        .{ "a\\\"} 1", "a\\\"} 1" },
+        .{ "a\nb", "a\nb" },
+        .{ "a\\nb", "a\\nb" },
+        .{ "caf\u{e9} \u{1f600}", "caf\u{e9} \u{1f600}" },
+        // Not UTF-8, in the middle and cut short at the end.
+        .{ "a\xffb\xc3", "a\\xffb\\xc3" },
+    }) |c| {
+        const given, const read = c;
+        var registry = MetricsRegistry.init(allocator);
+        defer registry.deinit();
+        try registry.initShards(1);
+        (try registry.registerStream(given, given, 7)).recordAppend(1, 2);
+        _ = try registry.registerQueue(given, given);
+        _ = try registry.registerKVNamespace(given);
+        var row: LogTop.Row = .{ .bytes = 600, .name_len = @intCast(given.len) };
+        @memcpy(row.name[0..given.len], given);
+        registry.shardMetrics(0).?.log_top.publish(&.{row}, 300);
+        const text = try registry.exportPrometheus(allocator);
+        defer allocator.free(text);
+
+        var seen: [4]usize = @splat(0);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            var buf: [64]u8 = undefined;
+            const family: usize = for ([_][]const u8{ "flo_stream_append_ops_total{", "flo_queue_enqueue_ops_total{", "flo_kv_keys{", "flo_namespace_log_bytes{" }, 0..) |f, i| {
+                if (std.mem.startsWith(u8, line, f)) break i;
+            } else continue;
+            const ns = try labelForTest(&buf, line, "namespace");
+            if (family == 3 and std.mem.eql(u8, ns, LogTop.REST)) continue;
+            try testing.expectEqualStrings(read, ns);
+            if (family == 0) try testing.expectEqualStrings(read, try labelForTest(&buf, line, "topic"));
+            if (family == 0) try testing.expectEqualStrings("7", try labelForTest(&buf, line, "partition"));
+            if (family == 1) try testing.expectEqualStrings(read, try labelForTest(&buf, line, "queue"));
+            seen[family] += 1;
+        }
+        // Each on one line of its own, whatever it holds.
+        try testing.expectEqual([4]usize{ 1, 1, 1, 1 }, seen);
+    }
 }
