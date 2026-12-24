@@ -162,8 +162,17 @@ test "e2e/dashboard: a localhost bind parses at the listener as it does at the g
 }
 
 test "e2e/dashboard: the warning survives a log level of error" {
-    const server = try started(testing.allocator, .{ .dashboard_enabled = true, .dashboard_bind = "0.0.0.0", .log_level = "error", .extra_config = "[server]\nplaintext_clients = \"trusted-network\"\n" });
+    const server = try ServerProcess.initWithConfig(testing.allocator, .{ .dashboard_enabled = true, .dashboard_bind = "0.0.0.0", .log_level = "error", .extra_config = "[server]\nplaintext_clients = \"trusted-network\"\n" });
     defer server.deinit();
+    // With a first admin's key set too, which the server takes out of its
+    // environment. std prints this warning, and reads the environment first.
+    const cli = try CliRunner.init(testing.allocator, server.flo_binary, "127.0.0.1:1");
+    defer cli.deinit();
+    var key = try cli.runRaw(&.{ "auth", "key", "generate" });
+    defer key.deinit();
+    try testing.expectEqual(@as(u8, 0), key.exit_code);
+    server.extra_env = &.{.{ "FLO_ADMIN_KEY", key.stdoutTrimmed() }};
+    try server.start();
     try httpOk(server.getDashboardPort(), "/health");
     try testing.expect(try server.logsContain("warning: the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)\n"));
 }
