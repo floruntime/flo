@@ -144,12 +144,12 @@ pub const ServerConfig = struct {
     /// dashboard bind off loopback; it does not yet gate the client port.
     trusted_network: bool = false,
     shards: u16 = 0, // 0 = auto-detect CPU count; defines data topology (permanent!)
-    max_connections: u32 = 0, // 0 = auto from the open-file limit; client connections held at once
+    max_connections: u32 = 0, // 0 = auto from the open-file limit and memory; client connections held at once
     /// A client that has begun a request and doesn't send the rest within
     /// this long, counted while its connection is read, is closed. Raising it
     /// lets one connection hold its slot longer.
     request_receive_timeout_ms: u32 = REQUEST_RECEIVE_TIMEOUT_MS_DEFAULT,
-    max_connections_per_address: u32 = @import("../node/acceptor.zig").DEFAULT_CONNECTIONS_PER_ADDRESS, // 0 = no per-address cap
+    max_connections_per_address: ?u32 = null, // null = a share of max_connections; 0 = no per-address cap
     // With async_flush, a write is acked before it reaches disk. If the disk
     // stops keeping up, refuse new writes rather than acknowledge more that
     // aren't durable: once flushing has been failing this long, or this many
@@ -817,7 +817,8 @@ pub fn generateDefaultConfig() []const u8 {
     \\# Keys are hashed to shards - mismatch = data loss.
     \\shards = 0
     \\
-    \\# Client connections held at once (0 = auto from the open-file limit).
+    \\# Client connections held at once. 0 = auto: from the open-file limit and
+    \\# this node's memory, at most 16384; the start log says which set it.
     \\# Over this, a new connection is accepted and closed at once.
     \\# max_connections = 0
     \\
@@ -836,6 +837,7 @@ pub fn generateDefaultConfig() []const u8 {
     \\# NAT or proxy share its address and so share this; raise it for them.
     \\# Over it, a new connection is told why and closed. 0 turns this
     \\# protection off: then one source can hold every connection the node has.
+    \\# Unset, a quarter of the connections held at once, at most 256.
     \\# max_connections_per_address = 256
     \\
     \\# With async_flush, refuse writes once the disk has fallen too far behind,
@@ -1364,7 +1366,7 @@ test "config: [server] max_connections reaches the runtime config, and defaults 
     try std.testing.expectEqual(@as(u32, 0), defaults.toRuntimeConfig().max_connections);
 }
 
-test "config: [server] max_connections_per_address reaches the runtime config, defaults to 256, and 0 turns it off" {
+test "config: [server] max_connections_per_address reaches the runtime config, 0 too, and unset stays unset" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1382,12 +1384,12 @@ test "config: [server] max_connections_per_address reaches the runtime config, d
         @import("stdx").fs.closeFile(f);
         var set = try load(allocator, path);
         defer set.deinit();
-        try std.testing.expectEqual(c.want, set.toRuntimeConfig().max_connections_per_address);
+        try std.testing.expectEqual(@as(?u32, c.want), set.toRuntimeConfig().max_connections_per_address);
     }
 
     var defaults = ServerConfig.init(allocator);
     defer defaults.deinit();
-    try std.testing.expectEqual(@as(u32, 256), defaults.toRuntimeConfig().max_connections_per_address);
+    try std.testing.expectEqual(@as(?u32, null), defaults.toRuntimeConfig().max_connections_per_address);
 }
 
 test "config: [server] async_flush bound keys reach the runtime config, default to 3 s / 64 MiB, and refuse out-of-range" {

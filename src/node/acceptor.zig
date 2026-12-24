@@ -20,6 +20,7 @@
 //! and registers the fd.
 
 const std = @import("std");
+const memory_budget = @import("memory_budget.zig");
 const builtin = @import("builtin");
 const log = @import("stdx").log;
 const proto = @import("../protocol/proto.zig");
@@ -45,19 +46,22 @@ pub const ADMIN_TAG: i32 = 1 << 30;
 pub const RESERVE_FIXED: u32 = 224;
 pub const RESERVE_PER_SHARD: u32 = 8;
 
-/// A ceiling on held connections regardless of how high the open-file limit is:
-/// each connection costs roughly 125 KiB of RSS (two 64 KiB I/O buffers), so on
-/// a host whose limit is very high (a packaged Linux unit allows ~1M) memory
-/// would go before descriptors. About 2 GiB of connection buffers. An operator
-/// who wants more sets `max_connections`.
+/// What a held connection costs before it has sent anything: its two 64 KiB
+/// I/O buffers.
+pub const CONNECTION_BYTES: u64 = 128 * 1024;
+
+/// A ceiling on held connections however high the open-file limit (a packaged
+/// Linux unit allows ~1M) and the memory are: about 2 GiB of connection
+/// buffers. An operator who wants more sets `max_connections`.
 pub const MAX_CONNECTIONS_CEILING: u32 = 16_384;
 
 /// The cap when the open-file limit can't be read: a fixed, usable number
 /// rather than a derived one (and never 1), with a warning at start.
 pub const UNREADABLE_LIMIT_CAP: u32 = 1024;
 
-/// How many client connections one address may hold at once, unless
-/// `[server] max_connections_per_address` says otherwise. The node-wide cap
+/// The most client connections one address may hold at once, unless
+/// `[server] max_connections_per_address` says otherwise
+/// (`connectionsPerAddress`). The node-wide cap
 /// alone lets one source hold every slot, and a held connection need never
 /// send anything.
 pub const DEFAULT_CONNECTIONS_PER_ADDRESS: u32 = 256;
@@ -235,47 +239,149 @@ pub fn connectionReserve(shards: u16) u32 {
     return RESERVE_FIXED + RESERVE_PER_SHARD * @as(u32, shards);
 }
 
-/// The connection cap, with whether a floor or fallback worth a warning applied.
+/// What set the connection cap.
+pub const CapFrom = enum {
+    configured,
+    open_files,
+    /// The limit could not be read; `value` is the fixed fallback.
+    limit_unreadable,
+    ceiling,
+    /// The part of the node's memory connections may take.
+    memory,
+    /// What the shards leave of it, which is less.
+    shards,
+
+    /// For the start line, after "set by".
+    pub fn text(from: CapFrom) []const u8 {
+        return switch (from) {
+            .configured => "[server] max_connections",
+            .open_files => "the open-file limit",
+            .limit_unreadable => "a fixed figure, as the open-file limit could not be read",
+            .ceiling => "the most a node holds unless told otherwise",
+            .memory => "this node's memory",
+            .shards => "the memory its shards leave",
+        };
+    }
+};
+
 pub const Cap = struct {
     value: u32,
+    from: CapFrom,
     /// The quarter-of-the-limit floor applied — the reserve would have left too
     /// few — so the limit is low and worth raising.
     floored: bool = false,
-    /// The limit could not be read; `value` is the fixed fallback.
-    limit_unreadable: bool = false,
+    /// The shards leave connections less than half of what the node's memory
+    /// alone would: worth more memory, or fewer shards.
+    crowded: bool = false,
 };
 
-/// A configured value is used as given. Otherwise the cap is the open-file limit
-/// minus the reserve, floored at a quarter of the limit (so a low limit still
-/// holds a useful number rather than almost none) and bounded by the memory
-/// ceiling. An unreadable limit (0) uses a fixed fallback. Pure, so the
-/// derivation is tested without a host whose limit varies.
-pub fn connectionCap(configured: u32, open_file_limit: u64, shards: u16) Cap {
-    if (configured > 0) return .{ .value = configured };
-    if (open_file_limit == 0) return .{ .value = UNREADABLE_LIMIT_CAP, .limit_unreadable = true };
-    const floor = open_file_limit / 4;
+/// The node's memory, and what its shards hold back of it.
+pub const Room = struct {
+    ram_bytes: u64,
+    reserve: u64,
+
+    /// The most unconfigured connections may take.
+    fn eighth(r: Room) u64 {
+        return r.ram_bytes / 8;
+    }
+
+    /// Half of what the shards' reserve and the data pool leave: the other
+    /// half is for what neither counts, such as requests and answers larger
+    /// than a buffer. The pool's share is the default one, whatever an admin
+    /// has set: that is only known once the log is read.
+    fn left(r: Room) u64 {
+        const after = r.ram_bytes -| r.reserve;
+        const pool = after / 1000 * memory_budget.DEFAULT_SHARE_PERMILLE;
+        return (after - pool +| memory_budget.DEFAULT_MARGIN_BYTES) / 2;
+    }
+};
+
+/// A configured value is used as given. Otherwise the cap is the lowest of
+/// the open-file limit minus the reserve, floored at a quarter of the limit (so
+/// a low limit still holds a useful number rather than almost none), the
+/// ceiling, and what the node's memory has room for. An unreadable limit (0)
+/// stands for a fixed number. Pure, so the derivation is tested without a host
+/// whose limits vary.
+pub fn connectionCap(configured: u32, open_file_limit: u64, shards: u16, room: Room) Cap {
+    if (configured > 0) return .{ .value = configured, .from = .configured };
     const after_reserve = open_file_limit -| connectionReserve(shards);
-    const base = @max(after_reserve, floor);
-    const value: u32 = @intCast(@max(@min(base, @as(u64, MAX_CONNECTIONS_CEILING)), 1));
-    return .{ .value = value, .floored = after_reserve < floor };
+    const floor = open_file_limit / 4;
+    var least: u64 = @max(after_reserve, floor);
+    var cap: Cap = .{ .value = 0, .from = .open_files, .floored = after_reserve < floor };
+    if (open_file_limit == 0) {
+        least = UNREADABLE_LIMIT_CAP;
+        cap.from = .limit_unreadable;
+    }
+    const eighth = room.eighth();
+    const left = room.left();
+    for ([_]u64{ MAX_CONNECTIONS_CEILING, eighth / CONNECTION_BYTES, left / CONNECTION_BYTES }, [_]CapFrom{ .ceiling, .memory, .shards }) |n, from| {
+        if (n >= least) continue;
+        least = n;
+        cap = .{ .value = 0, .from = from };
+    }
+    cap.crowded = cap.from == .shards and left < eighth / 2;
+    cap.value = @intCast(@max(least, 1));
+    return cap;
 }
+
+/// How many of the node's `cap` connections one address may hold when no
+/// `[server] max_connections_per_address` is set: a quarter at most, so on a
+/// node that holds few, one address can't take them all.
+pub fn connectionsPerAddress(cap: u32) u32 {
+    return @max(@min(DEFAULT_CONNECTIONS_PER_ADDRESS, cap / 4), 1);
+}
+
+const TEST_AMPLE: Room = .{ .ram_bytes = 1 << 50, .reserve = 0 };
 
 test "acceptor: the connection cap derives from the limit, floors at a quarter, caps at the ceiling, and falls back when unreadable" {
     const E = std.testing.expectEqual;
-    // A configured value wins outright.
-    try E(@as(u32, 5000), connectionCap(5000, 256, 4).value);
+    // A configured value wins outright, whatever the memory.
+    try E(Cap{ .value = 5000, .from = .configured }, connectionCap(5000, 256, 4, .{ .ram_bytes = 1 << 20, .reserve = 0 }));
     // Derived: the limit minus the reserve (224 + 8 × shards).
-    try E(@as(u32, 10_240 - connectionReserve(4)), connectionCap(0, 10_240, 4).value);
-    // The memory ceiling bounds a very high limit (e.g. a packaged Linux unit).
-    try E(MAX_CONNECTIONS_CEILING, connectionCap(0, 1_048_576, 4).value);
+    try E(Cap{ .value = 10_240 - connectionReserve(4), .from = .open_files }, connectionCap(0, 10_240, 4, TEST_AMPLE));
+    // The ceiling bounds a very high limit (e.g. a packaged Linux unit).
+    try E(Cap{ .value = MAX_CONNECTIONS_CEILING, .from = .ceiling }, connectionCap(0, 1_048_576, 4, TEST_AMPLE));
     // A low limit floors at a quarter, not near-zero, and flags it.
-    const low = connectionCap(0, 256, 1); // reserve 232 → 24 after reserve, floor 64
-    try E(@as(u32, 64), low.value);
-    try E(true, low.floored);
-    // An unreadable limit uses the fixed fallback, flagged, never 1.
-    const unread = connectionCap(0, 0, 4);
-    try E(UNREADABLE_LIMIT_CAP, unread.value);
-    try E(true, unread.limit_unreadable);
+    // Reserve 232 → 24 after reserve, floor 64.
+    try E(Cap{ .value = 64, .from = .open_files, .floored = true }, connectionCap(0, 256, 1, TEST_AMPLE));
+    // An unreadable limit uses the fixed fallback, never 1.
+    try E(Cap{ .value = UNREADABLE_LIMIT_CAP, .from = .limit_unreadable }, connectionCap(0, 0, 4, TEST_AMPLE));
+}
+
+test "acceptor: the connection cap leaves room in the node's memory, whichever limit is read, and says when the shards leave little" {
+    const E = std.testing.expectEqual;
+    const MiB = 1 << 20;
+    const cost = CONNECTION_BYTES;
+    // One shard: an eighth of the memory, an unreadable limit held to it too.
+    for ([_]u64{ 512 * MiB, 1024 * MiB }) |ram| for ([_]u64{ 0, 1_048_576 }) |limit| {
+        const room: Room = .{ .ram_bytes = ram, .reserve = 100 * MiB };
+        const want: u32 = @intCast(ram / 8 / cost);
+        if (limit == 0 and want >= UNREADABLE_LIMIT_CAP) continue;
+        try E(Cap{ .value = want, .from = .memory }, connectionCap(0, limit, 1, room));
+    };
+    // Ample memory: the ceiling.
+    try E(CapFrom.ceiling, connectionCap(0, 1_048_576, 1, .{ .ram_bytes = 64 * 1024 * MiB, .reserve = 200 * MiB }).from);
+    // Shards hold most of it: half of what they and the pool leave, 30% of
+    // the 100 MiB and the margin.
+    const tight: Room = .{ .ram_bytes = 1024 * MiB, .reserve = 924 * MiB };
+    const left = (100 * MiB - 100 * MiB / 1000 * 700 + memory_budget.DEFAULT_MARGIN_BYTES) / 2;
+    try E(Cap{ .value = left / cost, .from = .shards, .crowded = true }, connectionCap(0, 1_048_576, 8, tight));
+    // Less than the eighth, not by half: named, nothing to warn of.
+    const fair: Room = .{ .ram_bytes = 1024 * MiB, .reserve = 724 * MiB };
+    const some = connectionCap(0, 1_048_576, 8, fair);
+    try E(CapFrom.shards, some.from);
+    try E(false, some.crowded);
+    // A lower open-file limit is what set it, however little the shards leave.
+    const files = connectionCap(0, 300, 1, tight);
+    try E(CapFrom.open_files, files.from);
+    try E(false, files.crowded);
+    // Never none.
+    try E(@as(u32, 1), connectionCap(0, 1_048_576, 1, .{ .ram_bytes = 1, .reserve = 0 }).value);
+}
+
+test "acceptor: one address may hold a quarter of the connections by default, at most 256 and at least one" {
+    const E = std.testing.expectEqual;
+    for ([_][2]u32{ .{ 16_384, 256 }, .{ 1024, 256 }, .{ 1023, 255 }, .{ 400, 100 }, .{ 4, 1 }, .{ 1, 1 } }) |c| try E(c[1], connectionsPerAddress(c[0]));
 }
 
 pub const Acceptor = struct {

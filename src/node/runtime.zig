@@ -31,6 +31,7 @@ const proto = @import("../protocol/proto.zig");
 const server_config = @import("../config/server.zig");
 const Durability = server_config.Durability;
 const TieredLogConfig = @import("../config/tiered_log.zig").TieredLogConfig;
+const memory_budget = @import("memory_budget.zig");
 const RaftNetwork = @import("../raft/network.zig").RaftNetwork;
 const RaftNodeConfig = @import("../raft/node.zig").Config;
 const RaftQueue = @import("../raft/raft_queue.zig").RaftQueue;
@@ -131,14 +132,15 @@ pub const RuntimeConfig = struct {
     /// node proposes when it leads.
     queue_caps: @import("../queue/handler.zig").Caps = .{},
     /// How many client connections the node holds at once. 0 derives it from
-    /// the open-file limit (limit minus a reserve, capped for memory); a set
+    /// the open-file limit and the node's memory (`connectionCap`); a set
     /// value is used as given. Over it, a new connection is accepted and closed
     /// at once rather than held.
     max_connections: u32 = 0,
     /// `[server] request_receive_timeout_ms`: each shard's receive deadline.
     request_receive_timeout_ms: u32 = 15_000,
-    /// How many of those one address may hold; 0 = no per-address cap.
-    max_connections_per_address: u32 = @import("acceptor.zig").DEFAULT_CONNECTIONS_PER_ADDRESS,
+    /// How many of those one address may hold; 0 = no per-address cap, null =
+    /// not set: a share of them (`connectionsPerAddress`).
+    max_connections_per_address: ?u32 = null,
     /// With async_flush, refuse new writes once flushing has been failing for
     /// this many seconds, or this many MiB sit unflushed — rather than ack more
     /// writes that aren't on disk. 0 on either disables that bound. No effect
@@ -529,7 +531,8 @@ pub const Runtime = struct {
             .data_dir_lock = null,
             .peer_mailboxes_slice = null,
             .peer_shards_slice = null,
-            .per_address = .init(allocator, config.max_connections_per_address),
+            // Not set, `start` gives it its share of the cap worked out there.
+            .per_address = .init(allocator, config.max_connections_per_address orelse 0),
         };
     }
 
@@ -1147,27 +1150,42 @@ pub const Runtime = struct {
         var acceptor = Acceptor.init(write_ends, shards[0].router);
         const acceptor_mod = @import("acceptor.zig");
         const soft_limit = stdx.process.softOpenFileLimit();
-        const cap = acceptor_mod.connectionCap(self.config.max_connections, soft_limit, self.shard_count);
+        const memory = @import("host_memory.zig").detect();
+        const room: acceptor_mod.Room = .{
+            .ram_bytes = memory.bytes,
+            .reserve = memory_budget.reserve(self.shard_count, memory_budget.ringBytesPerShard(self.config.tiered_log.hot_buffer_capacity), memory_budget.DEFAULT_MARGIN_BYTES),
+        };
+        const cap = acceptor_mod.connectionCap(self.config.max_connections, soft_limit, self.shard_count, room);
+        // No shard looks at it before the acceptor hands over a connection.
+        if (self.config.max_connections_per_address == null) self.per_address.cap = acceptor_mod.connectionsPerAddress(cap.value);
         acceptor.active_connections = &self.active_connections;
         acceptor.max_connections = cap.value;
         // Sized for the node's cap now, so the table doesn't grow while the
         // node holds no more than that.
         if (self.per_address.cap > 0) try self.per_address.reserve(cap.value);
         acceptor.per_address = &self.per_address;
-        if (self.per_address.cap >= cap.value) {
+        if (self.config.max_connections_per_address != null and self.per_address.cap >= cap.value) {
             log.warn("[server] max_connections_per_address = {d} is at or above the {d} client connections the node holds, so one address can still take them all; set it lower, or 0 to say the cap is off on purpose", .{ self.per_address.cap, cap.value });
         }
         if (self.metrics_registry) |m| acceptor.server_metrics = &m.server;
-        log.info("holding up to {d} client connections at once, {d} from any one address; over that, a connection is accepted and closed", .{ cap.value, self.per_address.cap });
-        if (cap.limit_unreadable) {
+        var memory_buf: [96]u8 = undefined;
+        var share_buf: [48]u8 = undefined;
+        const share = if (self.per_address.cap == 0) "with no limit for one address" else try std.fmt.bufPrint(&share_buf, "{d} from any one address", .{self.per_address.cap});
+        log.info("holding up to {d} client connections at once, set by {s}, {s}; over that, a connection is accepted and closed", .{ cap.value, cap.from.text(), share });
+        if (cap.from == .limit_unreadable) {
             log.warn("could not read the open-file limit; holding a fixed {d} client connections. Set [server] max_connections, or check the limit", .{cap.value});
-        } else if (cap.floored or cap.value < 1024) {
+        } else if (cap.crowded) {
+            log.warn("this node's {d} shard(s) leave little of its memory, {s}, for clients, so only {d} connections are held; give it more memory or fewer shards, or set [server] max_connections", .{ self.shard_count, memory.describe(&memory_buf), cap.value });
+        } else if (cap.from == .open_files and (cap.floored or cap.value < 1024)) {
             log.warn("the open-file limit ({d}) is low, so only {d} client connections are held; raise the limit (a packaged unit sets LimitNOFILE) or set [server] max_connections", .{ soft_limit, cap.value });
         }
         // A configured value above what the limit leaves is allowed, but say so:
         // the node may run out of descriptors for its files, HTTP and peers.
         if (self.config.max_connections > 0 and soft_limit > 0 and self.config.max_connections > soft_limit -| acceptor_mod.connectionReserve(self.shard_count)) {
             log.warn("[server] max_connections = {d} is above what the open-file limit ({d}) leaves after the reserve; the node may run short of descriptors for files, HTTP and peers", .{ self.config.max_connections, soft_limit });
+        }
+        if (self.config.max_connections > 0 and self.config.max_connections *| acceptor_mod.CONNECTION_BYTES > room.ram_bytes / 8) {
+            log.warn("[server] max_connections = {d}: that many connections can take {d} MiB before any sends a request, over an eighth of this node's memory, {s}; the node may run out of memory", .{ self.config.max_connections, (self.config.max_connections *| acceptor_mod.CONNECTION_BYTES) >> 20, memory.describe(&memory_buf) });
         }
         try acceptor.listenOn(client_fd);
         // The acceptor owns both sockets from here, so nothing between this
@@ -2192,15 +2210,22 @@ test "Runtime: a cluster member's shutdown writes nothing to its metrics after f
     try std.testing.expect(poison.untouched());
 }
 
-test "runtime: the per-address connection cap reaches the shared table, and 0 leaves it off" {
+test "runtime: the per-address connection cap reaches the shared table, 0 leaves it off, and unset it is worked out at start" {
     inline for (.{ 0, 5 }) |cap| {
         var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .max_connections_per_address = cap });
         defer runtime.deinit();
         try std.testing.expectEqual(@as(u32, cap), runtime.per_address.cap);
     }
-    var defaults = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0 });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(data_dir);
+    // Eight connections, so two an address.
+    var defaults = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = data_dir, .max_connections = 8 });
     defer defaults.deinit();
-    try std.testing.expectEqual(@import("acceptor.zig").DEFAULT_CONNECTIONS_PER_ADDRESS, defaults.per_address.cap);
+    try defaults.start();
+    defer defaults.stop();
+    try std.testing.expectEqual(@as(u32, 2), defaults.per_address.cap);
 }
 
 test "Runtime: a cluster member, first or joining, is refused snapshots; a server alone takes them, and any role takes off" {

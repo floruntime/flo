@@ -131,7 +131,7 @@ fn waitClosedByServer(fd: c_int) bool {
 
 test "e2e/connections: at the cap a new connection is refused while the held ones work, and a freed slot is reused" {
     const allocator = testing.allocator;
-    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .extra_config = "[server]\nmax_connections = 3\n" });
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .extra_config = "[server]\nmax_connections = 3\nmax_connections_per_address = 0\n" });
     defer server.deinit();
     try server.start();
     const port = server.getPort();
@@ -150,6 +150,14 @@ test "e2e/connections: at the cap a new connection is refused while the held one
     defer _ = c.close(fourth);
     try testing.expect(waitClosedByServer(fourth));
     for (held) |fd| try testing.expect(!closedByServer(fd));
+
+    // An operator still gets in: the admin socket has no part in the cap.
+    const cli = try stdx.testing.CliRunner.init(allocator, server.flo_binary, "127.0.0.1:1");
+    defer cli.deinit();
+    var status = try cli.runRaw(&.{ "cluster", "status", "--config", server.adminConfig().?, "-o", "json" });
+    defer status.deinit();
+    try testing.expectEqual(@as(u8, 0), status.exit_code);
+    try testing.expect(status.stdoutContains("\"address\":"));
 
     // Free one slot: the shard releases it on close, so a new connection is
     // accepted and held, not refused.
@@ -174,7 +182,7 @@ fn sendAndShutWrite(port: u16, bytes: []const u8, fds: []c_int) !void {
 
 test "e2e/connections: a client that sends part of a request and closes its side is closed, and its slot freed" {
     const allocator = testing.allocator;
-    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .extra_config = "[server]\nmax_connections = 4\n" });
+    const server = try ServerProcess.initWithConfig(allocator, .{ .shards = 1, .extra_config = "[server]\nmax_connections = 4\nmax_connections_per_address = 0\n" });
     defer server.deinit();
     try server.start();
     const port = server.getPort();
