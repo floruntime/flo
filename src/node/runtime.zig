@@ -983,7 +983,7 @@ pub const Runtime = struct {
             shards[i].workflow_handler.start_limits = self.config.start_limits;
             shards[i].registerBackgroundTasks();
             shards[i].wireHandlerShardPtrs();
-            shards[i].applyDeferredTail();
+            try shards[i].finishBoot();
         }
         if (self.metrics_registry) |metrics| {
             for (shards) |*shard| shard.setMetricsRegistry(metrics);

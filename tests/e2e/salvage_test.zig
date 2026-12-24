@@ -222,6 +222,119 @@ test "e2e/salvage: a cut that drops a repair of an entry it keeps is refused unl
     try testing.expectEqualStrings("halted", try shardState(ctx.server.metrics_port, &state_buf));
 }
 
+/// `flo server <args>` on the stopped server's data directory.
+fn offlineRun(ctx: *stdx.testing.TestContext, comptime args: []const []const u8) !stdx.testing.CommandResult {
+    const offline = try CliRunner.init(testing.allocator, ctx.server.flo_binary, "127.0.0.1:1");
+    defer offline.deinit();
+    return offline.runRaw(&([_][]const u8{"server"} ++ args[0..args.len].* ++ .{ "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0" }));
+}
+
+/// The number after `before` in `text`.
+fn numberAfter(text: []const u8, before: []const u8) !u64 {
+    const at = std.mem.indexOf(u8, text, before) orelse return error.NotSaid;
+    const rest = text[at + before.len ..];
+    const len = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+    return std.fmt.parseInt(u64, rest[0..len], 10);
+}
+
+test "e2e/salvage: a shard out of memory at a write says so with the cut that helps, everywhere the same; at a write it applied once it suggests none" {
+    const test_faults = @import("src").node.test_faults;
+    const key = test_faults.Fault.no_memory.key();
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .shards = 1, .durability = .sync, .metrics_enabled = true, .faults = true },
+    });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "kv", "set", "kept", "v" });
+    {
+        var r = try ctx.execResult(&.{ "kv", "set", key, "x" });
+        defer r.deinit();
+    }
+    var state_buf: [32]u8 = undefined;
+    const intact = "The log is intact: restart the node with memory free, or give it more, which drops nothing";
+    var at: u64 = 0;
+    // Live, then at a start.
+    for (0..2) |i| {
+        if (i > 0) try ctx.restartServer();
+        try testing.expectEqualStrings("offline", try shardState(ctx.server.metrics_port, &state_buf));
+        var r = try ctx.execResult(&.{ "kv", "get", "kept" });
+        defer r.deinit();
+        try testing.expect(r.contains("could not be applied on this node: out of memory. " ++ intact));
+        try testing.expect(r.contains("`flo server salvage --data-dir <its data dir> --shard 0 --truncate-after "));
+        try testing.expect(!r.contains(ctx.server.getDataDir()));
+        at = try numberAfter(r.stderr, "node: entry ");
+        ctx.server.stop();
+    }
+
+    var keep_buf: [24]u8 = undefined;
+    const keep = try std.fmt.bufPrint(&keep_buf, "{d}", .{at - 1});
+    var at_buf: [24]u8 = undefined;
+    const at_text = try std.fmt.bufPrint(&at_buf, "{d}", .{at});
+    {
+        var r = try offlineRun(ctx, &.{"salvage"});
+        defer r.deinit();
+        try testing.expect(r.exit_code != 0);
+        try testing.expect(r.contains(intact));
+        const want = try std.fmt.allocPrint(testing.allocator, "`flo server salvage --data-dir {s} --shard 0 --truncate-after {s}`", .{ ctx.server.getDataDir(), keep });
+        defer testing.allocator.free(want);
+        try testing.expect(r.contains(want));
+        try testing.expect(r.stdoutContains("committed as last flushed"));
+    }
+    {
+        const offline = try CliRunner.init(testing.allocator, ctx.server.flo_binary, "127.0.0.1:1");
+        defer offline.deinit();
+        var r = try offline.runRaw(&.{ "server", "repair", "skip", "--config", ctx.server.config_file, "--data-dir", ctx.server.getDataDir(), "--shard", "0", "--index", at_text, "--yes" });
+        defer r.deinit();
+        try testing.expect(r.exit_code != 0);
+        try testing.expect(r.contains("it didn't halt there: a repair skips only what no node can apply"));
+        try testing.expect(r.contains(intact));
+    }
+    // Followed as printed, the shard comes up; on shard 0 it warns of access.
+    {
+        var done = try salvage(ctx, keep, &.{"--yes"});
+        defer done.deinit();
+        try testing.expectEqual(@as(u8, 0), done.exit_code);
+        try testing.expect(done.stdoutContains("may work again from the moment the shard starts"));
+        try testing.expect(done.stdoutContains("Cleared the record that the shard went offline at entry"));
+        try testing.expect(done.stdoutContains("now ends at entry"));
+    }
+    ctx.server.extra_env = &.{.{ test_faults.OFF_ENV, "1" }};
+    try ctx.restartServer();
+    try testing.expectEqualStrings("ok", try shardState(ctx.server.metrics_port, &state_buf));
+    try testing.expectEqualStrings("v", try ctx.execCapture(&.{ "kv", "get", "kept" }));
+
+    // The same write, applied and acknowledged this time.
+    try ctx.exec(&.{ "kv", "set", key, "x" });
+    try ctx.exec(&.{ "kv", "set", "after", "v" });
+    ctx.server.stop();
+    ctx.server.extra_env = &.{};
+    try ctx.restartServer();
+    try testing.expectEqualStrings("offline", try shardState(ctx.server.metrics_port, &state_buf));
+    ctx.server.stop();
+    {
+        var r = try offlineRun(ctx, &.{"salvage"});
+        defer r.deinit();
+        try testing.expect(r.exit_code != 0);
+        try testing.expect(r.contains(intact));
+        try testing.expect(r.contains("To cut the log anyway"));
+        try testing.expect(!r.contains("`flo server salvage"));
+        at = try numberAfter(r.stdout, "offline at:  entry ");
+    }
+    // A cut that keeps the entry is told what it keeps.
+    {
+        var r = try salvage(ctx, try std.fmt.bufPrint(&at_buf, "{d}", .{at}), &.{});
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.exit_code);
+        try testing.expect(r.stdoutContains("this keeps entry "));
+        try testing.expect(r.stdoutContains(intact));
+    }
+    // With memory again nothing was lost.
+    ctx.server.extra_env = &.{.{ test_faults.OFF_ENV, "1" }};
+    try ctx.restartServer();
+    try testing.expectEqualStrings("ok", try shardState(ctx.server.metrics_port, &state_buf));
+    try testing.expectEqualStrings("x", try ctx.execCapture(&.{ "kv", "get", key }));
+    try testing.expectEqualStrings("v", try ctx.execCapture(&.{ "kv", "get", "after" }));
+}
+
 test "e2e/salvage: a cut below a missing segment is refused unless told to undo the repair it may have held" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
         .server = .{ .shards = 1, .durability = .sync, .metrics_enabled = true, .faults = true },
@@ -333,4 +446,87 @@ test "e2e/salvage: a cut recorded before a crash is finished by the next start, 
     defer r.deinit();
     try testing.expectEqual(@as(u8, 1), r.exit_code);
     try testing.expect(stdx.fs.openFile(intent, .{}) == error.FileNotFound);
+}
+
+test "e2e/salvage: a cut names the key revoked after it, which works again, and says so when entries are gone" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .shards = 1, .durability = .sync },
+    });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "auth", "principal", "create", "ci", "writer:*" });
+    var ids: [2]u64 = undefined;
+    for (&ids) |*id| {
+        const key = try ctx.execCapture(&.{ "auth", "key", "create", "ci" });
+        id.* = try std.fmt.parseInt(u64, key["flo_key_".len..][0..16], 16);
+    }
+    var id_bufs: [2][24]u8 = undefined;
+    var id_args: [2][]const u8 = undefined;
+    for (ids, &id_bufs, &id_args) |id, *b, *a| a.* = try std.fmt.bufPrint(b, "{d}", .{id});
+    try ctx.exec(&.{ "auth", "key", "revoke", id_args[0] });
+    try ctx.exec(&.{ "kv", "set", "between", "v" });
+    try ctx.exec(&.{ "auth", "key", "revoke", id_args[1] });
+    ctx.server.stop();
+
+    const unnamed = "entries the log no longer holds, or that won't read, can't be named";
+    var said: [2][64]u8 = undefined;
+    var revoked: [2][]const u8 = undefined;
+    for (id_args, &said, &revoked) |id, *b, *x| x.* = try std.fmt.bufPrint(b, " revoked key {s}\n", .{id});
+    // Cut below both, it names both, each with its entry.
+    var second: u64 = 0;
+    {
+        var r = try salvage(ctx, "1", &.{});
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.exit_code);
+        for (revoked) |x| try testing.expect(r.stdoutContains(x));
+        const end = std.mem.indexOf(u8, r.stdout, revoked[1]).?;
+        const line = std.mem.lastIndexOfScalar(u8, r.stdout[0..end], '\n').? + 1;
+        second = try numberAfter(r.stdout[line..], "access:      entry ");
+    }
+    var keep_buf: [24]u8 = undefined;
+    const keep = try std.fmt.bufPrint(&keep_buf, "{d}", .{second - 1});
+    for ([_]bool{ false, true }) |yes| {
+        var r = if (yes) try salvage(ctx, keep, &.{"--yes"}) else try salvage(ctx, keep, &.{});
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.exit_code);
+        try testing.expect(r.stdoutContains(revoked[1]));
+        try testing.expect(!r.stdoutContains(revoked[0]));
+        try testing.expect(!r.stdoutContains(unnamed));
+        try testing.expectEqual(yes, r.stdoutContains("now ends at entry"));
+    }
+    try ctx.restartServer();
+    {
+        var l = try ctx.execResult(&.{ "auth", "list", "-o", "raw" });
+        defer l.deinit();
+        errdefer std.debug.print("{s}\n", .{l.stdout});
+        for (ids, [_][]const u8{ "revoked", "live" }) |id, state| {
+            var row: [64]u8 = undefined;
+            try testing.expect(l.stdoutContains(try std.fmt.bufPrint(&row, "key\t{d}\tci\t{s}\n", .{ id, state })));
+        }
+    }
+    ctx.server.stop();
+
+    // A log that reads whole and lost its end: only a snapshot past it says so.
+    var path_buf: [3][std.fs.max_path_bytes]u8 = undefined;
+    const snapshots = try std.fmt.bufPrintSentinel(&path_buf[0], "{s}/00000/snapshots", .{ctx.server.getDataDir()}, 0);
+    const one = try std.fmt.bufPrintSentinel(&path_buf[1], "{s}/{d:0>20}", .{ snapshots, 1_000_000 }, 0);
+    const root = try std.fmt.bufPrintSentinel(&path_buf[2], "{s}/root", .{one}, 0);
+    _ = std.c.mkdir(snapshots, 0o700);
+    try testing.expectEqual(@as(c_int, 0), std.c.mkdir(one, 0o700));
+    const fd = std.c.open(root, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+    try testing.expect(fd >= 0);
+    _ = std.c.close(fd);
+    var last: u64 = 0;
+    {
+        var r = try salvage(ctx, "1000000", &.{});
+        defer r.deinit();
+        try testing.expect(r.exit_code != 0);
+        last = numberAfter(r.stderr, "log ends at entry ") catch try numberAfter(r.stdout, "log ends at entry ");
+    }
+    var r = try salvage(ctx, try std.fmt.bufPrint(&keep_buf, "{d}", .{last}), &.{});
+    defer r.deinit();
+    errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout, r.stderr });
+    try testing.expectEqual(@as(u8, 0), r.exit_code);
+    try testing.expect(r.stdoutContains("the one at entry 1000000 holds the state through it"));
+    try testing.expect(r.stdoutContains(unnamed));
+    try testing.expect(!r.stdoutContains(" revoked key "));
 }
