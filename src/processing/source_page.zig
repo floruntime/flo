@@ -30,6 +30,20 @@ pub const Status = enum(u8) {
 /// up to `MAX_ANSWER_BYTES` (256 KiB) past the first.
 pub const TS_PAGE_POINTS: usize = 512;
 
+/// Where a trigger's page ends, past its first record: the asker keeps it
+/// while it waits its turns, so many must fit. No page passes it: an event
+/// longer than any run's start may hold is sent cut to `TRIGGER_EVENT_MAX`,
+/// still too long to start a run, and is passed over as the whole would be.
+pub const TRIGGER_PAGE_BYTES: usize = 64 << 10;
+pub const TRIGGER_EVENT_MAX: usize = @import("../workflow/runs_machine.zig").MAX_START_VALUE + 1;
+
+/// What a stream record takes besides its payload.
+pub const RECORD_HEAD: usize = 8 + 8 + 4;
+
+comptime {
+    std.debug.assert(RECORD_HEAD + TRIGGER_EVENT_MAX <= TRIGGER_PAGE_BYTES);
+}
+
 /// What the asker wants: `limit` records of `source` after `from`.
 ///
 /// `[term u64][seq u64][kind u8][asker u8][key len u16][key][ns len u16][ns]
@@ -267,13 +281,8 @@ pub const Page = struct {
     /// The page's stream records, or null where they don't decode.
     pub fn records(self: Page, out: []Record) ?[]Record {
         if (self.kind != .stream or self.count > out.len) return null;
-        var r: Reader = .{ .buf = self.items };
-        for (out[0..self.count]) |*o| {
-            const ms = r.int(u64) orelse return null;
-            const seq = r.int(u64) orelse return null;
-            const payload = r.take(r.int(u32) orelse return null) orelse return null;
-            o.* = .{ .ms = ms, .seq = seq, .payload = payload };
-        }
+        var r: Records = .{ .buf = self.items };
+        for (out[0..self.count]) |*o| o.* = r.next() orelse return null;
         return if (r.at == self.items.len) out[0..self.count] else null;
     }
 
@@ -289,6 +298,21 @@ pub const Page = struct {
             o.* = .{ .timestamp_ns = ns, .ual = ual, .value = value, .tags = tags };
         }
         return if (r.at == self.items.len) out[0..self.count] else null;
+    }
+};
+
+/// A page's stream records one by one, from `at`.
+pub const Records = struct {
+    buf: []const u8,
+    at: usize = 0,
+
+    pub fn next(self: *Records) ?Page.Record {
+        var r: Reader = .{ .buf = self.buf, .at = self.at };
+        const ms = r.int(u64) orelse return null;
+        const seq = r.int(u64) orelse return null;
+        const payload = r.take(r.int(u32) orelse return null) orelse return null;
+        self.at = r.at;
+        return .{ .ms = ms, .seq = seq, .payload = payload };
     }
 };
 

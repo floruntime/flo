@@ -1432,29 +1432,113 @@ pub const StreamHandler = struct {
         // A name the server keeps reads as empty, whoever asks (a trigger
         // or a job, in any namespace): no definition reaches one anyway.
         if (stream_names.reservedStreamName(stream_name)) return .{ .payloads = &.{}, .ids = &.{}, .last_id = after_id };
-        var results: [MAX_READ_BATCH][]const u8 = undefined;
-        var result_ids: [MAX_READ_BATCH]StreamID = undefined;
-        var count: usize = 0;
-        const capped = @min(limit, MAX_READ_BATCH);
+        return self.readUpTo(stream_mod.streamKey(ns, stream_name), after_id, limit, null);
+    }
 
-        const stream_key = stream_mod.streamKey(ns, stream_name);
+    /// Where in an append a read stopped. A logged append never changes, so
+    /// this holds for as long as the append does.
+    pub const InAppend = struct {
+        ual_index: u64,
+        part: u8,
+        /// The next record: its number in the append, and its byte.
+        next: u32,
+        pos: usize,
+    };
 
-        var rec_buf: [MAX_READ_BATCH]StreamRecord = undefined;
-        const read_n = self.stream.readStreamAfter(stream_key, after_id, null, rec_buf[0..capped]);
-        // Whole appends only, so `last_id` never lands inside one: resuming
-        // after it would skip the rest of that append.
-        const n = stream_mod.wholeEntriesWithin(rec_buf[0..read_n], capped);
+    /// A read a few records at a time (`readSomeIn`).
+    pub const Some = struct {
+        /// Where the last one stopped inside an append, so the next goes on
+        /// there: found again from the append's start each time, an append
+        /// of many would be walked whole for each few.
+        at: *?InAppend,
+        /// How many appends to ask the disk for when the next isn't in
+        /// memory: the reader comes back for them, and each ask is a wait.
+        ahead: u32,
+    };
 
-        var last_id = after_id;
+    /// `readPayloadsForStreamIn`, but `limit` records when the stream has
+    /// them, and never more: it may stop inside an append, `last_id` then
+    /// the last it took and `more` set.
+    pub fn readSomeIn(self: *StreamHandler, stream_name: []const u8, ns: router.NamespaceId, after_id: StreamID, limit: usize, some: Some) PayloadRead {
+        if (stream_names.reservedStreamName(stream_name)) return .{ .payloads = &.{}, .ids = &.{}, .last_id = after_id };
+        return self.readUpTo(stream_mod.streamKey(ns, stream_name), after_id, limit, some);
+    }
+
+    fn readUpTo(self: *StreamHandler, key: stream_mod.StreamKey, after_id: StreamID, limit: usize, some: ?Some) PayloadRead {
+        if (limit <= FEW_RECORDS) {
+            var few: [FEW_RECORDS]StreamRecord = undefined;
+            return self.readAppends(key, after_id, few[0..limit], some);
+        }
+        var recs: [MAX_READ_BATCH]StreamRecord = undefined;
+        return self.readAppends(key, after_id, recs[0..@min(limit, MAX_READ_BATCH)], some);
+    }
+
+    /// A read of no more records than this has buffers of its own size: a
+    /// safe build fills each whole as it is made, the largest with 80 KB,
+    /// and a trigger's turn may read one event.
+    const FEW_RECORDS: usize = 16;
+
+    /// The appends after `after_id`, up to `recs.len` records of them.
+    fn readAppends(self: *StreamHandler, stream_key: stream_mod.StreamKey, after_id: StreamID, recs: []StreamRecord, some: ?Some) PayloadRead {
+        const read_n = self.stream.readStreamAfter(stream_key, after_id, null, recs);
+        var n: usize = 0;
+        var total: usize = 0;
+        if (some == null) {
+            // Whole appends only, so `last_id` never lands inside one:
+            // resuming after it would skip the rest of that append.
+            n = stream_mod.wholeEntriesWithin(recs[0..read_n], recs.len);
+            for (recs[0..n]) |rec| total += rec.record_count;
+        } else {
+            // As many appends as fill it, the last taken in part, within the
+            // bytes of an answer: a run's input is made of them.
+            var bytes: usize = 0;
+            while (n < read_n and total < recs.len) : (n += 1) {
+                bytes += stream_mod.answerBound(recs[n]);
+                if (n > 0 and bytes > proto.MAX_ANSWER_BYTES) break;
+                total += recs[n].record_count - takenOf(recs[n], after_id);
+            }
+            total = @min(total, recs.len);
+        }
         // Fewer appends than the buffer had room for is the stream's end.
-        var more = n < read_n or read_n == capped;
+        const more = n < read_n or read_n == recs.len;
+        return if (total <= FEW_RECORDS)
+            self.payloadsOf(FEW_RECORDS, stream_key, after_id, recs[0..n], more, total, some)
+        else
+            self.payloadsOf(MAX_READ_BATCH, stream_key, after_id, recs[0..n], more, total, some);
+    }
+
+    /// How many of `rec`'s records are at or before `after_id`: of a read's
+    /// appends only the first has any, when `after_id` is inside it.
+    /// Its last record is past `after_id`, and all of an append's records have
+    /// one timestamp: with its first at or before, `after_id` has it too, and
+    /// a sequence no lower.
+    fn takenOf(rec: StreamRecord, after_id: StreamID) u32 {
+        if (rec.id.greaterThan(after_id)) return 0;
+        return @intCast(@min(after_id.sequence - rec.id.sequence + 1, rec.record_count));
+    }
+
+    /// The payloads of `recs` after `after_id`, the first `total` of them, in
+    /// buffers for `most`.
+    fn payloadsOf(self: *StreamHandler, comptime most: usize, stream_key: stream_mod.StreamKey, after_id: StreamID, recs: []const StreamRecord, more_after: bool, total: usize, some: ?Some) PayloadRead {
+        var results: [most][]const u8 = undefined;
+        var result_ids: [most]StreamID = undefined;
+        var count: usize = 0;
+        var last_id = after_id;
+        var more = more_after;
         self.beginRead();
         self.disk_window.stream = stream_key;
         // The payloads are good until the shard's next tick lands disk reads,
         // after this poll has used them.
-        for (rec_buf[0..n], 0..) |rec, i| {
+        reading: for (recs, 0..) |rec, i| {
+            // `results` holds no more. A guard: `recs` ends with the append
+            // that fills it, so none is reached today with it full.
+            if (count == total) {
+                more = true;
+                break;
+            }
             self.disk_window.from = rec.ual_index;
-            self.disk_window.limit = @intCast(n - i);
+            self.disk_window.limit = @intCast(recs.len - i);
+            if (some) |s| self.disk_window.limit = @max(self.disk_window.limit, s.ahead);
             const result = self.getPayloadAndTier(rec);
             // Being read from disk: stop before it, and the next poll, once
             // the read is back, resumes there.
@@ -1462,10 +1546,17 @@ pub const StreamHandler = struct {
                 more = false;
                 break;
             }
-            var it = if (result) |p| stream_mod.BatchIterator.init(p.payload) catch null else null;
+            var j: u64 = 0;
+            var it = if (result) |p| goOn: {
+                if (some) |s| if (s.at.*) |in| if (in.ual_index == rec.ual_index and in.part == rec.part and recordId(rec, in.next - 1).eql(after_id)) {
+                    // Checked whole when it was first read.
+                    j = in.next;
+                    break :goOn stream_mod.BatchIterator{ .blob = p.payload, .pos = in.pos, .left = rec.record_count - in.next, .count = rec.record_count };
+                };
+                break :goOn stream_mod.BatchIterator.init(p.payload) catch null;
+            } else null;
             if (it == null) self.noteUnreadable(rec);
             if (it) |*batch| {
-                var j: u64 = 0;
                 while (batch.next()) |br| : (j += 1) {
                     if (!recordId(rec, j).greaterThan(after_id)) continue;
                     results[count] = br.payload;
@@ -1473,6 +1564,12 @@ pub const StreamHandler = struct {
                     // trigger's idempotency key) must tell them apart.
                     result_ids[count] = recordId(rec, j);
                     count += 1;
+                    if (some) |s| if (count == total and batch.left > 0) {
+                        s.at.* = .{ .ual_index = rec.ual_index, .part = rec.part, .next = @intCast(j + 1), .pos = batch.pos };
+                        last_id = result_ids[count - 1];
+                        more = true;
+                        break :reading;
+                    };
                 }
             }
             last_id = stream_mod.lastRecordOf(rec);
@@ -2379,6 +2476,109 @@ test "stream handler: the processing source resumes after whole appends" {
     }
     const done = handler.readPayloadsForStream("s1", "default", after, 500);
     try testing.expectEqual(@as(usize, 0), done.payloads.len);
+}
+
+test "stream handler: a read finds the same records whatever number it asks for, whole appends each time" {
+    const allocator = testing.allocator;
+    var partition = try Partition.init(allocator, 0, 1 << 20, 0);
+    defer partition.deinit();
+    partition.wireProjections();
+    var handler = StreamHandler.init(allocator, &partition);
+    defer handler.deinit();
+
+    // Appends of one record, of as many as a small read's buffers hold, of
+    // one more, and of many.
+    const few = StreamHandler.FEW_RECORDS;
+    const sizes = [_]u32{ 1, few, few + 1, 1, 1, 400, 2, 1 };
+    for (sizes, 0..) |n, i| {
+        var buf: [4 + 400 * 7]u8 = undefined;
+        _ = handler.handleCommand(makeRequest(.stream_append, "s1", makeNRecordBatch(&buf, n, @intCast('a' + i)), ""));
+    }
+    for ([_]usize{ 1, 2, few - 1, few, few + 1, few + 2, 500, 1000 }) |limit| {
+        var after = StreamID.MIN;
+        var at: usize = 0;
+        while (at < sizes.len) {
+            const got = handler.readPayloadsForStream("s1", "default", after, limit);
+            defer got.deinit(allocator);
+            // The appends that fit, at least one.
+            var want: usize = 0;
+            const first = at;
+            while (at < sizes.len and (at == first or want + sizes[at] <= limit)) : (at += 1) want += sizes[at];
+            try testing.expectEqual(want, got.payloads.len);
+            try testing.expectEqual(want, got.ids.len);
+            try testing.expectEqual(@as(u8, @intCast('a' + first)), got.payloads[0][0]);
+            try testing.expectEqual(@as(u8, @intCast('a' + at - 1)), got.payloads[want - 1][0]);
+            try testing.expect(got.ids[want - 1].eql(got.last_id));
+            if (at < sizes.len) try testing.expect(got.more);
+            after = got.last_id;
+        }
+        const done = handler.readPayloadsForStream("s1", "default", after, limit);
+        defer done.deinit(allocator);
+        try testing.expectEqual(@as(usize, 0), done.payloads.len);
+        try testing.expect(!done.more);
+    }
+}
+
+test "stream handler: a few records at a time, inside appends too, reads each once and in order" {
+    const allocator = testing.allocator;
+    var partition = try Partition.init(allocator, 0, 1 << 20, 0);
+    defer partition.deinit();
+    partition.wireProjections();
+    var handler = StreamHandler.init(allocator, &partition);
+    defer handler.deinit();
+
+    const sizes = [_]u32{ 1, 17, 1, 400, 2, 40, 1 };
+    for (sizes, 0..) |n, i| {
+        var buf: [4 + 400 * 7]u8 = undefined;
+        _ = handler.handleCommand(makeRequest(.stream_append, "s1", makeNRecordBatch(&buf, n, @intCast('a' + i)), ""));
+    }
+    const all = handler.readPayloadsForStream("s1", "default", StreamID.MIN, 1000);
+    defer all.deinit(allocator);
+    try testing.expectEqual(@as(usize, 462), all.payloads.len);
+    // With its place kept, and with it lost before every other read.
+    for ([_]usize{ 1, 2, 7, 16, 17, 100, 1000 }) |limit| for ([_]bool{ false, true }) |forgets| {
+        var at: ?StreamHandler.InAppend = null;
+        var after = StreamID.MIN;
+        var seen: usize = 0;
+        var reads: usize = 0;
+        while (true) : (reads += 1) {
+            if (forgets and reads % 2 == 1) at = null;
+            const got = handler.readSomeIn("s1", .default, after, limit, .{ .at = &at, .ahead = 10 });
+            defer got.deinit(allocator);
+            if (got.payloads.len == 0) break;
+            // Full, across appends, until the stream ends.
+            try testing.expectEqual(@min(limit, all.payloads.len - seen), got.payloads.len);
+            for (got.payloads, got.ids) |payload, id| {
+                try testing.expectEqualStrings(all.payloads[seen], payload);
+                try testing.expect(all.ids[seen].eql(id));
+                seen += 1;
+            }
+            try testing.expect(got.last_id.eql(got.ids[got.ids.len - 1]));
+            if (seen < all.payloads.len) try testing.expect(got.more);
+            after = got.last_id;
+        }
+        try testing.expectEqual(all.payloads.len, seen);
+    };
+}
+
+test "stream handler: a place kept from another cursor isn't used" {
+    const allocator = testing.allocator;
+    var partition = try Partition.init(allocator, 0, 1 << 20, 0);
+    defer partition.deinit();
+    partition.wireProjections();
+    var handler = StreamHandler.init(allocator, &partition);
+    defer handler.deinit();
+    var buf: [4 + 40 * 7]u8 = undefined;
+    _ = handler.handleCommand(makeRequest(.stream_append, "s1", makeNRecordBatch(&buf, 40, 'a'), ""));
+    var at: ?StreamHandler.InAppend = null;
+    const first = handler.readSomeIn("s1", .default, StreamID.MIN, 20, .{ .at = &at, .ahead = 10 });
+    defer first.deinit(allocator);
+    try testing.expectEqual(@as(u32, 20), at.?.next);
+    // The start made of the 10th failed: read again from there.
+    const again = handler.readSomeIn("s1", .default, first.ids[9], 5, .{ .at = &at, .ahead = 10 });
+    defer again.deinit(allocator);
+    try testing.expectEqual(@as(usize, 5), again.ids.len);
+    for (again.ids, first.ids[10..15]) |got, want| try testing.expect(got.eql(want));
 }
 
 test "stream handler: one maximal append's answer is within its bound" {

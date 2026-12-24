@@ -2426,9 +2426,18 @@ pub const ProcessingHandler = struct {
                 // again, the append is there.
                 const result = sh.readPayloadsForStream(r.source, r.namespace, from, r.limit);
                 defer result.deinit(sh.allocator);
-                for (result.payloads, result.ids) |p, id| try b.record(shard.allocator, id.timestamp_ms, id.sequence, p);
                 b.more = result.more;
-                return b.finish(shard.allocator, result.last_id.timestamp_ms, result.last_id.sequence, 0);
+                var last = result.last_id;
+                for (result.payloads, result.ids, 0..) |whole, id, i| {
+                    const p = if (r.asker == .trigger) whole[0..@min(whole.len, source_page.TRIGGER_EVENT_MAX)] else whole;
+                    if (r.asker == .trigger and i > 0 and b.bytes() + source_page.RECORD_HEAD + p.len > source_page.TRIGGER_PAGE_BYTES) {
+                        last = result.ids[i - 1];
+                        b.more = true;
+                        break;
+                    }
+                    try b.record(shard.allocator, id.timestamp_ms, id.sequence, p);
+                }
+                return b.finish(shard.allocator, last.timestamp_ms, last.sequence, 0);
             },
             .ts => {
                 try b.begin(shard.allocator, r);
