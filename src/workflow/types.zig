@@ -837,6 +837,12 @@ pub const StepOutputMap = struct {
         // Add new entry
         const new_len = self.entries.len + 1;
         const new_entries = try allocator.alloc(StepOutput, new_len);
+        errdefer allocator.free(new_entries);
+        const name = try allocator.dupe(u8, step_name);
+        errdefer allocator.free(name);
+        const new_output = try allocator.dupe(u8, output);
+        errdefer allocator.free(new_output);
+        const new_outcome = try allocator.dupe(u8, outcome);
 
         // Copy old entries
         for (self.entries, 0..) |entry, i| {
@@ -845,9 +851,9 @@ pub const StepOutputMap = struct {
 
         // Add new entry
         new_entries[new_len - 1] = .{
-            .step_name = try allocator.dupe(u8, step_name),
-            .output = try allocator.dupe(u8, output),
-            .outcome = try allocator.dupe(u8, outcome),
+            .step_name = name,
+            .output = new_output,
+            .outcome = new_outcome,
         };
 
         // Free old array (but not entries, they're moved)
@@ -1109,6 +1115,18 @@ fn readI64(data: []const u8, pos: *usize) !i64 {
 // =============================================================================
 // Tests
 // =============================================================================
+
+fn putStepOutputs(allocator: Allocator) !void {
+    var map = StepOutputMap.init();
+    defer map.deinit(allocator);
+    try map.put(allocator, "a", "1", "success");
+    try map.put(allocator, "b", "2", "success");
+    try map.put(allocator, "a", "3", "failure");
+}
+
+test "StepOutputMap: a put that runs out of memory keeps nothing of it" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, putStepOutputs, .{});
+}
 
 test "RunStatus: toString and fromString" {
     const testing = std.testing;
