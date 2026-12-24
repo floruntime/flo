@@ -183,7 +183,7 @@ Client → Shard → Dispatcher → Handler
 | **Router** | Hash-based routing: `hash(key) → partition → shard` |
 | **Mailbox** | Per shard: an inbox for other shards' requests, a reply ring for answers to its own, and wake flags; MPSC rings of 32-byte envelopes |
 | **UAL** | Unified Append Log — hot ring buffer in memory + disk segments. The Raft log IS the UAL |
-| **Stored state** | What the log's entries add up to: keys, queues, streams, series, runs. Kept in memory and rebuilt from the log at start |
+| **Stored state** | What the log's entries add up to: keys, queues, streams, series, runs. Kept in memory and rebuilt at start: from the log, or with `snapshots = "on"` from a snapshot and the log after it |
 
 ### Storage: "Log is Data"
 

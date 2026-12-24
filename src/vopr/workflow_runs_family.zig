@@ -206,7 +206,7 @@ pub const WorkflowRuns = struct {
         /// The stamp its start applied at: its incarnation.
         created_ns: u64,
         completed_ms: i64 = 0,
-        output: ?usize = null,
+        output: ?[]const u8 = null,
         hist_next: u64,
         /// The start's event, at seq 0.
         started: usize,
@@ -214,7 +214,7 @@ pub const WorkflowRuns = struct {
         rev: u64 = 0,
         /// The seq of a cancel's event, at `completed_ms`.
         ended_at: ?u64 = null,
-        outs: [STEPS.len]?usize = @splat(null),
+        outs: [STEPS.len]?OutL = @splat(null),
         step: ?usize = null,
         wait: WaitL = .{},
         progress: []const u8 = "",
@@ -229,6 +229,7 @@ pub const WorkflowRuns = struct {
         /// or a signal's. More than a run's pending chunk ever holds.
         hist: [HIST_RING]HistL = undefined,
     };
+    const OutL = struct { outcome: []const u8, output: []const u8 };
     const SigL = struct { type: usize, payload: usize, seq: u64, at_ms: i64 };
     const HIST_RING = 256;
     comptime {
@@ -293,6 +294,10 @@ pub const WorkflowRuns = struct {
         workflow_mismatch,
         /// A step or cancel for an earlier incarnation of its workflow.
         stale_incarnation,
+        /// A step keeping its run's call's result as its step's output.
+        result_kept,
+        /// One taking the result of a call gone, or that didn't complete.
+        result_refused,
         /// An admitted start's rate bucket, stored as given.
         rate_stored,
     };
@@ -522,7 +527,7 @@ pub const WorkflowRuns = struct {
 
     /// `run` ended `status`: no longer counted, its wait gone, and a
     /// child's parent told, in `want.sends[at]`.
-    fn endL(l: *Ledger, r: usize, run: *RunL, status: RunStatus, output: ?usize, back: PaceL, stamp_ms: i64, want: *Want, at: usize) void {
+    fn endL(l: *Ledger, r: usize, run: *RunL, status: RunStatus, output: ?[]const u8, back: PaceL, stamp_ms: i64, want: *Want, at: usize) void {
         run.status = status;
         run.completed_ms = stamp_ms;
         run.output = output;
@@ -536,7 +541,7 @@ pub const WorkflowRuns = struct {
         run.woken_rev = null;
         if (l.per_def[run.wf]) |*per| per.active -|= 1;
         if (l.parents[r]) |f| {
-            want.sends[at] = .{ .entry_type = .call_done, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .done = doneOf(status), .result = if (output) |o| OUTPUTS[o] else "", .pace = back };
+            want.sends[at] = .{ .entry_type = .call_done, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .done = doneOf(status), .result = output orelse "", .pace = back };
             l.parents[r] = null;
         }
     }
@@ -651,10 +656,19 @@ pub const WorkflowRuns = struct {
                         if (leaves and ends == null and st.settles.len == 0) return refuse(.step, "it leaves its run's call without taking its end");
                         const so = slotOwner(run.wf);
                         var settled: ?usize = null;
+                        var result: ?struct { step: usize, out: OutL } = null;
                         if (st.settles.len > 0) {
                             if (run.wait.wait != .call or !std.mem.eql(u8, run.wait.on, st.settles)) return refuse(.step, "it takes the end of a call its run doesn't wait on");
                             if (st.caller_slot != slotOf(NAMES[run.wf])) return null;
                             const c = indexOf(&CALLEES, st.settles) orelse return null;
+                            if (st.takes_result) {
+                                const call = l.calls[so][c] orelse return refuseAs(.step, "it takes the result of a call that is gone", .result_refused);
+                                if (call.state != .done or call.status != @backingInt(ae.DoneStatus.completed)) return refuseAs(.step, "it takes the result of a call that didn't complete", .result_refused);
+                                result = .{ .step = call.step, .out = .{
+                                    .outcome = if (call.outcome.len == 0) "success" else call.outcome,
+                                    .output = if (call.result.len == 0) "{}" else call.result,
+                                } };
+                            }
                             if (l.calls[so][c]) |call| switch (call.state) {
                                 .sent, .started => return refuse(.step, "it takes its run's call's end before the call has one"),
                                 .done, .refused, .no_action, .over_budget, .over_quota => {},
@@ -704,9 +718,19 @@ pub const WorkflowRuns = struct {
                             run.hist[run.hist_next % HIST_RING] = .{ .kind = .step };
                             run.hist_next += 1;
                         }
+                        // Its own outputs, then the result it takes, over
+                        // what it kept before. Each step's output as a run
+                        // ending here may name it: its own comes first.
+                        if (result) |res| {
+                            run.outs[res.step] = res.out;
+                            want.classes.insert(.result_kept);
+                        }
                         var outs = st.outputs.iterator();
                         while (outs.next() catch return null) |o| {
-                            run.outs[indexOf(&STEPS, o.step) orelse return null] = indexOf(&OUTCOMES, o.outcome) orelse return null;
+                            const step = indexOf(&STEPS, o.step) orelse return null;
+                            // The call's result stands over the step's own.
+                            if (ends == null) if (result) |res| if (res.step == step) continue;
+                            run.outs[step] = .{ .outcome = static(&OUTCOMES, o.outcome) orelse return null, .output = static(&OUTPUTS, o.output) orelse return null };
                         }
                         run.rev += 1;
                         run.woken_rev = null;
@@ -723,7 +747,12 @@ pub const WorkflowRuns = struct {
                         run.progress = static(&PROGRESS, st.progress) orelse return null;
                         run.status = if (st.wait == .none) .running else .waiting;
                         if (ends) |s| {
-                            const output: ?usize = if (st.has_output) indexOf(&OUTPUTS, st.output) orelse return null else null;
+                            const output: ?[]const u8 = switch (st.output_of) {
+                                .none => null,
+                                .value => static(&OUTPUTS, st.output) orelse return null,
+                                .input => INPUT,
+                                .step => if (run.outs[indexOf(&STEPS, st.output) orelse return null]) |o| o.output else null,
+                            };
                             endL(l, r, &run, s, output, .{ .tokens = st.end_tokens_milli, .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch, .reported = true }, stamp_ms, &want, sends);
                         }
                         l.runs[r] = run;
@@ -857,7 +886,7 @@ pub const WorkflowRuns = struct {
                             if (run.status == c.status) return want;
                             return refuse(.complete, "its run ended otherwise");
                         }
-                        const output: ?usize = if (c.output) |o| indexOf(&OUTPUTS, o) orelse return null else null;
+                        const output: ?[]const u8 = if (c.output) |o| static(&OUTPUTS, o) orelse return null else null;
                         run.ended_at = run.hist_next;
                         run.hist_next += 1;
                         endL(l, r, &run, c.status, output, .{ .tokens = c.end.tokens_milli, .paced_ms = c.end.paced_ms, .unpaced_ms = c.end.unpaced_ms, .in_stretch = c.end.in_stretch, .reported = true }, stamp_ms, &want, 0);
@@ -1403,7 +1432,7 @@ pub const WorkflowRuns = struct {
         if ((g.rev > 0) != run.stepped or g.rev != run.rev) return "whether a run's first step was taken is not the ledger's";
         if (g.created_at_ms != run.created_ms or g.completed_at_ms != run.completed_ms) return "a run's stamps are not the ledger's";
         if (!std.mem.eql(u8, g.idempotency_key, if (run.idem) |k| IDEMS[k] else "")) return "a run's idempotency key is not its start's";
-        if ((g.has_output != 0) != (run.output != null) or !std.mem.eql(u8, g.output, if (run.output) |o| OUTPUTS[o] else "")) return "a run's output is not its completion's";
+        if ((g.has_output != 0) != (run.output != null) or !std.mem.eql(u8, g.output, run.output orelse "")) return "a run's output is not its completion's";
         if (!std.mem.eql(u8, g.step, if (run.step) |s| STEPS[s] else "")) return "a run's step is not its last step's";
         const w = run.wait;
         if (g.wait != w.wait or g.wait_kind != w.kind or g.wait_slot != w.slot or !std.mem.eql(u8, g.wait_on, w.on) or
@@ -1473,14 +1502,16 @@ pub const WorkflowRuns = struct {
         }
         if (seq != run.hist_next) return "a run's pending history is missing events";
         var outs = rv.range(rm.OutFam, prefix);
-        var got_outs: [STEPS.len]?usize = @splat(null);
+        var kept: usize = 0;
         while (outs.next() catch return "a step output could not be read") |item| {
             const step = indexOf(&STEPS, item.key[prefix.len..]) orelse return "a step output under a step no step names";
-            const o = indexOf(&OUTCOMES, item.value.v.outcome) orelse return "a step's outcome is not its step's";
-            if (!std.mem.eql(u8, item.value.v.output, OUTPUTS[o])) return "a step's output is not its step's";
-            got_outs[step] = o;
+            const o = run.outs[step] orelse return "a run's step outputs are not its steps'";
+            if (!std.mem.eql(u8, item.value.v.outcome, o.outcome)) return "a step's outcome is not its step's";
+            if (!std.mem.eql(u8, item.value.v.output, o.output)) return "a step's output is not its step's";
+            kept += 1;
         }
-        if (!std.mem.eql(?usize, &got_outs, &run.outs)) return "a run's step outputs are not its steps'";
+        for (run.outs) |o| kept -%= @intFromBool(o != null);
+        if (kept != 0) return "a run's step outputs are not its steps'";
         return null;
     }
 
@@ -1499,8 +1530,9 @@ pub const Made = struct { entry_type: EntryType, payload: []const u8 };
 /// at a run's rev (some at one another leader moved past, some carrying
 /// enough events that a run's history passes what it keeps, some waiting
 /// or calling, some taking a call's end before it has one), child calls
-/// and refusals, a call's answers, and cancels of runs it holds.
-pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
+/// and refusals, a call's answers, and cancels of runs it holds. `store` is
+/// the leader's, for how near its share it stands.
+pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store_mod.Store) ?Made {
     const l = &leader.ledger;
     // The runs as the leader holds them, so most entries find what they
     // name: a free id for a start, a pending parent for its child's start,
@@ -1549,6 +1581,37 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
         const p = ae.RunsDelete.encodeInto(buf, .{ .ns = NS.int(), .owner = NAMES[w], .before_ms = before, .runs = .{ .bytes = list[0..at], .count = n }, .orphans = .{ .bytes = "", .count = 0 } }) catch return null;
         return .{ .entry_type = .workflow_runs_delete, .payload = p };
     }
+    // Under a share only, so no other draws from the stream move: near it, a
+    // step that leaves a run waiting on a signal, then that signal, which is
+    // taken past the share within the slack. Left to the draws below, a
+    // swarm seldom meets both at once: few runs start there.
+    if (nearShare(store)) {
+        var waits: Pick = .{};
+        var idle: Pick = .{};
+        var answered: Pick = .{};
+        for (live.ids[0..live.n]) |i| {
+            const run = l.runs[i].?;
+            if (callCompleted(l, run)) answered.add(i);
+            if (run.wait.wait == .signal and run.held_n < SIGNAL_BOUND) waits.add(i);
+            if (run.wait.wait == .none) idle.add(i);
+        }
+        if (waits.n > 0 and r.uintLessThan(u8, 100) < WAKE_NEAR_SHARE_PERCENT) {
+            const c = waits.at(r);
+            return signalOf(r, buf, &kb, c, l.runs[c].?.wait.on);
+        }
+        // Past its namespace's part the leader holds steps, as below. One
+        // that takes a completed call's result copies it, whatever the share.
+        if (answered.n > 0 and leader.quota_cap == null and r.uintLessThan(u8, 100) < TAKE_NEAR_SHARE_PERCENT) {
+            const c = answered.at(r);
+            const value = stepValue(r, buf[buf.len / 2 ..], c, l.runs[c].?, .{ .spare = true, .completed = true }) orelse return null;
+            return command(buf[0 .. buf.len / 2], .workflow_step, view_mod.idKey(&kb, NS, RUNS[c]) catch unreachable, value);
+        }
+        if (waits.n == 0 and idle.n > 0 and leader.quota_cap == null and r.uintLessThan(u8, 100) < WAKE_NEAR_SHARE_PERCENT) {
+            const c = idle.at(r);
+            const value = stepValue(r, buf[buf.len / 2 ..], c, l.runs[c].?, .{ .spare = true, .waits = true }) orelse return null;
+            return command(buf[0 .. buf.len / 2], .workflow_step, view_mod.idKey(&kb, NS, RUNS[c]) catch unreachable, value);
+        }
+    }
     const roll = r.uintLessThan(u8, 100);
     // The live run holding the most signals: pressed on until it holds as
     // many as it may, and mostly spared ending and taking meanwhile; once
@@ -1596,13 +1659,16 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
         }
         // Now and then a run waiting on a signal, or one a signal just woke:
         // a step decided from the wait may meet the moved rev.
+        // Or one whose call completed: a step may take its result.
         var waiting: Pick = .{};
+        var answered: Pick = .{};
         for (live.ids[0..live.n]) |i| {
             const run = l.runs[i].?;
             if (run.wait.wait == .signal or run.woken_rev == run.rev) waiting.add(i);
+            if (callCompleted(l, run)) answered.add(i);
         }
         const pick = r.uintLessThan(u8, 100);
-        const c = if (longest != null and pick < 25) longest.? else if (pick < 45) waiting.or_(r, 100, live.or_(r, 80, held.at(r))) else live.or_(r, 80, unstepped.or_(r, 30, held.at(r)));
+        const c = if (longest != null and pick < 25) longest.? else if (pick < 45) waiting.or_(r, 100, live.or_(r, 80, held.at(r))) else if (pick < 60) answered.or_(r, 100, live.or_(r, 80, held.at(r))) else live.or_(r, 80, unstepped.or_(r, 30, held.at(r)));
         // A run that took its one step past the part is held.
         if (leader.quota_cap != null and leader.held_stepped[c]) return null;
         const vb = buf[buf.len / 2 ..];
@@ -1614,7 +1680,7 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
             as.wf = g.wf;
             as.created_ns = g.created_ns;
         };
-        const value = stepValue(r, vb, c, as, spare) orelse return null;
+        const value = stepValue(r, vb, c, as, .{ .spare = spare, .completed = callCompleted(l, as) }) orelse return null;
         return command(buf[0 .. buf.len / 2], .workflow_step, view_mod.idKey(&kb, NS, RUNS[c]) catch unreachable, value);
     }
     // A call's answer, retry or clear: mostly of a call the leader holds.
@@ -1635,9 +1701,7 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
         if (l.runs[c]) |run| if (run.wait.wait == .signal and r.uintLessThan(u8, 100) < 60) {
             ty = run.wait.on;
         };
-        var sb: [64]u8 = undefined;
-        const value = rm.Signal.encodeInto(&sb, .{ .type = ty, .payload = SIG_PAYLOADS[r.uintLessThan(usize, SIG_PAYLOADS.len)] }) catch return null;
-        return command(buf, .workflow_signal, view_mod.idKey(&kb, NS, RUNS[c]) catch unreachable, value);
+        return signalOf(r, buf, &kb, c, ty);
     }
     // A completion names a run the leader holds, and its workflow.
     if (roll < 68 and held.n > 0) {
@@ -1712,6 +1776,27 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns) ?Made {
     return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at, rate));
 }
 
+/// How often an entry made near the share is a waiting run's own signal, or,
+/// when none waits, a step that leaves one waiting.
+const WAKE_NEAR_SHARE_PERCENT: u8 = 25;
+
+/// How often one is a step that takes a completed call's result, when a run
+/// waits on such a call.
+const TAKE_NEAR_SHARE_PERCENT: u8 = 25;
+
+/// Whether `store` has a share bound and is within about one signal of it.
+fn nearShare(store: *store_mod.Store) bool {
+    const b = settings.boundShare(.{ .store = store }) orelse return false;
+    return pool.useOf(store) +| 1024 > b.share_bytes;
+}
+
+/// A signal of type `ty` to run `c`.
+fn signalOf(r: std.Random, buf: []u8, kb: []u8, c: usize, ty: []const u8) ?Made {
+    var sb: [64]u8 = undefined;
+    const value = rm.Signal.encodeInto(&sb, .{ .type = ty, .payload = SIG_PAYLOADS[r.uintLessThan(usize, SIG_PAYLOADS.len)] }) catch return null;
+    return command(buf, .workflow_signal, view_mod.idKey(kb, NS, RUNS[c]) catch unreachable, value);
+}
+
 /// A callee's answer to a call (a reply or its end), its step's retry, or
 /// its clear: of a call the leader holds 80% of the time, a retry mostly of
 /// one no action took.
@@ -1750,7 +1835,7 @@ fn callAnswer(r: std.Random, buf: []u8, l: *const WorkflowRuns.Ledger) ?Made {
             .ns = NS.int(),
             .slot = slot,
             .run = run,
-            .status = statuses[r.uintLessThan(usize, statuses.len)],
+            .status = if (r.boolean()) .completed else statuses[r.uintLessThan(usize, statuses.len)],
             .outcome = DONE_OUTCOMES[r.uintLessThan(usize, DONE_OUTCOMES.len)],
             .result = RESULTS[r.uintLessThan(usize, RESULTS.len)],
             // Any pace: apply stores it as sent, never reads it.
@@ -1814,12 +1899,19 @@ fn samePlace(g: rm.PerDef.Value, want: ?WorkflowRuns.PlaceL) bool {
 /// now and then leaves it unsettled or takes another call's end (both
 /// refused). Any other run waits for nothing, a call, a signal or a timer,
 /// or ends.
-/// A `spare` step neither ends its run nor takes its signals.
-fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: bool) ?[]const u8 {
+fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, how: struct {
+    /// It neither ends its run nor takes its signals.
+    spare: bool = false,
+    /// The call its run waits on completed.
+    completed: bool = false,
+    /// It leaves its run, waiting for nothing now, waiting on a signal.
+    waits: bool = false,
+}) ?[]const u8 {
+    const spare = how.spare;
     const wf = NAMES[run.wf];
     // Long steps are rare, but likelier for a run already long: every
     // replica's checksums walk them all.
-    const long_percent: u8 = if (run.hist_next >= rm.MAX_STEP_EVENTS) 50 else 4;
+    const long_percent: u8 = if (run.hist_next >= 64) 50 else 4;
     const events: u32 = if (r.uintLessThan(u8, 100) < long_percent) r.intRangeAtMost(u32, 56, rm.MAX_STEP_EVENTS) else r.uintLessThan(u32, 4);
     var eb: [rm.MAX_STEP_EVENTS * 24]u8 = undefined;
     var ew: schema.Writer = .{ .buf = &eb };
@@ -1853,7 +1945,8 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: 
         .caller_slot = 0,
         .workflow = wf,
         .ends = 0,
-        .has_output = false,
+        .takes_result = false,
+        .output_of = .none,
         .output = "",
         .call = "",
         .end_paced_ms = r.int(u32),
@@ -1868,6 +1961,13 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: 
             // Its call's end, or another callee's (refused).
             value.settles = if (roll < 55) run.wait.on else CALLEES[r.uintLessThan(usize, CALLEES.len)];
             value.caller_slot = slotOf(wf);
+            // Its result too: refused when it has none.
+            value.takes_result = r.uintLessThan(u8, 100) < @as(u8, if (how.completed) 75 else 25);
+            // Now and then the run's last: its output may be that result.
+            if (!spare and r.uintLessThan(u8, 100) < 25) {
+                next = false;
+                endStep(r, &value);
+            }
         } else if (roll < 70) {
             setWait(&value, run.wait);
             next = false;
@@ -1895,7 +1995,7 @@ fn stepValue(r: std.Random, buf: []u8, c: usize, run: WorkflowRuns.RunL, spare: 
     value.takes = .{ .bytes = tw.written(), .count = takes };
     var cb: [256]u8 = undefined;
     if (next) {
-        const w = r.uintLessThan(u8, 100);
+        const w = if (how.waits) 30 else r.uintLessThan(u8, 100);
         if (w < 30) {
             const kind: ae.CallKind = if (r.boolean()) .action else .workflow;
             const callee = CALLEES[r.uintLessThan(usize, CALLEES.len)];
@@ -1934,11 +2034,22 @@ fn setWait(v: *rm.Step.Value, w: WorkflowRuns.WaitL) void {
     v.wait_timeout_to = w.timeout_to;
 }
 
+/// Whether `run` waits on a call that completed.
+fn callCompleted(l: *const WorkflowRuns.Ledger, run: WorkflowRuns.RunL) bool {
+    if (run.wait.wait != .call) return false;
+    const call = l.calls[run.wf][WorkflowRuns.indexOf(&CALLEES, run.wait.on) orelse return false] orelse return false;
+    return call.state == .done and call.status == @backingInt(ae.DoneStatus.completed);
+}
+
 /// The step ends its run, maybe with an output.
 fn endStep(r: std.Random, v: *rm.Step.Value) void {
     v.ends = @backingInt(ENDS[r.uintLessThan(usize, ENDS.len)]);
-    v.has_output = r.boolean();
-    if (v.has_output) v.output = OUTPUTS[r.uintLessThan(usize, OUTPUTS.len)];
+    v.output_of = r.enumValue(rm.OutputOf);
+    v.output = switch (v.output_of) {
+        .none, .input => "",
+        .value => OUTPUTS[r.uintLessThan(usize, OUTPUTS.len)],
+        .step => STEPS[r.uintLessThan(usize, STEPS.len)],
+    };
 }
 
 /// A deleted incarnation of run `c`'s id, another than the run's now.

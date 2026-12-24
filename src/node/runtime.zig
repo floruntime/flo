@@ -1520,7 +1520,7 @@ const ShardBoot = struct {
                     .access = self.access,
                     .async_flush_bound_ms = @as(u64, rt.config.async_flush_bound_seconds) * 1000,
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
-                    .snapshots = rt.config.snapshots == .write,
+                    .snapshots = rt.config.snapshots,
                     .request_receive_timeout_ms = rt.config.request_receive_timeout_ms,
                     .mint = .{ .allowed = i == 0 and self.shard0_role != .join, .node_id = self.cluster_node_id, .seed = if (i == 0) rt.config.admin_seed else null },
                 },
@@ -2204,8 +2204,10 @@ test "runtime: the per-address connection cap reaches the shared table, and 0 le
 }
 
 test "Runtime: a cluster member, first or joining, is refused snapshots; a server alone takes them, and any role takes off" {
-    try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.bootstrap, .write));
-    try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.join, .write));
-    try Runtime.snapshotsFit(.single, .write);
+    for ([_]@import("../config/server.zig").Snapshots{ .write, .on }) |how| {
+        try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.bootstrap, how));
+        try std.testing.expectError(error.SnapshotsNeedLoneNode, Runtime.snapshotsFit(.join, how));
+        try Runtime.snapshotsFit(.single, how);
+    }
     for ([_]shard_mod.ClusterRole{ .single, .bootstrap, .join }) |role| try Runtime.snapshotsFit(role, .off);
 }

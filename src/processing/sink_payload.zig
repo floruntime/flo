@@ -88,7 +88,7 @@ pub fn ts(buf: []u8, ns: NamespaceId, measurement: []const u8, field: []const u8
     // A non-UTF-8 tag can't come from a JSON record (one is dropped as not
     // JSON first), but the check stays for any other writer.
     if (ts_mod.tagSetProblem(tags)) |p| return .{ .refused = .{ .why = p.sinkText(buf) } };
-    var vb: [ts_mod.MAX_TAG_STRING + 512]u8 = undefined;
+    var vb: [ts_mod.MAX_WRITE_VALUE]u8 = undefined;
     const encoded = ts_mod.TsWriteValue.encode(&vb, .{ .value = value, .timestamp_ns = timestamp_ns, .field_name = field, .tags = tags }) orelse
         return .{ .refused = .{ .why = "ts write: field/tags too large" } };
     const e = entry_mod.buildCommandEntry(.ts_write, entry_mod.Flags.SINK, 0, 0, 0, ns, measurement, encoded, buf) orelse

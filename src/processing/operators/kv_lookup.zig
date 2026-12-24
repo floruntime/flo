@@ -21,10 +21,10 @@
 //!   - `"${$.account_id}"`            — no prefix at all
 //!   - `"user.${$.org}.${$.user_id}"` — composite multi-field key
 //!
-//! If any placeholder cannot be resolved (record is not valid JSON, or
-//! the field path does not exist), the operator applies its **miss policy**:
-//! in `filter` mode the record is dropped; in `enrich` mode it passes
-//! through unchanged.
+//! If no key can be made (the record is not valid JSON, has no string at a
+//! placeholder's path, or gives a key no KV holds: empty, or too long), in
+//! `filter` mode the record is skipped, counted with the reason; in `enrich`
+//! mode it passes through unchanged.
 //!
 //! ## YAML example
 //!
@@ -54,6 +54,7 @@ const context_mod = @import("../context.zig");
 const OperatorContext = context_mod.OperatorContext;
 const record_mod = @import("../record.zig");
 const ProcessingRecord = record_mod.ProcessingRecord;
+const MAX_KEY = @import("../../protocol/limits.zig").MAX_QUALIFIED_KEY;
 
 pub const Mode = enum {
     filter,
@@ -98,7 +99,7 @@ pub const KvLookupOperator = struct {
     lookup_ctx: ?*anyopaque = null,
 
     /// Scratch buffer for building the lookup key at runtime (avoids alloc per record).
-    key_buf: [1024]u8 = undefined,
+    key_buf: [MAX_KEY]u8 = undefined,
 
     const Self = @This();
 
@@ -148,7 +149,7 @@ pub const KvLookupOperator = struct {
                 // Find closing "}"
                 const end = std.mem.indexOfScalarPos(u8, owned_template, start + 2, '}') orelse {
                     // Malformed — treat rest as literal
-                    try parts_list.append(allocator, .{ .literal = owned_template[i..] });
+                    try parts_list.append(allocator, .{ .literal = owned_template[start..] });
                     try ranges_list.append(allocator, .{ .start = 0, .end = 0 });
                     break;
                 };
@@ -255,16 +256,18 @@ pub const KvLookupOperator = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
         // Build the lookup key from the template
-        const built = self.buildKey(rec.value, ctx.allocator) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            // One it can't read is a skip, counted, not a key that isn't
-            // there; an enrich passes it on as it is.
-            error.NotJson => return if (self.mode == .enrich) ctx.emit(rec) else ctx.skip("kv_lookup: the record isn't JSON its key template can read"),
-        };
-        const lookup_key = built orelse {
-            // Could not resolve template — filter drops, enrich passes through
+        const lookup_key = self.buildKey(rec.value, ctx.allocator) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // One it can't make a key from is a skip, counted, not a key
+            // that isn't there; an enrich passes it on as it is.
             if (self.mode == .enrich) return ctx.emit(rec);
-            return;
+            return ctx.skip(switch (err) {
+                error.OutOfMemory => unreachable,
+                error.NotJson => "kv_lookup: the record isn't JSON its key template can read",
+                error.NoField => "kv_lookup: the record has no string field its key template names",
+                error.KeyEmpty => "kv_lookup: the record's lookup key is empty",
+                error.KeyTooLong => std.fmt.comptimePrint("kv_lookup: the record's lookup key is longer than {d} bytes", .{MAX_KEY}),
+            });
         };
 
         // Perform the KV lookup
@@ -310,16 +313,30 @@ pub const KvLookupOperator = struct {
     // Template resolution
     // =========================================================================
 
-    /// Build the lookup key by resolving the template against the record value,
-    /// parsed once into `arena`. Null if any JSONPath placeholder cannot be
-    /// resolved; NotJson when the record can't be read at all.
-    fn buildKey(self: *Self, value: []const u8, arena: std.mem.Allocator) error{ OutOfMemory, NotJson }!?[]const u8 {
-        if (self.parts.len == 0) return null;
+    /// The least bytes a key of `template` takes: its literal parts, split
+    /// as `init` splits them; and whether that is all of it.
+    pub fn literalBytes(template: []const u8) struct { bytes: usize, whole: bool } {
+        var bytes: usize = 0;
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, template, i, "${")) |start| {
+            const end = std.mem.indexOfScalarPos(u8, template, start + 2, '}') orelse break;
+            bytes += start - i;
+            i = end + 1;
+        } else return .{ .bytes = bytes + template.len - i, .whole = i == 0 };
+        // An unclosed placeholder is a literal, with all before it.
+        return .{ .bytes = bytes + template.len - i, .whole = i == 0 };
+    }
 
+    /// Build the lookup key by resolving the template against the record value,
+    /// parsed once into `arena`. NoField if a JSONPath placeholder has no
+    /// string there, NotJson when the record can't be read at all. Never a
+    /// key no KV holds: an empty one, or one too long, which the KV's own
+    /// lookup takes for granted it is not given.
+    fn buildKey(self: *Self, value: []const u8, arena: std.mem.Allocator) error{ OutOfMemory, NotJson, NoField, KeyEmpty, KeyTooLong }![]const u8 {
         // Fast path: single literal part (no JSONPath resolution needed)
         if (self.parts.len == 1) {
             switch (self.parts[0]) {
-                .literal => |lit| return lit,
+                .literal => |lit| return if (lit.len > MAX_KEY) error.KeyTooLong else lit,
                 .json_path => {},
             }
         }
@@ -332,20 +349,20 @@ pub const KvLookupOperator = struct {
         for (self.parts) |part| {
             switch (part) {
                 .literal => |lit| {
-                    if (pos + lit.len > self.key_buf.len) return null;
+                    if (pos + lit.len > self.key_buf.len) return error.KeyTooLong;
                     @memcpy(self.key_buf[pos..][0..lit.len], lit);
                     pos += lit.len;
                 },
                 .json_path => |segments| {
-                    const resolved = resolveJsonPath(root, segments) orelse return null;
-                    if (pos + resolved.len > self.key_buf.len) return null;
+                    const resolved = resolveJsonPath(root, segments) orelse return error.NoField;
+                    if (pos + resolved.len > self.key_buf.len) return error.KeyTooLong;
                     @memcpy(self.key_buf[pos..][0..resolved.len], resolved);
                     pos += resolved.len;
                 },
             }
         }
 
-        return self.key_buf[0..pos];
+        return if (pos == 0) error.KeyEmpty else self.key_buf[0..pos];
     }
 
     /// Walk JSON object by segment path and return string value.
@@ -402,6 +419,22 @@ pub const KvLookupOperator = struct {
 // =============================================================================
 // Tests
 // =============================================================================
+
+test "KvLookupOperator — literalBytes counts the literal parts init makes" {
+    for ([_][]const u8{ "", "k", "a:${$.x}", "${$.x}", "a${$.x}b${$.y}cd", "a${$.x", "a${$.x}b${$.y", "${}", "}a${$.x}}" }) |template| {
+        var op = try KvLookupOperator.init(std.testing.allocator, "l", template, "default", .filter, "_kv");
+        defer op.deinit(std.testing.allocator);
+        var bytes: usize = 0;
+        var whole = true;
+        for (op.parts) |part| switch (part) {
+            .literal => |lit| bytes += lit.len,
+            .json_path => whole = false,
+        };
+        const got = KvLookupOperator.literalBytes(template);
+        try std.testing.expectEqual(bytes, got.bytes);
+        try std.testing.expectEqual(whole, got.whole);
+    }
+}
 
 test "KvLookupOperator — template parsing: simple prefix" {
     const allocator = std.testing.allocator;

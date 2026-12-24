@@ -19,12 +19,11 @@ If you're trying to understand why a KV put eventually lands on disk, or how a q
   - [KV Projection](#kv-projection)
   - [Queues](#queues)
   - [Stream Projection](#stream-projection)
-  - [Time-Series Projection](#time-series-projection)
+  - [Time Series](#time-series)
   - [Projection Router](#projection-router)
 - [Snapshots](#snapshots)
-  - [The Problem with RAM-Only State](#the-problem-with-ram-only-state)
-  - [Snapshot Format](#snapshot-format)
-  - [Lifecycle](#lifecycle)
+  - [On disk](#on-disk)
+  - [Starting from one](#starting-from-one)
   - [Crash Safety](#crash-safety)
 - [Recovery](#recovery)
 - [Directory Layout](#directory-layout)
@@ -178,65 +177,39 @@ The router holds no state of its own beyond those two marks.
 
 ## Snapshots
 
-### The Problem with RAM-Only State
+State lives in RAM, and a restart rebuilds it by replaying the log. A snapshot is a shard's state written to disk at one index of its log, so that a restart loads it and replays only what came after.
 
-Projections live in RAM. Without snapshots, the only way to rebuild projection state after a crash is to replay the entire UAL from the beginning. For a partition with millions of entries, that could take minutes.
-
-Worse, if the UAL has been compacted (old segments deleted because they're no longer needed for replication), and the snapshot was only in RAM, then the data those segments contained is simply gone. You can't replay entries you don't have, and you can't restore a snapshot that wasn't persisted.
-
-Persistent snapshots solve both problems: fast recovery (load snapshot + replay recent delta) and safe compaction (old segments can be deleted once the snapshot covers their entries).
-
-### Snapshot Format
-
-Each `.fsnap` file is a self-contained snapshot of all projection state at a specific UAL index:
-
-```
-┌─────────────────────────────────┐
-│ Header (64 bytes)               │
-│   magic: "FLO_SNP\0"           │
-│   version, partition_id         │
-│   ual_index (snapshot point)    │
-│   raft_term, timestamp          │
-│   section_count, total_size     │
-├─────────────────────────────────┤
-│ Section: KV (type=0x01)         │
-│   [section_header 12B]          │
-│   [serialized KV state]         │
-├─────────────────────────────────┤
-│ Section: Queue (type=0x02)      │
-│   [section_header 12B]          │
-│   [serialized Queue state]      │
-├─────────────────────────────────┤
-│ Section: Stream (type=0x04)     │
-│   [section_header 12B]          │
-│   [serialized Stream state]     │
-├─────────────────────────────────┤
-│ Section: TS (type=0x03)         │
-│   [section_header 12B]          │
-│   [serialized TS state]         │
-├─────────────────────────────────┤
-│ Footer (16 bytes)               │
-│   crc32c (of everything above)  │
-│   magic: "FLO_SNE"             │
-└─────────────────────────────────┘
+```toml
+[storage]
+snapshots = "off"
 ```
 
-The CRC covers the entire file from byte 0 through the end of the last section, so any corruption — partial writes, bit flips, truncated files — is caught on load.
+| Value | Writes snapshots | Starts from one |
+|---|---|---|
+| `off` (the default) | no | no |
+| `write` | yes | no: a restart replays the whole log |
+| `on` | yes | yes: the newest one that can be used |
 
-### Lifecycle
+Only a node that runs alone takes `write` or `on`.
 
-Snapshots are taken periodically (every N applied entries, configurable). The process:
+### On disk
 
-1. Record `snapshot_index = current applied_index`
-2. Serialize all four projections (KV, Queue, Stream, TS) into their section formats
-3. Build the `.fsnap` in memory using `SnapshotBuilder`
-4. Write to `snap-{index}-{timestamp}.fsnap.tmp`
-5. `fdatasync` the temp file
-6. Atomic rename: `.fsnap.tmp` → `.fsnap`
-7. Update `MANIFEST` (same atomic rename pattern)
-8. Old segments with indices ≤ `snapshot_index` can now be safely compacted
+A snapshot is a directory in the shard's own, `snapshots/<index>/`, holding numbered pieces and a `root`. The root names every piece with its length and checksum, and the log entry the snapshot was taken at. It is written last, once the pieces and the log through that entry are on disk: a directory without a root is one a crash cut short, and is never used. The shard keeps the two newest.
 
-The atomic rename in step 6 is the key safety property. If the process crashes at any point before step 6, the temp file is incomplete and the previous snapshot remains valid. If it crashes after step 6 but before step 7, the new snapshot file exists and can be discovered by scanning the directory.
+The log is kept in full. Snapshots make a restart shorter; they don't free the log's disk space.
+
+### Starting from one
+
+The shard takes the newest snapshot whose root, log entry and pieces all check out. One that doesn't is passed over for the one before it, and with none left the whole log is replayed. `/status` says which, under `snapshots.start`, with the reason for each one passed over.
+
+Two things are not passed over:
+
+- **A snapshot the log disagrees with.** One past the log's end, or taken of another entry than the log now holds, says the log lost writes it had. The shard goes offline rather than start without them. A snapshot past the end is looked for whatever `snapshots` is set to; another entry is seen only by a start with `on`, and only down to the first snapshot it can use. `flo server salvage` renames such a snapshot out of the way, and never deletes it. A salvage that undoes a repair, or may, does so to every snapshot of the shard, since one may hold the repair's effect. It may where a segment is missing or won't read, or a snapshot past the log's end says its tail is gone.
+- **A file that isn't the node's own.** A link, another owner, or a file other users can open stops a node that writes snapshots from starting. With `off` it is a warning, and `/status` says `"snapshots": {"unread": true}`. Every start looks at `snapshots/`, each snapshot's directory and its `root` file; only one with `on` reads a root or opens a piece, so only it finds a piece that isn't the node's own.
+
+The sealed segments at or below the snapshot aren't checked at such a start: damage there is found when something reads it. The segment still being written to always is.
+
+The data directory's permissions are what protect a snapshot. Its checksums find corruption; they are no proof against someone who can write to the directory.
 
 ### Crash Safety
 
@@ -244,8 +217,6 @@ The atomic rename in step 6 is the key safety property. If the process crashes a
 |---|---|---|
 | Crash during UAL append | The uncommitted entry | It wasn't acknowledged to the client |
 | Crash during snapshot write | The in-progress snapshot | Previous snapshot is still valid |
-| Crash after snapshot, before compaction | Nothing | Snapshot is valid; extra UAL entries are harmless |
-| Crash after compaction | Nothing | Snapshot covers all compacted entries |
 | Killed, or power loss, under `async_flush` | Up to about a second of acknowledged entries | Segments flush once a second; use `sync` durability where that isn't acceptable |
 
 ---
@@ -255,28 +226,22 @@ The atomic rename in step 6 is the key safety property. If the process crashes a
 When a node restarts, each partition recovers in this order:
 
 ```
-1. Load snapshot
-   ├─ Read MANIFEST → find latest .fsnap
-   ├─ Validate CRC
-   ├─ Deserialize KV, Queue, Stream, TS projections
-   └─ Set replay_from = snapshot's ual_index
+1. Open the log
+   ├─ Finish a cut a crash interrupted, and drop a torn tail
+   └─ List the segments
 
-2. Open UAL
-   ├─ Discover warm segment files on disk
-   └─ Rebuild segment index
+2. Load a snapshot (snapshots = "on")
+   └─ The newest that checks out, if there is one
 
-3. Replay UAL from snapshot_index + 1
-   ├─ Feed each entry through ProjectionRouter.apply()
-   └─ Same code path as normal operation
+3. Replay the log after it, or all of it
+   └─ Same apply code as normal operation
 
 4. Ready for traffic
 ```
 
-Step 3 is identical to the normal write path — the projections don't know or care whether they're processing a live entry or a replayed one. The idempotency guard in the router (`applied_index`) ensures replaying an already-applied entry is a no-op.
+Step 3 applies entries as the normal write path does: the projections don't know or care whether they're processing a live entry or a replayed one.
 
-If no snapshot exists (first boot, or snapshot was deleted), recovery replays the entire UAL from the first available segment. Slow, but correct.
-
-If the UAL has been compacted and there's no snapshot covering the compacted range... that data is gone. This is why snapshot persistence matters, and why compaction only happens after a successful snapshot.
+With no snapshot to start from, recovery replays the whole log. Slow, but correct.
 
 ---
 
@@ -287,12 +252,11 @@ If the UAL has been compacted and there's no snapshot covering the compacted ran
 ├── flo.lock                    # Held while a server uses the directory
 ├── SYSTEM                      # Shard and partition counts, checked at every boot
 ├── 00000/                      # One directory per shard
-│   ├── MANIFEST                # Names the latest snapshot
 │   ├── HARDSTATE               # Raft term and vote
 │   ├── segs/
 │   │   └── 0000000001.flseg    # Sealed log segments, named by first index
-│   └── snaps/
-│       └── {index}-{ts}.fsnap  # Snapshots
+│   └── snapshots/
+│       └── {index}/            # One snapshot: its pieces, and a root naming them
 └── 00001/
 ```
 
@@ -306,7 +270,7 @@ This document describes what's implemented. A few things from the design are pla
 
 - **B-tree disk spillover for KV** — currently the KV hash table is RAM-only. For datasets that exceed memory, a B-tree index with on-disk pages is planned.
 - **Queue message disk spillover** — same idea. For now, queue metadata lives entirely in memory.
-- **Chunked snapshot serialization** — large snapshots (>100 MB) should be serialized in chunks with Reactor yields between them, to avoid blocking Raft heartbeats. For typical partition sizes this isn't an issue, but it matters at scale.
+- **Snapshots without a pause** — a shard holds writes while it copies its state for a snapshot, for up to 2.5 seconds.
 - **Incremental snapshots** — instead of serializing all projection state every time, only serialize what changed since the last snapshot. Planned for when full snapshots become a bottleneck.
 - **entry_type_bitmap in segment sparse index** — allows O(1) filtering of segments that don't contain the entry type you're looking for (e.g., skip segments with no `stream_append` entries during a stream read).
 - **TS block compaction** — merging small `.floc` files into larger ones, and downsampling older data.

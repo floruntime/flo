@@ -180,7 +180,7 @@ const Job = struct {
         /// A piece read back before the root; `check` is the root job's.
         check: struct { check: *files.Check, number: u32 },
         /// Queued after its pieces' checks; frees `check`.
-        root: struct { bytes: []u8, check: *files.Check },
+        root: struct { bytes: []u8, check: *files.Check, no_good: []const u64 },
         drop: struct { from: u64, through: u64 },
         /// The directory of a snapshot that got no root, if it has none.
         drop_own: u64,
@@ -199,6 +199,7 @@ const Job = struct {
             },
             .check => |k| files.checkPiece(job.allocator, job.dir, k.check, k.number),
             .root => |r| put: {
+                r.check.no_good = r.no_good;
                 const put = files.putRoot(job.allocator, job.dir, r.check, r.bytes, .never);
                 job.above = r.check.above;
                 break :put put;
@@ -316,6 +317,9 @@ pub const Writer = struct {
     last_skip: LastSkip = .{},
     last_root: u64 = 0,
     last_root_ms: u64 = 0,
+    /// The snapshots this start found no good. The writer's own, unchanged
+    /// while it lives: a root's job reads it off the shard's thread.
+    no_good: []const u64 = &.{},
     bars_since_root: u64 = 0,
     /// The highest bar this process started a snapshot at: a cut below it
     /// has snapshots to delete.
@@ -344,6 +348,7 @@ pub const Writer = struct {
         self.freePool();
         self.pool.deinit(self.allocator);
         self.allocator.free(self.dir);
+        self.allocator.free(self.no_good);
     }
 
     /// The largest store a window is taken to manage at this node's rate.
@@ -789,7 +794,7 @@ pub const Writer = struct {
             return err;
         };
         // First, so it holds `check` and `bytes` from here; moved last below.
-        self.queue(snap.id, .{ .root = .{ .bytes = bytes, .check = check } }) catch |err| {
+        self.queue(snap.id, .{ .root = .{ .bytes = bytes, .check = check, .no_good = self.no_good } }) catch |err| {
             check.destroy(self.allocator);
             self.allocator.free(bytes);
             return err;

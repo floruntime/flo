@@ -88,3 +88,7 @@ snapshot-drops-family.json	snapshot_drops_family	--snapshots	-	snapshot_state	a 
 snapshot-stamp-unrestored.json	snapshot_stamp_unrestored	--snapshots	-	snapshot_state	a snapshot's applied stamp isn't that of the last entry applied below it
 snapshot-tail-repeats-one.json	snapshot_tail_repeats_one	--snapshots	-	stamp_order	boot replay found an entry stamped no later than the one before it
 snapshot-tail-skips-one.json	snapshot_tail_skips_one	--snapshots	-	crash	sim boot replay hit a durable-log gap
+workflow-result-not-copied.json	runs_result_not_copied	--workflows	-	workflow_run_rule	a step.s outcome is not its step.s
+workflow-result-under-next-step.json	runs_result_under_next_step	--workflows	-	workflow_run_rule	a step.s outcome is not its step.s
+workflow-result-of-any-call.json	runs_result_of_any_call	--workflows	-	workflow_run_rule	applied a step the ledger refuses: it takes the result of a call that didn.t complete
+workflow-output-skips-own.json	runs_output_skips_own	--workflows	-	workflow_run_rule	a run.s output is not its completion.s
