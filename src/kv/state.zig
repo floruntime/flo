@@ -74,6 +74,15 @@ pub const KvState = struct {
         return self.get(Key.init(&kb, ns, raw).stored);
     }
 
+    /// The bytes a search for a key of `len` bytes may read. The keys are a
+    /// tree: each level compares the whole key where the stored ones share
+    /// its start, and a random tree's path is seldom past twice the levels
+    /// of an even one.
+    pub fn searchBytes(self: *const KvState, len: usize) u64 {
+        const levels: u64 = std.math.log2_int(u64, self.store.family(machine.Values.ID).count + 1);
+        return (@import("../protocol/limits.zig").NAMESPACE_ID_BYTES + len) * (2 + 2 * levels);
+    }
+
     /// A key's versions, newest first, from below `before` (exclusive)
     /// when given.
     pub fn history(self: *const KvState, key: Key, before: ?u64) History {

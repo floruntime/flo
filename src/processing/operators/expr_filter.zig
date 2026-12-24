@@ -16,6 +16,8 @@
 //!   - `key_not_empty`               — key is non-empty
 //!   - `min_length:<n>`              — value length >= n
 //!
+//!   A `_contains` text is at most 256 bytes, as is one for `*=` or `!*=`.
+//!
 //!   JSON field — `json:<path><op><value>`:
 //!   - `json:<path>=<value>`         — field equals value
 //!   - `json:<path>!=<value>`        — field does not equal value
@@ -71,6 +73,7 @@ const context_mod = @import("../context.zig");
 const OperatorContext = context_mod.OperatorContext;
 const record_mod = @import("../record.zig");
 const ProcessingRecord = record_mod.ProcessingRecord;
+const Meter = @import("../record_memory.zig").Meter;
 
 pub const ExprFilterOperator = struct {
     name: []const u8,
@@ -134,6 +137,11 @@ pub const ExprFilterOperator = struct {
         value: []const u8,
     };
 
+    /// The longest text a condition searches for: a search can compare all of
+    /// it at every place in the record.
+    pub const MAX_SEARCH: usize = 256;
+    const SEARCH_TOO_LONG = std.fmt.comptimePrint("searches for at most {d} bytes", .{MAX_SEARCH});
+
     pub const ConditionError = error{InvalidCondition};
 
     /// Create an expression-based filter operator.
@@ -171,7 +179,8 @@ pub const ExprFilterOperator = struct {
 
     fn processElement(ptr: *anyopaque, rec: ProcessingRecord, ctx: *OperatorContext) !void {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        switch (try self.judge(rec, ctx.allocator)) {
+        var doc: Doc = .init(rec, ctx.scratch(), ctx.meter);
+        switch (try self.judgeWith(rec, &doc)) {
             .pass => return ctx.emit(rec),
             .fail => {},
             // A json: condition can't decide on a record it can't read:
@@ -199,10 +208,15 @@ pub const ExprFilterOperator = struct {
 
     /// The record, parsed once, when a json: part first asks for it, into
     /// `arena`; a parse that runs out of memory is an error, not a verdict.
-    const Doc = struct {
+    pub const Doc = struct {
         arena: std.mem.Allocator,
         text: []const u8,
+        meter: ?*Meter,
         state: union(enum) { unparsed, parsed: std.json.Value, bad } = .unparsed,
+
+        pub fn init(rec: ProcessingRecord, arena: std.mem.Allocator, meter: ?*Meter) Doc {
+            return .{ .arena = arena, .text = rec.value, .meter = meter };
+        }
 
         fn root(d: *Doc) error{OutOfMemory}!?std.json.Value {
             switch (d.state) {
@@ -224,13 +238,19 @@ pub const ExprFilterOperator = struct {
 
     /// One record against the condition, parsing it at most once, in `arena`.
     pub fn judge(self: *const Self, rec: ProcessingRecord, arena: std.mem.Allocator) error{OutOfMemory}!Verdict {
-        var doc: Doc = .{ .arena = arena, .text = rec.value };
+        var doc: Doc = .init(rec, arena, null);
+        return self.judgeWith(rec, &doc);
+    }
+
+    /// As `judge`, over a record other conditions are asked about too:
+    /// `doc` is parsed once for them all.
+    pub fn judgeWith(self: *const Self, rec: ProcessingRecord, doc: *Doc) error{OutOfMemory}!Verdict {
         return switch (self.parsed) {
-            .single => |*c| evaluateSingle(c, rec, &doc),
+            .single => |*c| evaluateSingle(c, rec, doc),
             // Every part is asked, so a record a json: part couldn't read is
             // counted whatever order the parts come in.
-            .or_expr => |*compound| combine(compound.items[0..compound.len], rec, &doc, true),
-            .and_expr => |*compound| combine(compound.items[0..compound.len], rec, &doc, false),
+            .or_expr => |*compound| combine(compound.items[0..compound.len], rec, doc, true),
+            .and_expr => |*compound| combine(compound.items[0..compound.len], rec, doc, false),
         };
     }
 
@@ -255,6 +275,7 @@ pub const ExprFilterOperator = struct {
     }
 
     fn evaluateSingle(cond: *const SingleCondition, rec: ProcessingRecord, doc: *Doc) error{OutOfMemory}!Verdict {
+        if (doc.meter) |m| try m.step(cost(cond, rec));
         const yes = switch (cond.*) {
             .value_contains => |substr| std.mem.indexOf(u8, rec.value, substr) != null,
             .key_contains => |substr| std.mem.indexOf(u8, rec.key, substr) != null,
@@ -267,6 +288,20 @@ pub const ExprFilterOperator = struct {
             .min_length => |n| rec.value.len >= n,
         };
         return if (yes) .pass else .fail;
+    }
+
+    /// The bytes one check reads. Every kind has its own line, so a new one
+    /// can't be added without saying what it costs: a definition can hold
+    /// thousands of conditions, and each is asked of every record.
+    fn cost(cond: *const SingleCondition, rec: ProcessingRecord) usize {
+        return switch (cond.*) {
+            .value_contains => |t| rec.value.len + t.len,
+            .key_contains => |t| rec.key.len + t.len,
+            .key_equals, .key_prefix, .value_prefix => |t| t.len,
+            .not_empty, .key_not_empty, .min_length => 0,
+            // And the field it finds (`evaluateJsonExpr`).
+            .json_expr => |e| e.path.len + e.value.len,
+        };
     }
 
     // =========================================================================
@@ -320,6 +355,7 @@ pub const ExprFilterOperator = struct {
         if (!known) return fail(why, "unknown condition");
         // An empty argument would match every record (every value contains "").
         if (arg.len == 0) return fail(why, "needs a value after the colon");
+        if (arg.len > MAX_SEARCH and std.mem.endsWith(u8, prefix, "_contains")) return fail(why, SEARCH_TOO_LONG);
         if (std.mem.eql(u8, prefix, "value_contains")) return .{ .value_contains = arg };
         if (std.mem.eql(u8, prefix, "key_contains")) return .{ .key_contains = arg };
         if (std.mem.eql(u8, prefix, "key_equals")) return .{ .key_equals = arg };
@@ -372,6 +408,7 @@ pub const ExprFilterOperator = struct {
                 if (value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0])
                     return fail(why, "a json: value is written without quotes");
                 switch (entry.op) {
+                    .contains, .not_contains => if (value.len > MAX_SEARCH) return fail(why, SEARCH_TOO_LONG),
                     .gt, .gte, .lt, .lte => if (!isPlainNumber(value)) return fail(why, "a json: >, >=, < or <= needs a finite decimal number"),
                     else => {},
                 }
@@ -409,6 +446,10 @@ pub const ExprFilterOperator = struct {
     fn evaluateJsonExpr(doc: *Doc, expr: JsonExpr) error{OutOfMemory}!Verdict {
         const root = (try doc.root()) orelse return .unreadable;
         const field = resolveJsonField(root, expr.path) orelse return .fail;
+        if (doc.meter) |m| switch (field) {
+            .string, .number_string => |t| try m.step(t.len),
+            else => {},
+        };
         const yes = switch (field) {
             .string => |s| evalStringOp(s, expr.op, expr.value),
             .integer => |n| return evalNumber(.{ .int = n }, expr.op, expr.value),
@@ -911,4 +952,47 @@ test "ExprFilterOperator — a numeric literal is read as strictly as the record
     try std.testing.expectEqual(ExprFilterOperator.Verdict.fail, try big.judge(ProcessingRecord.init("k", "{\"id\":170141183460469231731687303715884105726}", 0), a));
     const frac = try ExprFilterOperator.init("f", "json:id=9007199254740993.0");
     try std.testing.expectEqual(ExprFilterOperator.Verdict.pass, try frac.judge(ProcessingRecord.init("k", "{\"id\":9007199254740992}", 0), a));
+}
+
+test "ExprFilterOperator: a text to search for is at most 256 bytes, in every condition that searches" {
+    const at = comptime @import("stdx").repeat("a", ExprFilterOperator.MAX_SEARCH);
+    inline for (.{ "value_contains:", "key_contains:", "json:f*=", "json:f!*=", "not_empty AND json:f*=" }) |head| {
+        try std.testing.expectEqual(@as(?[]const u8, null), ExprFilterOperator.check(head ++ at));
+        try std.testing.expectEqualStrings("searches for at most 256 bytes", ExprFilterOperator.check(head ++ at ++ "a") orelse "accepted");
+    }
+    // One compared at one place may be longer.
+    inline for (.{ "key_equals:", "value_prefix:", "json:f=", "json:f^=" }) |head| {
+        try std.testing.expectEqual(@as(?[]const u8, null), ExprFilterOperator.check(head ++ at ++ "a"));
+    }
+}
+
+test "ExprFilterOperator: every kind of condition counts its check, and one that searches counts what it searches" {
+    const value = "{\"f\":\"" ++ comptime @import("stdx").repeat("x", 10_000) ++ "\"}";
+    const key = comptime @import("stdx").repeat("k", 5_000);
+    const Case = struct { cond: []const u8, least: u64 };
+    for ([_]Case{
+        .{ .cond = "value_contains:z", .least = 10_000 },
+        .{ .cond = "key_contains:z", .least = 5_000 },
+        .{ .cond = "json:f*=z", .least = 10_000 },
+        .{ .cond = "key_equals:z", .least = 64 },
+        .{ .cond = "key_prefix:z", .least = 64 },
+        .{ .cond = "value_prefix:z", .least = 64 },
+        .{ .cond = "not_empty", .least = 64 },
+        .{ .cond = "key_not_empty", .least = 64 },
+        .{ .cond = "min_length:3", .least = 64 },
+        .{ .cond = "json:absent=1", .least = 64 },
+        .{ .cond = "key_equals:z OR key_equals:y OR key_equals:x", .least = 3 * 64 },
+    }) |c| {
+        const op = try ExprFilterOperator.init("f", c.cond);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var meter: Meter = .{ .backing = std.testing.allocator, .limits = .{} };
+        const rec = ProcessingRecord.init(key, value, 0);
+        var doc: ExprFilterOperator.Doc = .init(rec, arena.allocator(), &meter);
+        _ = try op.judgeWith(rec, &doc);
+        try std.testing.expect(meter.work >= c.least);
+        const first = meter.work;
+        _ = try op.judgeWith(rec, &doc);
+        try std.testing.expectEqual(2 * first, meter.work);
+    }
 }

@@ -1209,7 +1209,7 @@ pub const Shard = struct {
             self_reserve = memory_budget.reserve(shard_count, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES);
             if (startupRefusal(mem.bytes, mem.source == .fallback, self_reserve)) |why| {
                 var mb: [96]u8 = undefined;
-                log.err("shard 0: {s}; host memory {s}, reserve {d} MiB over {d} shard(s) including a {d} MiB margin — run fewer shards or a smaller hot buffer", .{ why, mem.describe(&mb), self_reserve >> 20, shard_count, memory_budget.DEFAULT_MARGIN_BYTES >> 20 });
+                log.err("shard 0: {s}; host memory {s}, reserve {d} MiB over {d} shard(s) including a {d} MiB margin — run at most {d} shard(s), or a smaller hot buffer", .{ why, mem.describe(&mb), self_reserve >> 20, shard_count, memory_budget.DEFAULT_MARGIN_BYTES >> 20, memory_budget.shardsThatFit(mem.bytes, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES) });
                 return error.MemoryBudgetTooLow;
             }
             self_ram = mem.bytes;
@@ -13211,6 +13211,26 @@ test "memory budget: refuse to start when RAM leaves no budget, or no real figur
     try std.testing.expect(Shard.startupRefusal(16 * 1024 * 1024 * 1024, false, reserve) == null);
 }
 
+test "memory budget: small nodes start with some budget left, and one shard more than fits is refused" {
+    const margin = memory_budget.DEFAULT_MARGIN_BYTES;
+    const rings = memory_budget.ringBytesPerShard((@import("../config/tiered_log.zig").TieredLogConfig{}).hot_buffer_capacity);
+    const MiB = 1 << 20;
+    for ([_]struct { ram: u64, shards: u32 }{ .{ .ram = 512 * MiB, .shards = 1 }, .{ .ram = 2048 * MiB, .shards = 12 } }) |n| {
+        const held = memory_budget.reserve(n.shards, rings, margin);
+        try std.testing.expect(Shard.startupRefusal(n.ram, false, held) == null);
+        try std.testing.expect(n.ram - held >= 64 * MiB);
+        const fit: u32 = @intCast(memory_budget.shardsThatFit(n.ram, rings, margin));
+        try std.testing.expect(fit >= n.shards);
+        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(fit, rings, margin)) == null);
+        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(fit + 1, rings, margin)) != null);
+    }
+    // At the edge: the reserve alone leaves nothing, a byte more starts.
+    const three = memory_budget.reserve(3, rings, margin);
+    try std.testing.expectEqual(@as(u64, 2), memory_budget.shardsThatFit(three, rings, margin));
+    try std.testing.expectEqual(@as(u64, 3), memory_budget.shardsThatFit(three + 1, rings, margin));
+    try std.testing.expectEqual(@as(u64, 0), memory_budget.shardsThatFit(margin, rings, margin));
+}
+
 test "memory budget: the leader records the clean budget once it has moved, and not again" {
     const pipe_fds = try @import("stdx").io.pipe();
     defer _ = std.c.close(pipe_fds[0]);
@@ -20441,6 +20461,302 @@ test "Shard: a running sum out of memory is run again and counts each record onc
     try std.testing.expect(std.mem.indexOf(u8, last, "\"value\":6,\"count\":3") != null);
 }
 
+test "Shard: a record whose operators need more than one record may use is skipped once, with the reason, and the next is written" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    var target_buf: [24]u8 = undefined;
+    const target = try nameOn(a, .default, 0, "tlim", &target_buf);
+    const big = "{\"v\":\"" ++ comptime @import("stdx").repeat("x", 16 * 1024) ++ "\"}";
+    for ([_][]const u8{ "{\"v\":1}", big, "{\"v\":2}" }) |r| {
+        _ = try a.stream_handler.appendPayloadToStream(source, "default", r);
+        two.settle();
+    }
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var ybuf: [512]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: wide
+        \\sources:
+        \\  - name: src
+        \\    stream: {{ name: {s} }}
+        \\operators:
+        \\  - name: m
+        \\    type: map
+        \\    a: "$.v"
+        \\    b: "$.v"
+        \\    c: "$.v"
+        \\    d: "$.v"
+        \\    e: "$.v"
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: {s} }}
+    , .{ source, target });
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = a.processing_handler.pipelines.valueIterator();
+    const pipe = pit.next().?;
+    const h = a.processing_handler;
+    h.record_limits.bytes = 64 * 1024;
+    var metrics = MetricsRegistry.init(std.testing.allocator);
+    defer metrics.deinit();
+    a.setMetricsRegistry(&metrics);
+    for (0..4) |_| {
+        tickNow(a, pipe);
+        two.settle();
+        pumpChannels(&two);
+    }
+    try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    try std.testing.expectEqual(@as(u64, 2), pipe.records_out);
+    try std.testing.expectEqual(@as(usize, 2), streamRecords(a, target, "default"));
+    try std.testing.expectEqual(@as(u64, 0), h.memory_stalls);
+    const job = h.firstJob().?;
+    try std.testing.expectEqual(@as(u64, 1), job.drops);
+    try std.testing.expectEqual(@as(u64, 1), h.too_large);
+    try std.testing.expectEqual(@as(u64, 1), metrics.processing.records_dropped_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), metrics.processing.records_too_large_total.load(.monotonic));
+    try std.testing.expect(std.mem.indexOf(u8, job.last_drop, "its operators needed more than 64 KiB for this one record") != null);
+}
+
+test "Shard: a record many sinks read and none keep is stopped by what they read, once, and counts no sink's drop" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    // No number for any of them to write, so nothing is allocated or built.
+    var yb: [3072]u8 = undefined;
+    var yw: std.Io.Writer = .fixed(&yb);
+    for (0..64) |k| try yw.print("{s}  - name: s{d}\n    ts: {{measurement: m}}", .{ if (k == 0) "" else "\n", k });
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try sinkJob(&two, c, source, yw.buffered());
+    const h = a.processing_handler;
+    h.record_limits.work = 512 * 1024;
+    const big = "{\"t\":\"" ++ comptime @import("stdx").repeat("x", 16 * 1024) ++ "\"}";
+    for ([_][]const u8{ big, "{\"value\":1}" }) |r| {
+        _ = try a.stream_handler.appendPayloadToStream(source, "default", r);
+        two.settle();
+    }
+    for (0..3) |_| {
+        tickNow(a, pipe);
+        two.settle();
+        pumpChannels(&two);
+    }
+    try std.testing.expectEqual(@as(u64, 2), pipe.records_in);
+    try std.testing.expectEqual(@as(u64, 1), pipe.records_out);
+    const job = h.firstJob().?;
+    try std.testing.expectEqual(@as(u64, 1), job.drops);
+    try std.testing.expectEqual(@as(u64, 0), job.write_drops);
+    try std.testing.expect(std.mem.indexOf(u8, job.last_drop, "its operators and sinks read more than 512 KiB for this one record") != null);
+}
+
+test "Shard: what an output costs a sink that writes nothing counts: each field it looks for, a long shared key, and an output no sink takes" {
+    const items = "{\"items\":[{}" ++ comptime @import("stdx").repeat(",{}", 999) ++ "]}";
+    const sixty_four = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var y: []const u8 = "  - name: s\n    ts:\n      measurement: m\n      fields: {";
+        for (0..64) |k| y = y ++ std.fmt.comptimePrint("{s}f{d}: g{d}", .{ if (k == 0) "" else ", ", k, k });
+        break :blk y ++ "}";
+    };
+    // The record's key, whole in every output `flatmap` makes of it. No KV
+    // write takes a NUL.
+    const keyed = "{\"k\":\"\\u0000" ++ comptime @import("stdx").repeat("k", 4_000) ++ "\"," ++ items[1..];
+    const split = "operators:\n  - name: split\n    type: flatmap\n    array_field: \"$.items\"\n";
+    // One record: each of its keys is held against each of the 64 names.
+    var many: [32 << 10]u8 = undefined;
+    var mw: std.Io.Writer = .fixed(&many);
+    try mw.writeAll("{\"f\":1");
+    for (0..2_000) |k| try mw.print(",\"{d}\":1", .{k});
+    try mw.writeAll("}");
+    // Each with a limit at least twice what the rest of its record costs,
+    // and at most half of what this does.
+    const Case = struct { ops: []const u8, sink: []const u8, record: []const u8, work: u64 = 2 << 20 };
+    for ([_]Case{
+        .{ .ops = split, .sink = sixty_four, .record = items },
+        .{ .ops = "", .sink = sixty_four, .record = mw.buffered(), .work = 64 << 10 },
+        .{ .ops = "operators:\n  - name: by\n    type: keyby\n    key_expression: \"$.k\"\n" ++ split["operators:\n".len..], .sink = "  - name: s\n    kv: {}", .record = keyed },
+    }) |c| {
+        var two: TwoShards = undefined;
+        try two.init();
+        defer two.deinit();
+        const a = &two.shards[0];
+        for (&two.shards) |*s| s.wireHandlerShardPtrs();
+        var sbuf: [16]u8 = undefined;
+        const source = try keyOn(a, .default, 0, &sbuf);
+        const cl = try TestClient.open(a);
+        defer _ = std.c.close(cl.pair[1]);
+        var yb: [4096]u8 = undefined;
+        const pipe = try sinkJob(&two, cl, source, try std.fmt.bufPrint(&yb, "{s}\n{s}", .{ c.sink, c.ops }));
+        const h = a.processing_handler;
+        h.record_limits.work = c.work;
+        _ = try a.stream_handler.appendPayloadToStream(source, "default", c.record);
+        two.settle();
+        tickNow(a, pipe);
+        two.settle();
+        const job = h.firstJob().?;
+        try std.testing.expectEqual(@as(u64, 1), job.drops);
+        try std.testing.expect(std.mem.indexOf(u8, job.last_drop, "its operators and sinks read more than") != null);
+    }
+}
+
+test "Shard: a batch short of memory for a record's sinks, or to carry it over, reads it again: nothing lost, and each drop counted once" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    // Nine sinks each taking 63 KiB: one record fills over half an entry, so
+    // a second waits for the next batch. The tenth takes no such record.
+    const SINKS = 9;
+    var yb: [2048]u8 = undefined;
+    var yw: std.Io.Writer = .fixed(&yb);
+    for (0..SINKS) |k| try yw.print("  - name: s{d}\n    stream: {{ name: out{d} }}\n", .{ k, k });
+    try yw.writeAll("  - name: t\n    ts: { measurement: load, value_field: v }");
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try sinkJob(&two, c, source, yw.buffered());
+    const h = a.processing_handler;
+    // A page of nothing: the batch's own buffers are made.
+    tickNow(a, pipe);
+    two.settle();
+    const big = "{\"t\":\"" ++ comptime @import("stdx").repeat("x", 63 * 1024) ++ "\"}";
+    for (0..2) |_| {
+        _ = try a.stream_handler.appendPayloadToStream(source, "default", big);
+        two.settle();
+    }
+    const Clock = struct {
+        var ms: u64 = 1_000_000;
+        fn now() u64 {
+            return ms;
+        }
+    };
+    h.mono_ms = Clock.now;
+    const real = h.allocator;
+    // The read of the TS sink's fields can't be made: three tries.
+    var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    for (1..4) |n| {
+        h.allocator = failing.allocator();
+        tickNow(a, pipe);
+        h.allocator = real;
+        two.settle();
+        try std.testing.expectEqual(@as(u64, n), h.memory_stalls);
+        try std.testing.expectEqual(@as(u64, 0), pipe.records_in);
+        try std.testing.expectEqual(@as(u64, 0), h.firstJob().?.write_drops);
+        Clock.ms += 10_000;
+    }
+    try std.testing.expectEqual(@as(i64, 400), pipe.stall_wait_ms);
+    // Made now, but nothing after it: the first record goes, the second
+    // can't be carried and is read again.
+    failing = .init(real, .{ .fail_index = 1 });
+    h.allocator = failing.allocator();
+    tickNow(a, pipe);
+    h.allocator = real;
+    two.settle();
+    pumpChannels(&two);
+    try std.testing.expectEqual(@as(u64, 1), pipe.records_in);
+    try std.testing.expectEqual(@as(u64, 4), h.memory_stalls);
+    try std.testing.expectEqual(@as(i64, 100), pipe.stall_wait_ms);
+    Clock.ms += 10_000;
+    for (0..3) |_| {
+        tickNow(a, pipe);
+        two.settle();
+        pumpChannels(&two);
+        Clock.ms += 10_000;
+    }
+    h.mono_ms = @import("stdx").time.monotonicMs;
+    try std.testing.expectEqual(@as(u64, 2), pipe.records_in);
+    try std.testing.expectEqual(@as(u64, 2), h.firstJob().?.write_drops);
+    try std.testing.expectEqual(@as(i64, ProcessingHandler.NEVER_MS), pipe.stall_since_ms);
+    // A record carried over leaves no buffer behind once it is taken.
+    try std.testing.expectEqual(@as(usize, 0), pipe.carry.capacity);
+    const b = &two.shards[1];
+    for (0..SINKS) |k| {
+        var nb: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&nb, "out{d}", .{k});
+        try std.testing.expectEqual(@as(usize, 2), streamRecords(a, name, "default") + streamRecords(b, name, "default"));
+    }
+}
+
+test "Shard: a source read short of memory is a shortage, not the source's end: the wait grows until it is read, here or on another shard" {
+    for ([_]u16{ 0, 1 }) |owner| {
+        var two: TwoShards = undefined;
+        try two.init();
+        defer two.deinit();
+        const a = &two.shards[0];
+        for (&two.shards) |*s| s.wireHandlerShardPtrs();
+        const h = a.processing_handler;
+        h.mono_ms = PagingClock.read;
+        const from = &two.shards[owner];
+        var sbuf: [16]u8 = undefined;
+        // Not the job's own home stream, which is the first one on shard 0.
+        const source = if (owner == 1) try keyOn(from, .default, 1, &sbuf) else blk: {
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                const k = try std.fmt.bufPrint(&sbuf, "src-{d}", .{i});
+                if (h.sinkOwner(a, "default", k) == 0) break :blk k;
+            }
+        };
+        _ = try from.stream_handler.appendPayloadToStream(source, "default", "r0");
+        two.settle();
+        const c = try TestClient.open(a);
+        defer _ = std.c.close(c.pair[1]);
+        const pipe = try remoteSourceJob(&two, c, source, false, "elsewhere");
+        const sh = from.stream_handler;
+        const real = sh.allocator;
+        for ([_]i64{ 100, 200, 400 }, 1..) |wait, n| {
+            var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+            sh.allocator = failing.allocator();
+            tickNow(a, pipe);
+            two.settle();
+            sh.allocator = real;
+            try std.testing.expectEqual(@as(u64, n), h.memory_stalls);
+            try std.testing.expectEqual(wait, pipe.stall_wait_ms);
+            try std.testing.expectEqual(@as(u64, 0), pipe.records_in);
+            PagingClock.now += 10_000;
+        }
+        // An empty page that stopped at an append on disk leaves the wait as
+        // it is; one that is the source's end clears it.
+        if (owner == 1) for ([_]bool{ true, false }, [_]i64{ 400, 0 }) |on_disk, wait| {
+            tickNow(a, pipe);
+            var it = h.pipelines.iterator();
+            const key = while (it.next()) |e| {
+                if (e.value_ptr == pipe) break e.key_ptr.*;
+            } else unreachable;
+            const page_mod = @import("../processing/source_page.zig");
+            var page: page_mod.Page.Builder = .{ .on_disk = on_disk, .made_ns = sh.madeAt(.default, source).? };
+            try page.begin(std.testing.allocator, .{ .term = pipe.read_term, .seq = pipe.read_seq, .kind = .stream, .key = key, .namespace = "default", .source = source, .from_a = pipe.stream_cursor_ts, .from_b = pipe.stream_cursor_seq, .limit = 10 });
+            const bytes = try page.finish(std.testing.allocator, pipe.stream_cursor_ts, pipe.stream_cursor_seq, 0);
+            defer std.testing.allocator.free(bytes);
+            h.takeSourcePage(a, bytes);
+            _ = h.tickPipelines(a);
+            // Taken, not dropped: the pipeline read this stream.
+            try std.testing.expectEqual(page.made_ns, pipe.stream_made);
+            try std.testing.expectEqual(wait, pipe.stall_wait_ms);
+            // The first page's batch names the stream in the logged cursor;
+            // no other page is taken until it applies.
+            _ = a.applyCommitted();
+            PagingClock.now += 10_000;
+        };
+        for (0..3) |_| {
+            tickNow(a, pipe);
+            two.settle();
+            PagingClock.now += 10_000;
+        }
+        try std.testing.expectEqual(@as(u64, 1), pipe.records_in);
+        try std.testing.expectEqual(@as(i64, ProcessingHandler.NEVER_MS), pipe.stall_since_ms);
+    }
+}
+
 test "Shard: a job's processed count takes each record once, across batches not logged, logged, and refused" {
     var two: TwoShards = undefined;
     try two.init();
@@ -26246,6 +26562,7 @@ test "Shard: a pipeline's read that stops before an append being read back from 
     defer r.deinit(c.shard.stream_handler.allocator);
     try std.testing.expectEqual(@as(usize, 0), r.payloads.len);
     try std.testing.expect(!r.more);
+    try std.testing.expect(r.short == .disk);
 }
 
 test "Shard: a cold group read delivers only what its reply carries" {
@@ -47209,6 +47526,31 @@ test "Shard: an owner that doesn't serve reads says so, the trigger's cursor sta
     r.ready_index = r.last_applied;
     t.round();
     try std.testing.expectEqual(@as(usize, 3), t.runs());
+}
+
+test "Shard: an owner short of memory for a trigger's page says so, the trigger's cursor stays, and a later ask reads it all" {
+    var t: TriggerPair = .{};
+    try t.init();
+    defer t.deinit();
+    try t.append(3);
+    const sh = t.two.shards[1].stream_handler;
+    const real = sh.allocator;
+    var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    sh.allocator = failing.allocator();
+    t.ask();
+    t.two.settle();
+    sh.allocator = real;
+    try std.testing.expect(failing.has_induced_failure);
+    // Refused, not an empty page: that one would have named the stream.
+    try std.testing.expectEqual(@as(?u64, null), t.trigger().stream_made_ns);
+    try std.testing.expect(t.trigger().page == null);
+    try std.testing.expectEqual(@as(u64, 0), t.trigger().read_seq);
+    try std.testing.expectEqual(@as(u64, 0), t.trigger().line_id);
+    try std.testing.expectEqual(@as(usize, 0), t.runs());
+    try std.testing.expectEqual(@as(u64, 0), t.cursor().timestamp_ms);
+    t.round();
+    try std.testing.expectEqual(@as(usize, 3), t.runs());
+    try std.testing.expect(t.cursor().eql(try t.lastId()));
 }
 
 test "Shard: a trigger's page is dropped after a term change, a moved cursor or a disable, and read again from the cursor" {

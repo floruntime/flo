@@ -49,6 +49,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const path_segments = @import("path_segments.zig");
+const Meter = @import("../record_memory.zig").Meter;
 const Operator = @import("../operator.zig").Operator;
 const context_mod = @import("../context.zig");
 const OperatorContext = context_mod.OperatorContext;
@@ -76,8 +78,9 @@ const TemplatePart = union(enum) {
 };
 
 /// Callback signature used to perform the actual KV get.
-/// Accepts namespace + key, returns value or null.
-pub const KvLookupFn = *const fn (ctx: *anyopaque, namespace: []const u8, key: []const u8) ?[]const u8;
+/// Accepts namespace + key, returns value or null. It counts what its search
+/// reads on `meter` before it searches: only it knows how many keys there are.
+pub const KvLookupFn = *const fn (ctx: *anyopaque, namespace: []const u8, key: []const u8, meter: ?*Meter) error{OutOfMemory}!?[]const u8;
 
 pub const KvLookupOperator = struct {
     name: []const u8,
@@ -256,7 +259,7 @@ pub const KvLookupOperator = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
         // Build the lookup key from the template
-        const lookup_key = self.buildKey(rec.value, ctx.allocator) catch |err| {
+        const lookup_key = self.buildKey(rec.value, ctx.scratch(), ctx.meter) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             // One it can't make a key from is a skip, counted, not a key
             // that isn't there; an enrich passes it on as it is.
@@ -276,7 +279,8 @@ pub const KvLookupOperator = struct {
             if (self.mode == .enrich) try ctx.emit(rec);
             return;
         };
-        const kv_value = lookup_fn(self.lookup_ctx.?, self.namespace, lookup_key);
+        const kv_value = try lookup_fn(self.lookup_ctx.?, self.namespace, lookup_key, ctx.meter);
+        try ctx.step(if (kv_value) |v| v.len else 0);
 
         switch (self.mode) {
             .filter => {
@@ -288,8 +292,11 @@ pub const KvLookupOperator = struct {
             .enrich => {
                 if (kv_value) |val| {
                     // Build enriched JSON: add the KV value as a field
-                    const enriched = self.enrichRecord(ctx.allocator, rec.value, val) catch {
-                        // Enrichment failed — pass through unchanged
+                    const enriched = self.enrichRecord(ctx, rec.value, val) catch |err| {
+                        // Out of memory is no reason to write the record
+                        // without its value.
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        // Not a JSON object — pass through unchanged
                         try ctx.emit(rec);
                         return;
                     };
@@ -332,7 +339,7 @@ pub const KvLookupOperator = struct {
     /// string there, NotJson when the record can't be read at all. Never a
     /// key no KV holds: an empty one, or one too long, which the KV's own
     /// lookup takes for granted it is not given.
-    fn buildKey(self: *Self, value: []const u8, arena: std.mem.Allocator) error{ OutOfMemory, NotJson, NoField, KeyEmpty, KeyTooLong }![]const u8 {
+    fn buildKey(self: *Self, value: []const u8, arena: std.mem.Allocator, meter: ?*Meter) error{ OutOfMemory, NotJson, NoField, KeyEmpty, KeyTooLong }![]const u8 {
         // Fast path: single literal part (no JSONPath resolution needed)
         if (self.parts.len == 1) {
             switch (self.parts[0]) {
@@ -354,7 +361,7 @@ pub const KvLookupOperator = struct {
                     pos += lit.len;
                 },
                 .json_path => |segments| {
-                    const resolved = resolveJsonPath(root, segments) orelse return error.NoField;
+                    const resolved = try resolveJsonPath(meter, root, segments) orelse return error.NoField;
                     if (pos + resolved.len > self.key_buf.len) return error.KeyTooLong;
                     @memcpy(self.key_buf[pos..][0..resolved.len], resolved);
                     pos += resolved.len;
@@ -366,13 +373,8 @@ pub const KvLookupOperator = struct {
     }
 
     /// Walk JSON object by segment path and return string value.
-    fn resolveJsonPath(root: std.json.Value, segments: []const []const u8) ?[]const u8 {
-        var current = root;
-        for (segments) |seg| {
-            if (current != .object) return null;
-            current = current.object.get(seg) orelse return null;
-        }
-        return switch (current) {
+    fn resolveJsonPath(meter: ?*Meter, root: std.json.Value, segments: []const []const u8) error{OutOfMemory}!?[]const u8 {
+        return switch (try path_segments.find(meter, root, segments) orelse return null) {
             .string => |s| s,
             else => null,
         };
@@ -381,27 +383,29 @@ pub const KvLookupOperator = struct {
     /// The record with the KV value added as `enrich_field`. The record must
     /// be a JSON object. A KV value that is a JSON object or array is added as
     /// that value; any other is added as a JSON string.
-    fn enrichRecord(self: *const Self, allocator: Allocator, record_value: []const u8, kv_value: []const u8) ![]const u8 {
+    fn enrichRecord(self: *const Self, ctx: *OperatorContext, record_value: []const u8, kv_value: []const u8) ![]const u8 {
+        const scratch = ctx.scratch();
         const body = std.mem.trim(u8, record_value, " \t\n\r");
-        if (body.len < 2 or body[0] != '{' or !try std.json.validate(allocator, body)) return error.NotAnObject;
+        if (body.len < 2 or body[0] != '{' or !try std.json.validate(scratch, body)) return error.NotAnObject;
         const inside = std.mem.trim(u8, body[1 .. body.len - 1], " \t\n\r");
 
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        errdefer out.deinit();
+        // Room for both and the field, so it grows only for a value written
+        // as a string with escapes.
+        var out: std.Io.Writer.Allocating = try .initCapacity(scratch, body.len + kv_value.len + self.enrich_field.len + 8);
         const w = &out.writer;
         w.writeAll(body[0 .. body.len - 1]) catch return error.OutOfMemory;
         if (inside.len > 0) w.writeByte(',') catch return error.OutOfMemory;
         std.json.Stringify.value(self.enrich_field, .{}, w) catch return error.OutOfMemory;
         w.writeByte(':') catch return error.OutOfMemory;
         const trimmed = std.mem.trim(u8, kv_value, " \t\n\r");
-        const is_json = trimmed.len >= 2 and (trimmed[0] == '{' or trimmed[0] == '[') and try std.json.validate(allocator, trimmed);
+        const is_json = trimmed.len >= 2 and (trimmed[0] == '{' or trimmed[0] == '[') and try std.json.validate(scratch, trimmed);
         if (is_json) {
             w.writeAll(trimmed) catch return error.OutOfMemory;
         } else {
             std.json.Stringify.value(kv_value, .{}, w) catch return error.OutOfMemory;
         }
         w.writeByte('}') catch return error.OutOfMemory;
-        return out.toOwnedSlice();
+        return ctx.allocator.dupe(u8, out.written());
     }
 
     // =========================================================================
@@ -412,7 +416,7 @@ pub const KvLookupOperator = struct {
     pub fn buildKeyForTest(self: *Self, value: []const u8) ?[]const u8 {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        return self.buildKey(value, arena.allocator()) catch null;
+        return self.buildKey(value, arena.allocator(), null) catch null;
     }
 };
 
@@ -558,7 +562,7 @@ test "KvLookupOperator — filter mode with stub lookup fn" {
     // Stub KV store using a simple HashMap
     const StubKv = struct {
         map: std.StringHashMapUnmanaged([]const u8) = .{},
-        fn lookup(ctx_ptr: *anyopaque, _: []const u8, key: []const u8) ?[]const u8 {
+        fn lookup(ctx_ptr: *anyopaque, _: []const u8, key: []const u8, _: ?*Meter) error{OutOfMemory}!?[]const u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
             return self.map.get(key);
         }
@@ -642,7 +646,7 @@ test "KvLookupOperator — enrich output is JSON for any KV value" {
 
     const StubKv = struct {
         value: []const u8,
-        fn lookup(ctx_ptr: *anyopaque, _: []const u8, _: []const u8) ?[]const u8 {
+        fn lookup(ctx_ptr: *anyopaque, _: []const u8, _: []const u8, _: ?*Meter) error{OutOfMemory}!?[]const u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
             return self.value;
         }

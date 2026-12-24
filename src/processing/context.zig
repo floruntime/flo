@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const OutputCollector = @import("collector.zig").OutputCollector;
 const record_mod = @import("record.zig");
 const ProcessingRecord = record_mod.ProcessingRecord;
+const Meter = @import("record_memory.zig").Meter;
 
 // =============================================================================
 // OperatorMetrics - Per-operator counters
@@ -56,6 +57,13 @@ pub const OperatorContext = struct {
     /// An operator frees nothing it emits, and keeps nothing from here
     /// past this call (its own state uses its own allocator).
     allocator: Allocator,
+    /// What an operator works in: emptied after each call, so nothing it
+    /// emits may point here. Null, in an operator's own tests: `allocator`.
+    working: ?Allocator = null,
+    /// Counts what the source record in hand holds and the work it causes.
+    /// Both allocators count in it; an operator tells it only of what it
+    /// keeps past the call, and of what it reads beside its record.
+    meter: ?*Meter = null,
     /// Current processing time (wall clock, milliseconds)
     current_processing_time_ms: i64,
     /// Operator name (for logging/debugging)
@@ -72,6 +80,24 @@ pub const OperatorContext = struct {
     pub fn skip(self: *OperatorContext, why: []const u8) error{RecordSkipped} {
         self.skipped = why;
         return error.RecordSkipped;
+    }
+
+    /// Memory for this call alone: a parsed record, an output being built.
+    pub fn scratch(self: *const OperatorContext) Allocator {
+        return self.working orelse self.allocator;
+    }
+
+    /// Counts `n` bytes an operator is about to keep past the record, from
+    /// its own allocator, against what the record may hold.
+    pub fn hold(self: *OperatorContext, n: usize) error{OutOfMemory}!void {
+        if (self.meter) |m| try m.hold(n);
+    }
+
+    /// Counts one step that reads `bytes` beside the record itself, as a
+    /// value looked up. A step for each thing a record or a definition can
+    /// hold many of: past the limit it fails, and so ends the loop.
+    pub fn step(self: *OperatorContext, bytes: usize) error{OutOfMemory}!void {
+        if (self.meter) |m| try m.step(bytes);
     }
 
     /// Convenience: emit a record downstream

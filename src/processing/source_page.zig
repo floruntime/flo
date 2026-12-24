@@ -23,6 +23,8 @@ pub const Status = enum(u8) {
     not_ready,
     /// The owner has no such stream (never made, or deleted).
     no_stream,
+    /// The owner had no memory to read or answer with.
+    no_memory,
 };
 
 /// Most points one TS page carries; each is 26 bytes and its tag string.
@@ -142,7 +144,8 @@ pub const TsPoint = struct { timestamp_ns: u64, ual: u64, value: f64, tags: []co
 /// [source][from_a u64][from_b u64][status u8][made_ns u64][ns u32][last_a u64]
 /// [last_b u64][late u64][more u8][count u32]` then each
 /// stream record `[ms u64][seq u64][len u32][payload]` or TS point
-/// `[ns u64][ual u64][value u64][tags len u16][tags]`.
+/// `[ns u64][ual u64][value u64][tags len u16][tags]`. The byte `more` is
+/// 1 for `more`, 2 for `on_disk`.
 pub const Page = struct {
     term: u64,
     seq: u64,
@@ -171,8 +174,11 @@ pub const Page = struct {
     /// reports against (`lateEdgeFor`); 0 for a stream.
     late: u64,
     /// Stream: the source holds more past `last` than the page took
-    /// (`PayloadRead.more`). Anything but 1 is the end.
+    /// (`PayloadRead.more`).
     more: bool = false,
+    /// Stream: the read stopped before an append being read back from disk.
+    /// Neither this nor `more`: the source's end.
+    on_disk: bool = false,
     count: u32,
     items: []const u8,
 
@@ -186,6 +192,7 @@ pub const Page = struct {
         made_ns: u64 = 0,
         ns: u32 = 0,
         more: bool = false,
+        on_disk: bool = false,
 
         pub fn begin(b: *Builder, allocator: Allocator, r: Read) !void {
             const w = &b.list;
@@ -241,7 +248,7 @@ pub const Page = struct {
             std.mem.writeInt(u64, s[b.last_at + 13 ..][0..8], last_a, .little);
             std.mem.writeInt(u64, s[b.last_at + 21 ..][0..8], last_b, .little);
             std.mem.writeInt(u64, s[b.last_at + 29 ..][0..8], late, .little);
-            s[b.last_at + 37] = @intFromBool(b.more);
+            s[b.last_at + 37] = if (b.more) 1 else if (b.on_disk) 2 else 0;
             std.mem.writeInt(u32, s[b.count_at..][0..4], b.count, .little);
             return b.list.toOwnedSlice(allocator);
         }
@@ -271,9 +278,9 @@ pub const Page = struct {
         const last_a = r.int(u64) orelse return null;
         const last_b = r.int(u64) orelse return null;
         const late = r.int(u64) orelse return null;
-        const more = (r.int(u8) orelse return null) == 1;
+        const rest = r.int(u8) orelse return null;
         const count = r.int(u32) orelse return null;
-        return .{ .term = term, .seq = seq, .kind = kind, .asker = asker, .key = key, .source = source, .from_a = from_a, .from_b = from_b, .status = status, .made_ns = made_ns, .ns = ns, .last_a = last_a, .last_b = last_b, .late = late, .more = more, .count = count, .items = bytes[r.at..] };
+        return .{ .term = term, .seq = seq, .kind = kind, .asker = asker, .key = key, .source = source, .from_a = from_a, .from_b = from_b, .status = status, .made_ns = made_ns, .ns = ns, .last_a = last_a, .last_b = last_b, .late = late, .more = rest == 1, .on_disk = rest == 2, .count = count, .items = bytes[r.at..] };
     }
 
     pub const Record = struct { ms: u64, seq: u64, payload: []const u8 };
@@ -320,11 +327,12 @@ pub const Records = struct {
 /// `through_ns`, in (time, position)
 /// order, into `out`. A page may end among points sharing a time: the
 /// next goes on from its last point's (time, position). The tag strings
-/// are the projection's, good until it next changes.
-pub fn readTsPage(ts: *ts_mod.TSProjection, ns: NamespaceId, measurement: []const u8, field: []const u8, tag_hash: u64, after: ts_mod.TSProjection.ReadAt, through_ns: u64, limit: usize, out: *[TS_PAGE_POINTS]TsPoint) usize {
+/// are the projection's, good until it next changes. Short of memory it
+/// says so: no points is the end of what there is.
+pub fn readTsPage(ts: *ts_mod.TSProjection, ns: NamespaceId, measurement: []const u8, field: []const u8, tag_hash: u64, after: ts_mod.TSProjection.ReadAt, through_ns: u64, limit: usize, out: *[TS_PAGE_POINTS]TsPoint) error{OutOfMemory}!usize {
     var buf: [TS_PAGE_POINTS]ts_mod.StoredPoint = undefined;
     const want = @min(limit, buf.len);
-    const n = ts.readAfter(ns, measurement, field, if (tag_hash != 0) tag_hash else null, after, through_ns, buf[0..want]) catch return 0;
+    const n = ts.readAfter(ns, measurement, field, if (tag_hash != 0) tag_hash else null, after, through_ns, buf[0..want]) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else 0;
     for (buf[0..n], out[0..n]) |p, *o| o.* = .{ .timestamp_ns = p.timestamp_ns, .ual = p.ual_index, .value = p.field_value, .tags = p.tags };
     return n;
 }
@@ -416,7 +424,7 @@ test "source read and page: fields come back as sent; a cut one doesn't decode" 
     try std.testing.expectEqual(@as(?[]Page.Record, null), (Page{ .term = 0, .seq = 0, .kind = .stream, .asker = .pipeline, .key = "", .source = "", .from_a = 0, .from_b = 0, .status = .ok, .made_ns = 0, .ns = 0, .last_a = 0, .last_b = 0, .late = 0, .count = 2, .items = page.items[0 .. page.items.len - 1] }).records(&recs));
 }
 
-test "Page: says whether the source holds more past it, and anything but 1 reads as its end" {
+test "Page: says whether the source holds more past it, or stopped at an append on disk, and anything else reads as its end" {
     const a = std.testing.allocator;
     var b: Page.Builder = .{ .more = true };
     defer b.deinit(a);
@@ -432,6 +440,7 @@ test "Page: says whether the source holds more past it, and anything but 1 reads
     for ([_]u8{ 0, 2, 0xff }) |v| {
         pb[at] = v;
         try std.testing.expect(!Page.decode(pb).?.more);
+        try std.testing.expectEqual(v == 2, Page.decode(pb).?.on_disk);
     }
     // A page cut before it doesn't decode: dropped, and asked again.
     try std.testing.expectEqual(@as(?Page, null), Page.decode(pb[0..at]));
@@ -451,7 +460,7 @@ test "readTsPage: pages may end among points sharing a time, and together read e
     var seen: [16]bool = @splat(false);
     var pages: usize = 0;
     while (true) : (pages += 1) {
-        const n = readTsPage(&ts, .default, "m", "v", 0, after, std.math.maxInt(u64), 4, &out);
+        const n = try readTsPage(&ts, .default, "m", "v", 0, after, std.math.maxInt(u64), 4, &out);
         if (n == 0) break;
         for (out[0..n]) |p| {
             try std.testing.expect(!seen[p.ual >> ts_machine.ORDINAL_BITS]);
@@ -473,7 +482,7 @@ test "readTsPage: one time with more points than a page is read across pages, no
     var after: ts_mod.TSProjection.ReadAt = .{ .ns = 0, .ual = 0 };
     var total: usize = 0;
     while (true) {
-        const n = readTsPage(&ts, .default, "m", "v", 0, after, std.math.maxInt(u64), TS_PAGE_POINTS, &out);
+        const n = try readTsPage(&ts, .default, "m", "v", 0, after, std.math.maxInt(u64), TS_PAGE_POINTS, &out);
         if (n == 0) break;
         total += n;
         after = .{ .ns = out[n - 1].timestamp_ns, .ual = out[n - 1].ual };
@@ -488,7 +497,7 @@ test "readTsPage: an earlier point in a series past the first is read first, how
     for (0..1200) |i| try ts.insert(.default, "m", "v", 1, 1000, i + 1, try std.fmt.bufPrint(&tbuf, "h={d}", .{i}));
     try ts.insert(.default, "m", "v", 2, 5, 5000, "h=early");
     var out: [TS_PAGE_POINTS]TsPoint = undefined;
-    const n = readTsPage(&ts, .default, "m", "v", 0, .{ .ns = 0, .ual = 0 }, std.math.maxInt(u64), 100, &out);
+    const n = try readTsPage(&ts, .default, "m", "v", 0, .{ .ns = 0, .ual = 0 }, std.math.maxInt(u64), 100, &out);
     try std.testing.expectEqual(@as(usize, 100), n);
     try std.testing.expectEqual(@as(u64, 5), out[0].timestamp_ns);
     try std.testing.expectEqualStrings("h=early", out[0].tags);

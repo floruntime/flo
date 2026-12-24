@@ -62,7 +62,31 @@ pub const JsonAggregateOperator = struct {
 
     // -- Per-key state --
 
-    groups: std.StringArrayHashMapUnmanaged(Group),
+    groups: std.ArrayHashMapUnmanaged([]const u8, Group, KeyContext, true),
+    keys: KeyContext,
+
+    /// Keys come from records, so where one lands mustn't be known outside:
+    /// a keyed hash, with a key of the table's own. The table's order is
+    /// never used, so the key changes nothing that is answered.
+    const KeyContext = struct {
+        key: [16]u8,
+
+        const SipHash = std.crypto.auth.siphash.SipHash64(1, 3);
+
+        fn random() KeyContext {
+            var c: KeyContext = undefined;
+            @import("stdx").io.instance().random(&c.key);
+            return c;
+        }
+
+        pub fn hash(c: KeyContext, key: []const u8) u32 {
+            return @truncate(SipHash.toInt(key, &c.key));
+        }
+
+        pub fn eql(_: KeyContext, a: []const u8, b: []const u8, _: usize) bool {
+            return std.mem.eql(u8, a, b);
+        }
+    };
 
     // =========================================================================
     // Types
@@ -156,7 +180,8 @@ pub const JsonAggregateOperator = struct {
             .function = function,
             .field_segments = segments,
             .window = window,
-            .groups = .{},
+            .groups = .empty,
+            .keys = .random(),
         };
     }
 
@@ -197,42 +222,58 @@ pub const JsonAggregateOperator = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
         // Extract numeric value (for non-count functions)
-        const numeric_val: ?f64 = if (self.function != .count) switch (try self.readField(rec.value)) {
+        const numeric_val: ?f64 = if (self.function != .count) switch (try self.readField(ctx, rec.value)) {
             .number => |v| v,
             .not_json => return ctx.skip("aggregate: the record isn't JSON it can read"),
             .no_number => return ctx.skip("aggregate: the record's field isn't a number"),
         } else null;
 
-        // Get or create group for this key
-        const group = try self.getOrCreateGroup(rec.key);
-
-        // The record's total, built apart and kept only once what it emits
-        // is built: a record that runs out of memory there leaves the group
-        // as it was, so running it again counts it once.
-        var next = group.*;
+        // The record's total, built apart and kept only once all that can
+        // fail has not: a record that runs out of memory leaves the groups as
+        // they were, a new key's included, so running it again counts it once.
+        const found = self.groups.getPtrContext(rec.key, self.keys);
+        var next: Group = if (found) |g| g.* else .{};
         if (numeric_val) |val| {
             next.addValue(val);
         } else {
             next.addCount();
         }
 
-        // Emit based on window mode
-        switch (self.window) {
-            .none => {
-                // Running aggregate — emit on every record
-                try self.emitResult(rec.key, &next, rec.event_time_ms, ctx);
-                group.* = next;
-            },
-            .tumbling_count => |threshold| {
-                if (next.count >= threshold) {
-                    try self.emitResult(rec.key, &next, rec.event_time_ms, ctx);
-                    // A window that emitted leaves nothing to keep: the key's
-                    // next record starts a fresh one, so only keys with a
-                    // window open hold memory.
-                    if (self.groups.fetchSwapRemove(rec.key)) |kv| self.allocator.free(kv.key);
-                } else group.* = next;
-            },
+        const emits, const keeps = switch (self.window) {
+            // Running aggregate: emit on every record
+            .none => .{ true, true },
+            // A window that emits leaves nothing to keep: the key's next
+            // record starts a fresh one, so only keys with a window open hold
+            // memory.
+            .tumbling_count => |threshold| .{ next.count >= threshold, next.count < threshold },
+        };
+        const new = found == null and keeps;
+        const output: ?[]const u8 = if (emits) try resultJson(ctx, rec.key, next.getResult(self.function), next.count) else null;
+        if (new) {
+            // Counted by its size, not as the map grows: one record would
+            // otherwise pay for the whole table.
+            try ctx.hold(rec.key.len + ENTRY_BYTES);
+            try self.groups.ensureUnusedCapacityContext(self.allocator, 1, self.keys);
         }
+        const new_key: ?[]u8 = if (new) try self.allocator.dupe(u8, rec.key) else null;
+        errdefer if (new_key) |k| self.allocator.free(k);
+        // `rec.key` is the input's, which lives as long as the outputs do.
+        if (output) |value| try ctx.emit(.{
+            .key = rec.key,
+            .value = value,
+            .event_time_ms = rec.event_time_ms,
+            .source = record_mod.SourceRef.EMPTY,
+            .headers = &.{},
+        });
+
+        // Nothing below fails.
+        if (new_key) |k| {
+            self.groups.putAssumeCapacityNoClobberContext(k, next, self.keys);
+        } else if (keeps) {
+            found.?.* = next;
+        } else if (self.groups.fetchSwapRemoveContext(rec.key, self.keys)) |kv| {
+            self.allocator.free(kv.key);
+        } else return; // a window of one record: nothing was kept, nothing goes
         ctx.changed_state = true;
     }
 
@@ -250,36 +291,17 @@ pub const JsonAggregateOperator = struct {
     // Helpers
     // =========================================================================
 
-    fn getOrCreateGroup(self: *Self, key: []const u8) !*Group {
-        if (self.groups.getPtr(key)) |existing| return existing;
-
-        // New key — dupe and insert
-        const key_dupe = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(key_dupe);
-        try self.groups.put(self.allocator, key_dupe, .{});
-        return self.groups.getPtr(key_dupe).?;
-    }
-
-    fn emitResult(self: *Self, key: []const u8, group: *const Group, event_time_ms: i64, ctx: *OperatorContext) !void {
-        const output = try resultJson(ctx.allocator, key, group.getResult(self.function), group.count);
-        // `key` is the input's, which lives as long as the outputs do.
-        try ctx.emit(.{
-            .key = key,
-            .value = output,
-            .event_time_ms = event_time_ms,
-            .source = record_mod.SourceRef.EMPTY,
-            .headers = &.{},
-        });
-    }
+    /// What a group takes beside its key's bytes: its entry, its hash, and
+    /// its place in the map's index.
+    const ENTRY_BYTES = @sizeOf([]const u8) + @sizeOf(Group) + 2 * @sizeOf(u64);
 
     /// `{"key":<key>,"value":<result>,"count":<n>}`, the key escaped as a JSON
     /// string. A result past f64's range is written as null.
-    fn resultJson(allocator: Allocator, key: []const u8, result: f64, count: u64) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        errdefer out.deinit();
+    fn resultJson(ctx: *OperatorContext, key: []const u8, result: f64, count: u64) error{OutOfMemory}![]u8 {
+        var out: std.Io.Writer.Allocating = .init(ctx.scratch());
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         writeResult(&jw, key, result, count) catch return error.OutOfMemory;
-        return out.toOwnedSlice();
+        return ctx.allocator.dupe(u8, out.written());
     }
 
     fn writeResult(jw: *std.json.Stringify, key: []const u8, result: f64, count: u64) std.json.Stringify.Error!void {
@@ -297,28 +319,13 @@ pub const JsonAggregateOperator = struct {
 
     /// The record's field as a number. A whole number past what an i64
     /// holds parses as text, and is read as the number it is.
-    fn readField(self: *const Self, value: []const u8) error{OutOfMemory}!Read {
+    fn readField(self: *const Self, ctx: *OperatorContext, value: []const u8) error{OutOfMemory}!Read {
         const segments = self.field_segments orelse return .no_number;
 
-        const parsed = std.json.parseFromSlice(
-            std.json.Value,
-            self.allocator,
-            value,
-            .{},
-        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .not_json;
-        defer parsed.deinit();
+        const root = std.json.parseFromSliceLeaky(std.json.Value, ctx.scratch(), value, .{}) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else .not_json;
 
-        var current = parsed.value;
-        for (segments) |seg| {
-            switch (current) {
-                .object => |obj| {
-                    current = obj.get(seg) orelse return .no_number;
-                },
-                else => return .no_number,
-            }
-        }
-
-        return switch (current) {
+        return switch (try path_segments.find(ctx.meter, root, segments) orelse return .no_number) {
             .integer => |n| .{ .number = @floatFromInt(n) },
             .float => |f| .{ .number = f },
             .number_string => |t| if (std.fmt.parseFloat(f64, t)) |f| (if (std.math.isFinite(f)) .{ .number = f } else .no_number) else |_| .no_number,
@@ -332,7 +339,7 @@ pub const JsonAggregateOperator = struct {
 
     /// Get the current group state for a key (for testing)
     pub fn getGroup(self: *const Self, key: []const u8) ?Group {
-        return self.groups.get(key);
+        return self.groups.getContext(key, self.keys);
     }
 
     /// Get the number of active groups (for testing)
@@ -726,4 +733,17 @@ test "JsonAggregateOperator — a record that runs out of memory anywhere and is
         // It did fail somewhere before running clean.
         try std.testing.expect(fail_at > 0);
     }
+}
+
+test "JsonAggregateOperator: two tables hash the same key apart" {
+    var a = try JsonAggregateOperator.init(std.testing.allocator, "a", .count, null, .none);
+    defer a.deinit();
+    var b = try JsonAggregateOperator.init(std.testing.allocator, "b", .count, null, .none);
+    defer b.deinit();
+    // Any one key may collide by chance; eight don't.
+    var same: usize = 0;
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" }) |k| {
+        if (a.keys.hash(k) == b.keys.hash(k)) same += 1;
+    }
+    try std.testing.expect(same < 8);
 }
