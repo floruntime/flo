@@ -248,8 +248,8 @@ pub const ServerProcess = struct {
         log_level: []const u8 = "info",
         /// Durability mode (sync = guaranteed persistence, async_flush = fast)
         durability: Durability = .async_flush,
-        /// `[storage] snapshots = "write"`.
-        snapshots: bool = false,
+        /// `[storage] snapshots`; off leaves it out, which means off.
+        snapshots: enum { off, write, on } = .off,
         /// Spawn the `flo-faults` binary (zig-out/test/flo-faults) instead of the
         /// shipped `flo`. The fault e2e files set this; it carries the faults
         /// drive the shipped binary never has. See build.zig.
@@ -420,7 +420,7 @@ pub const ServerProcess = struct {
 
         // Storage section with durability + tier settings
         try config_writer.print("[storage]\ndurability = \"{s}\"\n", .{self.config.durability.toConfigString()});
-        if (self.config.snapshots) try config_writer.print("snapshots = \"write\"\n", .{});
+        if (self.config.snapshots != .off) try config_writer.print("snapshots = \"{t}\"\n", .{self.config.snapshots});
 
         // Tier settings (all under [storage])
         if (self.config.tiered_log.hot_buffer_capacity != 16 * 1024 * 1024 or

@@ -808,6 +808,10 @@ pub const ProcessingHandler = struct {
             shard.sendErrorResponse(conn, req.header.request_id, .bad_request, why);
             return;
         }
+        if (def.limitsRefusal(&why_buf)) |why| {
+            shard.sendErrorResponse(conn, req.header.request_id, .bad_request, why);
+            return;
+        }
         if (self.operatorRefusal(&def)) |refused| switch (refused) {
             .invalid => |name| {
                 var buf: [192]u8 = undefined;
@@ -1301,14 +1305,15 @@ pub const ProcessingHandler = struct {
         // The job's tags, from its sinks and classify operators: read while
         // operators are built (classify keeps only tag bits), so no pipeline
         // keeps it.
+        if (def.tagsRefusal(why_buf)) |why| return .{ .failed = why };
         var tags = definition.TagRegistry{};
         const tag_registry = &tags;
-        fillTagRegistry(tag_registry, def);
+        _ = def.fillTags(tag_registry);
 
         // Resolve required_tags bitmask for each sink.
         for (def.sinks.items) |*snk| {
             if (snk.match) |tag_list| {
-                snk.required_tags = tag_registry.buildMask(tag_list);
+                snk.required_tags = tag_registry.buildMask(tag_list) orelse return .{ .failed = "a sink matches on a tag the job doesn't have" };
             }
         }
 
@@ -1381,7 +1386,7 @@ pub const ProcessingHandler = struct {
     /// operator missing.
     fn operatorRefusal(self: *ProcessingHandler, def: *const definition.JobDefinition) ?OperatorRefusal {
         var tags = definition.TagRegistry{};
-        fillTagRegistry(&tags, def);
+        _ = def.fillTags(&tags);
         for (def.operators.items) |*spec| {
             if (!native_registry.isNativeType(spec.type_name)) return .{ .invalid = spec.name };
             const built = native_registry.create(self.allocator, spec, &tags) catch |err| return if (err == error.OutOfMemory) .out_of_memory else .{ .invalid = spec.name };
@@ -1392,24 +1397,6 @@ pub const ProcessingHandler = struct {
 
     /// Why an operator wasn't built: its setting, by operator name, or memory.
     const OperatorRefusal = union(enum) { invalid: []const u8, out_of_memory };
-
-    /// Every tag the job's sinks match on and its classify operators assign.
-    fn fillTagRegistry(tags: *definition.TagRegistry, def: *const definition.JobDefinition) void {
-        for (def.sinks.items) |snk| {
-            if (snk.match) |tag_list| {
-                for (tag_list) |tag| _ = tags.getOrCreate(tag);
-            }
-        }
-        for (def.operators.items) |op_spec| {
-            if (!std.mem.eql(u8, op_spec.type_name, "classify")) continue;
-            const entries = op_spec.config orelse continue;
-            for (entries) |entry| {
-                if (std.mem.startsWith(u8, entry.key, "tag_") or std.mem.eql(u8, entry.key, "default_tag")) {
-                    _ = tags.getOrCreate(entry.value);
-                }
-            }
-        }
-    }
 
     /// False when it couldn't be built; its key is freed either way it fails.
     fn createPipeline(self: *ProcessingHandler, job_id: []const u8, src: *const definition.SourceSpec, sinks: []const definition.SinkSpec, def: *const definition.JobDefinition, tags: *const definition.TagRegistry) bool {
@@ -1509,7 +1496,8 @@ pub const ProcessingHandler = struct {
         defer def.deinit(self.allocator);
         if (def.operators.items.len != pipe.operators.len) return "its definition no longer has the operators it ran";
         var tags = definition.TagRegistry{};
-        fillTagRegistry(&tags, &def);
+        // They fit: it ran.
+        _ = def.fillTags(&tags);
         const ops = self.allocator.alloc(Operator, pipe.operators.len) catch return "out of memory";
         const backings = self.allocator.alloc(native_registry.CreateResult, pipe.operators.len) catch {
             self.allocator.free(ops);
@@ -3317,7 +3305,7 @@ const JobsTest = struct {
     }
 
     fn submit(t: *JobsTest, key: []const u8, status: ProcessingHandler.JobStatus, yaml: []const u8, stamp_ms: u64) persistence_mod.ApplyError!Result {
-        var buf: [1024]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         return t.applyIn(.processing_submit, .default, key, testSubmitValue(&buf, status, yaml), stamp_ms);
     }
 
@@ -3727,6 +3715,18 @@ test "ProcessingHandler: an operator that can't read its record skips it with a 
             try std.testing.expectEqualStrings(c.why, skips.why);
         }
     }
+    // A key template's field the record lacks, or that isn't a string.
+    for ([_][]const u8{ "{\"other\":\"a\"}", "{\"id\":7}" }) |input| {
+        var kv_chain = try TestChain.init(&.{.{ .type_name = "kv_lookup", .name = "kv", .config = &kv_cfg }});
+        defer kv_chain.deinit();
+        var kv_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer kv_arena.deinit();
+        var kv_skips: ProcessingHandler.Skips = .{};
+        const records = (try ProcessingHandler.applyOperatorChain(kv_chain.ops[0..kv_chain.n], input, 0, kv_arena.allocator(), &kv_skips)).?;
+        try std.testing.expectEqual(@as(usize, 0), records.len);
+        try std.testing.expectEqual(@as(u32, 1), kv_skips.n);
+        try std.testing.expectEqualStrings("kv_lookup: the record has no string field its key template names", kv_skips.why);
+    }
     // An aggregate's field that isn't a number is a skip too; a whole number
     // past an i64 is read as the number it is.
     var chain = try TestChain.init(&.{.{ .type_name = "aggregate", .name = "a", .config = &agg_cfg }});
@@ -4054,6 +4054,55 @@ test "ProcessingHandler: kv_lookup reads its own shard's KV, whatever the key ha
 
     try std.testing.expectEqualStrings("here", ProcessingHandler.shardKvLookup(&handler, "default", elsewhere).?);
     try std.testing.expect(ProcessingHandler.shardKvLookup(&handler, "default", "only-there") == null);
+
+    // The longest key a KV holds is looked up; a byte more is no key, and
+    // never reaches the KV: whether the template or the record makes it.
+    const longest = comptime @import("stdx").repeat("k", @import("../protocol/limits.zig").MAX_QUALIFIED_KEY);
+    try t0.put(Key.init(&kbuf, .default, longest).stored, "here", 0);
+    const Entry = definition.OperatorSpec.ConfigEntry;
+    const too_long = "kv_lookup: the record's lookup key is longer than 4096 bytes";
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ longest, "{}", null },
+        .{ longest ++ "k", "{}", too_long },
+        .{ "${$.id}", "{\"id\":\"" ++ longest ++ "\"}", null },
+        .{ "${$.id}", "{\"id\":\"" ++ longest ++ "k\"}", too_long },
+        .{ "k${$.id}", "{\"id\":\"" ++ longest ++ "\"}", too_long },
+        .{ "${$.id}", "{\"id\":\"\"}", "kv_lookup: the record's lookup key is empty" },
+    }) |c| {
+        const cfg = [_]Entry{.{ .key = "lookup_key", .value = c[0] }};
+        var chain = try TestChain.init(&.{.{ .type_name = "kv_lookup", .name = "kv", .config = &cfg }});
+        defer chain.deinit();
+        chain.made[0].backing.kv_lookup.setLookupFn(ProcessingHandler.shardKvLookup, @ptrCast(&handler));
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var skips: ProcessingHandler.Skips = .{};
+        const records = (try ProcessingHandler.applyOperatorChain(chain.ops[0..chain.n], c[1], 0, arena.allocator(), &skips)).?;
+        try std.testing.expectEqual(@as(usize, @intFromBool(c[2] == null)), records.len);
+        try std.testing.expectEqual(@as(u32, @intFromBool(c[2] != null)), skips.n);
+        if (c[2]) |why| try std.testing.expectEqualStrings(why, skips.why);
+    }
+}
+
+test "ProcessingHandler: a stored job naming more tags than a record carries starts no pipeline, and says why" {
+    var yaml_buf: [4096]u8 = undefined;
+    var t: JobsTest = undefined;
+    t.init(std.testing.allocator);
+    defer t.deinit();
+    for ([_]usize{ 32, 33 }, [_][]const u8{ "job-fits", "job-past" }) |n, id| {
+        var w: std.Io.Writer = .fixed(&yaml_buf);
+        try w.writeAll("kind: Processing\nname: tagged\nsources: [{stream: {name: in}}]\nsinks: [");
+        for (0..n) |i| try w.print("{{match: t{d}, stream: {{name: o{d}}}}}, ", .{ i, i });
+        try w.writeAll("]\n");
+        _ = try t.submit(id, .running, w.buffered(), 1);
+    }
+    t.reconcile();
+    try std.testing.expectEqual(ProcessingHandler.JobStatus.running, t.job("job-fits").?.status);
+    try std.testing.expectEqual(ProcessingHandler.JobStatus.failed, t.job("job-past").?.status);
+    try std.testing.expect(std.mem.indexOf(u8, t.job("job-past").?.failure_owned, "\"t32\" is one too many") != null);
+    try std.testing.expect(t.h.pipelines.contains("job-fits"));
+    try std.testing.expect(!t.h.pipelines.contains("job-past"));
+    // Each sink of the one that runs asks for a tag: none takes every record.
+    for (t.h.pipelines.getPtr("job-fits").?.sinks) |snk| try std.testing.expect(snk.required_tags != 0);
 }
 
 const lookup_yaml =

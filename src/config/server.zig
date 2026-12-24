@@ -28,15 +28,19 @@ pub const Durability = enum(u8) {
     }
 };
 
-/// Whether a shard writes a snapshot of its state at each bar.
+/// Whether a shard writes a snapshot of its state at each bar, and starts
+/// from one.
 pub const Snapshots = enum(u8) {
     off = 0,
-    /// Written, and not yet read: a restart still replays the whole log.
+    /// Written, and not started from: a restart replays the whole log.
     write = 1,
+    /// Written, and a restart starts from the newest one it can use.
+    on = 2,
 
     pub fn parse(s: []const u8) error{InvalidSnapshots}!Snapshots {
         if (std.mem.eql(u8, s, "off")) return .off;
         if (std.mem.eql(u8, s, "write")) return .write;
+        if (std.mem.eql(u8, s, "on")) return .on;
         return error.InvalidSnapshots;
     }
 };
@@ -590,7 +594,7 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
         }
         if (storage.getString("snapshots")) |v| {
             config.snapshots = Snapshots.parse(v) catch {
-                log.err("[storage] snapshots = \"{s}\": use off or write", .{v});
+                log.err("[storage] snapshots = \"{s}\": use off, write or on", .{v});
                 return error.InvalidSetting;
             };
         }
@@ -1032,7 +1036,7 @@ test "loadWithOverrides applies durability flag" {
     try std.testing.expectEqual(Durability.sync, config.durability);
 }
 
-test "[storage] snapshots is off unless the file says write, and the runtime is given what the file says" {
+test "[storage] snapshots is off unless the file says write or on, and the runtime is given what the file says" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1040,7 +1044,7 @@ test "[storage] snapshots is off unless the file says write, and the runtime is 
     defer allocator.free(dir);
     const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
     defer allocator.free(path);
-    for ([_][]const u8{ "", "[storage]\nsnapshots = \"off\"\n", "[storage]\nsnapshots = \"write\"\n" }, [_]Snapshots{ .off, .off, .write }) |body, want| {
+    for ([_][]const u8{ "", "[storage]\nsnapshots = \"off\"\n", "[storage]\nsnapshots = \"write\"\n", "[storage]\nsnapshots = \"on\"\n" }, [_]Snapshots{ .off, .off, .write, .on }) |body, want| {
         const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
         try @import("stdx").fs.writeAll(f, body);
         @import("stdx").fs.closeFile(f);
@@ -1152,8 +1156,7 @@ test "config: what flo.toml can't hold is refused, not ignored" {
         // Smaller than the largest entry: every such write would be refused.
         .{ .body = "[storage]\nhot_buffer_capacity = 1048576\n", .err = error.InvalidSetting },
         .{ .body = "[storage]\ndurability = \"fast\"\n", .err = error.InvalidSetting },
-        // Written, never yet read at boot: there is no "on".
-        .{ .body = "[storage]\nsnapshots = \"on\"\n", .err = error.InvalidSetting },
+        .{ .body = "[storage]\nsnapshots = \"yes\"\n", .err = error.InvalidSetting },
         .{ .body = "[storage]\nsnapshots = true\n", .err = error.InvalidSetting },
         .{ .body = "[logging]\nlevel = \"loud\"\n", .err = error.InvalidSetting },
         .{ .body = "[logging]\nformat = \"xml\"\n", .err = error.InvalidSetting },

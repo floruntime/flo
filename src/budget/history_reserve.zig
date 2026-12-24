@@ -82,7 +82,7 @@ const STEP_RECORDS: u64 = persistence.MAX_PERSIST_PAYLOAD + runs_machine.MAX_STE
 const END_RECORDS: u64 = hp.HIST_CHUNK + rb(runs_machine.MAX_NAME, runs_machine.MAX_COMPLETE_DETAIL, 0) + rb(runs_machine.OUTPUT_EVENT.len, persistence.MAX_PERSIST_PAYLOAD, 0);
 
 /// The one signal a held run's wait lets in: its receipt and its match.
-const WAKE_RECORDS: u64 = rb("signal_received".len, runs_machine.MAX_NAME, 0) + rb("signal_matched".len, runs_machine.MAX_NAME, 0);
+const WAKE_RECORDS: u64 = rb("signal_received".len, runs_machine.MAX_SIGNAL_TYPE, 0) + rb("signal_matched".len, runs_machine.MAX_SIGNAL_TYPE, 0);
 
 /// What a workflow run reserves, its workflow's name and its id
 /// `owner_len` and `run_len` bytes.
@@ -184,7 +184,7 @@ test "history reserve: a workflow run's step, end and wake, at every bound, land
     const body: []u8 = try a.alloc(u8, persistence.MAX_PERSIST_PAYLOAD);
     defer a.free(body);
     @memset(body, 'b');
-    for ([_][2]usize{ .{ 1, 1 }, .{ 16, 24 }, .{ he.MAX_OWNER, he.MAX_RUN } }) |names| for ([_]usize{ 1, 2, 7, 33, 64 }) |n| for ([_]usize{ 0, hp.HIST_CHUNK - 1 }) |pending| {
+    for ([_][2]usize{ .{ 1, 1 }, .{ 16, 24 }, .{ he.MAX_OWNER, he.MAX_RUN } }) |names| for ([_]usize{ 1, 2, 7, 33, 64, runs_machine.MAX_STEP_EVENTS }) |n| for ([_]usize{ 0, hp.HIST_CHUNK - 1 }) |pending| {
         var events: std.ArrayListUnmanaged(hp.Event) = .empty;
         defer events.deinit(a);
         // A step's n events sharing its list's bytes, each as long as it
@@ -192,13 +192,23 @@ test "history reserve: a workflow run's step, end and wake, at every bound, land
         const per = (persistence.MAX_PERSIST_PAYLOAD - n * runs_machine.Event.min_size) / n;
         for (0..n) |_| try events.append(a, .{ .event = "", .detail = body[0..@min(per, runs_machine.MAX_BODY)], .at_ms = 0 });
         // Its wake, its cancel, and its output kept whole.
-        try events.append(a, .{ .event = "signal_received", .detail = &name_max, .at_ms = 0 });
-        try events.append(a, .{ .event = "signal_matched", .detail = &name_max, .at_ms = 0 });
+        try events.append(a, .{ .event = "signal_received", .detail = name_max[0..runs_machine.MAX_SIGNAL_TYPE], .at_ms = 0 });
+        try events.append(a, .{ .event = "signal_matched", .detail = name_max[0..runs_machine.MAX_SIGNAL_TYPE], .at_ms = 0 });
         try events.append(a, .{ .event = &name_max, .detail = body[0..runs_machine.MAX_COMPLETE_DETAIL], .at_ms = 0 });
         try events.append(a, .{ .event = runs_machine.OUTPUT_EVENT, .detail = body, .at_ms = 0 });
         const got = try throughProducer(names[0], names[1], events.items, pending);
         try testing.expect(got <= workflow(names[0], names[1]));
     };
+}
+
+test "history reserve: the most events a step may log, their list full, come to what is kept for its records" {
+    // By themselves, and exactly: the reserve as a whole counts more chunks
+    // than a run makes, and that room would hide a wrong count of events.
+    const n = runs_machine.MAX_STEP_EVENTS;
+    const text = persistence.MAX_PERSIST_PAYLOAD - n * runs_machine.Event.min_size;
+    var records: u64 = 0;
+    for (0..n) |i| records += rb(0, text / n + @intFromBool(i < text % n), 0);
+    try testing.expectEqual(STEP_RECORDS, records);
 }
 
 test "history reserve: an action run's attempts and end land within its reserve, which falls as they're made" {

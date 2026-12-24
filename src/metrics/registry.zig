@@ -1,5 +1,7 @@
 const std = @import("std");
 const silent_loss = @import("../node/silent_loss.zig");
+const SnapshotRefusal = @import("../node/snapshot_load.zig").Refusal;
+const SNAPSHOT_REFUSALS = std.enums.values(SnapshotRefusal);
 const Allocator = std.mem.Allocator;
 const Atomic = std.atomic.Value;
 const Reason = @import("../protocol/reason.zig").Reason;
@@ -1014,6 +1016,10 @@ pub const ShardMetrics = struct {
     snapshot_root_age_ms: Atomic(u64) = Atomic(u64).init(0),
     /// Snapshots on disk above the last one written, as that write found them.
     snapshots_above_log: Atomic(u64) = Atomic(u64).init(0),
+    /// The snapshot the shard started from, 0 for none, and the newer ones
+    /// it passed over as no good, by reason. Set at boot.
+    snapshot_start_index: Atomic(u64) = Atomic(u64).init(0),
+    snapshot_start_no_good: [SNAPSHOT_REFUSALS.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
     /// Time-series points the shard holds, and the store bytes they take.
     ts_points: Atomic(u64) = Atomic(u64).init(0),
     ts_point_bytes: Atomic(u64) = Atomic(u64).init(0),
@@ -1317,6 +1323,8 @@ pub const ShardMetrics = struct {
         snapshot_bars_since_root: u64,
         snapshot_root_age_ms: u64,
         snapshots_above_log: u64,
+        snapshot_start_index: u64,
+        snapshot_start_no_good: [SNAPSHOT_REFUSALS.len]u64,
         ts_points: u64,
         ts_point_bytes: u64,
         pool_use_bytes: u64,
@@ -1419,6 +1427,12 @@ pub const ShardMetrics = struct {
             .snapshot_bars_since_root = self.snapshot_bars_since_root.load(.monotonic),
             .snapshot_root_age_ms = self.snapshot_root_age_ms.load(.monotonic),
             .snapshots_above_log = self.snapshots_above_log.load(.monotonic),
+            .snapshot_start_index = self.snapshot_start_index.load(.monotonic),
+            .snapshot_start_no_good = loads: {
+                var out: [SNAPSHOT_REFUSALS.len]u64 = undefined;
+                for (&out, &self.snapshot_start_no_good) |*o, *m| o.* = m.load(.monotonic);
+                break :loads out;
+            },
             .ts_points = self.ts_points.load(.monotonic),
             .ts_point_bytes = self.ts_point_bytes.load(.monotonic),
             .pool_use_bytes = self.pool_use_bytes.load(.monotonic),
@@ -2422,6 +2436,8 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_snapshot_bars_since_root{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.snapshot_bars_since_root });
     try writer.print("flo_shard_snapshot_root_age_seconds{{shard_id=\"{d}\"}} {d}.{d:0>3}\n", .{ snap.shard_id, snap.snapshot_root_age_ms / 1000, snap.snapshot_root_age_ms % 1000 });
     try writer.print("flo_shard_snapshots_above_log{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.snapshots_above_log });
+    try writer.print("flo_shard_snapshot_start_index{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.snapshot_start_index });
+    for (SNAPSHOT_REFUSALS, snap.snapshot_start_no_good) |reason, n| try writer.print("flo_shard_snapshot_start_no_good{{shard_id=\"{d}\",reason=\"{t}\"}} {d}\n", .{ snap.shard_id, reason, n });
     try writer.print("flo_shard_ts_points{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.ts_points });
     try writer.print("flo_shard_ts_point_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.ts_point_bytes });
     try writer.print("flo_shard_pool_use_bytes{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.pool_use_bytes });

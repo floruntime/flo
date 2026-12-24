@@ -2600,7 +2600,7 @@ pub const Simulator = struct {
         // Runs more than definitions: a run's entries depend on how its
         // workflow stands.
         const made: workflow_defs_family.Made = if (self.action_prng.random().uintLessThan(u8, 100) < 65) blk: {
-            const m = workflow_runs_family.make(self.action_prng.random(), self.runs_buf, &target.wf_runs) orelse return;
+            const m = workflow_runs_family.make(self.action_prng.random(), self.runs_buf, &target.wf_runs, &target.wf_defs.store) orelse return;
             break :blk .{ .entry_type = m.entry_type, .payload = m.payload };
         } else workflow_defs_family.make(self.action_prng.random(), self.action_buf) orelse return;
         const id = try self.workload.nextActionOp(made.entry_type, made.payload);

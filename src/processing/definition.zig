@@ -83,6 +83,8 @@
 const std = @import("std");
 const client_names = @import("../protocol/names.zig");
 const limits = @import("../protocol/limits.zig");
+const ts_mod = @import("../projection/ts.zig");
+const KvLookupOperator = @import("operators/kv_lookup.zig").KvLookupOperator;
 const Allocator = std.mem.Allocator;
 
 // =============================================================================
@@ -130,15 +132,12 @@ pub const TagRegistry = struct {
         return null;
     }
 
-    /// Build a bitmask from a list of tag names.
-    /// Unknown names are silently ignored (resolve returns null).
-    pub fn buildMask(self: *const TagRegistry, names: []const []const u8) u32 {
+    /// Build a bitmask from a list of tag names, or null if one is unknown:
+    /// a mask without it would match more records than asked, and an empty
+    /// one matches them all.
+    pub fn buildMask(self: *const TagRegistry, names: []const []const u8) ?u32 {
         var mask: u32 = 0;
-        for (names) |name| {
-            if (self.resolve(name)) |bit| {
-                mask |= @as(u32, 1) << bit;
-            }
-        }
+        for (names) |name| mask |= @as(u32, 1) << (self.resolve(name) orelse return null);
         return mask;
     }
 };
@@ -474,6 +473,81 @@ pub const JobDefinition = struct {
         return std.fmt.bufPrint(buf, "a record of this job can make up to {d} sink writes (one per sink, one per field of a TS sink's fields map), and one record may make at most {d}: use fewer sinks or fields, or split the job", .{ writes, max }) catch "a record of this job can make more sink writes than one record may make: use fewer sinks or fields, or split the job";
     }
 
+    /// Every tag the job's sinks match on and its classify operators assign,
+    /// into `tags`. The first past its limit, or null if all fit.
+    pub fn fillTags(self: *const JobDefinition, tags: *TagRegistry) ?[]const u8 {
+        for (self.sinks.items) |snk| for (snk.match orelse continue) |tag| {
+            _ = tags.getOrCreate(tag) orelse return tag;
+        };
+        for (self.operators.items) |op| {
+            if (!std.mem.eql(u8, op.type_name, "classify")) continue;
+            for (op.config orelse continue) |entry| {
+                if (!std.mem.startsWith(u8, entry.key, "tag_") and !std.mem.eql(u8, entry.key, "default_tag")) continue;
+                _ = tags.getOrCreate(entry.value) orelse return entry.value;
+            }
+        }
+        return null;
+    }
+
+    /// Why this job can't run, written into `buf`, if it names more tags
+    /// than a record can carry: a sink matching on one past them would be
+    /// given records it never asked for.
+    pub fn tagsRefusal(self: *const JobDefinition, buf: []u8) ?[]const u8 {
+        var tags: TagRegistry = .{};
+        const past = self.fillTags(&tags) orelse return null;
+        return std.fmt.bufPrint(buf, "a job takes at most {d} different tags, in its sinks' match and its classify operators together: \"{f}\" is one too many", .{ TagRegistry.MAX_TAGS, shown(past) }) catch std.fmt.comptimePrint("a job takes at most {d} different tags, in its sinks' match and its classify operators together", .{TagRegistry.MAX_TAGS});
+    }
+
+    /// Why this job can't run, written into `buf`, if a TS sink's names
+    /// leave no room for a point: every record would be dropped. A tag's
+    /// value is the record's, and at least a byte. Names that fit may still
+    /// be too long beside a record's values: that point is dropped, counted.
+    pub fn tsSinkRefusal(self: *const JobDefinition, buf: []u8) ?[]const u8 {
+        for (self.sinks.items) |snk| {
+            if (snk.kind != .ts) continue;
+            // `name=v`, joined by commas.
+            var tags: usize = 0;
+            var i: usize = 0;
+            while (i < snk.ts_tag_keys.len) : (i += 2) tags += snk.ts_tag_keys[i].len + "=v".len + @intFromBool(i > 0);
+            if (tags > ts_mod.MAX_TAG_STRING) return std.fmt.bufPrint(buf, "TS sink \"{f}\": its tag names leave no room for their values: written as name=value pairs they take at least {d} bytes, and a point's tags are at most {d}", .{ shown(snk.name), tags, ts_mod.MAX_TAG_STRING }) catch std.fmt.comptimePrint("a TS sink's tag names leave no room for their values: a point's tags are at most {d} bytes", .{ts_mod.MAX_TAG_STRING});
+            const room = ts_mod.MAX_WRITE_VALUE - ts_mod.TsWriteValue.MIN_SIZE;
+            i = 0;
+            while (i < snk.ts_field_keys.len) : (i += 2) {
+                const len = snk.ts_field_keys[i].len;
+                if (len + tags > room) return std.fmt.bufPrint(buf, "TS sink \"{f}\": field \"{f}\" is too long: its name ({d} bytes) and the point's tags (at least {d}) take at most {d} bytes together", .{ shown(snk.name), shown(snk.ts_field_keys[i]), len, tags, room }) catch std.fmt.comptimePrint("a TS sink's field name is too long: it and the point's tags take at most {d} bytes together", .{room});
+            }
+        }
+        return null;
+    }
+
+    /// Why this job can't run, written into `buf`, if a kv_lookup's key
+    /// template can make no key a KV holds, whatever the record: it is
+    /// empty, or its literal parts alone are too long.
+    pub fn lookupKeyRefusal(self: *const JobDefinition, buf: []u8) ?[]const u8 {
+        for (self.operators.items) |op| {
+            if (!std.mem.eql(u8, op.type_name, "kv_lookup")) continue;
+            const literal = KvLookupOperator.literalBytes(op.getConfig("lookup_key") orelse continue);
+            if (literal.whole and literal.bytes == 0) return std.fmt.bufPrint(buf, "operator \"{f}\": its lookup_key is empty", .{shown(op.name)}) catch "a kv_lookup's lookup_key is empty";
+            if (literal.bytes > limits.MAX_QUALIFIED_KEY) return std.fmt.bufPrint(buf, "operator \"{f}\": its lookup_key is too long: {d} bytes without what a record fills in, and a key is at most {d}", .{ shown(op.name), literal.bytes, limits.MAX_QUALIFIED_KEY }) catch std.fmt.comptimePrint("a kv_lookup's lookup_key is too long: a key is at most {d} bytes", .{limits.MAX_QUALIFIED_KEY});
+        }
+        return null;
+    }
+
+    /// The first of a job's own limits it is past, whatever server it runs
+    /// on: what a submit refuses and `flo validate` reports.
+    pub fn limitsRefusal(self: *const JobDefinition, buf: []u8) ?[]const u8 {
+        return self.tagsRefusal(buf) orelse self.tsSinkRefusal(buf) orelse self.lookupKeyRefusal(buf);
+    }
+
+    /// A name as a refusal says it: its first bytes, escaped, so a long one
+    /// leaves room for the reason.
+    fn shown(name: []const u8) client_names.Escaped {
+        var end = @min(name.len, 40);
+        // Never inside a UTF-8 sequence.
+        if (end < name.len) while (end > 0 and name[end] & 0xC0 == 0x80) : (end -= 1) {};
+        return client_names.escaped(name[0..end]);
+    }
+
     /// Free all owned memory.
     pub fn deinit(self: *JobDefinition, allocator: Allocator) void {
         allocator.free(self.name);
@@ -572,12 +646,112 @@ test "TagRegistry: buildMask computes bitmask from names" {
     try std.testing.expectEqual(@as(u32, 0b101), mask);
 }
 
-test "TagRegistry: buildMask ignores unknown names" {
+test "TagRegistry: buildMask makes no mask with an unknown name in it" {
     var reg: TagRegistry = .{};
     _ = reg.getOrCreate("errors"); // bit 0
 
-    const mask = reg.buildMask(&.{ "errors", "nonexistent" });
-    try std.testing.expectEqual(@as(u32, 0b1), mask);
+    try std.testing.expectEqual(@as(?u32, null), reg.buildMask(&.{ "errors", "nonexistent" }));
+    try std.testing.expectEqual(@as(?u32, null), reg.buildMask(&.{"nonexistent"}));
+}
+
+test "JobDefinition: a job naming a 33rd tag is refused by that tag's name, wherever it is; one naming the same tag twice counts it once" {
+    const parser = @import("parser.zig");
+    const allocator = std.testing.allocator;
+    // `matched` sinks each matching on its own tag, and a classify operator
+    // assigning `assigned` more; `t0` is in both.
+    const Job = struct {
+        fn of(buf: []u8, matched: usize, assigned: usize) ![]const u8 {
+            var w: std.Io.Writer = .fixed(buf);
+            try w.writeAll("{\"kind\":\"Processing\",\"sources\":[{\"stream\":{\"name\":\"in\"}}],\"sinks\":[");
+            for (0..matched) |i| try w.print("{s}{{\"match\":\"t{d}\",\"stream\":{{\"name\":\"o{d}\"}}}}", .{ if (i == 0) "" else ",", i, i });
+            try w.writeAll("],\"operators\":[{\"type\":\"classify\",\"name\":\"c\",\"rules\":[{\"condition\":\"json:a>1\",\"tag\":\"t0\"}");
+            for (0..assigned) |i| try w.print(",{{\"condition\":\"json:a>1\",\"tag\":\"c{d}\"}}", .{i});
+            try w.writeAll("]}]}");
+            return w.buffered();
+        }
+    };
+    var buf: [8192]u8 = undefined;
+    var why: [256]u8 = undefined;
+    for ([_]struct { usize, usize, ?[]const u8 }{ .{ 32, 0, null }, .{ 16, 16, null }, .{ 33, 0, "\"t32\"" }, .{ 16, 17, "\"c16\"" } }) |c| {
+        var def = try parser.parseJobDefinition(allocator, try Job.of(&buf, c[0], c[1]), null);
+        defer def.deinit(allocator);
+        const refused = def.tagsRefusal(&why);
+        const named = c[2] orelse {
+            try std.testing.expect(refused == null);
+            continue;
+        };
+        try std.testing.expect(std.mem.indexOf(u8, refused.?, "at most 32 different tags") != null);
+        try std.testing.expect(std.mem.indexOf(u8, refused.?, named) != null);
+    }
+}
+
+test "JobDefinition: a kv_lookup whose key template can make no key is refused, naming the operator; one a record may still fit is taken" {
+    const parser = @import("parser.zig");
+    const allocator = std.testing.allocator;
+    const long: [limits.MAX_QUALIFIED_KEY + 1]u8 = @splat('k');
+    const longest = long[0..limits.MAX_QUALIFIED_KEY];
+    var buf: [limits.MAX_QUALIFIED_KEY + 512]u8 = undefined;
+    var why: [256]u8 = undefined;
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ longest, "", null },
+        .{ &long, "", "is too long: 4097 bytes" },
+        .{ "", "", "is empty" },
+        .{ "", "${$.id}", null },
+        .{ longest, "${$.id}", null },
+        .{ longest, "${$.id}k", "is too long: 4097 bytes" },
+    }) |c| {
+        const json = try std.fmt.bufPrint(&buf, "{{\"kind\":\"Processing\",\"sources\":[{{\"stream\":{{\"name\":\"in\"}}}}],\"sinks\":[{{\"stream\":{{\"name\":\"out\"}}}}],\"operators\":[{{\"type\":\"kv_lookup\",\"name\":\"look\",\"lookup_key\":\"{s}{s}\"}}]}}", .{ c[0], c[1] });
+        var def = try parser.parseJobDefinition(allocator, json, null);
+        defer def.deinit(allocator);
+        const refused = def.limitsRefusal(&why);
+        const says = c[2] orelse {
+            try std.testing.expect(refused == null);
+            continue;
+        };
+        const said = refused orelse return error.TestExpectedRefusal;
+        try std.testing.expect(std.mem.indexOf(u8, said, "\"look\": its lookup_key ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, said, says) != null);
+    }
+}
+
+test "JobDefinition: a TS sink whose names leave no room for a point is refused; at the limit its point is built" {
+    const parser = @import("parser.zig");
+    const sink_payload = @import("sink_payload.zig");
+    const allocator = std.testing.allocator;
+    const Job = struct {
+        fn of(buf: []u8, tag: []const u8, field: []const u8) ![]const u8 {
+            return std.fmt.bufPrint(buf, "{{\"kind\":\"Processing\",\"sources\":[{{\"stream\":{{\"name\":\"in\"}}}}],\"sinks\":[{{\"name\":\"points\",\"ts\":{{\"measurement\":\"m\",\"tags\":{{\"h\":\"h\",\"{s}\":\"t\"}},\"fields\":{{\"{s}\":\"v\"}}}}}}]}}", .{ tag, field });
+        }
+    };
+    const long: [2048]u8 = @splat('n');
+    // `h=v,` and `<tag>=v`.
+    const tag_max = ts_mod.MAX_TAG_STRING - 6;
+    // Beside `h=v,t=v`.
+    const field_max = ts_mod.MAX_WRITE_VALUE - ts_mod.TsWriteValue.MIN_SIZE - 7;
+    var buf: [4096]u8 = undefined;
+    var why: [256]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    var tags_buf: [ts_mod.MAX_TAG_STRING + 1]u8 = undefined;
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ long[0..tag_max], "f", null },
+        .{ long[0 .. tag_max + 1], "f", "its tag names leave no room" },
+        .{ "t", long[0..field_max], null },
+        .{ "t", long[0 .. field_max + 1], "is too long: its name (1510 bytes)" },
+    }) |c| {
+        var def = try parser.parseJobDefinition(allocator, try Job.of(&buf, c[0], c[1]), null);
+        defer def.deinit(allocator);
+        const refused = def.tsSinkRefusal(&why);
+        try std.testing.expectEqual(c[2] == null, refused == null);
+        // The refusal is the write's own limit: the shortest point these
+        // names make is built just when the job is taken.
+        const tags = try std.fmt.bufPrint(&tags_buf, "h=v,{s}=v", .{c[0]});
+        const built = tags.len <= ts_mod.MAX_TAG_STRING and sink_payload.ts(&out, .default, "m", c[1], 1, 0, tags) == .built;
+        try std.testing.expectEqual(c[2] == null, built);
+        if (c[2]) |text| {
+            try std.testing.expect(std.mem.indexOf(u8, refused.?, text) != null);
+            try std.testing.expect(std.mem.indexOf(u8, refused.?, "\"points\"") != null);
+        }
+    }
 }
 
 test "TagRegistry: capacity limit" {

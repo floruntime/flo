@@ -189,6 +189,21 @@ pub const RaftLog = struct {
         return .{ .found = one[0] };
     }
 
+    /// `readForApply` for an index a snapshot covers, which the ring never
+    /// held. `.found` only when the durable log's entry there is this log's,
+    /// index and term; `.absent` otherwise, which a caller may take for
+    /// damage: `payload_buf` must hold the largest entry, or one that doesn't
+    /// fit reads as absent too.
+    pub fn readCovered(self: *RaftLog, index: u64, payload_buf: []u8) ApplyRead {
+        std.debug.assert(self.belowSnapshot(index));
+        const src = self.catch_up orelse return .absent;
+        var one: [1]Entry = undefined;
+        const r = src.read_range(src.ctx, index, &one, payload_buf);
+        if (r.blocked) return .{ .blocked = .{ .disk_failing = r.disk_failing, .permission = r.permission } };
+        if (r.count != 1 or one[0].header.index != index or self.entryTerm(index) != one[0].header.term) return .absent;
+        return .{ .found = one[0] };
+    }
+
     /// Get the term for a given index. Answered from the term index (survives
     /// eviction), or the snapshot term at the snapshot index.
     pub fn entryTerm(self: *const RaftLog, index: u64) ?u64 {
@@ -1061,8 +1076,14 @@ test "raft log: what a snapshot covers is read from the durable log, term for te
     try testing.expectEqual(@as(usize, 5), log.getRange(2, &buf, &arena));
     try testing.expectEqual(@as(usize, 1), log.getRange(6, &buf, &arena));
 
+    // The apply loop's read of one is a different call: a scan through the
+    // applied entries relies on this one finding none of them.
+    try testing.expectEqual(@as(u64, 3), log.readCovered(3, &arena).found.header.index);
+    try testing.expectEqual(ApplyRead.absent, log.readForApply(3, &arena));
+
     // An entry of another term there is not this log's.
     source.entries.items[2].header.term = 7;
+    try testing.expectEqual(ApplyRead.absent, log.readCovered(3, &arena));
     try testing.expect(log.getRangeBlocking(3, &buf, &arena).stale);
     try testing.expect(log.getEntryCopy(3, &arena) == null);
     // Gone from disk: blocked, for the caller to back off.

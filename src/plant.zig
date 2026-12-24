@@ -121,6 +121,15 @@ pub const Plant = enum {
     runs_call_left_unsettled,
     /// A step that takes its run's call's end keeps the call's record.
     runs_settled_call_kept,
+    /// A step that takes its run's call's result keeps no output of it.
+    runs_result_not_copied,
+    /// A call's result is kept under the step the run goes to, not the one
+    /// that made the call.
+    runs_result_under_next_step,
+    /// A step takes the result of a call that didn't complete.
+    runs_result_of_any_call,
+    /// A run's output naming a step that just failed reads an earlier one's.
+    runs_output_skips_own,
     /// A call's run ending overwrites a call already settled refused or
     /// with no action.
     runs_done_overrides_settled,

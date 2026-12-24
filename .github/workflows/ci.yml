@@ -473,6 +473,8 @@ jobs:
           ./zig-out/bin/vopr --iterations=10 --seed=1 --jobs=4 --groups=4 --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-groups-snapshots
           ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --workflows --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-workflows-snapshots
           ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --consumer-groups --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-consumer-groups-snapshots
+          # Keys and grants must outlive a start from a snapshot.
+          ./zig-out/bin/vopr --iterations=5 --seed=1 --jobs=4 --access --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-access-snapshots
         timeout-minutes: 30
       - name: Swarm of groups on one node
         # Four groups on one node, each its own log, through a mailbox that
