@@ -3932,12 +3932,12 @@ test "vopr sim: an effect only live apply runs fails state_checksum between a re
     try testing.expect((try stateChecksumUnder(.live_only_effect)).rebuilt_vs_live);
 }
 
-test "vopr sim: in every run, KV merges JSON patches, deletes fields, refuses batches after staging, and decides conditions both ways" {
-    // Swarm seeds, the lower-merge ones (7, 9) among them; each run is checked
-    // on its own, not summed, and each entry counts once however many replicas
-    // apply it. Re-derived after client writes to a not-ready leader are
-    // refused: the old set's 1, 15, 16 no longer clear the thresholds.
-    for ([_]u64{ 2, 3, 4, 6, 7, 9, 10, 13 }) |seed| {
+/// KV runs of swarm seeds, the lower-merge ones (7, 9) among them; each run is
+/// checked on its own, not summed, and each entry counts once however many
+/// replicas apply it. Re-derived after client writes to a not-ready leader are
+/// refused: the old set's 1, 15, 16 no longer clear the thresholds.
+fn kvRuns(seeds: []const u64) !void {
+    for (seeds) |seed| {
         var sim = try Simulator.init(testing.allocator, Scenario.fromSeed(seed), .{});
         defer sim.deinit();
         const s = try sim.run();
@@ -3951,6 +3951,15 @@ test "vopr sim: in every run, KV merges JSON patches, deletes fields, refuses ba
         try testing.expect(s.kv.batch_condition_refusals >= 1);
         try testing.expect(s.kv.batch_conditions_held >= 5);
     }
+}
+
+// In two halves: a debug build takes about 5 s a seed, and CI limits each test.
+test "vopr sim: in every run, KV merges JSON patches, deletes fields, refuses batches after staging, and decides conditions both ways (seeds 2 to 6)" {
+    try kvRuns(&.{ 2, 3, 4, 6 });
+}
+
+test "vopr sim: in every run, KV merges JSON patches, deletes fields, refuses batches after staging, and decides conditions both ways (seeds 7 to 13)" {
+    try kvRuns(&.{ 7, 9, 10, 13 });
 }
 
 fn diskAppend(d: *SimDisk, index: u64) void {
@@ -4867,19 +4876,41 @@ fn accessScenario(seed: u64) Scenario {
     return sc;
 }
 
-test "vopr sim: access entries under faults: every replica holds the same rows, live or rebuilt, and the copy answers as they say" {
-    for (ACCESS_SEEDS) |seed| {
-        var sim = try Simulator.init(testing.allocator, accessScenario(seed), .{});
-        defer sim.deinit();
-        const s = try sim.run();
-        errdefer std.debug.print("seed {d}: {any} restarts={d}\n", .{ seed, s.access, s.restarts });
-        try testing.expect(s.ok);
-        try testing.expect(s.access.applied >= 20);
-        try testing.expect(s.access.refused >= 5);
-        try testing.expect(s.access.revokes >= 1);
-        // One first admin, however many nodes tried.
-        try testing.expect(s.access.inits == 1 and s.access.inits_refused >= 1);
-    }
+/// Access entries under faults: every replica holds the same rows, live or
+/// rebuilt, and the copy answers as they say.
+fn accessUnderFaults(seed: u64) !void {
+    var sim = try Simulator.init(testing.allocator, accessScenario(seed), .{});
+    defer sim.deinit();
+    const s = try sim.run();
+    errdefer std.debug.print("seed {d}: {any} restarts={d}\n", .{ seed, s.access, s.restarts });
+    try testing.expect(s.ok);
+    try testing.expect(s.access.applied >= 20);
+    try testing.expect(s.access.refused >= 5);
+    try testing.expect(s.access.revokes >= 1);
+    // One first admin, however many nodes tried.
+    try testing.expect(s.access.inits == 1 and s.access.inits_refused >= 1);
+}
+
+// A test for each seed: a debug build takes about 10 s for one, and a slow
+// CI machine twice that or more, against a limit on each test.
+test "vopr sim: access entries under faults: every replica holds the same rows, live or rebuilt, and the copy answers as they say (seed 1)" {
+    try accessUnderFaults(ACCESS_SEEDS[0]);
+}
+
+test "vopr sim: access entries under faults: every replica holds the same rows, live or rebuilt, and the copy answers as they say (seed 2)" {
+    try accessUnderFaults(ACCESS_SEEDS[1]);
+}
+
+test "vopr sim: access entries under faults: every replica holds the same rows, live or rebuilt, and the copy answers as they say (seed 3)" {
+    try accessUnderFaults(ACCESS_SEEDS[2]);
+}
+
+test "vopr sim: access entries under faults: every replica holds the same rows, live or rebuilt, and the copy answers as they say (seed 4)" {
+    try accessUnderFaults(ACCESS_SEEDS[3]);
+}
+
+comptime {
+    std.debug.assert(ACCESS_SEEDS.len == 4); // one more seed needs its own test
 }
 
 test "vopr sim: a refused first admin recorded as the first fails access_rule" {
