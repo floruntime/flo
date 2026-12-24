@@ -359,7 +359,8 @@ fn parseInlinePlans(allocator: Allocator, root: JsonValue, d: D) ParseError![]In
 
         const mark = d.push(plan_name);
         defer d.pop(mark);
-        const plan = try parseInlinePlan(allocator, plan_name, plan_obj, d);
+        var plan = try parseInlinePlan(allocator, plan_name, plan_obj, d);
+        errdefer plan.deinit(allocator);
         plans.append(allocator, plan) catch return ParseError.OutOfMemory;
     }
 
@@ -587,7 +588,9 @@ fn parseTerminals(allocator: Allocator, root: JsonValue, d: D) ParseError![]Term
             .{ "completed", .completed }, .{ "failed", .failed }, .{ "cancelled", .cancelled }, .{ "timed_out", .timed_out },
         }, ParseError.InvalidFieldType);
 
-        terminals.append(allocator, .{ .name = try dupe(allocator, term_name), .status = status }) catch return ParseError.OutOfMemory;
+        const name_d = try dupe(allocator, term_name);
+        errdefer allocator.free(name_d);
+        terminals.append(allocator, .{ .name = name_d, .status = status }) catch return ParseError.OutOfMemory;
     }
 
     return terminals.toOwnedSlice(allocator) catch ParseError.OutOfMemory;
@@ -1358,6 +1361,25 @@ test "parseWorkflow: a schedule's input longer than its runs' start holds is ref
     defer def.deinit(allocator);
     try std.testing.expectEqual(MAX_SCHEDULE_INPUT, def.schedule.?.input.?.len);
     try expectRefused(wrap("", head ++ @as([MAX_SCHEDULE_INPUT + 1]u8, @splat('x')) ++ "\" },"), ParseError.InvalidFieldType, "a schedule's input is at most 64000 bytes, not 64001 at schedule");
+}
+
+fn parseAndFree(allocator: Allocator, content: []const u8) !void {
+    var def = try parseWorkflow(allocator, content, null);
+    def.deinit(allocator);
+}
+
+test "parser: whichever allocation fails, a definition says it is out of memory and leaks nothing" {
+    const head = "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\",\"description\":\"d\",\"output\":\"$.input\"," ++
+        "\"search_attributes\":[{\"name\":\"n\",\"from\":\"$.input.n\"}]," ++
+        "\"plans\":{\"p\":{\"executors\":[{\"name\":\"x\",\"run\":\"@actions/a\"},{\"name\":\"y\",\"run\":\"@actions/a\"}]},\"q\":{\"executors\":[{\"name\":\"x\",\"run\":\"@actions/a\"}]}}," ++
+        "\"start\":{\"run\":\"@plan/p\",\"transitions\":{\"success\":\"hold\",\"failure\":\"dropped\"}}," ++
+        "\"steps\":{\"hold\":{\"wait_for_signal\":{\"type\":\"go\",\"timeout_ms\":5,\"on_timeout\":\"last\"},\"transitions\":{\"success\":\"last\"}}," ++
+        "\"last\":{\"run\":\"@plan/q\",\"input_mapping\":\"{}\",\"transitions\":{\"success\":\"shipped\",\"failure\":\"dropped\"}}}," ++
+        "\"terminals\":{\"shipped\":{\"status\":\"completed\"},\"dropped\":{\"status\":\"failed\"}},";
+    for ([_][]const u8{
+        head ++ "\"trigger\":{\"stream\":\"ev\"}}",
+        head ++ "\"schedule\":{\"cron\":\"* * * * *\",\"input\":\"{}\"}}",
+    }) |content| try std.testing.checkAllAllocationFailures(std.testing.allocator, parseAndFree, .{content});
 }
 
 test "parser: lap_rate and max_steps out of range are refused by name; in range they are kept" {

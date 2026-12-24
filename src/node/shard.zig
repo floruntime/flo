@@ -8578,6 +8578,8 @@ pub const Shard = struct {
                 break;
             }
         }
+        // Its timers are armed as the walk reaches each run.
+        if (self.workflow_handler.walking()) self.more_work = true;
         // What the tick proposed goes to the followers now, not at the
         // next poll.
         if (self.raft_node.role == .leader) self.replica.pump(nowMs());
@@ -35423,6 +35425,16 @@ test "a halted shard's duties stop, and one with work counts as held until the s
     shard.runStepping();
     try std.testing.expectEqual(@as(u32, 0), shard.workflow_handler.to_step.count());
     try std.testing.expectEqual(@as(u32, 0), shard.duties.held());
+
+    // Nothing to step: the loop may sleep, but not while a walk is still
+    // arming the runs' timers.
+    _ = shard.applyCommitted();
+    shard.runStepping();
+    try std.testing.expect(!shard.more_work);
+    shard.workflow_handler.walk = .runs;
+    shard.runStepping();
+    try std.testing.expect(shard.more_work);
+    shard.workflow_handler.walk = .idle;
 
     // A stream past its retention: no trim while halted.
     try streamSettings(&shard, "kept", 0, 1);
