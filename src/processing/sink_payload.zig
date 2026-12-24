@@ -62,7 +62,10 @@ pub fn queue(buf: []u8, caps: queue_handler.Caps, ns: NamespaceId, name: []const
 }
 
 /// An append of `value` to stream `name`, as one record of partition 0.
-/// Its stored value is built in `scratch`, which the caller frees.
+/// Its stored value is built in `scratch`, which the caller frees. Its entry
+/// takes what a client's append may and no more, though a message has room
+/// for more: a read gives whole appends, so no reader could get past one too
+/// large to answer with.
 pub fn stream(buf: []u8, scratch: std.mem.Allocator, ns: NamespaceId, name: []const u8, value: []const u8) Result {
     if (name.len == 0) return .{ .refused = .{ .why = "stream name is required" } };
     if (name.len > persistence.MAX_ENTRY_KEY) return .{ .refused = .{ .why = "stream name too long" } };
@@ -73,8 +76,8 @@ pub fn stream(buf: []u8, scratch: std.mem.Allocator, ns: NamespaceId, name: []co
     std.mem.writeInt(u32, stored[8..12], @intCast(value.len), .little);
     @memcpy(stored[12..][0..value.len], value);
     std.mem.writeInt(u16, stored[12 + value.len ..][0..2], 0, .little);
-    const e = entry_mod.buildCommandEntry(.stream_append, entry_mod.Flags.SINK, 0, 0, 0, ns, name, stored, buf) orelse
-        return .{ .refused = .{ .why = "the record is too large for one write" } };
+    const e = entry_mod.buildCommandEntry(.stream_append, entry_mod.Flags.SINK, 0, 0, 0, ns, name, stored, buf[0..@min(buf.len, persistence.MAX_PERSIST_PAYLOAD)]) orelse
+        return .{ .refused = .{ .why = "record too large: a stream append holds at most 64 KiB" } };
     if (stream_mod.appendRefusal(e.payload)) |why| return .{ .refused = .{ .why = why } };
     return .{ .built = .{ .ns = ns, .slot = slotOf(ns, name), .entry_type = .stream_append, .payload = e.payload } };
 }
@@ -148,6 +151,21 @@ test "sink payloads: a write its client path would refuse is refused before it i
     try testing.expect(queue(&buf, .{}, .default, "", 0, "m") == .refused);
     try testing.expect(stream(&buf, arena.allocator(), .default, "", "x") == .refused);
     try testing.expect(ts(&buf, .default, "", "value", 1, 0, "") == .refused);
+}
+
+test "sink payloads: a stream sink's record is as large as a client's append may be, and no larger" {
+    const buf = try testing.allocator.alloc(u8, MAX_PAYLOAD);
+    defer testing.allocator.free(buf);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // The entry's own fields, the name, the partition, and the batch of one.
+    const most = persistence.MAX_PERSIST_PAYLOAD - limits.COMMAND_PREFIX_SIZE - "out".len - 4 - 4 - 4 - 2;
+    const value = try arena.allocator().alloc(u8, 300_000);
+    @memset(value, 'x');
+    const s = stream(buf, arena.allocator(), .default, "out", value[0..most]).built;
+    try testing.expectEqual(persistence.MAX_PERSIST_PAYLOAD, s.payload.len);
+    for ([_]usize{ most + 1, value.len }) |n|
+        try testing.expectEqualStrings("record too large: a stream append holds at most 64 KiB", stream(buf, arena.allocator(), .default, "out", value[0..n]).refused.why);
 }
 
 test "sink payloads: a TS sink's point whose tags repeat a key or aren't UTF-8 is refused, as a client's write is" {

@@ -3247,6 +3247,75 @@ test "e2e/processing: ts sink drops a value past f64's range, and a ts source wr
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "\"measurement\""));
 }
 
+/// Waits until the job's status says `want`.
+fn waitForStatus(ctx: *stdx.testing.TestContext, id: []const u8, ns: []const u8, want: []const u8) !void {
+    const deadline = stdx.time.monotonicMs() + 8000;
+    while (true) {
+        var s = try ctx.cli.run(&.{ "processing", "status", id, "-n", ns });
+        defer s.deinit();
+        if (s.stdoutContains(want)) return;
+        if (stdx.time.monotonicMs() >= deadline) {
+            std.debug.print("\nwant '{s}' in: {s}{s}\n", .{ want, s.stdout, s.stderr });
+            return error.StatusTimeout;
+        }
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+}
+
+test "e2e/processing: a stream sink writes a record of a client's largest append, drops a larger one, and the job goes on" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    const ns = "proc_large";
+    try ctx.exec(&.{ "ns", "create", ns });
+    const DROPPED = "record too large: a stream append holds at most 64 KiB";
+    var ids: [2][64]u8 = undefined;
+
+    // The largest record a client can append to a stream with a one-letter
+    // name. A stream's name counts too, so the same record fits the job's
+    // sink `t` to the byte, and is one byte too large for `tt`.
+    const big: [65_536 - 25]u8 = @splat('x');
+    try ctx.exec(&.{ "stream", "append", "s", &big, "-n", ns });
+    var refused = try ctx.cli.run(&.{ "stream", "append", "ss", &big, "-n", ns });
+    defer refused.deinit();
+    try stdx.testing.assertContains(refused, "takes at most 64 KiB");
+    try ctx.exec(&.{ "stream", "append", "s", "after", "-n", ns });
+    const id = try submitJob(ctx, ns, "kind: Processing\nname: large\nnamespace: " ++ ns ++
+        "\nsources.[0].stream.name: s\nsinks.[0].stream.name: t\nsinks.[1].stream.name: tt", "large.yaml", &ids[0]);
+    for ([_][]const u8{ "t", "tt" }) |name| if (!try readStreamBlocking(ctx, name, ns, "after", "8000")) return error.PipelineTimeout;
+    try waitForStatus(ctx, id, ns, "1 record dropped by a sink, the last by stream sink 'tt': " ++ DROPPED);
+    for ([_][]const []const u8{
+        &.{ "stream", "read", "t", "-n", ns, "--start", "0-0", "--limit", "10", "-o", "json" },
+        &.{ "stream", "group", "read", "t", "-n", ns, "--group", "g", "--consumer", "c", "--limit", "10", "-o", "json" },
+    }) |args| {
+        var r = try ctx.cli.run(args);
+        defer r.deinit();
+        try testing.expect(std.mem.indexOf(u8, r.stdout, &big) != null);
+        try testing.expect(r.stdoutContains("after"));
+    }
+    var short = try ctx.cli.run(&.{ "stream", "read", "tt", "-n", ns, "--start", "0-0", "--limit", "10", "-o", "json" });
+    defer short.deinit();
+    try testing.expect(short.stdoutContains("after") and !short.stdoutContains("xxxx"));
+
+    // One a map made five times as large is more than an answer holds: a
+    // reader would never get past it.
+    try ctx.exec(&.{ "stream", "append", "m", "{\"v\":\"" ++ @as([60_000]u8, @splat('y')) ++ "\"}", "-n", ns });
+    try ctx.exec(&.{ "stream", "append", "m", "{\"v\":\"later\"}", "-n", ns });
+    const map_id = try submitJob(ctx, ns, "kind: Processing\nname: copies\nnamespace: " ++ ns ++
+        \\
+        \\sources.[0].stream.name: m
+        \\sinks.[0].stream.name: copies
+        \\operators.[0].type: map
+        \\operators.[0].name: c
+        \\operators.[0].a: "$.v"
+        \\operators.[0].b: "$.v"
+        \\operators.[0].c: "$.v"
+        \\operators.[0].d: "$.v"
+        \\operators.[0].e: "$.v"
+    , "copies.yaml", &ids[1]);
+    if (!try readStreamBlocking(ctx, "copies", ns, "later", "8000")) return error.PipelineTimeout;
+    try waitForStatus(ctx, map_id, ns, "1 record dropped by a sink, the last by stream sink 'copies': " ++ DROPPED);
+}
+
 test "e2e/processing: ts sink with fields drops a value past f64's range" {
     var ctx = try stdx.testing.TestContext.init(testing.allocator);
     defer ctx.deinit();
