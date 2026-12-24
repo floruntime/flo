@@ -129,7 +129,15 @@ pub fn take() std.process.Environ {
         };
     }
     _ = libc.unsetenv(KEY_VAR);
-    return .{ .block = .{ .slice = std.mem.sliceTo(std.c.environ, null) } };
+    const left: std.process.Environ = .{ .block = .{ .slice = std.mem.sliceTo(std.c.environ, null) } };
+    // std's own output, a panic's message among it, looks variables up in
+    // the list as `main` was given it. That is one shorter now, and a look
+    // by its old length would panic at the end.
+    if (std.Options.debug_threaded_io) |own| {
+        own.environ = .{ .process_environ = left };
+        own.environ_initialized = left.block.isEmpty();
+    }
+    return left;
 }
 
 const testing = std.testing;
@@ -149,6 +157,26 @@ test "seed: the key is taken out of the environment's own bytes, every copy of i
     try testing.expectEqualStrings(&text, &t.key.text);
     try testing.expect(std.mem.allEqual(u8, one["FLO_ADMIN_KEY=".len..], 0));
     try testing.expect(std.mem.allEqual(u8, two["FLO_ADMIN_KEY=".len..], 0));
+}
+
+test "seed: once the key is taken, std's own output reads the environment as it is now" {
+    const libc = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    };
+    const t = std.Options.debug_threaded_io.?;
+    const saved = .{ t.environ, t.environ_initialized, held, bad };
+    defer {
+        t.environ, t.environ_initialized, held, bad = saved;
+    }
+    try testing.expectEqual(@as(c_int, 0), libc.setenv(KEY_VAR, "no key", 1));
+    // As a program starts: std holds the list with the key in it, not read yet.
+    t.environ = .{ .process_environ = .{ .block = .{ .slice = std.mem.sliceTo(std.c.environ, null) } } };
+    t.environ_initialized = false;
+    const left = take();
+    const block = t.environ.process_environ.block.slice;
+    try testing.expectEqual(left.block.slice.len, block.len);
+    for (block) |entry| try testing.expect(entry != null);
+    try testing.expect(!t.environ_initialized);
 }
 
 test "seed: a value that is no key made off the server is set and not held; an empty one is unset" {
