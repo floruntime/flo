@@ -212,9 +212,7 @@ fn parseWorkflowFromJson(allocator: Allocator, root: JsonValue, d: D) ParseError
 
     const name = try reqString(d, root, "name");
     const version = try reqString(d, root, "version");
-    // Each definition's list entry carries it: a long one would fail
-    // every list page that reaches it.
-    if (version.len > MAX_VERSION) return d.fail(ParseError.InvalidFieldType, "a version is at most {d} bytes, not {d}", .{ MAX_VERSION, version.len });
+    try checkLength(d, "a version", version, MAX_VERSION);
     const description = try optString(d, root, "description") orelse "";
     // A rate from 16 up, below the default or above it; a server's own ceiling is checked
     // where it takes the definition, never here, as this runs at apply too.
@@ -408,6 +406,7 @@ fn parseRunStep(allocator: Allocator, obj: JsonValue, d: D) ParseError!Step {
     try checkKeys(d, obj, &.{ "run", "input_mapping", "retry", "poll", "transitions" });
     const target = try reqString(d, obj, "run");
     try checkName(d, "what a step runs", target);
+    if (definition.childVersion(target)) |v| try checkLength(d, "a child workflow's version", v, MAX_VERSION);
 
     const input_mapping: ?[]u8 = if (try optString(d, obj, "input_mapping")) |m| try dupe(allocator, m) else null;
     errdefer if (input_mapping) |m| allocator.free(m);
@@ -550,8 +549,13 @@ fn checkLength(d: D, what: []const u8, name: []const u8, most: usize) ParseError
     if (name.len > most) return d.fail(ParseError.InvalidFieldType, "{s} is at most {d} bytes, not {d}", .{ what, most, name.len });
 }
 
-/// The longest version a definition names.
-pub const MAX_VERSION: usize = 256;
+/// The longest version a definition names, its own or a child's: the longest
+/// a step's call carries, so any workflow can be named by a parent.
+pub const MAX_VERSION: usize = @import("../protocol/action_entries.zig").MAX_VERSION;
+
+/// The longest input a schedule gives its runs, in bytes: their start must
+/// fit one log entry beside its names (`WorkflowHandler.START_LIMIT`).
+pub const MAX_SCHEDULE_INPUT: usize = 64_000;
 
 /// The longest outcome a transition follows: the longest a worker can
 /// complete a run with, so no branch is out of reach.
@@ -608,6 +612,7 @@ fn parseSchedule(allocator: Allocator, root: JsonValue, d: D) ParseError!?Schedu
     if ((cron == null) == (interval == null)) return d.fail(ParseError.InvalidFieldType, "a schedule needs exactly one of \"cron\" or \"interval\"", .{});
     const max_concurrent = try optIntAs(u32, d, sched_obj, "max_concurrent") orelse 1;
     const input = try optString(d, sched_obj, "input");
+    if (input) |i| try checkLength(d, "a schedule's input", i, MAX_SCHEDULE_INPUT);
     const paused = try optBool(d, sched_obj, "paused") orelse false;
 
     const cron_d: ?[]u8 = if (cron) |c| try dupe(allocator, c) else null;
@@ -1322,7 +1327,7 @@ test "parseWorkflow: a negative or zero duration is refused" {
     ), ParseError.InvalidFieldType, "\"cooldown_ms\" must be at least 1, not -1 at plans.p.executors[0].breaker");
 }
 
-test "parseWorkflow: a version longer than a list entry holds is refused" {
+test "parseWorkflow: a version longer than a call carries is refused, the workflow's own or a child's" {
     const testing = std.testing;
     const allocator = testing.allocator;
     for ([_]usize{ MAX_VERSION, MAX_VERSION + 1 }) |len| {
@@ -1338,6 +1343,21 @@ test "parseWorkflow: a version longer than a list entry holds is refused" {
             try testing.expectEqual(len, def.version.len);
         } else try testing.expectError(ParseError.InvalidFieldType, parseWorkflow(allocator, json, &diag));
     }
+    try testing.expectEqual(@as(usize, 128), MAX_VERSION);
+    const run = "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"start\":{\"run\":\"@workflow/kid:";
+    const rest = "\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}";
+    var def = try parseWorkflow(allocator, run ++ @as([MAX_VERSION]u8, @splat('1')) ++ rest, null);
+    def.deinit(allocator);
+    try expectRefused(run ++ @as([MAX_VERSION + 1]u8, @splat('1')) ++ rest, ParseError.InvalidFieldType, "a child workflow's version is at most 128 bytes, not 129 at start");
+}
+
+test "parseWorkflow: a schedule's input longer than its runs' start holds is refused" {
+    const allocator = std.testing.allocator;
+    const head = "\"schedule\": { \"interval\": 1000, \"input\": \"";
+    var def = try parseWorkflow(allocator, wrap("", head ++ @as([MAX_SCHEDULE_INPUT]u8, @splat('x')) ++ "\" },"), null);
+    defer def.deinit(allocator);
+    try std.testing.expectEqual(MAX_SCHEDULE_INPUT, def.schedule.?.input.?.len);
+    try expectRefused(wrap("", head ++ @as([MAX_SCHEDULE_INPUT + 1]u8, @splat('x')) ++ "\" },"), ParseError.InvalidFieldType, "a schedule's input is at most 64000 bytes, not 64001 at schedule");
 }
 
 test "parser: lap_rate and max_steps out of range are refused by name; in range they are kept" {

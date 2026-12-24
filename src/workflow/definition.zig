@@ -302,6 +302,14 @@ pub const BuiltinTerminal = struct {
 // Run Step
 // =============================================================================
 
+/// The version a step's target pins its child workflow to
+/// (`@workflow/<name>:<version>`); null when it pins none.
+pub fn childVersion(target: []const u8) ?[]const u8 {
+    if (!mem.startsWith(u8, target, "@workflow/")) return null;
+    const colon = mem.indexOfScalar(u8, target, ':') orelse return null;
+    return target[colon + 1 ..];
+}
+
 /// Run step - executes an action, plan, or child workflow
 pub const RunStep = struct {
     /// Target to invoke:

@@ -3164,10 +3164,9 @@ pub const WorkflowHandler = struct {
         // `@workflow/<name>` or `@workflow/<name>:<version>`: a pinned version
         // starts only if it is the one the child's shard holds.
         const raw = run_step.targetName();
-        const colon = std.mem.indexOfScalar(u8, raw, ':');
-        const child_name = if (colon) |i| raw[0..i] else raw;
-        const version = if (colon) |i| raw[i + 1 ..] else "";
-        return self.callStep(shard, run, .workflow, child_name, version, step_input, step_label, ns, false, now_ms);
+        const version = definition.childVersion(run_step.target);
+        const child_name = if (version) |v| raw[0 .. raw.len - v.len - 1] else raw;
+        return self.callStep(shard, run, .workflow, child_name, version orelse "", step_input, step_label, ns, false, now_ms);
     }
 
     /// How long a step whose start the log was too full to take waits
@@ -3342,7 +3341,10 @@ pub const WorkflowHandler = struct {
     /// no other shard's draw names the same run. Asking again names it too.
     fn callStep(self: *WorkflowHandler, shard: *Shard, run: *RunRecord, kind: ae.CallKind, target: []const u8, version: []const u8, input: []const u8, step_label: []const u8, ns: NamespaceId, can_wait: bool, now_ms: i64) ?[]const u8 {
         const slot = router.nsKeySlot(ns, target);
-        if (input.len > ae.MAX_INPUT or version.len > ae.MAX_VERSION) return definition.StepOutcome.execution_failure;
+        if (input.len > ae.MAX_INPUT) {
+            self.addHistoryEvent(run, "step_call_too_large", "input too large to log", now_ms);
+            return definition.StepOutcome.execution_failure;
+        }
         // A child's runs' history names its workflow: one named longer is
         // none that could exist. An action's name is bounded too.
         if (kind == .workflow and target.len > MAX_WORKFLOW_NAME_LEN) {
@@ -3359,7 +3361,10 @@ pub const WorkflowHandler = struct {
         if (shard.sendWait(shard.router.slotToShard(slot), .main, ns) != null) return self.holdStepForRoom(run, step_label, now_ms);
         var run_id_buf: [run_id_mod.MAX_ID_LEN]u8 = undefined;
         const run_id = shard.run_id_gen.next(if (kind == .action) .action else .workflow, slot, shard.raft_node.current_term, &run_id_buf);
-        const buf = self.allocator.alloc(u8, ae.Call.max_size) catch return definition.StepOutcome.execution_failure;
+        const buf = self.allocator.alloc(u8, ae.Call.max_size) catch {
+            self.addHistoryEvent(run, "step_call_failed", "the server is short of memory", now_ms);
+            return definition.StepOutcome.execution_failure;
+        };
         const payload = ae.Call.encodeInto(buf, .{
             .ns = ns.int(),
             .kind = kind,
@@ -3377,7 +3382,10 @@ pub const WorkflowHandler = struct {
             .pace_unpaced_ms = run.pace.unpaced_ms,
             .pace_in_stretch = run.pace.in_stretch,
         }) catch {
+            // Its names and its version are within bounds by now: a
+            // definition past them is refused.
             self.allocator.free(buf);
+            self.addHistoryEvent(run, "step_call_too_large", "a name or version is longer than a call may carry", now_ms);
             return definition.StepOutcome.execution_failure;
         };
         run.waiting_for_room = false;
@@ -5878,6 +5886,17 @@ pub const WorkflowHandler = struct {
         return proposed.index;
     }
 
+    /// The most a run's start may take in its log entry.
+    const START_LIMIT: usize = 65_000;
+    comptime {
+        // A schedule's start fits with the longest input it may give: beside
+        // the names, the version and the event `startRunFromSchedule` gives
+        // it, and its key (a namespace, the name and a time).
+        const key = "_schedule:".len + 10 + 1 + MAX_WORKFLOW_NAME_LEN + 1 + 20;
+        const rest = 2 + MAX_WORKFLOW_NAME_LEN + 2 + "latest".len + 1 + 2 + "schedule_started".len + 2 + key + 1 + 1 + start_rate.ENCODED_LEN;
+        std.debug.assert(rest + parser.MAX_SCHEDULE_INPUT <= START_LIMIT);
+    }
+
     /// Start entry, keyed as the runs map keys the run.
     /// Value: [wf_name_len:u16][wf_name][ver_len:u16][ver][status:u8][created_at_ms:i64]
     ///   [event_len:u16][event_type][idem_len:u16][idempotency_key][input...]
@@ -5909,7 +5928,7 @@ pub const WorkflowHandler = struct {
         // The run is created at the entry's stamp, by the applier.
         const start: runs_machine.Start = .{ .workflow = wf_name, .version = version, .status = .running, .event = event_type, .idem = idempotency_key, .trigger = trigger, .rate = rate, .input = input };
         var value_buf: [65536]u8 = undefined;
-        const value = start.encode(value_buf[0..65000]) orelse return error.PayloadTooLarge;
+        const value = start.encode(value_buf[0..START_LIMIT]) orelse return error.PayloadTooLarge;
         return persistence_mod.proposeEntryIn(shard, .workflow_start, entry_mod.Flags.NONE, ns, ns_key, value);
     }
 
@@ -7581,6 +7600,89 @@ test "a child pinned to a version starts that version, and one pinned to a versi
             try testing.expect(said);
         }
     }
+}
+
+/// An allocator that has no room for `most` bytes or more at once.
+const NoLarge = struct {
+    child: std.mem.Allocator,
+    most: usize,
+
+    fn allocator(self: *NoLarge) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *NoLarge = @ptrCast(@alignCast(ptr));
+        return if (len >= self.most) null else self.child.rawAlloc(len, al, ra);
+    }
+    fn resize(ptr: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *NoLarge = @ptrCast(@alignCast(ptr));
+        return self.child.rawResize(m, al, n, ra);
+    }
+    fn remap(ptr: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *NoLarge = @ptrCast(@alignCast(ptr));
+        return self.child.rawRemap(m, al, n, ra);
+    }
+    fn free(ptr: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const self: *NoLarge = @ptrCast(@alignCast(ptr));
+        self.child.rawFree(m, al, ra);
+    }
+};
+
+test "a step whose call can't be made fails with its reason in the run's history" {
+    const allocator = testing.allocator;
+    const Case = struct { input: usize = 2, version: usize = 0, short: bool = false, event: []const u8, why: []const u8 };
+    for ([_]Case{
+        .{ .input = ae.MAX_INPUT + 1, .event = "step_call_too_large", .why = "input too large to log" },
+        .{ .version = ae.MAX_VERSION + 1, .event = "step_call_too_large", .why = "a name or version is longer than a call may carry" },
+        .{ .short = true, .event = "step_call_failed", .why = "the server is short of memory" },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.why});
+        var handler = WorkflowHandler.init(allocator);
+        defer handler.deinit();
+        var actions = ActionsHandler.init(allocator);
+        defer actions.deinit();
+        var shard = try createTestShard(&actions);
+        defer destroyTestShard(&shard);
+        handler.store = &shard.defaultPartition().store;
+        handler.history = shard.stream_handler;
+        shard.workflow_handler = &handler;
+        createTestDef(&handler, testKey(.default, "par-wf"), "par-wf", test_parent_json);
+        createTestRun(&handler, testKey(.default, "par"), "par", "par-wf");
+        const run: *WorkflowHandler.RunRecord = @constCast(handler.inspect(testKey(.default, "par")).?);
+        const text = try allocator.alloc(u8, c.input + c.version);
+        defer allocator.free(text);
+        @memset(text, '1');
+
+        const before = run.history.items.len;
+        var none: NoLarge = .{ .child = allocator, .most = ae.Call.max_size };
+        if (c.short) handler.allocator = none.allocator();
+        const outcome = handler.callStep(&shard, run, .workflow, "kid-wf", text[c.input..], text[0..c.input], "start", .default, false, 0);
+        handler.allocator = allocator;
+        try testing.expectEqualStrings(definition.StepOutcome.execution_failure, outcome.?);
+        try testing.expectEqual(before + 1, run.history.items.len);
+        try testing.expectEqualStrings(c.event, run.history.items[before].event_type_owned);
+        try testing.expectEqualStrings(c.why, run.history.items[before].detail_owned);
+    }
+}
+
+test "a schedule starts runs with the longest input and name it may have" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    const input: [parser.MAX_SCHEDULE_INPUT]u8 = @splat('1');
+    const name: [WorkflowHandler.MAX_WORKFLOW_NAME_LEN]u8 = @splat('w');
+    try handler.registerSchedule(.default, &name, .{ .interval_ms = 3_600_000, .max_concurrent = 0, .input = &input }, @import("stdx").time.milliTimestamp() - 1000);
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
 }
 
 test "a child whose run id another run already holds is refused, not proposed for ever, and its parent fails" {
