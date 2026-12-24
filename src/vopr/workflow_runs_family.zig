@@ -1311,8 +1311,8 @@ pub const WorkflowRuns = struct {
             const owner = NAMES[gn.wf];
             const at: u64 = @intCast(@max(gn.completed_ms, 0));
             if (gn.orphaned) {
-                if (hm.orphanRow(rv, a, .workflow, NS, owner, RUNS[gn.run], gn.created_ns) == null) return "a deleted run whose drop was lost past its retries isn't marked orphaned";
-                if (hm.endedRow(rv, a, .workflow, NS, owner, RUNS[gn.run], gn.created_ns, at) == null) return "an orphaned run's history rows are gone";
+                if ((hm.orphanRow(rv, a, .workflow, NS, owner, RUNS[gn.run], gn.created_ns) catch return "a history row could not be read") == null) return "a deleted run whose drop was lost past its retries isn't marked orphaned";
+                if ((hm.endedRow(rv, a, .workflow, NS, owner, RUNS[gn.run], gn.created_ns, at) catch return "a history row could not be read") == null) return "an orphaned run's history rows are gone";
             } else if (try hm.holdsAny(rv, a, .workflow, NS, owner, RUNS[gn.run], gn.created_ns, at)) return "a deleted run's history rows aren't gone";
             const ms: i64 = @intCast(gn.created_ns / std.time.ns_per_ms);
             if (l.runs[gn.run] == null or l.runs[gn.run].?.created_ns / std.time.ns_per_ms != gn.created_ns / std.time.ns_per_ms or l.runs[gn.run].?.wf != gn.wf) {
@@ -1446,7 +1446,7 @@ pub const WorkflowRuns = struct {
         // a delete's drop is built from.
         if (run.status.isTerminal()) {
             const at: u64 = @intCast(@max(g.completed_at_ms, 0));
-            if (hm.endedRow(rv, a, .workflow, NS, g.workflow, name, g.created_ns, at) == null) return "an ended run's history row is not where its summary says";
+            if ((hm.endedRow(rv, a, .workflow, NS, g.workflow, name, g.created_ns, at) catch return "a history row could not be read") == null) return "an ended run's history row is not where its summary says";
             var live = try hm.rowsOf(rv, a, .workflow, NS, g.workflow, name, g.created_ns, null);
             if (live.next() != null) return "an ended run keeps live history rows";
         }

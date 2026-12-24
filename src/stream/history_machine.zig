@@ -281,29 +281,30 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     // its chunk came to: one that came to another is misrouted or forged,
     // and would key rows a move of that slot couldn't find.
     if (router.nsKeySlot(h.ns, h.owner) != msg.slot) return error.Halt;
-    const before = usageBytes(view, h.ns);
+    const before = try usageBytes(view, h.ns);
     const was = try leftOf(view, h);
     try switch (h.family) {
         .workflow => applyIn(Workflows, view, e, msg, h),
         .action => applyIn(Actions, view, e, msg, h),
     };
     try moveLeft(view, h, was);
-    easedBy(view, h.ns, before, e.payload.len);
+    try easedBy(view, h.ns, before, e.payload.len);
 }
 
-fn usageBytes(view: *View, ns: NamespaceId) u64 {
+fn usageBytes(view: *View, ns: NamespaceId) ApplyError!u64 {
     var kb: [4]u8 = undefined;
     const k = view_mod.idKey(&kb, ns, "") catch unreachable;
-    return if (view.get(UsageFam, k) catch null) |u| u.v.bytes else 0;
+    return if (try view.get(UsageFam, k)) |u| u.v.bytes else 0;
 }
 
 /// A history message's bytes leave the lane as it's taken: one whose apply
 /// added less than them to its namespace's usage (a lost chunk, a fold left
-/// unread or skipped, a drop) lowered the namespace's in-flight history,
+/// unread, a drop) lowered the namespace's in-flight history,
 /// which may ease its quota. A chunk or fold that lands adds exactly its
-/// bytes, so ordinary traffic eases nothing.
-fn easedBy(view: *View, ns: NamespaceId, before: u64, taken: u64) void {
-    if (usageBytes(view, ns) < before +| taken) view.quota_eased.add(ns.int());
+/// bytes, so ordinary traffic eases nothing. One a repair skipped is
+/// always eased, where its inbound takes it.
+fn easedBy(view: *View, ns: NamespaceId, before: u64, taken: u64) ApplyError!void {
+    if (try usageBytes(view, ns) < before +| taken) view.quota_eased.add(ns.int());
 }
 
 fn applyIn(comptime F: type, view: *View, e: *const Entry, msg: view_mod.Message, h: Head) ApplyError!void {
@@ -554,14 +555,12 @@ fn sendDrop(view: *View, msg: view_mod.Message, h: Head, retries: u64) ApplyErro
 fn skipped(view: *View, e: *const Entry, _: []const u8) ApplyError!void {
     const msg = view.message orelse return;
     const h = headOfEntry(e) orelse return;
-    const before = usageBytes(view, h.ns);
     const was = try leftOf(view, h);
     try switch (h.family) {
         .workflow => skippedIn(Workflows, view, e, msg, h),
         .action => skippedIn(Actions, view, e, msg, h),
     };
     try moveLeft(view, h, was);
-    easedBy(view, h.ns, before, e.payload.len);
 }
 
 // ─── What lost folds and drops leave ─────────────────────────────────────
@@ -810,26 +809,27 @@ pub fn rowsOf(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: Names
 
 /// `run`'s ended row of incarnation `created_ns`, ended at `completed_ms`,
 /// if it has one and it is `run`'s owner's.
-pub fn endedRow(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, run: []const u8, created_ns: u64, completed_ms: u64) ?Row.Value {
-    const k = inNs(a, ns, endedKey(a, owner, run, created_ns, completed_ms) catch return null) catch return null;
-    const got = switch (family) {
-        .workflow => read.get(Workflows, k) catch null,
-        .action => read.get(Actions, k) catch null,
-    };
-    const g = got orelse return null;
+pub fn endedRow(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, run: []const u8, created_ns: u64, completed_ms: u64) ApplyError!?Row.Value {
+    const g = (try storedRow(read, family, try inNs(a, ns, try endedKey(a, owner, run, created_ns, completed_ms)))) orelse return null;
     return if (std.mem.eql(u8, g.v.owner, owner)) g.v else null;
 }
 
 /// The orphan mark of `run`'s incarnation `created_ns`: its drop was lost
-/// past its retries, so its rows stay. Null for none.
-pub fn orphanRow(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, run: []const u8, created_ns: u64) ?Row.Value {
-    const k = inNs(a, ns, runKey(a, .orphan, owner, run, created_ns) catch return null) catch return null;
-    const got = switch (family) {
-        .workflow => read.get(Workflows, k) catch null,
-        .action => read.get(Actions, k) catch null,
-    };
-    const g = got orelse return null;
+/// past its retries, so its rows stay. Null only for none: an apply sends
+/// a drop by this, and one that took a failure for "none" would send a
+/// message fewer than its replay does, moving every later one's seq.
+pub fn orphanRow(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, run: []const u8, created_ns: u64) ApplyError!?Row.Value {
+    const g = (try storedRow(read, family, try inNs(a, ns, try runKey(a, .orphan, owner, run, created_ns)))) orelse return null;
     return if (std.mem.eql(u8, g.v.owner, owner)) g.v else null;
+}
+
+/// The row at `k` as committed. One that won't decode was written by this
+/// build's own encode: a halt, as `View.get` makes it.
+fn storedRow(read: ReadView, family: he.Family, k: []const u8) error{Halt}!?delivery.Stored(Row) {
+    return switch (family) {
+        .workflow => read.get(Workflows, k),
+        .action => read.get(Actions, k),
+    } catch error.Halt;
 }
 
 /// An orphan mark found under an owner: the incarnation it marks and
@@ -1004,7 +1004,9 @@ pub const OrphansSent = struct {
 /// Whether `run`'s incarnation `created_ns` holds any row: live, marker,
 /// final, orphan, or ended at `completed_ms`.
 pub fn holdsAny(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, run: []const u8, created_ns: u64, completed_ms: u64) error{OutOfMemory}!bool {
-    if (endedRow(read, a, family, ns, owner, run, created_ns, completed_ms) != null) return true;
+    const ended = endedRow(read, a, family, ns, owner, run, created_ns, completed_ms) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else true;
+    if (ended != null) return true;
     return switch (family) {
         .workflow => holdsAnyIn(Workflows, read, a, ns, owner, run, created_ns),
         .action => holdsAnyIn(Actions, read, a, ns, owner, run, created_ns),
@@ -1098,8 +1100,8 @@ pub fn usageRule(read: ReadView, a: std.mem.Allocator) error{OutOfMemory}!?[]con
 /// The last seq `run`'s rows hold, landed or known lost, of incarnation
 /// `created_ns` (`completed_ms` as for `rowsOf`); null for none landed. A
 /// fold's row covers its rows' seqs, so this reads rows only, never the log.
-pub fn landedThrough(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, run: []const u8, created_ns: u64, completed_ms: ?u64) ?u64 {
-    var rows = rowsOf(read, a, family, ns, owner, run, created_ns, completed_ms) catch return null;
+pub fn landedThrough(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: NamespaceId, owner: []const u8, run: []const u8, created_ns: u64, completed_ms: ?u64) error{OutOfMemory}!?u64 {
+    var rows = try rowsOf(read, a, family, ns, owner, run, created_ns, completed_ms);
     var last: ?u64 = null;
     while (rows.next()) |l| last = @max(last orelse 0, l.last_seq);
     return last;
@@ -1265,6 +1267,94 @@ const H = struct {
         return h.final();
     }
 };
+
+/// Tests only: `e`, a bulk delete that takes one orphan, applied once for
+/// each allocation it makes, that one alone failing. It sends its drop or
+/// fails as out of memory, and never applies without it. Then as the shard
+/// applies it: a failure stores nothing, and the retry stores the drop.
+pub fn expectDropOrOutOfMemory(m: *const machine_mod.Machine, store: *store_mod.Store, e: *const Entry) !void {
+    if (!@import("builtin").is_test) @compileError("expectDropOrOutOfMemory is for tests");
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var once: FailOnce = .{ .inner = arena.allocator(), .left = n };
+        var ks = KeySet.init(arena.allocator());
+        try m.keys(e, &ks);
+        var view = View.init(store, once.allocator(), &ks);
+        var out = Result.start(e);
+        if (m.apply(&view, e, &out)) {
+            try testing.expectEqual(@as(usize, 1), view.sends.items.len);
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(once.failed);
+        }
+        if (!once.failed) break;
+    }
+    // The mark's key and the drop each took more than one.
+    try testing.expect(n > 3);
+
+    const Out = channels.OutFam;
+    const held = store.family(Out.ID).count;
+    n = 0;
+    while (true) : (n += 1) {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var once: FailOnce = .{ .inner = arena.allocator(), .left = n };
+        var scratch = std.heap.ArenaAllocator.init(once.allocator());
+        const before = store_mod.checksum(store, Out.ID);
+        var out = Result.start(e);
+        machine_mod.applyEntry(m, store, &scratch, e, &out) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(before, store_mod.checksum(store, Out.ID));
+            continue;
+        };
+        break;
+    }
+    try testing.expect(n > 0);
+    try testing.expectEqual(held + 1, store.family(Out.ID).count);
+}
+
+/// Fails one allocation, after `left` that go through, and none after it:
+/// memory short for a moment.
+const FailOnce = struct {
+    inner: std.mem.Allocator,
+    left: usize,
+    failed: bool = false,
+
+    fn allocator(self: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = std.mem.Allocator.noFree } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        if (self.left == 0 and !self.failed) {
+            self.failed = true;
+            return null;
+        }
+        self.left -|= 1;
+        return self.inner.rawAlloc(len, alignment, ra);
+    }
+};
+
+test "history: a namespace's usage row that can't be read halts the message it is read for, never counts as none" {
+    var t = H.init();
+    defer t.deinit();
+    const r: H.Run = .{};
+    try t.chunk(r, 1, 2, false, 0);
+    try t.pump();
+    // A fold no marker waits on changes nothing, so it only reads the row.
+    var lb: [he.Locator.max_size]u8 = undefined;
+    var buf: [he.Index.max_size]u8 = undefined;
+    const p = try he.Index.encodeInto(&buf, .{ .ns = r.ns.int(), .family = @backingInt(r.family), .owner = r.owner, .run = r.run, .created_ns = r.created_ns, .first_seq = 0, .last_seq = 0, .final = false, .completed_ms = 0, .locators = .{ .bytes = try he.Locator.encodeInto(&lb, .{ .ual_index = 1, .part = 1, .first_seq = 1, .last_seq = 2, .byte_len = 6, .kind = @backingInt(he.Kind.chunk) }), .count = 1 } });
+    try t.sendOwn(r, .history_index, p);
+    try t.pump();
+    try t.sendOwn(r, .history_index, p);
+    var kb: [4]u8 = undefined;
+    const node = t.store.find(UsageFam.ID, try view_mod.idKey(&kb, r.ns, "")).?;
+    t.store.replace(UsageFam.ID, node, try testing.allocator.dupe(u8, "x"));
+    try testing.expectError(error.Halt, t.pump());
+}
 
 test "history: a live run's chunks land as rows in order, and at 16 one fold makes them one, so its rows stay few" {
     for ([_][]const u8{ "act", "a}b", "{x", "x{y}z" }) |owner| {
@@ -1785,8 +1875,8 @@ test "history machine: a run with its ended row and a chunk landed after it brea
     defer arena.deinit();
     try testing.expect(t.ended(r, 50) != null);
     try testing.expect(try ruleOf(Actions, t.read(), arena.allocator()) == null);
-    try testing.expect(endedRow(t.read(), arena.allocator(), .action, r.ns, r.owner, r.run, r.created_ns, 50) != null);
-    try testing.expect(endedRow(t.read(), arena.allocator(), .action, r.ns, r.owner, r.run, r.created_ns, 51) == null);
+    try testing.expect((try endedRow(t.read(), arena.allocator(), .action, r.ns, r.owner, r.run, r.created_ns, 50)) != null);
+    try testing.expect((try endedRow(t.read(), arena.allocator(), .action, r.ns, r.owner, r.run, r.created_ns, 51)) == null);
     // A chunk after its end makes the run live again.
     try t.chunk(r, 4, 4, false, 0);
     try t.pump();

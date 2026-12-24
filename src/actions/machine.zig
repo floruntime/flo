@@ -1168,7 +1168,7 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     var orphans = p.orphans.iterator();
     while (orphans.next() catch return error.Halt) |o| {
         {
-            const mark = hm.orphanRow(.{ .store = view.store }, view.arena, .action, ns, p.owner, o.run, o.created_ns) orelse continue;
+            const mark = (try hm.orphanRow(.{ .store = view.store }, view.arena, .action, ns, p.owner, o.run, o.created_ns)) orelse continue;
             if (mark.completed_ms != @as(u64, @intCast(@max(o.completed_ms, 0))) or o.completed_ms >= p.before_ms) continue;
         }
         try hp.sendDrop(view, .{ .family = .action, .ns = ns, .owner = p.owner, .run = o.run, .created_ns = o.created_ns, .slot = @intCast(router.nsKeySlot(ns, p.owner)) }, o.completed_ms);
@@ -2190,6 +2190,32 @@ test "actions machine: a bulk delete drops only an orphan still marked, of its a
     const drops = try histDrops(&t, a);
     try testing.expectEqual(@as(usize, 1), drops.len);
     try testing.expectEqualStrings("o1", drops[0].run);
+}
+
+test "actions machine: a bulk delete that can't read an orphan's mark fails its entry, never leaves the drop unsent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t = TestActions.init(testing.allocator);
+    defer t.deinit();
+    const k = try hm.orphanRowKey(a, .default, "send", "o1", 7);
+    {
+        var ks = view_mod.KeySet.init(a);
+        var view = View.init(&t.store, a, &ks);
+        view.strict = false;
+        var row = std.mem.zeroes(hm.Row.Value);
+        row.owner = "send";
+        row.completed_ms = 10;
+        try view.put(hm.Actions, k, .{ .v = row });
+        try view.commit();
+    }
+    const body = try bulkOf(a, 25, &.{}, &.{.{ .run = "o1", .created_ns = 7, .completed_ms = 10 }});
+    const P = ae.Payload(@backingInt(EntryType.action_runs_delete));
+    const e = entry_mod.buildEntry(.action_runs_delete, entry_mod.Flags.NONE, 1, 1, 60 * ms, try P.encodeInto(try a.alloc(u8, try P.encodedSize(body)), body));
+    try hm.expectDropOrOutOfMemory(&machine, &t.store, &e);
+    t.store.replace(hm.Actions.ID, t.store.find(hm.Actions.ID, k).?, try testing.allocator.dupe(u8, "x"));
+    try testing.expectError(error.Halt, t.apply(.action_runs_delete, body, 60 * ms));
+    try testing.expectEqual(@as(usize, 1), (try histDrops(&t, a)).len);
 }
 
 test "actions machine: a bulk delete passes over a run that ended at its bound, read with another end, or named for another action; at the bound none is more" {

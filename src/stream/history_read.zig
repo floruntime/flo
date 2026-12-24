@@ -178,7 +178,7 @@ pub fn read(a: Allocator, stream: *StreamHandler, rv: contract_view.ReadView, sr
     const landed = try stream.readHistory(a, src.family, src.ns, src.owner, src.run, src.created_ns, src.ended_ms, window, @as(usize, limit) + 1, READ_BYTES);
     // Every seq below `flushed` was sent: those past what landed are still
     // on their way.
-    const through = history_machine.landedThrough(rv, a, src.family, src.ns, src.owner, src.run, src.created_ns, src.ended_ms);
+    const through = try history_machine.landedThrough(rv, a, src.family, src.ns, src.owner, src.run, src.created_ns, src.ended_ms);
     const landed_next: u64 = if (through) |t| t + 1 else 0;
     const in_flight = landed_next < src.flushed;
 

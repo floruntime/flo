@@ -1706,7 +1706,7 @@ fn applyRunsDelete(view: *View, e: *const Entry, out: *Result) ApplyError!void {
         // Still marked, and this owner's in this namespace: its drop goes
         // again, which takes its rows and its mark when it lands.
         {
-            const mark = he_machine.orphanRow(.{ .store = view.store }, arena, .workflow, ns, p.owner, o.run, o.created_ns) orelse continue;
+            const mark = (try he_machine.orphanRow(.{ .store = view.store }, arena, .workflow, ns, p.owner, o.run, o.created_ns)) orelse continue;
             if (mark.completed_ms != @as(u64, @intCast(@max(o.completed_ms, 0))) or o.completed_ms >= p.before_ms) continue;
         }
         try hp.sendDrop(view, .{ .family = .workflow, .ns = ns, .owner = p.owner, .run = o.run, .created_ns = o.created_ns, .slot = calls_mod.callerSlot(ns, p.owner) }, o.completed_ms);
@@ -2212,7 +2212,12 @@ const Fixture = struct {
         // Not the scratch arena: the apply resets it.
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        const a = arena.allocator();
+        const e = try f.bulkEntry(arena.allocator(), ns, wf, before_ms, runs, orphans);
+        return run(&machine, f, &e);
+    }
+
+    /// That bulk delete as the group's next entry, in `a`.
+    fn bulkEntry(f: *Fixture, a: std.mem.Allocator, ns: NamespaceId, wf: []const u8, before_ms: i64, runs: []const ae.DeletedRun.Value, orphans: []const ae.DeletedRun.Value) !Entry {
         var rl: std.ArrayListUnmanaged(u8) = .empty;
         for (runs) |r| try rl.appendSlice(a, try ae.DeletedRun.encodeInto(try a.alloc(u8, ae.DeletedRun.max_size), r));
         var ol: std.ArrayListUnmanaged(u8) = .empty;
@@ -2220,8 +2225,7 @@ const Fixture = struct {
         const body: ae.RunsDelete.Value = .{ .ns = ns.int(), .owner = wf, .before_ms = before_ms, .runs = .{ .bytes = rl.items, .count = @intCast(runs.len) }, .orphans = .{ .bytes = ol.items, .count = @intCast(orphans.len) } };
         const payload = try ae.RunsDelete.encodeInto(try a.alloc(u8, ae.RunsDelete.max_size), body);
         f.index += 1;
-        const e = entry_mod.buildEntry(.workflow_runs_delete, entry_mod.Flags.NONE, 1, f.index, 95 * std.time.ns_per_ms, payload);
-        return run(&machine, f, &e);
+        return entry_mod.buildEntry(.workflow_runs_delete, entry_mod.Flags.NONE, 1, f.index, 95 * std.time.ns_per_ms, payload);
     }
 
     /// Run `run_id` as a bulk delete's leader reads it.
@@ -2758,6 +2762,22 @@ test "workflow runs machine: a bulk delete drops an orphan still marked before i
     try testing.expectEqual(@as(usize, 1), drops.len);
     try testing.expectEqualStrings("o1", drops[0].run);
     try testing.expectEqual(@as(u64, 7), drops[0].created_ns);
+}
+
+test "workflow runs machine: a bulk delete that can't read an orphan's mark fails its entry, never leaves the drop unsent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = Fixture.init();
+    defer f.deinit();
+    try f.plantOrphan("wf", "o1", 7, 10);
+    const e = try f.bulkEntry(a, .default, "wf", 25, &.{}, &.{.{ .run = "o1", .created_ns = 7, .completed_ms = 10 }});
+    try he_machine.expectDropOrOutOfMemory(&machine, &f.store, &e);
+    const F = he_machine.Workflows;
+    const k = try he_machine.orphanRowKey(a, .default, "wf", "o1", 7);
+    f.store.replace(F.ID, f.store.find(F.ID, k).?, try testing.allocator.dupe(u8, "x"));
+    try testing.expectError(error.Halt, Fixture.run(&machine, &f, &e));
+    try testing.expectEqual(@as(usize, 1), (try f.drops()).len);
 }
 
 test "workflow runs machine: a bulk delete passes over a run that ended at its bound, and doesn't call it more" {
