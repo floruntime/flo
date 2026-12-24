@@ -486,6 +486,7 @@ pub const GroupChannel = struct {
         const c: *GroupChannel = @ptrCast(@alignCast(ctx));
         c.apply(e) catch |err| c.groups.oracle.fail(c.g, c.g, e.header.index, switch (err) {
             error.Halt => "a channel entry halted its group",
+            error.Unencodable => "a channel entry made a record its schema can't hold",
             else => "a channel entry's apply failed",
         });
     }

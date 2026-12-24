@@ -531,6 +531,18 @@ pub const Field = struct {
     doc: []const u8 = "",
 };
 
+/// A field whose value a record can't hold: how many bytes the value is and
+/// the most the field takes, or 0 and 0 where it isn't a matter of length.
+pub const Overflow = struct { field: []const u8, size: usize, limit: usize };
+
+fn lengthOf(comptime T: type, v: T.Value) struct { size: usize, limit: usize } {
+    if (T.kind == .optional) return if (v) |x| lengthOf(T.Inner, x) else .{ .size = 0, .limit = 0 };
+    if (T.kind == .defaulted) return lengthOf(T.Inner, v);
+    if (T.kind == .namespace) return .{ .size = v.len, .limit = MAX_NAMESPACE_NAME };
+    if (T.kind == .string or T.kind == .bytes or T.kind == .tail or T.kind == .parsed) return .{ .size = v.len, .limit = T.bound };
+    return .{ .size = 0, .limit = 0 };
+}
+
 /// A record: fields in wire order. Decoding reads each in turn; a record
 /// decoded as a whole frame refuses trailing bytes.
 ///
@@ -591,6 +603,18 @@ pub fn Record(comptime fields: []const Field) type {
             var w: Writer = .{ .buf = &.{}, .counting = true };
             try encode(&w, v);
             return w.pos;
+        }
+
+        /// The first field of `v` that won't encode, or null when all do.
+        pub fn overflow(v: Value) ?Overflow {
+            inline for (fields) |f| {
+                var w: Writer = .{ .buf = &.{}, .counting = true };
+                f.T.encode(&w, @field(v, f.name)) catch {
+                    const l = lengthOf(f.T, @field(v, f.name));
+                    return .{ .field = f.name, .size = l.size, .limit = l.limit };
+                };
+            }
+            return null;
         }
 
         /// Encodes `v` into `buf`, returning the bytes written.
@@ -990,4 +1014,17 @@ test "schema: encodedSize is what encodeInto writes, and refuses what it refuses
     }) |v| try std.testing.expectEqual((try R.encodeInto(&buf, v)).len, try R.encodedSize(v));
     try std.testing.expectError(error.OutOfRange, R.encodedSize(.{ .id = 0, .tag = null, .limit = 11, .names = names.value(), .flag = true }));
     try std.testing.expectError(error.TooLong, R.encodedSize(.{ .id = 0, .tag = &long_tag, .limit = 1, .names = names.value(), .flag = true }));
+}
+
+test "schema: overflow names the field a value is too long for, its size and its limit" {
+    const R = Record(&.{ .{ .name = "id", .T = Int(u32) }, .{ .name = "note", .T = Bytes(4) }, .{ .name = "tag", .T = Optional(String(2)) } });
+    try std.testing.expect(R.overflow(.{ .id = 1, .note = "four", .tag = "ab" }) == null);
+    const note = R.overflow(.{ .id = 1, .note = "fiver", .tag = null }).?;
+    try std.testing.expectEqualStrings("note", note.field);
+    try std.testing.expectEqual(@as(usize, 5), note.size);
+    try std.testing.expectEqual(@as(usize, 4), note.limit);
+    const tag = R.overflow(.{ .id = 1, .note = "", .tag = "abc" }).?;
+    try std.testing.expectEqualStrings("tag", tag.field);
+    try std.testing.expectEqual(@as(usize, 3), tag.size);
+    try std.testing.expectEqual(@as(usize, 2), tag.limit);
 }

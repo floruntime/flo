@@ -93,6 +93,18 @@ pub fn ofKey(key: []const u8) ?Fault {
     return null;
 }
 
+/// A workflow named one of these makes the runs machine store a record past
+/// what its schema holds, which no request can: a start of the first stores
+/// too many bytes of search attributes, and a parent's request for a run of
+/// the second too long a parent record.
+pub const RUN_TOO_LONG = "flo-test-fault-run-too-long";
+pub const CHILD_TOO_LONG = "flo-test-fault-child-too-long";
+
+/// Whether `workflow` asks for the fault `name`.
+pub fn ofWorkflow(workflow: []const u8, name: []const u8) bool {
+    return std.mem.eql(u8, workflow, name) and std.c.getenv(OFF_ENV) == null;
+}
+
 /// Crash as `f` does in apply; a halt is the caller's to answer.
 pub fn crash(f: Fault) void {
     switch (f) {

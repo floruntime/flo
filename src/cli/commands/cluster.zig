@@ -134,6 +134,11 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
                         \\leader. The leader skips only the entry it is halted at itself, and
                         \\only once a majority of voters say they are halted there too. Without
                         \\--yes it shows the entry and who is halted at it, and changes nothing.
+                        \\
+                        \\A skip settles a client's entry, or one message named with
+                        \\--seq. If the server made the entry (a trigger's, a schedule's
+                        \\or a child run's start), it may make it again, and the shard
+                        \\halts again until a fixed build runs.
                     )
                     .uintFlag("index", 0, 0, "The entry the cluster halted at (flo cluster members shows it)")
                     .stringFlag("reason", 0, "", "Why, recorded with the repair")

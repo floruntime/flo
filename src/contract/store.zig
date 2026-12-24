@@ -24,6 +24,42 @@ pub const AppliedMessage = struct {
     skipped: bool = false,
 };
 
+/// A record an entry made that its schema can't hold: what a halt there
+/// says. Any client can read it, so it names the family and the field, which
+/// are the build's own words, and two sizes; never a key, a value or a
+/// namespace.
+pub const TooLong = struct {
+    buf: [MAX]u8 = undefined,
+    len: usize = 0,
+
+    /// The most `text` is, whatever the family and field.
+    pub const MAX = 128;
+
+    pub fn init(comptime family: []const u8, comptime Schema: type, o: @import("../protocol/schema.zig").Overflow) TooLong {
+        comptime {
+            @setEvalBranchQuota(20_000);
+            var field: usize = 0;
+            for (Schema.field_list) |f| field = @max(field, f.name.len);
+            // Both sizes at a u32's ten digits.
+            if (std.fmt.comptimePrint(SIZES, .{ family, "", 0, 0 }).len - 2 + 20 + field > MAX) @compileError("raise TooLong.MAX: " ++ family ++ "'s text can pass it");
+        }
+        const top = std.math.maxInt(u32);
+        var t: TooLong = .{};
+        const w = if (o.limit == 0)
+            std.fmt.bufPrint(&t.buf, "its {s} record can't be stored: {s} is out of range", .{ family, o.field })
+        else
+            std.fmt.bufPrint(&t.buf, SIZES, .{ family, o.field, @min(o.size, top), @min(o.limit, top) });
+        t.len = if (w) |x| x.len else |_| t.buf.len;
+        return t;
+    }
+
+    const SIZES = "its {s} record can't be stored: {s} is {d} bytes, at most {d}";
+
+    pub fn text(t: *const TooLong) []const u8 {
+        return t.buf[0..t.len];
+    }
+};
+
 /// The repairs skipping an inbound being applied: the messages they named
 /// one at a time (`seqs`), or, `whole`, all it holds past the receiver's
 /// mark. `index` is the halted entry's and `halt_seq` the message a whole
@@ -231,6 +267,9 @@ pub const Store = struct {
     inbound_skip: ?InboundSkip = null,
     /// The inbound message whose applier is running, or null.
     applying: ?Applying = null,
+    /// What the last entry's apply failed to store, if it failed so
+    /// (`ApplyError.Unencodable`). Not state: it is for the halt's text.
+    too_long: ?TooLong = null,
     /// Per family, the length of a key prefix under which new keys tend to
     /// come past every key held (a stream's records: an append's first id is
     /// past its stream's last), or 0. Such a family remembers each prefix's

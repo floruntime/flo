@@ -44,6 +44,10 @@ pub fn Stored(comptime R: type) type {
     return struct {
         v: R.Value,
 
+        pub const Schema = R;
+
+        /// Fails alike for a value its schema refuses and for a writer with
+        /// no room: a `View` then asks `Schema.overflow` which it was.
         pub fn encode(self: @This(), w: *std.Io.Writer) std.Io.Writer.Error!void {
             const n = R.encodedSize(self.v) catch return error.WriteFailed;
             _ = R.encodeInto(try w.writableSlice(n), self.v) catch return error.WriteFailed;

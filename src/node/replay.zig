@@ -31,7 +31,19 @@ pub const Halt = struct {
     /// repair of only that message names.
     message: ?Applying = null,
     len: usize = 0,
-    buf: [192]u8 = undefined,
+    buf: [MAX]u8 = undefined,
+
+    /// Room for the longest reason: a record that can't be stored
+    /// (`TooLong`), in a message of an inbound.
+    pub const MAX = 256;
+
+    comptime {
+        @setEvalBranchQuota(20_000);
+        var name: usize = 0;
+        for (@typeInfo(entry_mod.EntryType).@"enum".field_names) |n| name = @max(name, n.len);
+        const around = std.fmt.comptimePrint("entry {d} (): " ++ AT_MESSAGE ++ " (a Flo bug)", .{ std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u16) }).len;
+        if (around + name + TooLong.MAX > MAX) @compileError("raise replay.Halt.MAX: a halt's reason can pass it");
+    }
 
     pub fn init(e: *const entry_mod.Entry, comptime fmt: []const u8, args: anytype) Halt {
         var h: Halt = .{ .index = e.header.index, .term = e.header.term, .crc = e.header.crc32c };
@@ -45,12 +57,16 @@ pub const Halt = struct {
     }
 };
 
+/// Where in an inbound a halt stopped, in its reason.
+pub const AT_MESSAGE = ", message {d} from shard {d}";
+
 /// What an apply came to, for the shard: whether to go on.
 pub const Verdict = union(enum) {
     applied,
     /// An index the partition already holds: counted, nothing lost.
     duplicate,
-    /// No replica can apply it: why.
+    /// No replica can apply it: why. Read before the next apply: it may be
+    /// the store's (`TooLong`).
     halt: []const u8,
     /// This node couldn't, for want of memory or a disk; another may.
     local: silent_loss.Damage,
@@ -158,6 +174,7 @@ pub const ReplayApply = struct {
 
 pub const InboundSkip = @import("../contract/store.zig").InboundSkip;
 pub const Applying = @import("../contract/store.zig").Applying;
+const TooLong = @import("../contract/store.zig").TooLong;
 
 /// Everything a replay needs that isn't the entry. One value per the two call
 /// sites, so same-typed inputs can't be transposed.
@@ -230,7 +247,7 @@ pub fn replayOneEntry(ctx: ReplayCtx, entry: *const entry_mod.Entry, out: *Repla
             const type_name = std.enums.tagName(entry_mod.EntryType, @fromBackingInt(@intCast(entry.header.entry_type))) orelse "unknown";
             const msg = if (ctx.apply.halting_message) |f| f(ctx.apply.ctx) else null;
             var mb: [64]u8 = undefined;
-            const at = if (msg) |m| std.fmt.bufPrint(&mb, ", message {d} from shard {d}", .{ m.seq, m.from }) catch "" else "";
+            const at = if (msg) |m| std.fmt.bufPrint(&mb, AT_MESSAGE, .{ m.seq, m.from }) catch "" else "";
             out.halt = Halt.init(entry, "entry {d} ({s}){s}: {s} (a Flo bug)", .{ entry.header.index, type_name, at, why });
             out.halt.?.message = msg;
             return;

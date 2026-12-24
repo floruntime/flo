@@ -129,6 +129,11 @@ pub fn observeAll(comptime machines: []const Machine, store: *store_mod.Store, s
     }
 }
 
+/// The most scratch a shard keeps from one entry to the next. An ordinary
+/// entry at the largest size stays under it; one that parses its payload can
+/// take several MB, given back at the next entry.
+const SCRATCH_KEPT = 1 << 20;
+
 /// `m`'s observe of `e`, an entry another applier applied: its writes become
 /// state with it, and what it sends leaves with them. A write to another
 /// machine's family halts: an observer keeps only its own.
@@ -138,7 +143,8 @@ pub fn observeAll(comptime machines: []const Machine, store: *store_mod.Store, s
 /// observer sends can't start a chain of sends.
 pub fn observeEntry(m: *const Machine, store: *store_mod.Store, scratch: *std.heap.ArenaAllocator, e: *const Entry) ApplyError!void {
     if (m.observe_needed) |needed| if (!needed(.{ .store = store }, e)) return;
-    _ = scratch.reset(.retain_capacity);
+    _ = scratch.reset(.{ .retain_with_limit = SCRATCH_KEPT });
+    store.too_long = null;
     const arena = scratch.allocator();
     var keys = view_mod.KeySet.init(arena);
     try m.observe_keys.?(e, &keys);
@@ -194,7 +200,8 @@ pub const GateWatch = struct {
 pub var gate_watch: ?*const GateWatch = null;
 
 fn applyStaged(m: *const Machine, store: *store_mod.Store, scratch: *std.heap.ArenaAllocator, e: *const Entry, out: *persistence.Result) ApplyError!void {
-    _ = scratch.reset(.retain_capacity);
+    _ = scratch.reset(.{ .retain_with_limit = SCRATCH_KEPT });
+    store.too_long = null;
     const arena = scratch.allocator();
     var keys = view_mod.KeySet.init(arena);
     try m.keys(e, &keys);

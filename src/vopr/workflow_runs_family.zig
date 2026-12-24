@@ -105,6 +105,28 @@ const PARENT_RUNS = [_][]const u8{ "p0", "p1" };
 const PARENT_SLOTS = [_]u16{ 3, 700 };
 const ENDS = [_]RunStatus{ .completed, .failed, .cancelled, .timed_out };
 const INPUT = "{}";
+/// What a run is started with: nothing much, more than a run's search
+/// attributes have room for, or no JSON at all. Under half a chunk, so a
+/// start's event waits with the next.
+const LONG_FIELD = "\"" ++ @as([1400]u8, @splat('x')) ++ "\"";
+const INPUTS = [_][]const u8{ INPUT, "{\"k\":" ++ LONG_FIELD ++ "}", "[1" };
+/// What a run of the version with search attributes keeps of each input,
+/// past its start's time, and what its history says was left out.
+const KEPT_OF = [_][]const u8{
+    "\"k\":null,\"whole\":{},\"again\":{}",
+    "\"k\":" ++ LONG_FIELD ++ ",\"whole\":{\"k\":" ++ LONG_FIELD ++ "},\"again\":null",
+    "\"k\":null,\"whole\":null,\"again\":null",
+};
+const LEFT_OUT_OF = [_]?[]const u8{ null, "no room in 4096 bytes for: again", "the input isn't JSON, so nothing was read for: k, whole, again" };
+/// The input run `r` is started with: by its index, not a draw, which would
+/// move every recorded seed.
+fn inputOf(r: usize) usize {
+    return switch (r % 8) {
+        3 => 1,
+        6 => 2,
+        else => 0,
+    };
+}
 /// The whole store is checked at every index this divides, as the
 /// checksums are sampled; the run an entry names, at every one.
 const SWEEP_EVERY = 16;
@@ -210,6 +232,10 @@ pub const WorkflowRuns = struct {
         hist_next: u64,
         /// The start's event, at seq 0.
         started: usize,
+        /// Which of `INPUTS` it started with, and whether its definition
+        /// gave it search attributes.
+        input: usize,
+        attributes: bool,
         /// Its steps taken: a step applies only at this.
         rev: u64 = 0,
         /// The seq of a cancel's event, at `completed_ms`.
@@ -236,7 +262,7 @@ pub const WorkflowRuns = struct {
         // The smallest event a run's pending chunk holds is a step's.
         std.debug.assert(rm.HIST_CHUNK / (8 + 4 + STEP_EVENT.len + 4 + 8) < HIST_RING);
     }
-    const HistL = struct { kind: enum(u8) { step, received, matched }, type: u8 = 0, at_ms: i64 = 0 };
+    const HistL = struct { kind: enum(u8) { step, received, matched, left_out }, type: u8 = 0, at_ms: i64 = 0 };
 
     /// What happened, by class: each is reached by some seed of a swarm,
     /// or the swarm fails.
@@ -300,6 +326,10 @@ pub const WorkflowRuns = struct {
         result_refused,
         /// An admitted start's rate bucket, stored as given.
         rate_stored,
+        /// A start whose search attributes were left out for want of room.
+        attributes_no_room,
+        /// The same, for an input that isn't JSON.
+        attributes_unread,
     };
 
     /// Classes reached only in the bulk-deletes slice.
@@ -531,6 +561,10 @@ pub const WorkflowRuns = struct {
         run.status = status;
         run.completed_ms = stamp_ms;
         run.output = output;
+        // Its record keeps a long one's start; its history has the whole.
+        if (output) |o| if (o.len > rm.OUTPUT_PREVIEW) {
+            run.hist_next += 1;
+        };
         run.wait = .{};
         run.progress = "";
         // Its step outputs go: its history holds them.
@@ -750,7 +784,7 @@ pub const WorkflowRuns = struct {
                             const output: ?[]const u8 = switch (st.output_of) {
                                 .none => null,
                                 .value => static(&OUTPUTS, st.output) orelse return null,
-                                .input => INPUT,
+                                .input => INPUTS[run.input],
                                 .step => if (run.outs[indexOf(&STEPS, st.output) orelse return null]) |o| o.output else null,
                             };
                             endL(l, r, &run, s, output, .{ .tokens = st.end_tokens_milli, .paced_ms = st.end_paced_ms, .unpaced_ms = st.end_unpaced_ms, .in_stretch = st.end_in_stretch, .reported = true }, stamp_ms, &want, sends);
@@ -863,7 +897,16 @@ pub const WorkflowRuns = struct {
                             want.classes.insert(.rate_stored);
                         }
                         l.deleted[r] = false;
-                        l.runs[r] = .{ .wf = w, .status = s.status, .stepped = false, .idem = k, .created_ms = stamp_ms, .created_ns = e.header.timestamp_ns, .completed_ms = if (s.status.isTerminal()) stamp_ms else 0, .hist_next = 1, .started = ev };
+                        const input = indexOf(&INPUTS, s.input) orelse return null;
+                        // A start that ends its run keeps no attributes; every start
+                        // made here is running, so a unit test holds that rule.
+                        const attributes = !s.status.isTerminal() and if (defs.ledger[w]) |d| d.version == defs_family.WITH_ATTRIBUTES else false;
+                        l.runs[r] = .{ .input = input, .attributes = attributes, .wf = w, .status = s.status, .stepped = false, .idem = k, .created_ms = stamp_ms, .created_ns = e.header.timestamp_ns, .completed_ms = if (s.status.isTerminal()) stamp_ms else 0, .hist_next = 1, .started = ev };
+                        if (attributes and LEFT_OUT_OF[input] != null) {
+                            l.runs[r].?.hist[1] = .{ .kind = .left_out, .at_ms = stamp_ms };
+                            l.runs[r].?.hist_next = 2;
+                            want.classes.insert(if (input == 1) .attributes_no_room else .attributes_unread);
+                        }
                         if (k) |ki| l.idem[w][ki] = r;
                         var per = l.per_def[w] orelse PerDefL{ .active = 0, .fired_ms = 0 };
                         if (!s.status.isTerminal()) per.active += 1;
@@ -1432,8 +1475,12 @@ pub const WorkflowRuns = struct {
         if ((g.rev > 0) != run.stepped or g.rev != run.rev) return "whether a run's first step was taken is not the ledger's";
         if (g.created_at_ms != run.created_ms or g.completed_at_ms != run.completed_ms) return "a run's stamps are not the ledger's";
         if (!std.mem.eql(u8, g.idempotency_key, if (run.idem) |k| IDEMS[k] else "")) return "a run's idempotency key is not its start's";
-        if ((g.has_output != 0) != (run.output != null) or !std.mem.eql(u8, g.output, run.output orelse "")) return "a run's output is not its completion's";
+        const output = run.output orelse "";
+        if ((g.has_output != 0) != (run.output != null) or g.output_truncated != (output.len > rm.OUTPUT_PREVIEW) or
+            !std.mem.eql(u8, g.output, output[0..@min(output.len, rm.OUTPUT_PREVIEW)])) return "a run's output is not its completion's";
         if (!std.mem.eql(u8, g.step, if (run.step) |s| STEPS[s] else "")) return "a run's step is not its last step's";
+        const tags = if (run.attributes and !run.status.isTerminal()) try std.fmt.allocPrint(a, "{{\"at\":{d},{s}}}", .{ run.created_ms, KEPT_OF[run.input] }) else "";
+        if (!std.mem.eql(u8, g.search_tags, tags)) return "a run's search attributes are not its definition's and input's";
         const w = run.wait;
         if (g.wait != w.wait or g.wait_kind != w.kind or g.wait_slot != w.slot or !std.mem.eql(u8, g.wait_on, w.on) or
             g.wait_due_ms != w.due_ms or !std.mem.eql(u8, g.wait_timeout_to, w.timeout_to)) return "a run's wait is not its last step's";
@@ -1488,11 +1535,12 @@ pub const WorkflowRuns = struct {
             if (seq >= run.hist_next) return "a run holds more history than it made";
             if (h.seq != seq) return "a run's pending history is not its next seqs";
             if (seq == 0) {
-                if (!std.mem.eql(u8, h.event, EVENTS[run.started]) or !std.mem.eql(u8, h.detail, INPUT) or h.at_ms != run.created_ms) return "a run's first event is not its start's";
+                if (!std.mem.eql(u8, h.event, EVENTS[run.started]) or !std.mem.eql(u8, h.detail, INPUTS[run.input]) or h.at_ms != run.created_ms) return "a run's first event is not its start's";
             } else if (run.ended_at == seq) {
                 if (!std.mem.eql(u8, h.event, CANCEL_EVENT) or h.at_ms != run.completed_ms) return "a run's last event is not its cancel's";
             } else switch (run.hist[seq % HIST_RING].kind) {
                 .step => if (!std.mem.eql(u8, h.event, STEP_EVENT) or h.at_ms != 0 or h.detail.len != 0) return "a run's history is not its steps'",
+                .left_out => if (!std.mem.eql(u8, h.event, rm.ATTRIBUTES_LEFT_OUT) or !std.mem.eql(u8, h.detail, LEFT_OUT_OF[run.input].?) or h.at_ms != run.created_ms) return "a run's history is not what its attributes left out",
                 .received, .matched => |k| {
                     const hl = run.hist[seq % HIST_RING];
                     const event = if (k == .received) "signal_received" else "signal_matched";
@@ -1780,8 +1828,8 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store
     for (&rb) |*b| b.* = rr.int(u8);
     const rate_roll = rr.uintLessThan(u8, 100);
     const rate: ?[]const u8 = if (rate_roll < 20) null else if (rate_roll < 80) rb[0..5] else if (rate_roll < 96) rb[0 .. 1 + rr.uintLessThan(usize, rm.MAX_START_RATE)] else rb[0..];
-    var vb: [180]u8 = undefined;
-    return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at, rate));
+    var vb: [180 + INPUTS[1].len]u8 = undefined;
+    return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at, rate, INPUTS[inputOf(run)]));
 }
 
 /// How often an entry made near the share is a waiting run's own signal.
@@ -1902,8 +1950,8 @@ fn command(buf: []u8, t: EntryType, key: []const u8, value: []const u8) ?Made {
     return .{ .entry_type = t, .payload = buf[0..n] };
 }
 
-fn startValue(buf: []u8, wf: []const u8, event: []const u8, idem: []const u8, at: ?rm.TriggerAt, rate: ?[]const u8) []const u8 {
-    return (rm.Start{ .workflow = wf, .version = "1", .status = .running, .event = event, .idem = if (idem.len > 0) idem else null, .trigger = at, .rate = rate, .input = INPUT }).encode(buf).?;
+fn startValue(buf: []u8, wf: []const u8, event: []const u8, idem: []const u8, at: ?rm.TriggerAt, rate: ?[]const u8, input: []const u8) []const u8 {
+    return (rm.Start{ .workflow = wf, .version = "1", .status = .running, .event = event, .idem = if (idem.len > 0) idem else null, .trigger = at, .rate = rate, .input = input }).encode(buf).?;
 }
 
 /// Whether the machine's place is the ledger's (none: nothing recorded).

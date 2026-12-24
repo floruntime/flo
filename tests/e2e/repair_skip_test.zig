@@ -195,3 +195,206 @@ test "e2e/repair: only the entry a shard is halted at is skipped; an acked write
     try ctx.restartServer();
     try testing.expectEqualStrings("yes", try ctx.execCapture(&.{ "kv", "get", "acked" }));
 }
+
+const Why = struct { h: Halted, committed: i64, seq: i64, reason_buf: [512]u8 = undefined, reason_len: usize = 0 };
+
+/// Polls `/status` until its one shard is halted past entry `after`: where,
+/// the last entry committed, the message it names (0: none), and why.
+fn waitHaltedPast(ctx: *stdx.testing.TestContext, after: i64) !Why {
+    const http = try stdx.testing.HttpRunner.init(testing.allocator, "127.0.0.1", ctx.server.metrics_port);
+    defer http.deinit();
+    for (0..100) |_| {
+        var resp = try http.get("/status");
+        defer resp.deinit();
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, resp.body, .{});
+        defer parsed.deinit();
+        const s = parsed.value.object.get("shards").?.array.items[0].object;
+        if (std.mem.eql(u8, s.get("state").?.string, "halted") and s.get("halt_index").?.integer > after) {
+            var w: Why = .{ .h = .{ .shard = 0, .index = s.get("halt_index").?.integer }, .committed = s.get("commit_index").?.integer, .seq = 0 };
+            if (s.get("halt_message")) |m| w.seq = m.object.get("seq").?.integer;
+            const reason = s.get("reason").?.string;
+            w.reason_len = @min(reason.len, w.reason_buf.len);
+            @memcpy(w.reason_buf[0..w.reason_len], reason[0..w.reason_len]);
+            return w;
+        }
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    return error.NoShardHalted;
+}
+
+fn createWorkflow(ctx: *stdx.testing.TestContext, name: []const u8, run: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    const path = try stdx.testing.writeTempYaml(testing.allocator, try std.fmt.bufPrint(&buf, "kind: Workflow\nname: {s}\nversion: 1.0.0\nstart:\n  run: \"{s}\"\n  transitions:\n    success: flo.Completed\n    failure: flo.Failed\n", .{ name, run }), "too-long.yaml");
+    defer stdx.testing.cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path });
+}
+
+fn oneShard() !*stdx.testing.TestContext {
+    return stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .shards = 1, .durability = .sync, .metrics_enabled = true, .faults = true },
+    });
+}
+
+/// Polls `run`'s status until it shows `what`.
+fn runShows(ctx: *stdx.testing.TestContext, run: []const u8, what: []const u8) !bool {
+    for (0..100) |_| {
+        var r = try ctx.execResult(&.{ "workflow", "status", run });
+        defer r.deinit();
+        if (r.stdoutContains(what)) return true;
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    return false;
+}
+
+/// Sends, as one write on a connection of its own, puts of `before`, a
+/// start of `workflow` as `run`, and puts of `behind`, so the shard commits
+/// them together; the caller closes it.
+fn putStartPut(port: u16, before: []const []const u8, workflow: []const u8, run: []const u8, behind: []const []const u8) !std.c.fd_t {
+    const proto = @import("src").protocol.proto;
+    var out: [4096]u8 = undefined;
+    var used: usize = 0;
+    var id: u64 = 1;
+    var body_buf: [16]u8 = undefined;
+    const set = try @import("src").protocol.kv_ops.plainSetBody(&body_buf, "v");
+    // [version_len u16][version][no key][a run id: len u16, id][input]
+    var start_buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&start_buf);
+    try w.writeInt(u16, 0, .little);
+    try w.writeAll(&.{ 0, 1 });
+    try w.writeInt(u16, @intCast(run.len), .little);
+    try w.writeAll(run);
+    try w.writeAll("{\"k\":\"private-value\"}");
+    for (before) |k| {
+        used += (try (proto.Request{ .header = proto.RequestHeader.init(.kv_put, id), .namespace = "", .key = k, .value = set, .options = "" }).serialize(out[used..])).len;
+        id += 1;
+    }
+    used += (try (proto.Request{ .header = proto.RequestHeader.init(.workflow_start, id), .namespace = "", .key = workflow, .value = w.buffered(), .options = "" }).serialize(out[used..])).len;
+    id += 1;
+    for (behind) |k| {
+        used += (try (proto.Request{ .header = proto.RequestHeader.init(.kv_put, id), .namespace = "", .key = k, .value = set, .options = "" }).serialize(out[used..])).len;
+        id += 1;
+    }
+    const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, port, 1000);
+    errdefer _ = std.c.close(fd);
+    if (std.c.write(fd, &out, used) != @as(isize, @intCast(used))) return error.ShortWrite;
+    return fd;
+}
+
+test "e2e/repair: a client's start whose record can't be stored halts its shard, saying which field and both sizes; skipped, every write before and behind it is there, at two starts" {
+    var ctx = try oneShard();
+    defer ctx.deinit();
+    try createWorkflow(ctx, test_faults.RUN_TOO_LONG, "@actions/none");
+    const before = [_][]const u8{ "before-1", "before-2" };
+    const behind = [_][]const u8{ "behind-1", "behind-2", "behind-3" };
+    const fd = try putStartPut(ctx.getPort(), &before, test_faults.RUN_TOO_LONG, "long-1", &behind);
+    defer _ = std.c.close(fd);
+    const why = try waitHaltedPast(ctx, 0);
+    // Not the last entry committed: all three writes behind it were.
+    try testing.expect(why.committed >= why.h.index + behind.len);
+    const reason = why.reason_buf[0..why.reason_len];
+    try testing.expect(std.mem.indexOf(u8, reason, "record can't be stored: search_tags is ") != null);
+    try testing.expect(std.mem.indexOf(u8, reason, " bytes, at most ") != null);
+    // Nothing of the client's is in it.
+    for ([_][]const u8{ "private-value", "long-1", test_faults.RUN_TOO_LONG }) |s| try testing.expect(std.mem.indexOf(u8, reason, s) == null);
+    // The client whose start it was is told the same. Its id is 3.
+    var in: [4096]u8 = undefined;
+    const answer = try answerTo(fd, before.len + 1, &in);
+    try testing.expect(std.mem.indexOf(u8, answer, "search_tags is ") != null);
+    try testing.expect(std.mem.indexOf(u8, answer, " bytes, at most ") != null);
+
+    // Without a repair it comes up halted there, with nothing behind it.
+    try ctx.restartServer();
+    try testing.expectEqual(why.h.index, (try waitHaltedPast(ctx, 0)).h.index);
+    for (before) |k| try testing.expectEqualStrings("v", try ctx.execCapture(&.{ "kv", "get", k }));
+    for (behind) |k| try expectNotFound(ctx, k);
+    ctx.server.stop();
+    {
+        var dry = try repairSkip(ctx, why.h, false);
+        defer dry.deinit();
+        try testing.expect(dry.stdoutContains("workflow_start"));
+        try testing.expect(dry.stdoutContains("Run again with --yes"));
+    }
+    {
+        var done = try repairSkip(ctx, why.h, true);
+        defer done.deinit();
+        try testing.expect(done.stdoutContains("is skipped"));
+    }
+    for ([_][]const u8{ "after-1", "after-2" }) |after| {
+        try ctx.restartServer();
+        try testing.expect((try haltedShard(ctx.server.metrics_port)) == null);
+        for (before ++ behind) |k| try testing.expectEqualStrings("v", try ctx.execCapture(&.{ "kv", "get", k }));
+        var gone = try ctx.execResult(&.{ "workflow", "status", "long-1" });
+        defer gone.deinit();
+        try testing.expectEqual(@as(u8, 1), gone.exit_code);
+        try ctx.exec(&.{ "kv", "set", after, "taken" });
+    }
+    try testing.expectEqualStrings("taken", try ctx.execCapture(&.{ "kv", "get", "after-1" }));
+}
+
+/// The bytes of the answer to request `id` on `fd`, read into `buf`.
+fn answerTo(fd: std.c.fd_t, id: u64, buf: []u8) ![]const u8 {
+    const proto = @import("src").protocol.proto;
+    var got: usize = 0;
+    for (0..500) |_| {
+        var off: usize = 0;
+        while (proto.Response.parse(buf[off..got])) |r| {
+            const end = off + @sizeOf(proto.ResponseHeader) + r.header.data_len;
+            if (r.header.request_id == id) return buf[off..end];
+            off = end;
+        } else |_| {}
+        const rc = std.c.read(fd, buf[got..].ptr, buf.len - got);
+        if (rc == 0) return error.ConnectionClosed;
+        if (rc > 0) got += @intCast(rc) else stdx.time.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.NoAnswer;
+}
+
+test "e2e/repair: a parent's call whose record can't be stored is skipped alone by --seq, and the parent's step fails" {
+    var ctx = try oneShard();
+    defer ctx.deinit();
+    try createWorkflow(ctx, test_faults.CHILD_TOO_LONG, "@actions/none");
+    try createWorkflow(ctx, "long-parent", "@workflow/" ++ test_faults.CHILD_TOO_LONG);
+    {
+        var r = try ctx.execResult(&.{ "workflow", "start", "long-parent", "{}", "--run-id", "par-1" });
+        defer r.deinit();
+    }
+    const why = try waitHaltedPast(ctx, 0);
+    try testing.expect(why.seq > 0);
+    try testing.expect(std.mem.indexOf(u8, why.reason_buf[0..why.reason_len], "input is ") != null);
+    ctx.server.stop();
+    {
+        var seq_buf: [24]u8 = undefined;
+        var done = try repairSkipArgs(ctx, why.h.index, &.{ "--shard", "0", "--seq", try std.fmt.bufPrint(&seq_buf, "{d}", .{why.seq}) }, true);
+        defer done.deinit();
+        try testing.expect(done.stdoutContains("is skipped"));
+    }
+    try ctx.restartServer();
+    try testing.expect(try runShows(ctx, "par-1", "failed"));
+    try testing.expect((try haltedShard(ctx.server.metrics_port)) == null);
+}
+
+test "e2e/repair: a child's own start, skipped, is made again by the server and halts again until a fixed build runs" {
+    var ctx = try oneShard();
+    defer ctx.deinit();
+    try ctx.exec(&.{ "action", "register", "long-act" });
+    try createWorkflow(ctx, test_faults.RUN_TOO_LONG, "@actions/long-act");
+    try createWorkflow(ctx, "long-parent", "@workflow/" ++ test_faults.RUN_TOO_LONG);
+    {
+        var r = try ctx.execResult(&.{ "workflow", "start", "long-parent", "{}", "--run-id", "par-1" });
+        defer r.deinit();
+    }
+    const first = try waitHaltedPast(ctx, 0);
+    ctx.server.stop();
+    {
+        var done = try repairSkip(ctx, first.h, true);
+        defer done.deinit();
+        try testing.expect(done.stdoutContains("is skipped"));
+    }
+    try ctx.restartServer();
+    _ = try waitHaltedPast(ctx, first.h.index);
+    try startFaultsOff(ctx);
+    try testing.expect((try haltedShard(ctx.server.metrics_port)) == null);
+    // Started: the parent waits on it.
+    try testing.expect(try runShows(ctx, "par-1", "waiting"));
+    try ctx.exec(&.{ "kv", "set", "after", "taken" });
+}

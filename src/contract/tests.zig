@@ -562,3 +562,70 @@ test "observers: one may send on observing a log entry" {
     try machine_mod.observeEntry(&Observers.sender, &store, &scratch, &e);
     try testing.expectEqual(@as(u64, 1), store.family(@import("channels.zig").OutFam.ID).count);
 }
+
+/// A record of one bounded field, set to as many bytes as its entry asks for.
+const Bounded = @import("../protocol/schema.zig").Record(&.{.{ .name = "note", .T = @import("../protocol/schema.zig").Bytes(300) }});
+const Notes = view_mod.Family(3, "test.notes", .shard, @import("delivery.zig").Stored(Bounded));
+const noter: machine_mod.Machine = .{ .name = "notes", .entry_types = &.{.kv_put}, .families = &.{machine_mod.info(Notes)}, .keys = noteKeys, .apply = noteApply };
+
+fn noteKeys(_: *const Entry, out: *view_mod.KeySet) error{OutOfMemory}!void {
+    try out.add(Notes.ID, NS, "n");
+}
+
+fn noteApply(view: *View, e: *const Entry, _: *persistence.Result) persistence.ApplyError!void {
+    var kb: [64]u8 = undefined;
+    try view.put(Notes, keyOf(&kb, "n"), .{ .v = .{ .note = e.payload } });
+}
+
+test "contract: a record past its schema's bound is Unencodable, says which field, and stores nothing; the next entry clears it" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const bytes: [301]u8 = @splat('x');
+    var out: persistence.Result = .{};
+    const over = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 1, 1, 1, &bytes);
+    try testing.expectError(error.Unencodable, machine_mod.applyEntry(&noter, &store, &scratch, &over, &out));
+    try testing.expectEqualStrings("its test.notes record can't be stored: note is 301 bytes, at most 300", store.too_long.?.text());
+    try testing.expectEqual(@as(usize, 0), store.families[Notes.ID].count);
+    const fits = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 1, 2, 2, bytes[0..300]);
+    try machine_mod.applyEntry(&noter, &store, &scratch, &fits, &out);
+    try testing.expect(store.too_long == null);
+    try testing.expectEqual(@as(usize, 1), store.families[Notes.ID].count);
+}
+
+test "contract: a record that fits, short of memory, is OutOfMemory at every allocation, never Unencodable" {
+    const bytes: [300]u8 = @splat('x');
+    const e = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 1, 1, 1, &bytes);
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        var scratch: std.heap.ArenaAllocator = .init(failing.allocator());
+        defer scratch.deinit();
+        var out: persistence.Result = .{};
+        machine_mod.applyEntry(&noter, &store, &scratch, &e, &out) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(store.too_long == null);
+            continue;
+        };
+        break;
+    }
+    try testing.expect(fail_at > 0);
+}
+
+test "contract: a record past its schema's bound is Unencodable with no memory for it too" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    // Room for what comes before the record, and none for a record.
+    var fixed: [4096]u8 = undefined;
+    var few: std.heap.FixedBufferAllocator = .init(&fixed);
+    var scratch: std.heap.ArenaAllocator = .init(few.allocator());
+    defer scratch.deinit();
+    const bytes: [60_000]u8 = @splat('x');
+    const e = entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, 1, 1, 1, &bytes);
+    var out: persistence.Result = .{};
+    try testing.expectError(error.Unencodable, machine_mod.applyEntry(&noter, &store, &scratch, &e, &out));
+    try testing.expectEqualStrings("its test.notes record can't be stored: note is 60000 bytes, at most 300", store.too_long.?.text());
+}

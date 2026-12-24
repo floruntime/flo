@@ -462,6 +462,8 @@ fn refuseOp(out: *Result, err: anyerror, prefix: []const u8) ?ApplyError {
         else => return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Io => error.Io,
+            // The store says which record; `Halt` would drop that.
+            error.Unencodable => error.Unencodable,
             else => error.Halt,
         },
     };
@@ -741,4 +743,12 @@ test "kv machine: every record's slot follows from its stored key" {
     try std.testing.expect(try sc.expectFamily(&t.store, History.ID, want, {}, D.history) > 0);
     // `kv.ns_counts` counts a namespace's keys on the shard: derived, so
     // not placed.
+}
+
+test "kv machine: a record that can't be stored is passed on as that, so the halt says which" {
+    var out: Result = .{};
+    try std.testing.expectEqual(@as(?ApplyError, error.Unencodable), refuseOp(&out, error.Unencodable, ""));
+    try std.testing.expectEqual(@as(?ApplyError, error.OutOfMemory), refuseOp(&out, error.OutOfMemory, ""));
+    try std.testing.expectEqual(@as(?ApplyError, error.Halt), refuseOp(&out, error.Malformed, ""));
+    try std.testing.expect(out.refused() == null);
 }
