@@ -20,6 +20,9 @@ var stdout_buffer: [4096]u8 = undefined;
 const runner_io: Io = Io.Threaded.global_single_threaded.io();
 
 pub fn main(init: std.process.Init.Minimal) void {
+    // The servers and commands the tests start inherit it: one that names no
+    // data dir must not run on the data of whoever runs the tests.
+    _ = setenv("HOME", "/nonexistent", 1);
     var listen = false;
     var it = init.args.iterate();
     _ = it.skip();

@@ -607,7 +607,7 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
             while (iter.next()) |addr| {
                 const trimmed = std.mem.trim(u8, addr, " \t");
                 if (trimmed.len > 0) {
-                    try join_seeds_list.append(allocator, try allocator.dupe(u8, trimmed));
+                    try join_seeds_list.append(allocator, trimmed);
                 }
             }
             // Replace config seeds with CLI seeds

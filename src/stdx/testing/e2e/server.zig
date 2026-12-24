@@ -173,6 +173,8 @@ pub const ServerProcess = struct {
     /// A test awaited this run's crash (`awaitCrash`), so its signal death
     /// is expected.
     crash_awaited: bool = false,
+    /// It was still there when its time to stop ran out, and was killed.
+    would_not_stop: bool = false,
     /// Set in the server's environment at its next spawn, over what this
     /// process has.
     extra_env: []const [2][]const u8 = &.{},
@@ -195,10 +197,11 @@ pub const ServerProcess = struct {
     pub const SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
     /// How long to wait after SIGTERM for a graceful exit before force-killing.
     /// A graceful exit runs each shard's final segment flush; a force-kill skips
-    /// it, losing async_flush writes acked but not yet flushed. 5 s so a loaded
-    /// queue runner — exactly where shutdown is slow — still flushes; a healthy
-    /// server exits well before this, so the test pays nothing.
-    pub const SHUTDOWN_GRACE_PERIOD_MS: u64 = 5_000;
+    /// it, losing async_flush writes acked but not yet flushed, and fails the
+    /// test. 30 s so that only a server that hangs is killed, not one on a
+    /// loaded runner's slow disk; a healthy server exits well before this, so
+    /// the test pays nothing.
+    pub const SHUTDOWN_GRACE_PERIOD_MS: u64 = 30_000;
     /// Wait time after SIGKILL before proceeding (ms)
     /// Each server binds ports the OS picks, so a short wait suffices
     pub const POST_KILL_WAIT_MS: u64 = 100;
@@ -355,6 +358,7 @@ pub const ServerProcess = struct {
         self.sent_term = false;
         self.sent_kill = false;
         self.crash_awaited = false;
+        self.would_not_stop = false;
         self.extra_env = &.{};
         self.dump_log_on_failure = true;
         self.log_dumped = null;
@@ -583,6 +587,7 @@ pub const ServerProcess = struct {
         self.sent_term = false;
         self.sent_kill = false;
         self.crash_awaited = false;
+        self.would_not_stop = false;
         self.log_stop.store(false, .release);
         self.log_thread = try std.Thread.spawn(.{}, logServerOutput, .{ log_file, stdout_fd, stderr_fd, &self.log_stop });
         log_file_handed_off = true; // Thread now owns the fd
@@ -671,15 +676,11 @@ pub const ServerProcess = struct {
                 }
 
                 if (!self.reaped) {
-                    // Server didn't respond to SIGTERM in time, force-kill its
-                    // group. Under async_flush a force-kill skips the final flush,
-                    // so writes acked but not yet flushed (segment flush runs at
-                    // most once a second) are lost — the restart then reads them
-                    // not_found. Say so loudly so a later not_found explains
-                    // itself; the test is not failed on the kill itself.
+                    // It hangs: a user's would too. Killed so the run goes
+                    // on, and `checkExit` fails the test.
                     forced = true;
                     self.sent_kill = true;
-                    std.debug.print("[server] pid {d} did not exit within {d} ms of SIGTERM; killed (a kill skips the async-flush final flush — unflushed writes are lost)\n", .{ pid, SHUTDOWN_GRACE_PERIOD_MS });
+                    self.would_not_stop = true;
                     if (std.c.kill(-pid, .KILL) != 0) _ = std.c.kill(pid, .KILL);
                     const kill_start = stdx.time.milliTimestamp();
                     while (!self.tryReap(pid) and stdx.time.milliTimestamp() - kill_start < 1000) {
@@ -761,6 +762,7 @@ pub const ServerProcess = struct {
         if (low == 0x7f) return null; // stopped, not ended
         if (low == @backingInt(std.posix.SIG.TERM) and self.sent_term) return null;
         if (low == @backingInt(std.posix.SIG.KILL)) {
+            if (self.would_not_stop) return std.fmt.bufPrint(buf, "still running {d} s after SIGTERM, so killed", .{SHUTDOWN_GRACE_PERIOD_MS / std.time.ms_per_s}) catch "killed, as it did not stop";
             if (self.sent_kill) return null;
             return "killed by a SIGKILL the harness didn't send (memory pressure, or another run's cleanup?)";
         }
@@ -787,10 +789,37 @@ pub const ServerProcess = struct {
     /// so this panics, after the reason and the log tail, to fail loudly.
     fn checkExit(self: *Self) void {
         var buf: [160]u8 = undefined;
-        const why = self.abnormalExit(&buf) orelse return;
+        const why = self.abnormalExit(&buf) orelse if (self.panicked()) "panicked, by its log" else return;
         std.debug.print("[server] port {d}: {s}\n", .{ self.port, why });
         self.dumpLogTail();
         @panic("e2e server ended abnormally; its log is above");
+    }
+
+    /// Whether the end of the log shows a panic no test awaited. A thread
+    /// that panics can hang instead of ending the process, and a test that
+    /// kills its server would never know.
+    fn panicked(self: *Self) bool {
+        if (self.crash_awaited) return false;
+        // By seeking: a log can be larger than `readLogs` takes.
+        const file = stdx.fs.openFileAbsolute(self.log_file_path, .{}) catch return false;
+        defer stdx.fs.closeFile(file);
+        const size = std.c.lseek(file.handle, 0, std.c.SEEK.END);
+        _ = std.c.lseek(file.handle, @max(0, size - @as(@TypeOf(size), KEEP_LOG_BYTES)), std.c.SEEK.SET);
+        const end = self.allocator.alloc(u8, KEEP_LOG_BYTES) catch return false;
+        defer self.allocator.free(end);
+        return hasPanic(end[0 .. stdx.fs.readAll(file, end) catch return false]);
+    }
+
+    /// Whether a line of `log` is the one std starts a panic with.
+    pub fn hasPanic(log: []const u8) bool {
+        var lines = std.mem.splitScalar(u8, log, '\n');
+        while (lines.next()) |line| {
+            const rest = std.mem.cutPrefix(u8, line, "thread ") orelse continue;
+            const id, const said = std.mem.cutScalar(u8, rest, ' ') orelse continue;
+            _ = std.fmt.parseInt(u64, id, 10) catch continue;
+            if (std.mem.startsWith(u8, said, "panic: ")) return true;
+        }
+        return false;
     }
 
     /// Never through `Child.wait`: it closes the pipes the log thread is

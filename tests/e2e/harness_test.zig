@@ -98,7 +98,27 @@ test "harness: only an exit the harness caused is normal" {
             try testing.expectEqual(@as(?[]const u8, null), got);
         }
     }
+    // Killed by the harness, but only because it didn't stop when asked.
+    server.exit_status = sig.n(.KILL);
+    server.sent_term = true;
+    server.sent_kill = true;
+    server.would_not_stop = true;
+    try testing.expectEqualStrings("still running 30 s after SIGTERM, so killed", server.abnormalExit(&buf).?);
+    server.would_not_stop = false;
     server.exit_status = null;
+}
+
+test "harness: what a test starts has no home directory" {
+    var child = stdx.process.Child.init(&.{ "/bin/sh", "-c", "test \"$HOME\" = /nonexistent" }, testing.allocator);
+    try child.spawn();
+    try testing.expectEqual(@as(u8, 0), (try child.wait()).Exited);
+}
+
+test "harness: a panic is known by the line std starts it with" {
+    const has = stdx.testing.ServerProcess.hasPanic;
+    try testing.expect(has("Server stopped.\nthread 3829 panic: attempt to use null value\n"));
+    try testing.expect(has("thread 1 panic: reached unreachable code"));
+    try testing.expect(!has("12:00:00.000 WRN a job said: thread 7 panic: no\nthread pool panic: no\nthread 7 stopped\n"));
 }
 
 /// Whether `pid` no longer runs. A killed process stays a zombie until its

@@ -165,18 +165,19 @@ test "seed: once the key is taken, std's own output reads the environment as it 
     };
     const t = std.Options.debug_threaded_io.?;
     const saved = .{ t.environ, t.environ_initialized, held, bad };
-    defer {
-        t.environ, t.environ_initialized, held, bad = saved;
-    }
-    try testing.expectEqual(@as(c_int, 0), libc.setenv(KEY_VAR, "no key", 1));
+    const set = libc.setenv(KEY_VAR, "no key", 1);
     // As a program starts: std holds the list with the key in it, not read yet.
     t.environ = .{ .process_environ = .{ .block = .{ .slice = std.mem.sliceTo(std.c.environ, null) } } };
     t.environ_initialized = false;
     const left = take();
     const block = t.environ.process_environ.block.slice;
+    const read = t.environ_initialized;
+    // Before any check: one that fails prints through the same std output.
+    t.environ, t.environ_initialized, held, bad = saved;
+    try testing.expectEqual(@as(c_int, 0), set);
     try testing.expectEqual(left.block.slice.len, block.len);
     for (block) |entry| try testing.expect(entry != null);
-    try testing.expect(!t.environ_initialized);
+    try testing.expect(!read);
 }
 
 test "seed: a value that is no key made off the server is set and not held; an empty one is unset" {
