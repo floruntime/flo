@@ -6,7 +6,12 @@
 //! that shard's inbox, or of this shard's reply slots, comes back as it
 //! drains, and `Shard.resumeReentries` runs them again in the order they
 //! were first held. Their connection reads nothing more meanwhile, so
-//! nothing it sends later overtakes them.
+//! nothing it sends later overtakes them, nor does one of its own held
+//! after them; except a start by a chosen run id, which asks every shard
+//! for that id again and goes to the end.
+//!
+//! A run-id request whose run is found on this shard is held here too, for
+//! its connection's own earlier writes to apply (`Shard.runFound`).
 
 const std = @import("std");
 const run_mod = @import("run.zig");
@@ -34,14 +39,15 @@ pub const Entry = struct {
     /// Where it came from: it is authorized again as from there when it runs.
     origin: run_mod.Origin = .client,
     kind: Kind = .rerun,
-    /// Where it waits for room, and in which class of reply slot.
+    /// Where it waits for room, and in which class of reply slot. This
+    /// shard, for one that waits for a write here to apply.
     target: u16 = 0,
     blocking: bool = false,
     /// When its client's request was first read: its wait counts from
     /// then, not from when it was held.
     since_ms: u64 = 0,
     /// Counted in its target's line (`Shard.queued`): it waits for that
-    /// shard's room, not its connection's own limits.
+    /// shard's room, not its connection's own limits or earlier requests.
     counted: bool = false,
 };
 

@@ -66,6 +66,16 @@ pub fn share() ?u64 {
     return std.fmt.parseInt(u64, std.mem.span(v), 10) catch null;
 }
 
+/// Set in a server's environment to a number, each of its log flushes that
+/// writes takes that many milliseconds more, as on a slow disk.
+pub const FLUSH_ENV = "FLO_TEST_FLUSH_MS";
+
+/// The milliseconds `FLUSH_ENV` names, 0 if it names none.
+pub fn flushMs() u64 {
+    const v = std.c.getenv(FLUSH_ENV) orelse return 0;
+    return std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
+}
+
 /// The fault a kv set of `entry` asks for, if any.
 pub fn of(entry: *const entry_mod.Entry) ?Fault {
     if (entry.header.entry_type != @backingInt(entry_mod.EntryType.kv_put)) return null;
