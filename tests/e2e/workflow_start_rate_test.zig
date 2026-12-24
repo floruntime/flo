@@ -159,7 +159,7 @@ test "e2e/workflow_start_rate: a start the shard's rate refuses is told the shar
     for (answers) |a| {
         if (a.status == .ok) continue;
         try testing.expectEqual(proto.StatusCode.limit, a.status);
-        try testing.expectEqual(reason.Reason.start_rate, a.reason.?);
+        try testing.expectEqual(reason.Reason.starts_busy, a.reason.?);
         try testing.expectEqualStrings("limit: shard 0 is busy starting runs: ns 1 may start again shortly", a.message[0..a.message_len]);
         refused += 1;
     }

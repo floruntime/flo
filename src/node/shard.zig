@@ -65,6 +65,7 @@ const HandlerFn = @import("dispatcher.zig").HandlerFn;
 const Connection = @import("connection.zig").Connection;
 const connection_mod = @import("connection.zig");
 const RingBuffer = @import("connection.zig").RingBuffer;
+const shortage_budget = @import("shortage_budget.zig");
 const Router = @import("router.zig").Router;
 const Layout = @import("layout.zig").Layout;
 const node_router = @import("router.zig");
@@ -611,11 +612,10 @@ pub const Shard = struct {
     /// to be added.
     join_asked_ms: u64,
     /// Proposals whose client waits for commit, by index. In steady state a
-    /// slot is never contended: the Raft node refuses proposals past
-    /// MAX_OUTSTANDING and the table is twice that. One case can still fill it
-    /// — a lone node (which has no such cap) whose reads are blocked, so
-    /// committed entries park unapplied; `parkHolding` backstops that by
-    /// refusing a contended slot rather than overwriting it.
+    /// slot is never contended: the Raft node, a lone one too, refuses
+    /// proposals past MAX_OUTSTANDING not yet applied, and the table is twice
+    /// that. Should one be contended all the same, `parkHolding` refuses the
+    /// write rather than overwrite it.
     pending: []Pending,
     pending_count: u32,
     /// The connection a parked write is answered on when the client's is not on
@@ -842,6 +842,8 @@ pub const Shard = struct {
     read_buf: []u8,
     /// A whole request, copied out of the ring to parse.
     parse_buf: []u8,
+    /// Bytes `runRequests` copied there to parse.
+    parse_copied: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     /// The entry `persistence.proposeEntry` builds.
     entry_buf: []u8,
     /// One buffer for a handler's answer or payload; see `Scratch`.
@@ -1056,6 +1058,25 @@ pub const Shard = struct {
     wait_warn_ms: [@typeInfo(Connection.WaitReason).@"enum".field_names.len]u64 = @splat(0),
     /// Connections paused now, and when the stall check next runs.
     paused_count: u32 = 0,
+    /// Connections throttled for their refusals, one entry each beside stale
+    /// ones of closed connections, how many are live, and when the first
+    /// entry is due (`liftThrottles`).
+    throttled_fds: std.ArrayListUnmanaged(Throttle) = .empty,
+    throttled_count: u32 = 0,
+    /// What this shard may still answer its clients for want of room, and
+    /// those waiting for more of it, oldest first from `resting_head`; each
+    /// has one entry, beside stale ones of connections since closed.
+    shortage_budget: shortage_budget.Budget = .{},
+    resting_line: std.ArrayListUnmanaged(Rest) = .empty,
+    resting_head: usize = 0,
+    resting_count: u32 = 0,
+    /// The time a pass of the line may take, and the longest rest; a test
+    /// sets them aside.
+    line_pass_ns: u64 = PASS_NS,
+    most_rest_ms: u64 = MAX_REST_MS,
+    /// The connection whose turn it is, while `runRestingLine` runs it.
+    turn: ?Turn = null,
+    throttle_due_ms: ?u64 = null,
     stall_check_ms: u64 = 0,
     overflow_warn_ms: u64 = 0,
     overflow_unsaid: u64 = 0,
@@ -2494,6 +2515,8 @@ pub const Shard = struct {
         self.peer_closed_fds.deinit(self.allocator);
         self.resume_fds.deinit(self.allocator);
         self.waiting_fds.deinit(self.allocator);
+        self.throttled_fds.deinit(self.allocator);
+        self.resting_line.deinit(self.allocator);
         self.pending_cancels.deinit(self.allocator);
         self.resume_running.deinit(self.allocator);
         // Close all connections (close fds + free buffers), giving back the
@@ -2653,6 +2676,10 @@ pub const Shard = struct {
         try self.resume_fds.ensureTotalCapacity(self.allocator, resume_room);
         try self.resume_running.ensureTotalCapacity(self.allocator, resume_room);
         try self.waiting_fds.ensureTotalCapacity(self.allocator, 2 * (self.connections.count() + 1) + self.waiting_fds.items.len);
+        try self.throttled_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.throttled_fds.items.len);
+        // Twice over, so the served front is reclaimed at most once in as many
+        // joins as there are connections (`joinLine`).
+        try self.resting_line.ensureTotalCapacity(self.allocator, 2 * (self.connections.count() + 1) + self.resting_line.items.len - self.resting_head);
         try self.connections.put(self.allocator, fd, conn);
         if (self.metrics_registry) |m| m.server.connectionOpened();
         if (self.shard_metrics) |sm| sm.connectionOpened();
@@ -2663,6 +2690,8 @@ pub const Shard = struct {
     pub fn removeConnection(self: *Shard, fd: i32) void {
         if (self.connections.fetchRemove(fd)) |kv| {
             if (kv.value.reads_paused) self.paused_count -= 1;
+            if (kv.value.throttled) self.throttled_count -= 1;
+            if (kv.value.resting) self.resting_count -= 1;
             self.endWait(kv.value);
             // Release the slots the acceptor reserved for a client connection
             // (an admin one was never counted). Read before deinit. The
@@ -3004,7 +3033,7 @@ pub const Shard = struct {
                     return self.route(conn, routed, auth);
                 }
                 if (self.id != 0) return self.askShard0(conn, req, name, auth.origin);
-                if ((self.shardCount() > 1 or isWorkflowRunOp(op)) and requestWrites(req) and !creates and !nh.creating(name)) return self.sendRefusal(conn, req.header.request_id, .no_namespace, NO_NAMESPACE);
+                if ((self.shardCount() > 1 or isWorkflowRunOp(op)) and requestWrites(req) and !creates and !nh.creating(name)) return self.refuseUnknownNamespace(conn, req.header.request_id);
             }
             // Shard 0 routes by its own registry's id a namespace it applied
             // but hasn't published, and the owning shard, which resolves
@@ -3186,6 +3215,10 @@ pub const Shard = struct {
     /// (`dispatchNoted`), where no dispatch around this notes it.
     fn runFound(self: *Shard, conn: *Connection, req: proto.Request, auth: run_mod.Authorized) bool {
         const id = req.header.request_id;
+        // Its refusal is charged by its size, whoever placed it here.
+        const size_before = conn.answering_size;
+        conn.answering_size = wireSize(req);
+        defer conn.answering_size = size_before;
         // Null for a proxy's: another shard's client is not held here.
         const reentry = self.reentryFor(conn, id);
         if (reentry) |ctx| if (!ctx.turn and conn.reentries_held > 0) {
@@ -3200,6 +3233,9 @@ pub const Shard = struct {
                 const stale = proto.answering_stale;
                 proto.answering_stale = false;
                 defer proto.answering_stale = stale;
+                // Nor are they of this request's size.
+                conn.answering_size = 0;
+                defer conn.answering_size = wireSize(req);
                 self.flushThrough(index);
             }
             // One of the answers may have found this client gone.
@@ -3470,6 +3506,25 @@ pub const Shard = struct {
         return self.forwardWait(conn, to);
     }
 
+    /// `req`'s bytes as its client sent it. A gather's part gives the whole
+    /// request's: one refusal answers all of it.
+    fn wireSize(req: proto.Request) u32 {
+        return @intCast(@min(req.header.frameSize(), std.math.maxInt(u32)));
+    }
+
+    /// `sendErrorResponse` for a request of `size` bytes that isn't being
+    /// dispatched, whose refusal is charged by them.
+    fn sendErrorSized(self: *Shard, conn: *Connection, size: u32, request_id: u64, status: proto.StatusCode, msg: []const u8) void {
+        self.sendRefusalSized(conn, size, request_id, status, proto.unclassified(status, msg));
+    }
+
+    fn sendRefusalSized(self: *Shard, conn: *Connection, size: u32, request_id: u64, status: proto.StatusCode, r: proto.Refusal) void {
+        const size_before = conn.answering_size;
+        conn.answering_size = size;
+        defer conn.answering_size = size_before;
+        self.sendRefusal(conn, request_id, status, r);
+    }
+
     pub const Dispatching = struct { reply_to: ReplyTo, request_id: u64, answered_deferred: bool = false };
 
     /// Run `req` on `conn`, noting it as the request being dispatched while
@@ -3479,6 +3534,9 @@ pub const Shard = struct {
         const prev = self.dispatching;
         self.dispatching = .{ .reply_to = conn.replyTo(), .request_id = req.header.request_id };
         defer self.dispatching = prev;
+        const size_before = conn.answering_size;
+        conn.answering_size = wireSize(req);
+        defer conn.answering_size = size_before;
         self.runRequest(conn, req, origin);
         return self.dispatching.?.answered_deferred;
     }
@@ -3634,7 +3692,7 @@ pub const Shard = struct {
             if (req.ns_id == .invalid) req.ns_id = self.namespaceIdOf(req);
         }
         if (req.ns_id == .invalid and namespaced(req.header.op_code) and needsNamespaceId(req))
-            return self.sendRefusal(conn, req.header.request_id, .no_namespace, NO_NAMESPACE);
+            return self.refuseUnknownNamespace(conn, req.header.request_id);
         if (internal_from_client) return answerUnknownOp(@ptrCast(self), @ptrCast(conn), req.header.request_id, req.header.op_code);
         const before = self.raft_node.log.lastIndex();
         // Read first: a request run again from inside this one takes the proxy.
@@ -3788,7 +3846,7 @@ pub const Shard = struct {
         const allowance = if (claims) reply_pool_mod.SLOT_DEADLINE_MS else reply_pool_mod.DEADLINE_MS;
         const ticket = self.reply_pool.take(class, target_shard_id, conn.fd, conn.id, req.header.request_id, writes, since, now, allowance, if (claims) 0 else block orelse 0) catch
             return self.refuseForward(conn, req, target_shard_id, .target_busy);
-        self.reply_pool.tagOp(ticket, req.header.op_code);
+        self.reply_pool.tagOp(ticket, req.header.op_code, wireSize(req));
 
         // Serialize request (header + recomposed payload) onto the heap so the
         // target shard can re-parse it after the source buffer is gone.
@@ -3930,12 +3988,31 @@ pub const Shard = struct {
     /// is not read already, and `resumeReads` keeps it so while it holds.
     fn holdReads(self: *Shard, fd: i32, conn: *Connection) void {
         if (conn.reads_held or conn.reads_paused or conn.closing) return;
-        self.reactor.modifyInterests(fd, .{ .readable = false, .writable = conn.hasPendingWrites() }) catch |err| {
-            log.err("shard {d}: could not stop reading connection fd={d}: {s}; closing it", .{ self.id, fd, @errorName(err) });
-            return self.markClosing(fd);
-        };
+        std.debug.assert(!wantsRead(conn));
         conn.reads_held = true;
+        self.rearm(fd, conn);
         noteFrameClock(conn, nowMs());
+    }
+
+    /// Whether something stops `conn`'s requests from running: its unsent
+    /// answers, its refusals, the shard's budget for want of room, a request
+    /// of its that waits or is held for room, or its closing. Its socket isn't read meanwhile. Each reason is lifted on
+    /// its own, and only the last to go starts the connection again.
+    fn gated(conn: *const Connection) bool {
+        return conn.reads_paused or conn.throttled or conn.resting or conn.waiting != null or conn.reentries_held > 0 or conn.closing;
+    }
+
+    /// Whether `conn`'s socket is to be read. A client that closed its side
+    /// has nothing more to read.
+    fn wantsRead(conn: *const Connection) bool {
+        return !gated(conn) and !conn.peer_closed;
+    }
+
+    /// Give the reactor the interests `conn` has now. Every site that stops
+    /// or starts its reads changes its own reason, then calls this, so none
+    /// undoes another's.
+    fn rearm(self: *Shard, fd: i32, conn: *const Connection) void {
+        self.reactor.modifyInterests(fd, .{ .readable = wantsRead(conn), .writable = conn.hasPendingWrites() }) catch self.noteArmFailure("interest", fd);
     }
 
     /// `e` is no longer held: its counts come back, and its bytes are the
@@ -4044,7 +4121,7 @@ pub const Shard = struct {
         defer self.allocator.free(bytes);
         const req = proto.Request.parse(bytes) catch unreachable; // serialized here
         self.noteEarlierWriteRefused();
-        self.sendRefusal(conn, req.header.request_id, .overloaded, EARLIER_WRITE);
+        self.sendRefusalSized(conn, wireSize(req), req.header.request_id, .overloaded, EARLIER_WRITE);
         self.flushToClient(conn.fd);
         if (conn.reentries_held == 0) self.queueResume(conn.fd, conn);
     }
@@ -4070,17 +4147,22 @@ pub const Shard = struct {
         var answered_deferred = false;
         switch (kind) {
             // Authorized again as it was where it came from.
-            .forward => switch (run_mod.authorize(conn.principal, ctx.origin, req)) {
-                .ok => |auth| if (target == self.id) {
-                    answered_deferred = self.runFound(conn, req, auth);
-                } else self.forwardToShard(target, conn, req, auth),
-                .refused => |r| self.sendRefusal(conn, req.header.request_id, r.status, r.refusal),
+            .forward => {
+                const size_before = conn.answering_size;
+                conn.answering_size = wireSize(req);
+                defer conn.answering_size = size_before;
+                switch (run_mod.authorize(conn.principal, ctx.origin, req)) {
+                    .ok => |auth| if (target == self.id) {
+                        answered_deferred = self.runFound(conn, req, auth);
+                    } else self.forwardToShard(target, conn, req, auth),
+                    .refused => |r| self.sendRefusal(conn, req.header.request_id, r.status, r.refusal),
+                }
             },
             .rerun => answered_deferred = self.dispatchNoted(conn, req, ctx.origin),
         }
         const held_again = conn.reentries_held > held_before;
         if (!held_again and conn.bytes_queued - conn.deferred_queued == queued_before and !conn.response_deferred and !conn.write_overflow and !conn.closing) {
-            if (answered_deferred) self.answeredAsDeferred(req.header.request_id, req.header.op_code) else self.sendErrorResponse(conn, req.header.request_id, .internal_error, self.noAnswer(req));
+            if (answered_deferred) self.answeredAsDeferred(req.header.request_id, req.header.op_code) else self.sendErrorSized(conn, wireSize(req), req.header.request_id, .internal_error, self.noAnswer(req));
         }
         if (self.dispatching == null) conn.response_deferred = false;
         self.flushToClient(conn.fd);
@@ -4100,7 +4182,7 @@ pub const Shard = struct {
             .blocking_reads => std.fmt.bufPrint(&msg_buf, BLOCKING_READS_OUT, .{Connection.MAX_BLOCKING_IN_FLIGHT}),
             .target_busy, .ring_full => std.fmt.bufPrint(&msg_buf, NOT_KEEPING_UP, .{target}),
         } catch "overloaded: this request was not run — back off and retry";
-        self.sendErrorResponse(conn, req.header.request_id, .overloaded, message);
+        self.sendErrorSized(conn, wireSize(req), req.header.request_id, .overloaded, message);
         if (self.shard_metrics) |sm| {
             sm.recordCrossShardOverloaded(.client_forward);
             sm.recordForwardRefused(why);
@@ -4275,7 +4357,7 @@ pub const Shard = struct {
     fn sendGatherPart(self: *Shard, target: *Mailbox, owner: u16, conn: *Connection, piece: proto.Request, seq: u64, since: u64, now: u64, part: ReplyPool.GatherPart) bool {
         const ticket = self.reply_pool.take(.ordinary, owner, conn.fd, conn.id, piece.header.request_id, false, since, now, reply_pool_mod.DEADLINE_MS, 0) catch return false;
         self.reply_pool.tagGather(ticket, part);
-        self.reply_pool.tagOp(ticket, piece.header.op_code);
+        self.reply_pool.tagOp(ticket, piece.header.op_code, wireSize(piece));
         const buf = serializeRequest(self.allocator, piece) catch {
             _ = self.reply_pool.release(ticket, owner);
             return false;
@@ -4301,15 +4383,18 @@ pub const Shard = struct {
         if (bytes.len == 0) {
             var buf: [128]u8 = undefined;
             const message = std.fmt.bufPrint(&buf, "internal error: shard {d} lost its answer — retry", .{slot.target}) catch "internal error: an answer was lost — retry";
-            return self.failGather(e, .internal_error, .{ .reason = .answer_lost, .ran = .no, .message = message });
+            return self.failGather(e, slot.size, .internal_error, .{ .reason = .answer_lost, .ran = .no, .message = message });
         }
         const resp = proto.Response.parse(bytes) catch
-            return self.failGather(e, .internal_error, .{ .reason = .internal, .ran = .no, .message = "internal error: another shard's answer did not read — retry" });
+            return self.failGather(e, slot.size, .internal_error, .{ .reason = .internal, .ran = .no, .message = "internal error: another shard's answer did not read — retry" });
         if (resp.header.status != @backingInt(proto.StatusCode.ok)) {
             if (e.reply_to) |rt| {
                 self.deliverDeferred(rt, bytes);
             } else if (self.gatherClient(e)) |conn| {
+                conn.answering_size = slot.size;
                 _ = conn.queueWrite(bytes);
+                conn.answering_size = 0;
+                conn.noteShardAnswer(bytes);
                 self.flushToClient(conn.fd);
             }
             return self.endGather(e);
@@ -4317,7 +4402,7 @@ pub const Shard = struct {
         // One part read a halted shard: the whole answer is stale.
         if (resp.header.flags & proto.RESPONSE_STALE != 0) e.stale = true;
         const body = self.allocator.dupe(u8, resp.data) catch
-            return self.failGather(e, .internal_error, .{ .reason = .internal, .ran = .no, .message = "internal error: out of memory for an answer — retry" });
+            return self.failGather(e, slot.size, .internal_error, .{ .reason = .internal, .ran = .no, .message = "internal error: out of memory for an answer — retry" });
         const done = self.gathers.arrive(self.allocator, part, body) orelse return;
         self.completeGather(done);
     }
@@ -4338,7 +4423,7 @@ pub const Shard = struct {
         self.merging_since_ms = e.since_ms;
         defer self.merging_since_ms = prev_since;
         e.context.op.merge(self, conn, e.request_id, e.context.state, bodies[0..e.answers.len]) catch
-            return self.failGather(e, .internal_error, .{ .reason = .internal, .ran = .no, .message = "internal error: the parts' answers did not merge — retry" });
+            return self.failGather(e, 0, .internal_error, .{ .reason = .internal, .ran = .no, .message = "internal error: the parts' answers did not merge — retry" });
         // Set by what the merge ran, outside any request's dispatch: the
         // next request read says for itself whether it parked.
         if (self.dispatching == null) conn.response_deferred = false;
@@ -4365,7 +4450,7 @@ pub const Shard = struct {
         const answered_deferred = self.dispatching.?.answered_deferred;
         self.dispatching = prev;
         merged catch
-            return self.failGather(e, .internal_error, .{ .reason = .internal, .ran = .no, .message = "internal error: the parts' answers did not merge — retry" });
+            return self.failGather(e, 0, .internal_error, .{ .reason = .internal, .ran = .no, .message = "internal error: the parts' answers did not merge — retry" });
         var err_buf: [256]u8 = undefined;
         if (self.takeProxyAnswer(proxy, e.request_id, &err_buf)) |answer| {
             defer answer.free(self.allocator);
@@ -4385,14 +4470,16 @@ pub const Shard = struct {
         if (self.shard_metrics) |sm| sm.recordGatherTimeout();
         var buf: [128]u8 = undefined;
         const message = std.fmt.bufPrint(&buf, "unavailable: shard {d} did not answer in {d} s — retry", .{ slot.target, slot.answer_after_ms / 1000 }) catch "unavailable: no answer — retry";
-        self.failGather(e, .unavailable, .{ .reason = .unclassified, .ran = .no, .message = message });
+        self.failGather(e, slot.size, .unavailable, .{ .reason = .unclassified, .ran = .no, .message = message });
     }
 
-    fn failGather(self: *Shard, e: *Gathers.Entry, status: proto.StatusCode, r: proto.Refusal) void {
+    /// `size` is its request's bytes, which the refusal is charged by; 0
+    /// where no part's slot is at hand to say.
+    fn failGather(self: *Shard, e: *Gathers.Entry, size: u32, status: proto.StatusCode, r: proto.Refusal) void {
         if (e.reply_to) |rt| {
             self.deliverDeferredRefusal(rt, e.request_id, status, r);
         } else if (self.gatherClient(e)) |conn| {
-            self.sendRefusal(conn, e.request_id, status, r);
+            self.sendRefusalSized(conn, size, e.request_id, status, r);
             self.flushToClient(conn.fd);
         }
         self.endGather(e);
@@ -5096,9 +5183,12 @@ pub const Shard = struct {
         if (bytes.len == 0) {
             var buf: [128]u8 = undefined;
             const message = std.fmt.bufPrint(&buf, "internal error: shard {d} lost its answer — the request may still apply", .{msg.src_shard}) catch "internal error: the answer was lost — the request may still apply";
-            return self.sendErrorResponse(conn, slot.request_id, .internal_error, message);
+            return self.sendErrorSized(conn, slot.size, slot.request_id, .internal_error, message);
         }
+        conn.answering_size = slot.size;
         _ = conn.queueWrite(bytes);
+        conn.answering_size = 0;
+        conn.noteShardAnswer(bytes);
         self.flushToClient(slot.fd);
     }
 
@@ -5156,7 +5246,7 @@ pub const Shard = struct {
                     std.fmt.bufPrint(&buf, "unavailable: shard {d} did not answer in {d} s — the request may still apply", .{ slot.target, after }) catch "unavailable: no answer — the request may still apply"
                 else
                     std.fmt.bufPrint(&buf, "unavailable: shard {d} did not answer in {d} s — retry", .{ slot.target, after }) catch "unavailable: no answer — retry";
-                ctx.shard.sendRefusal(conn, slot.request_id, .unavailable, .{ .reason = .unclassified, .ran = if (slot.writes) .unknown else .no, .message = message });
+                ctx.shard.sendRefusalSized(conn, slot.size, slot.request_id, .unavailable, .{ .reason = .unclassified, .ran = if (slot.writes) .unknown else .no, .message = message });
                 // Nothing else may touch an idle client's connection soon.
                 ctx.shard.flushToClient(slot.fd);
             }
@@ -5333,17 +5423,16 @@ pub const Shard = struct {
         }
         const slot = &self.pending[proposed.index % PENDING_SLOTS];
         if (slot.active) {
-            // In steady state the Raft node's outstanding cap keeps this below
-            // the table size. It can still happen on a lone node (no such cap)
-            // whose reads are blocked, holding committed entries unapplied: the
-            // write is refused rather than a parked one overwritten.
+            // The Raft node's cap on entries not yet applied keeps this below
+            // the table size, so it isn't expected: the write is refused rather
+            // than a parked one overwritten.
             log.err("shard {d}: pending slot for index {d} still holds index {d}", .{ self.id, proposed.index, slot.index });
             if (release) |r| r(self, ctx);
             // Proposed already: it may still apply.
             self.sendRefusal(conn, req.header.request_id, .overloaded, .{ .reason = .unclassified, .ran = .unknown, .message = persistence_mod.failureMessage(error.Overloaded, "") });
             return;
         }
-        slot.* = .{ .active = true, .index = proposed.index, .term = proposed.term, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .answer = answer, .refused = p.refused, .may_defer = p.may_defer, .release = release, .ctx = ctx };
+        slot.* = .{ .active = true, .index = proposed.index, .term = proposed.term, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .size = wireSize(req), .answer = answer, .refused = p.refused, .may_defer = p.may_defer, .release = release, .ctx = ctx };
         self.pending_count += 1;
         conn.response_deferred = true;
         // Under sync durability its own copy is flushed with the rest of
@@ -5374,11 +5463,11 @@ pub const Shard = struct {
         // A different term at this index is a new leader's entry: this
         // write never committed, whatever became of that one.
         if (term != 0 and slot.term != term)
-            return self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .unavailable, proto.notRun("unavailable: leader changed, write not applied — retry"));
-        if (!applied) return self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .internal_error, persistence_mod.COMMITTED_REFUSAL);
+            return self.deliverDeferredRefusalSized(slot.reply_to, slot.size, slot.request_id, .unavailable, proto.notRun("unavailable: leader changed, write not applied — retry"));
+        if (!applied) return self.deliverDeferredRefusalSized(slot.reply_to, slot.size, slot.request_id, .internal_error, persistence_mod.COMMITTED_REFUSAL);
         const reply = switch (answerOf(slot.answer, slot.refused, result)) {
             .run => |f| f,
-            .refuse => |r| return self.deliverDeferredRefusal(slot.reply_to, slot.request_id, r.status, r.refusal),
+            .refuse => |r| return self.deliverDeferredRefusalSized(slot.reply_to, slot.size, slot.request_id, r.status, r.refusal),
         };
         const proxy = self.respond_proxy;
         loadProxy(proxy, slot.reply_to);
@@ -5388,9 +5477,9 @@ pub const Shard = struct {
         var err_buf: [256]u8 = undefined;
         if (self.takeProxyAnswer(proxy, slot.request_id, &err_buf)) |bytes| {
             defer bytes.free(self.allocator);
-            self.deliverDeferred(slot.reply_to, bytes.bytes());
+            self.deliverDeferredSized(slot.reply_to, slot.size, bytes.bytes());
         } else {
-            self.deliverDeferredRefusal(slot.reply_to, slot.request_id, .internal_error, persistence_mod.ANSWER_LOST_REFUSAL);
+            self.deliverDeferredRefusalSized(slot.reply_to, slot.size, slot.request_id, .internal_error, persistence_mod.ANSWER_LOST_REFUSAL);
         }
     }
 
@@ -5686,6 +5775,14 @@ pub const Shard = struct {
 
     const NO_NAMESPACE: proto.Refusal = .{ .reason = .not_found, .ran = .no, .message = "namespace not found" };
     const NO_NAMESPACE_YET: proto.Refusal = .{ .reason = .not_found, .ran = .no, .message = "namespace not found; one created a moment ago through another node can take up to 100 ms to be seen here — retry" };
+
+    /// No such namespace, which asking again won't change: counted as a
+    /// refusal. `NO_NAMESPACE_YET` isn't, for trying again is right.
+    fn refuseUnknownNamespace(self: *Shard, conn: *Connection, request_id: u64) void {
+        conn.noteRefusal();
+        self.sendRefusal(conn, request_id, .no_namespace, NO_NAMESPACE);
+    }
+
     /// The node never looked, so this isn't no_namespace: a client may take
     /// that as final for a namespace that exists.
     pub const EDGE_FULL: proto.Refusal = .{ .reason = .shard_busy, .ran = .no, .message = "overloaded: this node doesn't know the namespace yet and is already asking the leader about 64 others; the request was not run — retry" };
@@ -5754,7 +5851,7 @@ pub const Shard = struct {
         if (nh.creating(name)) return false;
         if (self.raft_network == null or self.raft_node.role == .leader) {
             // A new leader may not have applied its predecessor's creates.
-            if (!self.raft_node.leaderReady()) self.sendRefusal(conn, req.header.request_id, .unavailable, .{ .reason = .leader_unknown, .ran = .no, .message = handler_mod.NamespaceHandler.PUBLISHED_NOT_READY }) else self.sendRefusal(conn, req.header.request_id, .no_namespace, NO_NAMESPACE);
+            if (!self.raft_node.leaderReady()) self.sendRefusal(conn, req.header.request_id, .unavailable, .{ .reason = .leader_unknown, .ran = .no, .message = handler_mod.NamespaceHandler.PUBLISHED_NOT_READY }) else self.refuseUnknownNamespace(conn, req.header.request_id);
             return true;
         }
         const now = nowMs();
@@ -5791,7 +5888,7 @@ pub const Shard = struct {
             const req = try proto.Request.parse(self.bytes);
             const name = if (req.namespace.len == 0) "default" else req.namespace;
             if (shard.namespace_handler.table.lookup(name) == null)
-                return shard.sendRefusal(conn, request_id, .no_namespace, NO_NAMESPACE);
+                return shard.refuseUnknownNamespace(conn, request_id);
             const prev = shard.reentry;
             shard.reentry = Reentry.of(conn, req.header.request_id, shard.merging_since_ms orelse nowMs(), self.origin, .rerun);
             defer shard.reentry = prev;
@@ -8830,6 +8927,9 @@ pub const Shard = struct {
 
         // Drain inbox each tick
         _ = self.drainInbox();
+        // Before this tick's apply. After it, they would refill the log just
+        // ahead of the next tick's clients.
+        self.runRestingLine();
         self.drainRaftQueue();
         self.replica.tickRaft();
         self.reportStampSkew();
@@ -8938,6 +9038,8 @@ pub const Shard = struct {
     fn loopTimeoutMs(self: *Shard, slicing: bool) u32 {
         const others = self.more_work or self.batch_at < self.batch_len or self.apply_behind or self.channel_behind or slicing or self.resume_fds.items.len > 0 or self.quotaWalkDue();
         if (others) return 0;
+        const rest_ms = self.restDueInMs(nowMs());
+        if (rest_ms == 0) return 0;
         if (self.producers_due) {
             self.processing_unslept_ticks += 1;
             if (self.metrics_registry) |m| _ = m.processing.unslept_ticks_total.fetchAdd(1, .monotonic);
@@ -8951,11 +9053,13 @@ pub const Shard = struct {
         // between this and the poll.
         const steps = self.workflow_handler.nextStepDueInMs(self);
         const pnow = self.processing_handler.nowMs();
-        const ms = sleepMs(self.producers_deadline_ms, pnow, unpark, steps);
+        var ms = sleepMs(self.producers_deadline_ms, pnow, unpark, steps);
         if (steps != null and ms < sleepMs(self.producers_deadline_ms, pnow, unpark, null)) {
             self.step_deadline_wakes += 1;
             if (self.metrics_registry) |m| _ = m.workflow.step_deadline_wakes_total.fetchAdd(1, .monotonic);
         }
+        if (self.throttle_due_ms) |at| ms = @min(ms, @max(1, at -| nowMs()));
+        if (rest_ms) |in| ms = @intCast(@min(ms, in));
         // Shard 0's access builder: 0 only for a removal not yet built and
         // not backing off from a failed build.
         // And its answers waiting on the shards, by their deadlines.
@@ -9385,7 +9489,7 @@ pub const Shard = struct {
         const buffered = conn.read_buf.readable();
         const unsent = conn.write_buf.readable();
         const commits = self.pendingFor(conn);
-        const outstanding = commits > 0 or conn.waiting != null or conn.reads_held or conn.reads_paused or
+        const outstanding = commits > 0 or conn.waiting != null or conn.reads_held or conn.reads_paused or conn.throttled or conn.resting or
             conn.forwards_in_flight > 0 or conn.reentries_held > 0 or conn.ns_ask_count > 0 or
             buffered > 0 or kernel_bytes > 0 or unsent > 0;
         if (!outstanding) return false;
@@ -9402,11 +9506,11 @@ pub const Shard = struct {
         const want_read = if (src) |r| r.interests.readable else false;
         const want_write = if (src) |r| r.interests.writable else false;
         const open_ms = @import("stdx").time.milliTimestamp() -| conn.connected_at;
-        log.warn("shard {d}: at stop, conn {d} (fd {d}): {s}{s}; open {d} ms, {d} events; kernel {d} bytes unread, buffer {d}, unsent {d}; {d} writes waiting for commit; reads_held={} reads_paused={} forwards_in_flight={d} blocking_in_flight={d} reentries_held={d} ns_asks={d}; reactor interests read={} write={}", .{
-            self.id,             conn.id,                      fd,                head,                    waited,
-            open_ms,             if (src) |r| r.events else 0, kernel_bytes,      buffered,                unsent,
-            commits,             conn.reads_held,              conn.reads_paused, conn.forwards_in_flight, conn.blocking_in_flight,
-            conn.reentries_held, conn.ns_ask_count,            want_read,         want_write,
+        log.warn("shard {d}: at stop, conn {d} (fd {d}): {s}{s}; open {d} ms, {d} events; kernel {d} bytes unread, buffer {d}, unsent {d}; {d} writes waiting for commit; reads_held={} reads_paused={} throttled={} forwards_in_flight={d} blocking_in_flight={d} reentries_held={d} ns_asks={d}; reactor interests read={} write={}", .{
+            self.id,                 conn.id,                      fd,                head,           waited,
+            open_ms,                 if (src) |r| r.events else 0, kernel_bytes,      buffered,       unsent,
+            commits,                 conn.reads_held,              conn.reads_paused, conn.throttled, conn.forwards_in_flight,
+            conn.blocking_in_flight, conn.reentries_held,          conn.ns_ask_count, want_read,      want_write,
         });
         return true;
     }
@@ -9934,6 +10038,7 @@ pub const Shard = struct {
                 continue;
             };
             conn.admin = tagged & acceptor_mod.ADMIN_TAG != 0;
+            conn.counts_refusals = !conn.admin;
             conn.peer = h.peer;
 
             self.reactor.addSource(.{
@@ -9959,9 +10064,9 @@ pub const Shard = struct {
         // something (io_uring polls are multishot), and one report can cover
         // data and the client's close together. So the socket is left unread
         // only at EAGAIN, at a read of 0 (`notePeerClosed`), at a gate
-        // (paused, waiting, holding reentries, peer-closed or closing; each
-        // lift queues a resume that reads again), or at the read cap or the
-        // end of the pass's time, with a resume queued. A short read is not
+        // (paused, throttled, resting, waiting, holding reentries, peer-closed
+        // or closing; each lift reads again), or at the read cap or the end
+        // of the pass's time, with a resume queued. A short read is not
         // one of them: the close may be queued behind it, and nothing would
         // announce it again.
         var reads: u32 = 0;
@@ -9969,57 +10074,14 @@ pub const Shard = struct {
             // A readable event can still arrive after a pause (same poll batch,
             // or an interest change not yet submitted); what it would read
             // could not drain, and would look like one oversized request.
-            if (conn.reads_paused or conn.closing or conn.peer_closed or conn.waiting != null or conn.reentries_held > 0) return;
+            if (!wantsRead(conn)) return;
 
             // More may wait. It is read at the end of the tick, so one busy
             // client doesn't hold the shard's others back, nor all of them
             // the inbox.
             if (reads >= self.reads_per_event or self.passOver()) return self.queueResume(fd, conn);
 
-            // Read no more than the read buffer has room for: bytes read and
-            // not kept would be requests silently lost.
-            const tmp_buf = self.read_buf;
-            if (conn.read_buf.writable() == 0) {
-                // A request may be larger than the buffer: grow it to hold one
-                // whole request. Full at that size, the client sent more than a
-                // request can be. Every request says its size in its header and
-                // one that cannot fit is refused from it, so this should not be
-                // reached; if it is, one connection is closed rather than its
-                // buffer growing without bound.
-                const cap = conn.read_buf.buf.len * 2;
-                if (cap > MAX_READ_BUFFER) {
-                    self.sendRefusal(conn, 0, .bad_request, .{ .reason = .field_too_long, .ran = .no, .message = "bad request: request over 256 KiB" });
-                    self.flushToClient(fd);
-                    return self.markClosing(fd);
-                }
-                conn.read_buf.resize(cap) catch return self.markClosing(fd);
-            }
-            const room = @min(tmp_buf.len, conn.read_buf.writable());
-
-            // Any failure ends the connection.
-            const rc = std.c.read(fd, tmp_buf.ptr, room);
-            if (rc < 0) switch (posix.errno(rc)) {
-                .AGAIN => return,
-                .INTR => continue,
-                else => {
-                    self.closeConnection(fd);
-                    return;
-                },
-            };
-            const n: usize = @intCast(rc);
-            if (n == 0) return self.notePeerClosed(fd, conn);
-
-            if (self.metrics_registry) |m| m.server.recordBytesReceived(@intCast(n));
-            if (self.shard_metrics) |sm| sm.recordBytesReceived(@intCast(n));
-
-            // Accumulate data in the read buffer
-            _ = conn.read_buf.write(tmp_buf[0..n]);
-
-            // Detect protocol on first data if not yet determined
-            if (conn.protocol == .unknown) {
-                conn.detectAndSetProtocol();
-            }
-
+            if (self.fillFromSocket(fd, conn) != .got) return;
             self.processRequests(fd, conn);
             // Closing is deferred, so the connection is still ours here.
             conn.shrinkReadBuffer();
@@ -10027,6 +10089,64 @@ pub const Shard = struct {
             // whose bytes come a few at a time still gives way at the cap.
             reads += 1;
         }
+    }
+
+    /// One read of `conn`'s socket into its buffer. `ended`: nothing more is
+    /// read from it, and it may be gone.
+    fn fillFromSocket(self: *Shard, fd: i32, conn: *Connection) enum { got, empty, ended } {
+        // Read no more than the read buffer has room for: bytes read and
+        // not kept would be requests silently lost.
+        const tmp_buf = self.read_buf;
+        if (conn.read_buf.writable() == 0) {
+            // A request may be larger than the buffer: grow it to hold one
+            // whole request. Full at that size, the client sent more than a
+            // request can be. Every request says its size in its header and
+            // one that cannot fit is refused from it, so this should not be
+            // reached; if it is, one connection is closed rather than its
+            // buffer growing without bound.
+            const cap = conn.read_buf.buf.len * 2;
+            if (cap > MAX_READ_BUFFER) {
+                self.sendRefusal(conn, 0, .bad_request, .{ .reason = .field_too_long, .ran = .no, .message = "bad request: request over 256 KiB" });
+                self.flushToClient(fd);
+                self.markClosing(fd);
+                return .ended;
+            }
+            conn.read_buf.resize(cap) catch {
+                self.markClosing(fd);
+                return .ended;
+            };
+        }
+        const room = @min(tmp_buf.len, conn.read_buf.writable());
+
+        // Any failure ends the connection.
+        const rc = while (true) {
+            const got = std.c.read(fd, tmp_buf.ptr, room);
+            if (got >= 0 or posix.errno(got) != .INTR) break got;
+        };
+        if (rc < 0) switch (posix.errno(rc)) {
+            .AGAIN => return .empty,
+            else => {
+                self.closeConnection(fd);
+                return .ended;
+            },
+        };
+        const n: usize = @intCast(rc);
+        if (n == 0) {
+            self.notePeerClosed(fd, conn);
+            return .ended;
+        }
+
+        if (self.metrics_registry) |m| m.server.recordBytesReceived(@intCast(n));
+        if (self.shard_metrics) |sm| sm.recordBytesReceived(@intCast(n));
+
+        // Accumulate data in the read buffer
+        _ = conn.read_buf.write(tmp_buf[0..n]);
+
+        // Detect protocol on first data if not yet determined
+        if (conn.protocol == .unknown) {
+            conn.detectAndSetProtocol();
+        }
+        return .got;
     }
 
     /// Run `conn` again at the end of the tick: what it buffered, and
@@ -10051,17 +10171,10 @@ pub const Shard = struct {
         defer noteFrameClock(conn, nowMs());
         self.runRequests(fd, conn);
         // Read again once the request it waited on has gone or been refused.
-        if (conn.reads_held and conn.waiting == null and conn.reentries_held == 0 and !conn.reads_paused and !conn.closing) {
-            // Its client sent its last byte already: nothing is left to read.
-            if (conn.peer_closed) {
-                conn.reads_held = false;
-                return;
-            }
-            self.reactor.modifyInterests(fd, .{ .readable = true, .writable = conn.hasPendingWrites() }) catch |err| {
-                log.err("shard {d}: could not read connection fd={d} again: {s}; closing it", .{ self.id, fd, @errorName(err) });
-                return self.markClosing(fd);
-            };
+        if (conn.reads_held and !gated(conn)) {
             conn.reads_held = false;
+            // Its client sent its last byte already: nothing is left to read.
+            if (!conn.peer_closed) self.rearm(fd, conn);
         }
     }
 
@@ -10076,20 +10189,22 @@ pub const Shard = struct {
             // Behind a request of its held for room: nothing later runs first.
             if (conn.reentries_held > 0) return self.holdReads(fd, conn);
             // For a resumed head, `runResumed` just looked.
-            const over = !conn.head_alone and self.passOver();
-            // Before the pause is looked at: it may answer this client.
+            const over = !conn.head_alone and (self.passOver() or self.turnOver(conn));
+            // Before the gates below are looked at: it may answer this
+            // client, and with a refusal.
             if (!over) self.flushEarly();
             if (conn.closing) return;
+            self.throttleIfSpent(fd, conn);
+            if (conn.throttled) return;
+            if (self.restIfDue(fd, conn)) return;
             if (shouldPause(conn)) return self.pauseReads(fd, conn);
             if (over) return self.queueResume(fd, conn);
-            // We need contiguous bytes for parsing. Copy readable data out.
-            const available = conn.read_buf.readable();
-            const to_copy = @min(available, MAX_REQUEST_SIZE);
-
             // A contiguous copy to parse; bytes are consumed only once a
-            // whole request is taken, so the rest stay in order.
+            // whole request is taken, so the rest stay in order. The header
+            // first, then this request alone: with many small ones buffered,
+            // copying them all for each would cost far more than running it.
             const parse_buf = self.parse_buf;
-            const copied = conn.read_buf.copyOut(parse_buf[0..to_copy]);
+            var copied = conn.read_buf.copyOut(parse_buf[0..header_size]);
             if (copied < header_size) break;
 
             // A request that cannot fit is refused as soon as its header
@@ -10104,6 +10219,11 @@ pub const Shard = struct {
                 self.markClosing(fd);
                 return;
             }
+
+            // Not all here yet, or not a request: the header alone says which.
+            if (promised.magic == proto.MAGIC and promised.frameSize() <= conn.read_buf.readable())
+                copied = conn.read_buf.copyOut(parse_buf[0..@intCast(promised.frameSize())]);
+            if (builtin.is_test) self.parse_copied += copied;
 
             const req = proto.Request.parse(parse_buf[0..copied]) catch |err| {
                 switch (err) {
@@ -10145,6 +10265,7 @@ pub const Shard = struct {
             const consumed = header_size + req.header.payload_length;
             conn.read_buf.consume(consumed);
             conn.give_up_bytes -|= consumed;
+            conn.throttle_began_ms = null;
             // Taken whole: what comes next starts a clock of its own.
             conn.frame_spent_ms = 0;
             conn.frame_since_ms = null;
@@ -10171,7 +10292,7 @@ pub const Shard = struct {
                 if (answered_deferred) {
                     self.answeredAsDeferred(req.header.request_id, req.header.op_code);
                 } else {
-                    self.sendErrorResponse(conn, req.header.request_id, .internal_error, self.noAnswer(req));
+                    self.sendErrorSized(conn, wireSize(req), req.header.request_id, .internal_error, self.noAnswer(req));
                 }
             }
             // Each request says for itself whether it parked.
@@ -10208,23 +10329,281 @@ pub const Shard = struct {
         conn.paused_progress_ms = @import("stdx").time.monotonicMs();
         self.paused_count += 1;
         noteFrameClock(conn, conn.paused_progress_ms);
-        self.reactor.modifyInterests(fd, .{ .readable = false, .writable = true }) catch self.noteArmFailure("interest", fd);
+        self.rearm(fd, conn);
     }
 
     fn resumeReads(self: *Shard, fd: i32, conn: *Connection) void {
         conn.reads_paused = false;
         // Paused when a request of its was held for room: still not read
         // until that goes (`processRequests` reads it again).
-        const held = conn.reentries_held > 0;
-        conn.reads_held = held;
+        conn.reads_held = conn.reentries_held > 0;
         self.paused_count -= 1;
         noteFrameClock(conn, nowMs());
-        // A client that closed its side is never read again.
-        self.reactor.modifyInterests(fd, .{ .readable = !held and !conn.peer_closed, .writable = conn.hasPendingWrites() }) catch self.noteArmFailure("interest", fd);
+        self.rearm(fd, conn);
         // What it had already sent runs at the end of the tick, not inside
         // whoever resumed it; its socket may hold more that announces
         // nothing, so it is queued even with nothing buffered.
         self.queueResume(fd, conn);
+    }
+
+    const Rest = struct { fd: i32, conn_id: u32, since_ms: u64 };
+    const Turn = struct { conn: *Connection, most: u32, charged: u32 = 0, requests: u32 = 0, pass: *Pass };
+
+    /// One pass of the line. It ends though the budget isn't spent: what a
+    /// connection waited to ask may run now, and charge nothing.
+    const Pass = struct {
+        began_ns: u64,
+        most_ns: u64,
+        turns: u32 = 0,
+        requests: u32 = 0,
+
+        /// Never before its first turn: the line always moves.
+        fn over(p: *const Pass) bool {
+            return p.turns > 0 and (p.requests >= PASS_REQUESTS or @import("stdx").time.monotonicNs() - p.began_ns >= p.most_ns);
+        }
+    };
+    /// A turn is short, so a pass goes round a long line rather than spend
+    /// the budget on its first.
+    const TURN_CHARGES = 8;
+    const TURN_REQUESTS = 64;
+    const PASS_REQUESTS = 1024;
+    const PASS_NS: u64 = 4 * std.time.ns_per_ms;
+    /// The longest a connection rests before one more of its requests is
+    /// taken, budget or none.
+    const MAX_REST_MS: u64 = 1000;
+    /// A tick lets out no more than this many for having rested that long:
+    /// all the connections a node holds, at once, would hold up the rest.
+    const AGED_PER_PASS = 256;
+
+    /// Charge what `conn` was just answered for want of room, and stop
+    /// reading and running it if that finds the budget spent, or others
+    /// already waiting for it: ahead of them, each new connection would take
+    /// what they wait for. Called before each request and with every answer
+    /// written: one can arrive from another shard while nothing of the
+    /// connection's runs.
+    fn chargeShortages(self: *Shard, fd: i32, conn: *Connection) void {
+        const n = conn.shortages;
+        if (n == 0) return;
+        conn.shortages = 0;
+        const now = nowMs();
+        self.shortage_budget.take(now, n);
+        if (self.turn) |*t| if (t.conn == conn) {
+            t.charged += n;
+            return;
+        };
+        if (conn.resting or conn.closing or conn.peer_closed) return;
+        if (self.resting_count == 0 and self.shortage_budget.covers()) return;
+        self.joinLine(fd, conn, now);
+    }
+
+    /// Whether `conn` is having its turn and that is over, or its pass is. It
+    /// makes no flush then: the next one's first request does, or, with other
+    /// shards' requests left waiting, the tick's own.
+    fn turnOver(self: *const Shard, conn: *const Connection) bool {
+        const t = &(self.turn orelse return false);
+        // Its first runs whatever the time: sent back with nothing run, it
+        // would lose its place.
+        if (t.conn != conn or t.requests == 0) return false;
+        return t.charged >= t.most or t.requests >= TURN_REQUESTS or t.pass.over() or
+            (self.batch_at < self.batch_len and self.earlyFlushDue());
+    }
+
+    /// Whether `conn`'s next request must wait: it rests, or its turn or the
+    /// pass is over.
+    fn restIfDue(self: *Shard, fd: i32, conn: *Connection) bool {
+        self.chargeShortages(fd, conn);
+        if (self.turn) |*t| if (t.conn == conn) {
+            if (self.turnOver(conn)) return true;
+            t.requests += 1;
+            t.pass.requests += 1;
+            return false;
+        };
+        return conn.resting;
+    }
+
+    fn joinLine(self: *Shard, fd: i32, conn: *Connection, now: u64) void {
+        const line = &self.resting_line;
+        if (line.items.len == line.capacity) {
+            const left = line.items[self.resting_head..];
+            std.mem.copyForwards(Rest, line.items[0..left.len], left);
+            line.shrinkRetainingCapacity(left.len);
+            self.resting_head = 0;
+        }
+        line.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id, .since_ms = now });
+        conn.resting = true;
+        self.resting_count += 1;
+        self.holdNobodyBack(conn);
+        noteFrameClock(conn, now);
+        self.rearm(fd, conn);
+    }
+
+    /// Waiting for a shard's room, `conn` can't use any now: it keeps its
+    /// place in line but isn't counted ahead of others (`resumeWaiting`
+    /// counts it again).
+    fn holdNobodyBack(self: *Shard, conn: *Connection) void {
+        if (!conn.in_queue) return;
+        const w = conn.waiting.?;
+        self.queued[@intFromBool(w.blocking)][w.target] -= 1;
+        conn.in_queue = false;
+    }
+
+    /// Give the resting connections short turns, oldest first and round
+    /// again, while the budget lasts. One leaves once it has nothing more to
+    /// run, here or in its socket.
+    fn runRestingLine(self: *Shard) void {
+        if (self.resting_count == 0) {
+            self.resting_line.clearRetainingCapacity();
+            self.resting_head = 0;
+            return;
+        }
+        var pass: Pass = .{ .began_ns = @import("stdx").time.monotonicNs(), .most_ns = self.line_pass_ns };
+        var aged: u32 = 0;
+        while (self.resting_head < self.resting_line.items.len) {
+            const e = self.resting_line.items[self.resting_head];
+            const conn = self.getConnection(e.fd) orelse {
+                self.resting_head += 1;
+                continue;
+            };
+            if (conn.id != e.conn_id) {
+                self.resting_head += 1;
+                continue;
+            }
+            const now = nowMs();
+            // Something else stops it too, and starts it again when that
+            // lifts: it holds nobody back here.
+            conn.resting = false;
+            const other = gated(conn);
+            if (!other) {
+                conn.resting = true;
+                if (pass.over()) break;
+                // Other shards' requests were left waiting: a turn after this
+                // would make them wait for one more flush.
+                if (pass.turns > 0 and self.batch_at < self.batch_len and self.earlyFlushDue()) break;
+                self.shortage_budget.refill(now);
+                if (!self.shortage_budget.covers()) {
+                    if (now -| e.since_ms < self.most_rest_ms or aged == AGED_PER_PASS) break;
+                    aged += 1;
+                }
+            }
+            self.resting_head += 1;
+            conn.resting = false;
+            self.resting_count -= 1;
+            if (other) {
+                noteFrameClock(conn, now);
+                continue;
+            }
+            pass.turns += 1;
+            self.turn = .{ .conn = conn, .most = if (self.shortage_budget.covers()) TURN_CHARGES else 1, .pass = &pass };
+            const more = self.runTurn(e.fd, conn);
+            self.turn = null;
+            if (more) self.joinLine(e.fd, conn, nowMs());
+        }
+    }
+
+    /// Run `conn`'s turn. Whether it has more to run after it: if so nothing
+    /// else will start it again, so it waits for another. `conn` may be gone
+    /// once this returns false.
+    fn runTurn(self: *Shard, fd: i32, conn: *Connection) bool {
+        while (true) {
+            self.processRequests(fd, conn);
+            if (gated(conn)) return false;
+            if (holdsWholeRequest(conn)) return true;
+            conn.shrinkReadBuffer();
+            // Bytes that came while it rested get no event of their own on
+            // Linux: its socket is read until empty before it leaves.
+            if (conn.peer_closed) return false;
+            switch (self.fillFromSocket(fd, conn)) {
+                .got => {},
+                .empty => {
+                    noteFrameClock(conn, nowMs());
+                    self.rearm(fd, conn);
+                    return false;
+                },
+                .ended => return false,
+            }
+            if (self.turn.?.pass.over()) return true;
+        }
+    }
+
+    /// How long until the line can move: 0 when it can now (its last pass
+    /// ended at its bound), null when nobody rests.
+    fn restDueInMs(self: *Shard, now: u64) ?u64 {
+        if (self.resting_count == 0) return null;
+        self.shortage_budget.refill(now);
+        if (self.shortage_budget.covers()) return 0;
+        const oldest = self.resting_line.items[self.resting_head].since_ms;
+        return @max(1, @min(self.shortage_budget.coversInMs(), (oldest +| self.most_rest_ms) -| now));
+    }
+
+    const Throttle = struct { fd: i32, conn_id: u32, until_ms: u64 };
+
+    /// The longest a connection's requests wait for its refusals, from when
+    /// it was first throttled; what its bucket still owes then is forgiven.
+    /// A client that pipelined many writes before the first was refused
+    /// would owe many seconds, and an honest one past its quota gives up
+    /// after 5.
+    pub const MAX_THROTTLE_MS: u64 = 4000;
+    const THROTTLE_STEP_MAX_MS = 1000;
+
+    /// Stop reading and running `conn`'s requests if its refusals used up
+    /// its bucket, until it covers one again. Called before each request and
+    /// with every answer written: one can arrive from another shard while
+    /// nothing of the connection's runs, and its next request must find the
+    /// reads off, not a gate that leaves it unread and polled for ever.
+    fn throttleIfSpent(self: *Shard, fd: i32, conn: *Connection) void {
+        if (!conn.counts_refusals or conn.throttled or conn.refusals.covered()) return;
+        if (conn.closing or conn.peer_closed) return;
+        const now = nowMs();
+        conn.refusals.refill(now);
+        if (conn.refusals.covered()) return;
+        const began = conn.throttle_began_ms orelse now;
+        conn.throttle_began_ms = began;
+        if (now -| began >= MAX_THROTTLE_MS) return conn.refusals.forgive();
+        conn.throttled = true;
+        self.throttled_count += 1;
+        self.holdNobodyBack(conn);
+        const wait = @max(conn.throttle_step_ms, conn.refusals.coveredInMs());
+        conn.throttle_step_ms = @min(conn.throttle_step_ms * 2, THROTTLE_STEP_MAX_MS);
+        const until = @min(now + @min(wait, THROTTLE_STEP_MAX_MS), began + MAX_THROTTLE_MS);
+        self.throttled_fds.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id, .until_ms = until });
+        self.throttle_due_ms = @min(self.throttle_due_ms orelse until, until);
+        if (self.shard_metrics) |sm| sm.connectionThrottled();
+        noteFrameClock(conn, now);
+        self.rearm(fd, conn);
+    }
+
+    /// Read again the connections whose refusals are covered, or that have
+    /// waited `MAX_THROTTLE_MS`. One refused more since it was throttled
+    /// waits on. Another reason that stops its reads doesn't delay this, so
+    /// no entry stays past due.
+    fn liftThrottles(self: *Shard, now: u64) void {
+        const due = self.throttle_due_ms orelse return;
+        if (now < due) return;
+        self.throttle_due_ms = null;
+        var kept: usize = 0;
+        for (self.throttled_fds.items) |entry| {
+            var e = entry;
+            if (now >= e.until_ms) {
+                const conn = self.getConnection(e.fd) orelse continue;
+                if (conn.id != e.conn_id or !conn.throttled or conn.closing) continue;
+                conn.refusals.refill(now);
+                const limit = conn.throttle_began_ms.? + MAX_THROTTLE_MS;
+                if (conn.refusals.covered() or now >= limit) {
+                    conn.refusals.forgive();
+                    conn.throttled = false;
+                    self.throttled_count -= 1;
+                    noteFrameClock(conn, now);
+                    self.rearm(e.fd, conn);
+                    self.queueResume(e.fd, conn);
+                    continue;
+                }
+                e.until_ms = @min(now + @min(conn.refusals.coveredInMs(), THROTTLE_STEP_MAX_MS), limit);
+            }
+            self.throttled_fds.items[kept] = e;
+            kept += 1;
+            self.throttle_due_ms = @min(self.throttle_due_ms orelse e.until_ms, e.until_ms);
+        }
+        self.throttled_fds.shrinkRetainingCapacity(kept);
     }
 
     /// Lift pacing from paused clients that have read nothing for
@@ -10257,9 +10636,10 @@ pub const Shard = struct {
     pub const ASK_WAIT_MS: u64 = 3000;
 
     comptime {
-        // PAUSE_REASONS: the wait reasons in order, then unsent_answers.
+        // PAUSE_REASONS: the wait reasons in order, then unsent_answers,
+        // refusals and shortage.
         const reasons = @typeInfo(Connection.WaitReason).@"enum".field_names;
-        std.debug.assert(reasons.len + 1 == ShardMetrics.PAUSE_REASONS.len);
+        std.debug.assert(reasons.len + 3 == ShardMetrics.PAUSE_REASONS.len);
         for (reasons, ShardMetrics.PAUSE_REASONS[0..reasons.len]) |r, label| std.debug.assert(std.mem.eql(u8, r, label));
     }
 
@@ -10283,11 +10663,8 @@ pub const Shard = struct {
             self.waiting_fds.appendAssumeCapacity(.{ .fd = fd, .seq = conn.wait_seq });
         }
         if (conn.reads_held) return;
-        self.reactor.modifyInterests(fd, .{ .readable = false, .writable = conn.hasPendingWrites() }) catch |err| {
-            log.err("shard {d}: could not stop reading connection fd={d}: {s}; closing it", .{ self.id, fd, @errorName(err) });
-            return self.markClosing(fd);
-        };
         conn.reads_held = true;
+        self.rearm(fd, conn);
     }
 
     /// `conn` waits for `why` now. Only a wait for the target's room holds
@@ -10325,7 +10702,7 @@ pub const Shard = struct {
         if (self.shard_metrics) |sm| sm.recordCommand();
         if (w.reason == .earlier_write) {
             self.noteEarlierWriteRefused();
-            return self.sendRefusal(conn, req.header.request_id, .overloaded, EARLIER_WRITE);
+            return self.sendRefusalSized(conn, wireSize(req), req.header.request_id, .overloaded, EARLIER_WRITE);
         }
         var msg_buf: [160]u8 = undefined;
         const message = switch (w.reason) {
@@ -10339,7 +10716,7 @@ pub const Shard = struct {
             .inbox => std.fmt.bufPrint(&msg_buf, NOT_KEEPING_UP, .{w.target}),
             .namespace_ask => std.fmt.bufPrint(&msg_buf, "overloaded: this connection's earlier requests are still waiting for their namespaces; this request was not run — retry", .{}),
         } catch "overloaded: this request was not run — back off and retry";
-        self.sendErrorResponse(conn, req.header.request_id, .overloaded, message);
+        self.sendErrorSized(conn, wireSize(req), req.header.request_id, .overloaded, message);
         if (self.shard_metrics) |sm| sm.recordCrossShardOverloaded(.client_forward);
         self.forwards_refused += 1;
         // Said for the request that waited, once per interval per reason;
@@ -10395,6 +10772,13 @@ pub const Shard = struct {
                 continue;
             };
             if (conn.closing) continue;
+            // Throttled or resting, it would not use the room: it keeps its
+            // place.
+            if (conn.throttled or conn.resting) {
+                self.waiting_fds.items[kept] = entry;
+                kept += 1;
+                continue;
+            }
             const class: reply_pool_mod.Class = if (w.blocking) .blocking else .ordinary;
             // A namespace_ask head has no target yet: it waits only for its
             // connection's earlier requests, then for its target's room
@@ -10495,8 +10879,9 @@ pub const Shard = struct {
         return std.posix.errno(n) != .AGAIN;
     }
 
-    /// Set the paused-connections gauge: those waiting, by reason, and
-    /// those paused for their unsent answers.
+    /// Set the paused-connections gauge: those waiting, by reason, those
+    /// paused for their unsent answers, those throttled for their refusals,
+    /// and those resting until this shard has room.
     fn countPaused(self: *Shard) void {
         const sm = self.shard_metrics orelse return;
         var counts: [ShardMetrics.PAUSE_REASONS.len]u64 = @splat(0);
@@ -10506,7 +10891,9 @@ pub const Shard = struct {
             const w = conn.waiting orelse continue;
             counts[@backingInt(w.reason)] += 1;
         }
-        counts[counts.len - 1] = self.paused_count;
+        counts[counts.len - 3] = self.paused_count;
+        counts[counts.len - 2] = self.throttled_count;
+        counts[counts.len - 1] = self.resting_count;
         sm.setConnectionsPaused(counts);
     }
 
@@ -10537,6 +10924,7 @@ pub const Shard = struct {
     /// connection had buffered once its answers drained or it stalled.
     fn settleConnections(self: *Shard) void {
         self.liftStalledPauses();
+        self.liftThrottles(nowMs());
         self.checkDeadlines(nowMs());
         if (self.pending_cancels.items.len > 0) self.sendPendingCancels();
         self.resumeReentries();
@@ -10576,7 +10964,8 @@ pub const Shard = struct {
                 self.resume_fds.insertSliceAssumeCapacity(0, fds);
                 return ran;
             }
-            if (!runsQueued(conn)) {
+            // Queued again when that lifts, or run by the resting line.
+            if (gated(conn)) {
                 conn.head_alone = false;
                 continue;
             }
@@ -10597,7 +10986,7 @@ pub const Shard = struct {
             conn.resume_queued = false;
             // A head behind an entry left by a closed connection.
             conn.head_alone = false;
-            if (!runsQueued(conn)) continue;
+            if (gated(conn)) continue;
             ran = true;
             self.processRequests(fd, conn);
             // Bytes left in the socket while it waited or was paused get no
@@ -10605,12 +10994,6 @@ pub const Shard = struct {
             self.readFromClient(fd);
         }
         return ran;
-    }
-
-    /// Whether a queued connection's requests may run: one paused, waiting
-    /// or holding requests is queued again when that lifts.
-    fn runsQueued(conn: *const Connection) bool {
-        return !conn.closing and !conn.reads_paused and conn.waiting == null and conn.reentries_held == 0;
     }
 
     /// Keep `conn`'s receive clock: it counts only while the head of its
@@ -10625,14 +11008,13 @@ pub const Shard = struct {
             conn.frame_since_ms = null;
             return;
         }
-        const gated = conn.reads_paused or conn.reads_held or conn.waiting != null or
-            conn.reentries_held > 0 or conn.peer_closed or conn.closing or conn.resume_queued;
+        const stopped = conn.reads_held or conn.resume_queued or !wantsRead(conn);
         if (conn.frame_since_ms) |since| {
-            if (gated) {
+            if (stopped) {
                 conn.frame_spent_ms +|= now -| since;
                 conn.frame_since_ms = null;
             }
-        } else if (!gated) conn.frame_since_ms = now;
+        } else if (!stopped) conn.frame_since_ms = now;
     }
 
     /// Once a second, close what holds a slot with nothing coming:
@@ -10779,10 +11161,7 @@ pub const Shard = struct {
             }
         }
         self.peer_closed_fds.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id });
-        self.reactor.modifyInterests(fd, .{ .readable = false, .writable = conn.hasPendingWrites() }) catch |err| {
-            log.err("shard {d}: could not stop reading connection fd={d}: {s}; closing it", .{ self.id, fd, @errorName(err) });
-            return self.markClosing(fd);
-        };
+        self.rearm(fd, conn);
     }
 
     /// Close each peer-closed connection that is owed nothing and has
@@ -10895,6 +11274,7 @@ pub const Shard = struct {
     /// Flush pending write data from a connection to the socket.
     pub fn flushToClient(self: *Shard, fd: i32) void {
         const conn = self.getConnection(fd) orelse return;
+        self.chargeShortages(fd, conn);
         if (conn.closing) return;
         if (conn.write_overflow) {
             if (self.overflowWarnDue()) |unsaid| {
@@ -10908,6 +11288,8 @@ pub const Shard = struct {
             self.markClosing(fd);
             return;
         }
+        // Before the writes, which end early when the socket is full.
+        self.throttleIfSpent(fd, conn);
 
         while (conn.hasPendingWrites()) {
             const data = conn.pendingWriteData();
@@ -11351,6 +11733,12 @@ pub const Shard = struct {
     /// before writing, so that fd reuse (close + accept at the same fd)
     /// cannot misdirect a stale answer to the wrong client.
     pub fn deliverDeferred(self: *Shard, reply_to: ReplyTo, bytes: []const u8) void {
+        self.deliverDeferredSized(reply_to, null, bytes);
+    }
+
+    /// `deliverDeferred` for a request of `size` bytes, by which its refusal
+    /// is charged. For a client of another shard that shard knows the size.
+    fn deliverDeferredSized(self: *Shard, reply_to: ReplyTo, size: ?u32, bytes: []const u8) void {
         if (bytes.len >= @sizeOf(proto.ResponseHeader)) {
             self.noteDeferred(reply_to, std.mem.readInt(u64, bytes[@offsetOf(proto.ResponseHeader, "request_id")..][0..8], .little));
         }
@@ -11365,7 +11753,10 @@ pub const Shard = struct {
         if (owner_shard == my_id) {
             const conn = self.getConnection(fd) orelse return self.noteGoneAnswer(fd, conn_id);
             if (conn.id != conn_id) return self.noteGoneAnswer(fd, conn_id); // fd was reused for a new connection
+            const size_before = conn.answering_size;
+            if (size) |n| conn.answering_size = n;
             conn.deferred_queued += conn.queueWrite(bytes);
+            conn.answering_size = size_before;
             self.flushToClient(fd);
             return;
         }
@@ -11429,8 +11820,12 @@ pub const Shard = struct {
     }
 
     pub fn deliverDeferredRefusal(self: *Shard, reply_to: ReplyTo, request_id: u64, status: proto.StatusCode, r: proto.Refusal) void {
+        self.deliverDeferredRefusalSized(reply_to, null, request_id, status, r);
+    }
+
+    fn deliverDeferredRefusalSized(self: *Shard, reply_to: ReplyTo, size: ?u32, request_id: u64, status: proto.StatusCode, r: proto.Refusal) void {
         var buf: [REFUSAL_FRAME_MAX]u8 = undefined;
-        self.deliverDeferred(reply_to, proto.Response.serializeRefusal(status, request_id, r, &buf));
+        self.deliverDeferredSized(reply_to, size, proto.Response.serializeRefusal(status, request_id, r, &buf));
     }
 
     /// An answer that can't be framed: whatever it did stands, but its
@@ -11790,6 +12185,9 @@ pub const Pending = struct {
     term: u64 = 0,
     reply_to: ReplyTo = undefined,
     request_id: u64 = 0,
+    /// The request's bytes on the wire: what its refusal is charged by
+    /// (`Connection.noteShortage`).
+    size: u32 = 0,
     answer: Shard.AnswerFn = undefined,
     refused: ?Shard.AnswerFn = null,
     may_defer: bool = false,
@@ -14060,6 +14458,8 @@ test "Shard: a poll arm that keeps failing closes the connection instead of leav
         // reconnects instead of hanging.
         shard.reactor.test_arm_error = error.SubmissionQueueFull;
         const fd = conn.fd;
+        // Paused for answers it hasn't taken, so still polled: for room.
+        _ = conn.queueWrite("unsent");
         shard.pauseReads(fd, conn);
         for (try shard.reactor.poll(0)) |ev| shard.processEvent(ev);
         try std.testing.expect(shard.connections.get(fd) == null);
@@ -22124,7 +22524,7 @@ test "Shard: a give-up survives a pause for unsent answers: the requests behind 
     // Given up on, but paused for its unsent answers before either request
     // is refused.
     try std.testing.expect(c.conn.reads_paused);
-    try std.testing.expectEqual(@as(u64, 1), sm.snapshot().connections_paused[ShardMetrics.PAUSE_REASONS.len - 1]);
+    try std.testing.expectEqual(@as(u64, 1), sm.snapshot().connections_paused[pauseReason("unsent_answers")]);
     try std.testing.expectEqual(both.len, c.conn.read_buf.readable());
     try std.testing.expectEqual(both.len, c.conn.give_up_bytes);
     try std.testing.expectEqual(@as(u64, 0), a.forwards_refused);
@@ -30068,6 +30468,32 @@ test "Shard: an answer the client takes part of restarts the stall from then" {
     try std.testing.expect(t.conn.closing);
 }
 
+test "Shard: of many small requests buffered, each copies itself to be parsed and not what waits behind it, in a buffer grown to 512 KiB too" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const frame = try PeerClosedTest.get(7);
+    var wire: [512]u8 = undefined;
+    const one = (try frame.serialize(&wire)).len;
+    for ([_]usize{ RingBuffer.DEFAULT_CAPACITY, MAX_READ_BUFFER }) |capacity| {
+        if (t.conn.read_buf.buf.len < capacity) try t.conn.read_buf.resize(capacity);
+        var n: usize = 0;
+        while (n < 200) : (n += 1) try std.testing.expectEqual(one, t.conn.read_buf.write(wire[0..one]));
+        t.shard.parse_copied = 0;
+        t.shard.processRequests(t.conn.fd, t.conn);
+        try std.testing.expectEqual(@as(usize, 0), t.conn.read_buf.readable());
+        try std.testing.expectEqual(@as(u64, n * one), t.shard.parse_copied);
+        var sink: [65536]u8 = undefined;
+        while (std.c.recv(t.pair[1], &sink, sink.len, std.c.MSG.DONTWAIT) > 0) {}
+    }
+    // One whose bytes are still coming costs its header each time.
+    try std.testing.expectEqual(one - 1, t.conn.read_buf.write(wire[0 .. one - 1]));
+    t.shard.parse_copied = 0;
+    t.shard.processRequests(t.conn.fd, t.conn);
+    try std.testing.expectEqual(@as(u64, @sizeOf(proto.RequestHeader)), t.shard.parse_copied);
+    try std.testing.expectEqual(one - 1, t.conn.read_buf.readable());
+}
+
 test "Shard: a key length that overshoots its own request never reads the next request's bytes" {
     var t: ReadTest = undefined;
     try t.init();
@@ -30165,10 +30591,1596 @@ test "Shard: a request begun before its reads are held for a held request of its
     try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(80), @sizeOf(proto.RequestHeader) + 3);
     t.shard.readFromClient(t.conn.fd);
     try std.testing.expect(t.conn.frame_since_ms != null);
+    t.conn.reentries_held = 1;
     t.shard.holdReads(t.conn.fd, t.conn);
     try std.testing.expect(t.conn.frame_since_ms == null);
     DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t));
     try std.testing.expect(!t.conn.closing);
+    t.conn.reentries_held = 0;
+}
+
+const RefusalTest = struct {
+    const FULL = @import("refusal_bucket.zig").CAP * 1000;
+
+    fn init(t: *ReadTest) !void {
+        try t.init();
+        t.conn.counts_refusals = true;
+        try t.shard.reactor.addSource(.{ .fd = t.conn.fd, .tag = .client_read, .interests = .{ .readable = true } });
+    }
+
+    /// An op code nothing serves: answered `bad_request`, connection kept.
+    fn unknownOp(id: u64) proto.Request {
+        var h = proto.RequestHeader.init(.kv_get, id);
+        h.op_code = 0x7ffe;
+        return .{ .header = h, .namespace = "", .key = "", .value = "" };
+    }
+
+    fn sendUnknownOps(t: *ReadTest, from: u64, n: u64) !void {
+        for (from..from + n) |id| try PeerClosedTest.sendWire(t, unknownOp(id), null);
+    }
+
+    /// A refusal reaching the connection while nothing of its runs.
+    fn refuseAside(t: *ReadTest, n: usize) void {
+        for (0..n) |_| t.shard.sendRefusal(t.conn, 999, .limit, .{ .reason = .unclassified, .ran = .no, .message = "no" });
+        t.shard.flushToClient(t.conn.fd);
+    }
+
+    /// Throttled by one refusal, for about 800 ms: a debt that a stall of the
+    /// machine running the test doesn't pay back.
+    fn throttleAside(t: *ReadTest) void {
+        t.conn.refusals = .{ .milli = -50_000, .refilled_ms = Shard.nowMs() };
+        refuseAside(t, 1);
+    }
+
+    fn readable(t: *ReadTest) bool {
+        return t.shard.reactor.sourceOf(t.conn.fd).?.interests.readable;
+    }
+
+    /// Whole answers the client has been sent and not read till now.
+    fn taken(fd: std.posix.fd_t) !usize {
+        var buf: [64 * 1024]u8 = undefined;
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = std.c.recv(fd, buf[total..].ptr, buf.len - total, std.c.MSG.DONTWAIT);
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        var off: usize = 0;
+        var got: usize = 0;
+        while (proto.Response.parse(buf[off..total])) |r| : (got += 1) off += @sizeOf(proto.ResponseHeader) + r.data.len else |_| {}
+        try std.testing.expectEqual(total, off);
+        return got;
+    }
+
+    /// The throttle lifted as `ms` after it was entered, and what it held run.
+    fn liftAfter(t: *ReadTest, ms: u64) void {
+        t.shard.liftThrottles(Shard.nowMs() + ms);
+        t.shard.settleConnections();
+    }
+};
+
+/// Fill `sh`'s log and hold apply, as while a snapshot is taken: a shard
+/// alone commits at once and applies after every request, so its log would
+/// have room again after the first refusal. Full until `releaseLog`.
+fn holdLogFull(sh: *Shard) !void {
+    const raft = sh.raft_node;
+    while (raft.log.lastIndex() - raft.last_applied < raft_node_mod.MAX_OUTSTANDING)
+        _ = try raft.propose(.raft_noop, entry_mod.Flags.NONE, "");
+    sh.snapshot_window = .{ .s = 0, .opened_ms = 0, .slices_left = 1 };
+}
+
+/// Apply may run again. Nothing has yet: the log is still full.
+fn releaseLog(sh: *Shard) void {
+    sh.snapshot_window = null;
+}
+
+/// A shard whose log has no room, and clients of it.
+const LineTest = struct {
+    pipe_fds: [2]i32,
+    shard: Shard,
+    pairs: [][2]std.posix.fd_t,
+
+    fn init(t: *LineTest, clients: usize) !void {
+        // Two sockets a client.
+        const want = 2 * clients + 256;
+        var lim = try std.posix.getrlimit(.NOFILE);
+        if (lim.cur < want) {
+            lim.cur = @min(want, lim.max);
+            std.posix.setrlimit(.NOFILE, lim) catch return error.SkipZigTest;
+            if (lim.cur < want) return error.SkipZigTest;
+        }
+        t.pipe_fds = try @import("stdx").io.pipe();
+        t.shard = try Shard.init(std.testing.allocator, 0, 1, t.pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+        t.shard.wireHandlerShardPtrs();
+        while (t.shard.raft_node.last_applied < t.shard.raft_node.log.lastIndex()) try std.testing.expect(t.shard.applyCommitted());
+        // However slow the machine, a pass ends at what it ran, and nobody
+        // rests long enough to be let out for it.
+        t.shard.line_pass_ns = std.math.maxInt(u64);
+        t.shard.most_rest_ms = std.math.maxInt(u64);
+        t.pairs = try std.testing.allocator.alloc([2]std.posix.fd_t, clients);
+        for (t.pairs) |*pair| {
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, pair));
+            for (pair) |fd| {
+                try @import("stdx").net.sysFcntlSetNonblocking(fd);
+                // Room for a pass's answers to one client.
+                try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 256 * 1024)));
+                try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 256 * 1024)));
+            }
+            (try t.shard.addConnection(pair[0])).counts_refusals = true;
+            try t.shard.reactor.addSource(.{ .fd = pair[0], .tag = .client_read, .interests = .{ .readable = true } });
+        }
+        try holdLogFull(&t.shard);
+    }
+
+    fn deinit(t: *LineTest) void {
+        releaseLog(&t.shard);
+        t.shard.deinit();
+        for (t.pairs) |pair| _ = std.c.close(pair[1]);
+        std.testing.allocator.free(t.pairs);
+        _ = std.c.close(t.pipe_fds[0]);
+        _ = std.c.close(t.pipe_fds[1]);
+    }
+
+    fn conn(t: *LineTest, i: usize) *Connection {
+        return t.shard.getConnection(t.pairs[i][0]).?;
+    }
+
+    /// `n` requests buffered for client `i`, as if read.
+    fn buffer(t: *LineTest, i: usize, op: proto.OpCode, n: usize) !void {
+        const body = if (op == .kv_put) "v" else "";
+        for (0..n) |id| {
+            const wire = try Shard.serializeRequest(std.testing.allocator, try ParkTest.request(op, id + 1, "", "k", body, ""));
+            defer std.testing.allocator.free(wire);
+            try std.testing.expectEqual(wire.len, t.conn(i).read_buf.write(wire));
+        }
+    }
+
+    fn run(t: *LineTest, i: usize) void {
+        t.shard.processRequests(t.pairs[i][0], t.conn(i));
+    }
+
+    /// The budget as if spent just now, `owed` below zero, and not refilled
+    /// however long the test takes.
+    fn spend(t: *LineTest, owed: u32) void {
+        t.shard.shortage_budget = .{ .milli = -@as(i64, owed) * 1000, .refilled_ms = std.math.maxInt(u64) };
+    }
+
+    fn grant(t: *LineTest, n: u32) void {
+        t.shard.shortage_budget = .{ .milli = @as(i64, n) * 1000, .refilled_ms = std.math.maxInt(u64) };
+    }
+
+    /// Client `i` joins the line as if `ago` ms back.
+    fn rest(t: *LineTest, i: usize, ago: u64) void {
+        t.shard.joinLine(t.pairs[i][0], t.conn(i), Shard.nowMs() - ago);
+    }
+
+    /// Whole answers client `i` was sent since last asked.
+    fn answered(t: *LineTest, i: usize) !usize {
+        if (t.shard.getConnection(t.pairs[i][0])) |c| try std.testing.expect(!c.hasPendingWrites());
+        var got: usize = 0;
+        var buf: [4096]u8 = undefined;
+        var held: usize = 0;
+        while (true) {
+            const n = std.c.recv(t.pairs[i][1], buf[held..].ptr, buf.len - held, std.c.MSG.DONTWAIT);
+            if (n <= 0) break;
+            held += @intCast(n);
+            var off: usize = 0;
+            while (proto.Response.parse(buf[off..held])) |a| : (got += 1) off += @sizeOf(proto.ResponseHeader) + a.data.len else |_| {}
+            std.mem.copyForwards(u8, &buf, buf[off..held]);
+            held -= off;
+        }
+        try std.testing.expectEqual(@as(usize, 0), held);
+        return got;
+    }
+};
+
+test "Shard: past the shard's budget a client refused for want of room rests unread with the rest of its pipeline, and is answered in turn" {
+    var t: LineTest = undefined;
+    try t.init(2);
+    defer t.deinit();
+    t.grant(20);
+    try t.buffer(0, .kv_put, 100);
+    t.run(0);
+    try std.testing.expectEqual(@as(usize, 20), try t.answered(0));
+    try std.testing.expect(t.conn(0).resting and !Shard.wantsRead(t.conn(0)));
+    try std.testing.expect(!t.shard.reactor.sourceOf(t.pairs[0][0]).?.interests.readable);
+    // It isn't held against the client.
+    try std.testing.expect(!t.conn(0).throttled);
+    // Room for one refusal again, but one is waiting for it: a newcomer waits too.
+    t.grant(4);
+    try t.buffer(1, .kv_put, 2);
+    t.run(1);
+    try std.testing.expectEqual(@as(usize, 1), try t.answered(1));
+    try std.testing.expect(t.conn(1).resting);
+    // Turns of 8, oldest first, round again while the budget lasts.
+    t.grant(20);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 1), try t.answered(1));
+    try std.testing.expect(!t.conn(1).resting);
+    try std.testing.expectEqual(@as(usize, 24), try t.answered(0));
+    try std.testing.expect(t.conn(0).resting);
+    // Spent: nobody moves.
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 0), try t.answered(0));
+    t.grant(512);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 56), try t.answered(0));
+    try std.testing.expectEqual(@as(u32, 0), t.shard.resting_count);
+    try std.testing.expect(t.shard.reactor.sourceOf(t.pairs[0][0]).?.interests.readable);
+}
+
+test "Shard: a resting connection that is also throttled, closing or gone, or whose fd is reused, holds nobody back and charges nothing" {
+    var t: LineTest = undefined;
+    try t.init(5);
+    defer t.deinit();
+    t.spend(0);
+    for (0..5) |i| {
+        try t.buffer(i, .kv_put, 1);
+        t.rest(i, 0);
+    }
+    t.conn(0).throttled = true;
+    t.shard.throttled_count += 1;
+    t.shard.markClosing(t.pairs[1][0]);
+    // Client 2's fd comes back as another client's.
+    const gone = t.pairs[2][0];
+    t.shard.reactor.removeSource(gone);
+    t.shard.removeConnection(gone);
+    const fresh = try t.shard.addConnection(gone);
+    fresh.counts_refusals = true;
+    t.shard.closeConnection(t.pairs[3][0]);
+    try std.testing.expectEqual(@as(u32, 3), t.shard.resting_count);
+    t.grant(1);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 1), try t.answered(4));
+    try std.testing.expectEqual(@as(u32, 0), t.shard.resting_count);
+    try std.testing.expectEqual(@as(i64, 0), t.shard.shortage_budget.milli);
+    try std.testing.expectEqual(@as(usize, 0), try t.answered(0));
+    // Its throttle lifted, the first runs what it held.
+    t.conn(0).throttled = false;
+    t.shard.throttled_count -= 1;
+    t.shard.queueResume(t.pairs[0][0], t.conn(0));
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 1), try t.answered(0));
+}
+
+test "Shard: rests that reach a second together end over several ticks, oldest first, for one refusal each, and each is charged" {
+    const N = 600;
+    var t: LineTest = undefined;
+    try t.init(N);
+    defer t.deinit();
+    t.spend(0);
+    // All have rested as long as any may, and once run again none has.
+    const now = Shard.nowMs();
+    t.shard.most_rest_ms = now;
+    for (0..N) |i| {
+        try t.buffer(i, .kv_put, 3);
+        t.rest(i, now);
+    }
+    var out: usize = 0;
+    var passes: usize = 0;
+    while (out < N) : (passes += 1) {
+        try std.testing.expect(passes < N);
+        const before = t.shard.shortage_budget.milli;
+        t.shard.runRestingLine();
+        const from = out;
+        // Each of the next in line had one answer, and nobody past them.
+        while (out < N and try t.answered(out) == 1) out += 1;
+        try std.testing.expect(out > from and out - from <= Shard.AGED_PER_PASS);
+        for (out..N) |i| try std.testing.expectEqual(@as(usize, 0), try t.answered(i));
+        try std.testing.expectEqual(@as(i64, @intCast(out - from)) * 1000, before - t.shard.shortage_budget.milli);
+    }
+    try std.testing.expect(passes >= 3);
+    // They rest again.
+    try std.testing.expectEqual(@as(u32, N), t.shard.resting_count);
+}
+
+test "Shard: with 1,000 clients in line each has a turn a lap, and the one with 1,024 requests has every one answered" {
+    const N = 1000;
+    var t: LineTest = undefined;
+    try t.init(N);
+    defer t.deinit();
+    t.spend(0);
+    const each = 3 * Shard.TURN_CHARGES;
+    try t.conn(0).read_buf.resize(128 * 1024);
+    for (0..N) |i| {
+        try t.buffer(i, .kv_put, if (i == 0) 1024 else each);
+        t.rest(i, 0);
+    }
+    var got: [N]usize = @splat(0);
+    var passes: usize = 0;
+    while (t.shard.resting_count > 0) : (passes += 1) {
+        try std.testing.expect(passes < 200);
+        // Fewer than a full budget: alone at the end, one client is sent a
+        // whole pass's answers before it reads any, and Linux's default send
+        // limit holds about 440.
+        t.grant(256);
+        t.shard.runRestingLine();
+        for (&got, 0..) |*g, i| g.* += try t.answered(i);
+        // Nobody is more than a turn ahead while all still wait.
+        if (got[0] < each) try std.testing.expect(std.mem.max(usize, &got) - std.mem.min(usize, &got) <= Shard.TURN_CHARGES);
+    }
+    try std.testing.expectEqual(@as(usize, 1024), got[0]);
+    for (got[1..]) |g| try std.testing.expectEqual(@as(usize, each), g);
+    // 256 a pass, and alone at the end it goes round many times in one.
+    try std.testing.expectEqual((1024 + (N - 1) * each + 255) / 256, passes);
+}
+
+test "Shard: once the shortage ends, a pass over 1,000 resting clients' full buffers ends at its bound, and a bystander is answered between passes" {
+    const N = 1000;
+    var t: LineTest = undefined;
+    try t.init(N + 1);
+    defer t.deinit();
+    t.spend(0);
+    for (0..N) |i| {
+        try t.buffer(i, .kv_get, 500);
+        t.rest(i, 0);
+    }
+    releaseLog(&t.shard);
+    while (t.shard.raft_node.last_applied < t.shard.raft_node.log.lastIndex()) try std.testing.expect(t.shard.applyCommitted());
+    // Reads charge nothing, so the budget alone would never end this pass.
+    t.grant(512);
+    var got: [N]usize = @splat(0);
+    var total: usize = 0;
+    for (0..4) |_| {
+        t.shard.runRestingLine();
+        var pass: usize = 0;
+        for (&got, 0..) |*g, i| {
+            const n = try t.answered(i);
+            try std.testing.expect(n <= 2 * Shard.TURN_REQUESTS);
+            g.* += n;
+            pass += n;
+        }
+        try std.testing.expect(pass > 0 and pass <= Shard.PASS_REQUESTS);
+        total += pass;
+        try t.buffer(N, .kv_get, 1);
+        t.run(N);
+        try std.testing.expectEqual(@as(usize, 1), try t.answered(N));
+        // More can run now, so the loop doesn't sleep on it.
+        try std.testing.expectEqual(@as(?u64, 0), t.shard.restDueInMs(Shard.nowMs()));
+    }
+    try std.testing.expectEqual(@as(i64, 512_000), t.shard.shortage_budget.milli);
+    try std.testing.expectEqual(@as(usize, 4 * Shard.PASS_REQUESTS), total);
+    // Out of time, a pass still runs one request, so the line always moves.
+    t.shard.line_pass_ns = 0;
+    for (0..3) |_| t.shard.runRestingLine();
+    for (0..N) |i| total += try t.answered(i);
+    try std.testing.expectEqual(@as(usize, 4 * Shard.PASS_REQUESTS + 3), total);
+}
+
+test "Shard: the loop wakes for the line when the budget covers one or the oldest has rested a second, whichever is sooner, and never spins" {
+    var t: LineTest = undefined;
+    try t.init(1);
+    defer t.deinit();
+    t.shard.most_rest_ms = Shard.MAX_REST_MS;
+    try std.testing.expectEqual(@as(?u64, null), t.shard.restDueInMs(Shard.nowMs()));
+    t.rest(0, 0);
+    const now = t.shard.resting_line.items[0].since_ms;
+    // 512 owed: 10 ms, and one more to cover a whole one.
+    t.shard.shortage_budget = .{ .milli = -512_000, .refilled_ms = now };
+    try std.testing.expectEqual(@as(?u64, 11), t.shard.restDueInMs(now));
+    // At its floor the budget is half a second away; the rest ends first.
+    t.shard.shortage_budget.take(now, 1_000_000);
+    try std.testing.expectEqual(@as(?u64, 501), t.shard.restDueInMs(now));
+    t.spend(25_600);
+    try std.testing.expectEqual(@as(?u64, 100), t.shard.restDueInMs(now + Shard.MAX_REST_MS - 100));
+    try std.testing.expectEqual(@as(?u64, 1), t.shard.restDueInMs(now + Shard.MAX_REST_MS + 5));
+    t.grant(1);
+    try std.testing.expectEqual(@as(?u64, 0), t.shard.restDueInMs(now));
+}
+
+test "Shard: a tick runs the line before it applies, and the loop sleeps no longer than until the line can move" {
+    var t: LineTest = undefined;
+    try t.init(1);
+    defer t.deinit();
+    t.spend(0);
+    try t.buffer(0, .kv_put, 1);
+    t.rest(0, 0);
+    t.grant(100);
+    releaseLog(&t.shard);
+    _ = try t.shard.tick(0);
+    // Refused, so its turn came while the log was still full.
+    try std.testing.expectEqual(@as(usize, 1), try t.answered(0));
+    try std.testing.expectEqual(@as(i64, 99_000), t.shard.shortage_budget.milli);
+    try std.testing.expect(!t.conn(0).resting);
+
+    // Nothing else keeps the loop up.
+    while (t.shard.raft_node.last_applied < t.shard.raft_node.log.lastIndex()) try std.testing.expect(t.shard.applyCommitted());
+    t.shard.more_work = false;
+    t.shard.apply_behind = false;
+    t.shard.channel_behind = false;
+    t.shard.producers_due = false;
+    t.shard.quota.clean = .{ .epoch = t.shard.namespace_handler.table.quotaEpoch(), .term = t.shard.raft_node.current_term };
+    try std.testing.expect(t.shard.loopTimeoutMs(false) > 20);
+    t.rest(0, 0);
+    t.spend(512);
+    try std.testing.expectEqual(@as(u32, 11), t.shard.loopTimeoutMs(false));
+    t.grant(1);
+    try std.testing.expectEqual(@as(u32, 0), t.shard.loopTimeoutMs(false));
+}
+
+test "Shard: an answer for want of room from elsewhere is charged whatever its connection's state, and rests only one that can be read" {
+    var t: LineTest = undefined;
+    try t.init(3);
+    defer t.deinit();
+    t.spend(0);
+    t.rest(0, 0);
+    t.conn(1).peer_closed = true;
+    t.shard.markClosing(t.pairs[2][0]);
+    for ([_]proto.StatusCode{ .overloaded, .unavailable, .internal_error }, 1..) |status, n| {
+        for (0..3) |i| {
+            const c = t.conn(i);
+            t.shard.sendRefusal(c, 9, status, .{ .reason = .unclassified, .ran = .no, .message = "no" });
+            t.shard.flushToClient(c.fd);
+        }
+        try std.testing.expectEqual(-3000 * @as(i64, @intCast(n)), t.shard.shortage_budget.milli);
+    }
+    try std.testing.expectEqual(@as(u32, 1), t.shard.resting_count);
+    try std.testing.expect(!t.conn(1).resting and !t.conn(2).resting);
+    // So is a busy shard's refusal of a start, by its status and reason
+    // together. A namespace past its own rate, another status with that
+    // reason, and a `limit` too short to hold one aren't.
+    const short = blk: {
+        var h: proto.ResponseHeader = undefined;
+        var buf: [Shard.REFUSAL_FRAME_MAX]u8 = undefined;
+        const frame = proto.Response.serializeRefusal(.limit, 9, .{ .reason = .starts_busy, .ran = .no, .message = "" }, &buf);
+        h = std.mem.bytesToValue(proto.ResponseHeader, frame[0..@sizeOf(proto.ResponseHeader)]);
+        h.data_len = 1;
+        break :blk std.mem.toBytes(h) ++ [_]u8{@intCast(@backingInt(proto.Reason.starts_busy))};
+    };
+    const c0 = t.conn(0);
+    for (0..4) |i| {
+        c0.refusals = .{ .milli = RefusalTest.FULL, .refilled_ms = std.math.maxInt(u64) };
+        const before = t.shard.shortage_budget.milli;
+        switch (i) {
+            0 => t.shard.sendRefusal(c0, 9, .limit, .{ .reason = .starts_busy, .ran = .no, .message = "no" }),
+            1 => t.shard.sendRefusal(c0, 9, .limit, .{ .reason = .start_rate, .ran = .no, .message = "no" }),
+            2 => t.shard.sendRefusal(c0, 9, .bad_request, .{ .reason = .starts_busy, .ran = .no, .message = "no" }),
+            else => _ = c0.queueWrite(&short),
+        }
+        t.shard.flushToClient(c0.fd);
+        try std.testing.expectEqual(before - @as(i64, if (i == 0) 1000 else 0), t.shard.shortage_budget.milli);
+        try std.testing.expectEqual(@as(i64, RefusalTest.FULL - @as(i64, if (i == 0) 0 else 1000)), c0.refusals.milli);
+    }
+    // A refusal that is the client's doing takes nothing from the shard's budget.
+    const owed = t.shard.shortage_budget.milli;
+    t.shard.sendRefusal(t.conn(0), 9, .limit, .{ .reason = .unclassified, .ran = .no, .message = "no" });
+    t.shard.flushToClient(t.pairs[0][0]);
+    try std.testing.expectEqual(owed, t.shard.shortage_budget.milli);
+    t.conn(1).peer_closed = false; // so its close is an ordinary one
+}
+
+/// Where `reason` is counted among a shard's paused connections.
+fn pauseReason(comptime reason: []const u8) usize {
+    return comptime for (ShardMetrics.PAUSE_REASONS, 0..) |r, i| {
+        if (std.mem.eql(u8, r, reason)) break i;
+    } else @compileError("no such pause reason: " ++ reason);
+}
+
+/// One client whose shard has no room left to refuse in: an answer for want
+/// of room from elsewhere puts it in line.
+const RestTest = struct {
+    fn spend(sh: *Shard) void {
+        sh.shortage_budget = .{ .milli = 0, .refilled_ms = std.math.maxInt(u64) };
+    }
+
+    fn grant(sh: *Shard) void {
+        sh.shortage_budget = .{ .milli = 512_000, .refilled_ms = std.math.maxInt(u64) };
+    }
+
+    fn refuse(sh: *Shard, c: *Connection) void {
+        sh.sendRefusal(c, 999, .overloaded, .{ .reason = .unclassified, .ran = .no, .message = "no" });
+        sh.flushToClient(c.fd);
+    }
+
+    fn restAside(t: *ReadTest) !void {
+        spend(&t.shard);
+        refuse(&t.shard, t.conn);
+        try std.testing.expect(t.conn.resting);
+        try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(t.pair[1]));
+    }
+};
+
+test "Shard: an idle connection put to rest by another shard's answer is unread until its turn, then finds what came meanwhile" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    try RestTest.restAside(&t);
+    try std.testing.expect(!RefusalTest.readable(&t));
+    // Sent meanwhile, and nothing after it to announce it.
+    try t.sendGet(5);
+    t.shard.readFromClient(t.conn.fd);
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(t.pair[1]));
+    RestTest.grant(&t.shard);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(t.pair[1]));
+    try std.testing.expect(!t.conn.resting and RefusalTest.readable(&t));
+}
+
+test "Shard: a write refused because the log is full, while apply can't move, takes its size from the shard's budget, and its client rests once that is spent" {
+    var t: LineTest = undefined;
+    try t.init(1);
+    defer t.deinit();
+    const value: [5000]u8 = @splat('v');
+    const c = t.conn(0);
+    for ([_][]const u8{ &value, "v" }, 1..) |v, id| {
+        const wire = try testRequest(.kv_put, id, "k", v);
+        defer std.testing.allocator.free(wire);
+        try std.testing.expectEqual(wire.len, c.read_buf.write(wire));
+    }
+    t.grant(2);
+    t.run(0);
+    try std.testing.expectEqual(@as(i64, 0), t.shard.shortage_budget.milli);
+    try std.testing.expect(c.resting and !c.throttled);
+    try std.testing.expect(holdsWholeRequest(c));
+    var buf: [1024]u8 = undefined;
+    const n = std.c.recv(t.pairs[0][1], &buf, buf.len, std.c.MSG.DONTWAIT);
+    try std.testing.expect(n > 0);
+    const got = try proto.Response.parse(buf[0..@intCast(n)]);
+    try std.testing.expectEqual(@as(u64, 1), got.header.request_id);
+    try std.testing.expectEqual(proto.StatusCode.overloaded, got.getStatus());
+    try std.testing.expectEqual(proto.Reason.too_many_proposals, (try proto.Refusal.decode(got.data)).reason);
+}
+
+test "Shard: a client whose allowance is spent when its pass is over is throttled, not queued, and runs once the throttle lifts" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    const c = t.conn;
+    const wire = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(1));
+    defer std.testing.allocator.free(wire);
+    try std.testing.expectEqual(wire.len, c.read_buf.write(wire));
+    c.refusals = .{ .milli = -50_000, .refilled_ms = Shard.nowMs() };
+    t.shard.pass_ms = 0;
+    t.shard.beginPass();
+    t.shard.processRequests(c.fd, c);
+    t.shard.endPass();
+    try std.testing.expect(c.throttled and !c.resume_queued);
+    t.shard.pass_ms = 60_000;
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(t.pair[1]));
+    t.shard.liftThrottles(c.throttle_began_ms.? + Shard.MAX_THROTTLE_MS);
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(t.pair[1]));
+}
+
+test "Shard: a client whose writes an early flush answers with refusals past its allowance has its next request wait" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    const store = &s.shard.defaultPartition().store;
+    try @import("../settings/machine.zig").bindForTest(store, @import("../budget/pool.zig").useOf(store) + 1);
+    s.conn.counts_refusals = true;
+    var key: [16]u8 = undefined;
+    for (0..Shard.EARLY_FLUSH_ENTRIES) |i| try s.queue(.kv_put, 1 + i, try std.fmt.bufPrint(&key, "key-{d}", .{i}), "v");
+    const get = try testRequest(.kv_get, 9000, "other", "");
+    defer std.testing.allocator.free(get);
+    try std.testing.expectEqual(get.len, s.conn.read_buf.write(get));
+    s.run();
+    // Flushed before the read was looked at, and the writes refused.
+    try std.testing.expectEqual(@as(usize, 0), s.shard.pendingFor(s.conn));
+    try std.testing.expect(s.conn.throttled);
+    try std.testing.expectEqual(get.len, s.conn.read_buf.readable());
+}
+
+test "Shard: a request placed by its run's id and refused behind its own write is charged by its size, at once or after its wait; what a flush for it answers is not" {
+    const value: [5000]u8 = @splat('v');
+    for ([_]enum { at_once, after_wait, flushed }{ .at_once, .after_wait, .flushed }) |how| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        const sh = &s.shard;
+        s.conn.counts_refusals = true;
+        try s.queue(.kv_put, 1, "k", "v");
+        s.run();
+        try std.testing.expectEqual(@as(u32, 1), sh.pending_count);
+        // Its value as sent, which the op takes none of: refused before it is
+        // looked at.
+        const wire = try Shard.serializeRequest(std.testing.allocator, .{ .header = proto.RequestHeader.init(.kv_get, 2), .namespace = "", .key = "k", .value = &value });
+        defer std.testing.allocator.free(wire);
+        const req = try parsedOn(sh, wire);
+        const auth = run_mod.authorize(s.conn.principal, .client, req).ok;
+        RestTest.grant(sh);
+        if (how == .flushed) {
+            // Its write is answered as lost to another leader's.
+            for (sh.pending) |*p| if (p.active) {
+                p.term += 1;
+            };
+            _ = sh.runFound(s.conn, req, auth);
+            sh.flushToClient(s.conn.fd);
+            try std.testing.expectEqual(@as(u32, 0), sh.pending_count);
+            try std.testing.expectEqual(@as(i64, 511_000), sh.shortage_budget.milli);
+        } else {
+            sh.read_blocked = true;
+            sh.read_retry_at_ms = std.math.maxInt(u64);
+            if (how == .after_wait) sh.reentry = Shard.Reentry.of(s.conn, 2, Shard.nowMs() -| Shard.ASK_WAIT_MS, .client, .forward);
+            _ = sh.runFound(s.conn, req, auth);
+            sh.reentry = null;
+            try std.testing.expectEqual(@as(u32, @intFromBool(how == .after_wait)), sh.reentries.count);
+            sh.resumeReentries();
+            sh.flushToClient(s.conn.fd);
+            try std.testing.expectEqual(@as(u32, 0), sh.reentries.count);
+            try std.testing.expectEqual(@as(u64, 1), sh.earlier_write_refused);
+            try expectCharged(sh, wire.len);
+            sh.read_retry_at_ms = 0;
+            sh.read_blocked = false;
+            s.settle();
+        }
+        try std.testing.expectEqual(@as(u32, 0), s.conn.answering_size);
+    }
+}
+
+test "Shard: while the inbox's last drain left requests behind, a pass over the resting line makes one flush at most and ends where the next is due" {
+    // Due as the pass begins, and in the middle of its first turn.
+    for ([_]u64{ 0, Shard.TURN_REQUESTS / 2 }) |short| for ([_]bool{ true, false }) |left| {
+        errdefer std.debug.print("{d} short of a flush, requests left {}\n", .{ short, left });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s: SyncAlone = undefined;
+        try s.init(&tmp);
+        defer s.deinit();
+        var floods: [3]Flood = undefined;
+        for (&floods) |*f| f.* = try Flood.open(&s.shard);
+        defer for (&floods) |*f| f.close();
+        s.shard.line_pass_ns = std.math.maxInt(u64);
+        RestTest.grant(&s.shard);
+        for (0..Shard.EARLY_FLUSH_ENTRIES - short) |_| _ = try s.shard.raft_node.propose(.raft_noop, entry_mod.Flags.NONE, "");
+        for (&floods) |*f| s.shard.joinLine(f.client.conn.fd, f.client.conn, Shard.nowMs());
+        const before = s.shard.durable_log.?.appends;
+        s.shard.batch_len = s.shard.batch_at + @intFromBool(left);
+        s.shard.runRestingLine();
+        s.shard.batch_len = s.shard.batch_at;
+        try std.testing.expectEqual(@as(u64, if (!left) 2 else if (short == 0) 1 else 0), s.shard.durable_log.?.appends - before);
+        try std.testing.expectEqual(@as(u32, floods.len), s.shard.resting_count);
+    };
+}
+
+test "Shard: a resting connection whose client closes is seen closed at its turn, once what it sent is answered" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try RestTest.restAside(&t);
+    try t.sendGet(5);
+    try PeerClosedTest.shutWrite(&t);
+    RestTest.grant(&t.shard);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(t.pair[1]));
+    t.shard.settleConnections();
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+    try std.testing.expectEqual(@as(u32, 0), t.shard.resting_count);
+}
+
+test "Shard: requests buffered when a client closes its side while resting all get their turns and answers, then it closes; one that hangs up closes at once" {
+    const N = 20;
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    const fd = t.conn.fd;
+    // The first is refused for want of room; the rest are whole behind it.
+    try holdLogFull(&t.shard);
+    defer releaseLog(&t.shard);
+    RestTest.spend(&t.shard);
+    for (0..N) |i| try PeerClosedTest.sendWire(&t, try ParkTest.request(.kv_put, i + 1, "", "k", "v", ""), null);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.resting and !t.conn.peer_closed);
+    try std.testing.expect(holdsWholeRequest(t.conn));
+    var got = try RefusalTest.taken(t.pair[1]);
+    try std.testing.expectEqual(@as(usize, 1), got);
+    // One turn a pass.
+    for (0..3) |_| {
+        t.shard.shortage_budget.milli = Shard.TURN_CHARGES * 1000;
+        t.shard.runRestingLine();
+        t.shard.settleConnections();
+        got += try RefusalTest.taken(t.pair[1]);
+    }
+    try std.testing.expectEqual(@as(usize, N), got);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_dropped);
+    try std.testing.expect(t.shard.getConnection(fd) == null);
+    try std.testing.expectEqual(@as(u32, 0), t.shard.resting_count);
+
+    // Hung up both ways, nobody is left to answer.
+    var h: ReadTest = undefined;
+    try RefusalTest.init(&h);
+    defer h.deinit();
+    try RestTest.restAside(&h);
+    try h.sendGet(1);
+    h.shard.processEvent(.{ .fd = h.conn.fd, .tag = .client_read, .user_data = 0, .readable = false, .writable = false, .err = false, .hangup = true });
+    try std.testing.expectEqual(@as(u32, 0), h.shard.resting_count);
+    RestTest.grant(&h.shard);
+    h.shard.runRestingLine();
+    try std.testing.expectEqual(@as(i64, 512_000), h.shard.shortage_budget.milli);
+}
+
+test "Shard: a connection queued to run again that then rests isn't run from there, and its turn still finds all it sent" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    const c = t.conn;
+    // One request buffered and one still in its socket, with no event to come.
+    const wire = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(1));
+    defer std.testing.allocator.free(wire);
+    try std.testing.expectEqual(wire.len, c.read_buf.write(wire));
+    try t.sendGet(2);
+    t.shard.queueResume(c.fd, c);
+    try RestTest.restAside(&t);
+    try std.testing.expect(c.resume_queued);
+    t.shard.settleConnections();
+    try std.testing.expect(!c.resume_queued and c.resting);
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(t.pair[1]));
+    RestTest.grant(&t.shard);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 2), try RefusalTest.taken(t.pair[1]));
+    try std.testing.expect(!c.resting and RefusalTest.readable(&t));
+
+    // Its turn first, while still queued: run once, and the list finds nothing.
+    try t.sendGet(3);
+    t.shard.queueResume(c.fd, c);
+    try RestTest.restAside(&t);
+    RestTest.grant(&t.shard);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(t.pair[1]));
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(t.pair[1]));
+    try std.testing.expect(!c.resume_queued and !c.resting and RefusalTest.readable(&t));
+
+    // Nor is one let go from its wait, whose request goes ahead of the queue.
+    try std.testing.expectEqual(wire.len, c.read_buf.write(wire));
+    t.shard.queueResume(c.fd, c);
+    c.head_alone = true;
+    try RestTest.restAside(&t);
+    t.shard.settleConnections();
+    try std.testing.expect(!c.resume_queued and !c.head_alone and c.resting);
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(t.pair[1]));
+    RestTest.grant(&t.shard);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(t.pair[1]));
+}
+
+test "Shard: a resting connection whose unsent answers drain stays unread, and one whose answers aren't taken is still closed for the stall" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    t.shard.pauseReads(t.conn.fd, t.conn);
+    RestTest.spend(&t.shard);
+    RestTest.refuse(&t.shard, t.conn);
+    try std.testing.expect(t.conn.resting and !t.conn.reads_paused);
+    try std.testing.expect(!RefusalTest.readable(&t));
+    _ = t.conn.queueWrite("answers nobody reads");
+    // Queued to run again as its pause lifted; the walk skips it until then.
+    t.shard.settleConnections();
+    try std.testing.expect(t.conn.resting and !t.conn.resume_queued);
+    DeadlineTest.walkAt(&t, WRITE_STALL_MS - 1_000);
+    try std.testing.expect(!t.conn.closing);
+    DeadlineTest.walkAt(&t, WRITE_STALL_MS);
+    try std.testing.expect(t.conn.closing);
+}
+
+test "Shard: a connection paused for its unsent answers when its turn comes leaves the line, and is read once they drain" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    try RestTest.restAside(&t);
+    t.shard.pauseReads(t.conn.fd, t.conn);
+    RestTest.grant(&t.shard);
+    t.shard.runRestingLine();
+    try std.testing.expectEqual(@as(u32, 0), t.shard.resting_count);
+    try std.testing.expect(!RefusalTest.readable(&t));
+    try std.testing.expectEqual(@as(i64, 512_000), t.shard.shortage_budget.milli);
+    try t.sendGet(1);
+    t.shard.flushToClient(t.conn.fd);
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(t.pair[1]));
+    try std.testing.expect(RefusalTest.readable(&t));
+}
+
+test "Shard: the clock of a request begun before a rest stops while it lasts" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(80), @sizeOf(proto.RequestHeader) + 3);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expect(t.conn.frame_since_ms != null);
+    try RestTest.restAside(&t);
+    try std.testing.expect(t.conn.frame_since_ms == null);
+    DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t) * 2);
+    try std.testing.expect(!t.conn.closing);
+    RestTest.grant(&t.shard);
+    t.shard.runRestingLine();
+    try std.testing.expect(t.conn.frame_since_ms != null);
+}
+
+test "Shard: an admin connection neither rests nor is charged, whatever it is refused" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    t.conn.counts_refusals = false;
+    RestTest.spend(&t.shard);
+    for (0..100) |_| RestTest.refuse(&t.shard, t.conn);
+    try std.testing.expect(!t.conn.resting and RefusalTest.readable(&t));
+    try std.testing.expectEqual(@as(i64, 0), t.shard.shortage_budget.milli);
+    try std.testing.expectEqual(@as(usize, 100), try RefusalTest.taken(t.pair[1]));
+}
+
+test "Shard: a refusal for want of room takes one more from the budget for each 4 KiB of its request, whichever shard refuses it" {
+    const N = 20 * 1024;
+    const value: [N]u8 = @splat('v');
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    two.settle();
+    const a = &two.shards[0];
+    var client = try TestClient.open(a);
+    defer _ = std.c.close(client.pair[1]);
+    client.conn.counts_refusals = true;
+    for (&two.shards) |*s| try holdLogFull(s);
+    defer for (&two.shards) |*s| releaseLog(s);
+    var id: u64 = 0;
+    for (0..2) |owner| {
+        var key_buf: [16]u8 = undefined;
+        const key = if (owner == 0) try keyOn(a, .default, 0, &key_buf) else try keyOwnedBy(a, 1, &key_buf);
+        // The small one after it: nothing is left over from the large.
+        for ([_][]const u8{ &value, "v" }, [_]i64{ 1 + N / Connection.CHARGE_BYTES, 1 }) |v, charge| {
+            RestTest.grant(a);
+            id += 1;
+            const wire = try testRequest(.kv_put, id, key, v);
+            defer std.testing.allocator.free(wire);
+            try std.testing.expectEqual(wire.len, feedClient(client.pair[1], a, client.conn.fd, wire));
+            _ = two.shards[1].drainInbox();
+            _ = a.drainInbox();
+            try std.testing.expectEqual(512_000 - charge * 1000, a.shortage_budget.milli);
+            try std.testing.expectEqual(@as(u32, 0), client.conn.answering_size);
+            try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(client.pair[1]));
+        }
+    }
+}
+
+/// The budget was full: `size` bytes' refusal took its share of it.
+fn expectCharged(s: *const Shard, size: usize) !void {
+    try std.testing.expect(size >= Connection.CHARGE_BYTES);
+    const n: i64 = @intCast(1 + size / Connection.CHARGE_BYTES);
+    try std.testing.expectEqual(512_000 - n * 1000, s.shortage_budget.milli);
+}
+
+test "Shard: a write refused as it applies, answered after its wait, takes its own size from the shard's budget" {
+    var t: RaceTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.conn.counts_refusals = true;
+    t.shard.queue_handler.caps.max_messages = 1;
+    var buf: [2048]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    var two: [2]proto.Response = undefined;
+    const send = struct {
+        fn run(rt: *RaceTest, id: u64, payload: []const u8) !u32 {
+            const wire = try testRequest(.queue_enqueue, id, "q", payload);
+            defer std.testing.allocator.free(wire);
+            rt.shard.runRequest(rt.conn, try proto.Request.parse(wire), .client);
+            return @intCast(wire.len);
+        }
+    }.run;
+    _ = try send(&t, 1, "m");
+    try ParkTest.ack(&t.shard);
+    try ParkTest.responses(&t.shard, t.conn, t.pair[1], &buf, &one);
+    try std.testing.expectEqual(proto.StatusCode.ok, one[0].getStatus());
+
+    RestTest.grant(&t.shard);
+    const value: [20 * 1024]u8 = @splat('v');
+    const large = try send(&t, 2, &value);
+    _ = try send(&t, 3, "m");
+    // Both wait for the peer: neither is refused before it applies.
+    try std.testing.expectEqual(@as(u32, 2), t.shard.pending_count);
+    try std.testing.expectEqual(@as(i64, 512_000), t.shard.shortage_budget.milli);
+    try ParkTest.ack(&t.shard);
+    try ParkTest.responses(&t.shard, t.conn, t.pair[1], &buf, &two);
+    for (two) |r| try std.testing.expectEqual(proto.Reason.queue_full, (try r.refused()).reason);
+    // The small one after it: nothing is left over from the large.
+    const n: i64 = 1 + large / Connection.CHARGE_BYTES + 1;
+    try std.testing.expect(n > 6);
+    try std.testing.expectEqual(512_000 - n * 1000, t.shard.shortage_budget.milli);
+    try std.testing.expectEqual(@as(u32, 0), t.conn.answering_size);
+}
+
+test "Shard: a gathered request refused by a part, or for a part that is late or lost, is charged by its size once" {
+    for ([_]enum { refused, late, lost }{ .refused, .late, .lost }) |how| {
+        var f: MgetGatherFixture = undefined;
+        try f.init(8);
+        defer f.deinit();
+        const a = &f.two.shards[0];
+        const b = &f.two.shards[1];
+        f.client.conn.counts_refusals = true;
+        // Names nobody wrote make it large.
+        var long: [12][500]u8 = undefined;
+        var keys: [MgetGatherFixture.N + long.len][]const u8 = undefined;
+        @memcpy(keys[0..MgetGatherFixture.N], &f.keys);
+        for (&long, keys[MgetGatherFixture.N..], 0..) |*l, *k, i| {
+            l.* = @splat(@intCast('a' + i));
+            k.* = l;
+        }
+        var body: [8192]u8 = undefined;
+        const wire = try Shard.serializeRequest(std.testing.allocator, .{ .header = proto.RequestHeader.init(.kv_mget, 1), .namespace = "default", .key = "", .value = try mget_mod.pieceBody(&body, &keys) });
+        defer std.testing.allocator.free(wire);
+        if (how == .refused) b.offline = silent_loss.Damage.init(.applier_failed, "test", .{});
+        defer b.offline = null;
+        RestTest.grant(a);
+        try std.testing.expectEqual(wire.len, feedClient(f.client.pair[1], a, f.client.conn.fd, wire));
+        try std.testing.expectEqual(@as(i64, 512_000), a.shortage_budget.milli);
+        switch (how) {
+            .refused => f.two.settle(),
+            .late => {
+                for (a.reply_pool.slots) |*s| {
+                    if (s.active) s.answer_due_ms = 0;
+                }
+                a.reply_sweep_ms = 0;
+                a.expireReplySlots();
+            },
+            .lost => try loseAnswer(a, b),
+        }
+        try expectCharged(a, wire.len);
+        try std.testing.expectEqual(@as(u32, 0), f.client.conn.answering_size);
+        try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(f.client.pair[1]));
+        f.two.settle();
+    }
+}
+
+/// Shard `b` answers the one request `a` sent it with no bytes, as it does
+/// without memory for a copy.
+fn loseAnswer(a: *Shard, b: *Shard) !void {
+    var sent: [1]InboxMessage = undefined;
+    try std.testing.expectEqual(@as(usize, 1), b.mailbox.inbox.drain(&sent));
+    std.testing.allocator.free(@as([*]u8, @ptrCast(sent[0].payload_ptr.?))[0..sent[0].payload_len]);
+    var empty: InboxMessage = .{ .tag = .reply, .src_shard = @intCast(b.id) };
+    const slot = sent[0].replySlot();
+    empty.setReplySlot(slot.slot, slot.gen);
+    try std.testing.expect(a.mailbox.replies.send(empty));
+    _ = a.drainInbox();
+}
+
+test "Shard: a request refused after its wait for room, or sent on and never answered, is charged by its size" {
+    const value: [5000]u8 = @splat('v');
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    two.settle();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    c.conn.counts_refusals = true;
+    var key_buf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &key_buf);
+    const wire = try testRequest(.kv_put, 1, key, &value);
+    defer std.testing.allocator.free(wire);
+    const req = try parsedOn(a, wire);
+
+    // Waited at the front of its connection.
+    RestTest.grant(a);
+    a.refuseWaited(c.conn, req, .{ .target = 1, .blocking = false, .reason = .inbox }, null);
+    a.flushToClient(c.conn.fd);
+    try expectCharged(a, wire.len);
+
+    // There, or held aside, behind a write of its connection's.
+    RestTest.grant(a);
+    a.refuseWaited(c.conn, req, .{ .target = 1, .blocking = false, .reason = .earlier_write }, null);
+    a.flushToClient(c.conn.fd);
+    try expectCharged(a, wire.len);
+    RestTest.grant(a);
+    a.reentry = Shard.Reentry.of(c.conn, 1, Shard.nowMs() -| Shard.ASK_WAIT_MS, .client, .rerun);
+    a.holdReentry(c.conn, req, null, 1, false, .earlier_write);
+    a.reentry = null;
+    try std.testing.expectEqual(@as(u32, 1), a.reentries.count);
+    a.resumeReentries();
+    try std.testing.expectEqual(@as(u32, 0), a.reentries.count);
+    try std.testing.expectEqual(@as(u64, 2), a.earlier_write_refused);
+    try expectCharged(a, wire.len);
+
+    // Its answer lost, then never sent.
+    RestTest.grant(a);
+    try forwardForTest(a, 1, c.conn, wire);
+    try loseAnswer(a, b);
+    a.flushToClient(c.conn.fd);
+    try expectCharged(a, wire.len);
+    RestTest.grant(a);
+    try forwardForTest(a, 1, c.conn, wire);
+    for (a.reply_pool.slots) |*s| {
+        if (s.active) s.answer_due_ms = 0;
+    }
+    a.reply_sweep_ms = 0;
+    a.expireReplySlots();
+    try expectCharged(a, wire.len);
+
+    // Held aside for its connection's blocking reads until it waited too long.
+    var opts: [16]u8 = undefined;
+    var ob = proto.OptionsBuilder.init(&opts);
+    try ob.addU32(.block_ms, 5000);
+    const long_key: [4090]u8 = @splat('k');
+    const read = try testRequestWith(.kv_get, 2, &long_key, "", ob.getOptions());
+    defer std.testing.allocator.free(read);
+    RestTest.grant(a);
+    c.conn.blocking_in_flight = Connection.MAX_BLOCKING_IN_FLIGHT;
+    a.reentry = Shard.Reentry.of(c.conn, 2, Shard.nowMs() -| Shard.ASK_WAIT_MS, .client, .rerun);
+    try forwardForTest(a, 1, c.conn, read);
+    a.reentry = null;
+    try std.testing.expectEqual(@as(u32, 1), a.reentries.count);
+    a.resumeReentries();
+    c.conn.blocking_in_flight = 0;
+    try std.testing.expectEqual(@as(u32, 0), a.reentries.count);
+    try expectCharged(a, read.len);
+    try std.testing.expectEqual(@as(u32, 0), c.conn.answering_size);
+    try std.testing.expectEqual(@as(usize, 6), try RefusalTest.taken(c.pair[1]));
+    two.settle();
+}
+
+test "Shard: a pipeline of refused requests is answered as far as the bucket covers, then waits unread, and all of it is answered in the end" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    const fd = t.conn.fd;
+    try RefusalTest.sendUnknownOps(&t, 1, 30);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    // A new connection's 8, and one more each time 16 ms pass meanwhile.
+    const first = try RefusalTest.taken(t.pair[1]);
+    try std.testing.expect(first >= 8 and first < 30);
+    try std.testing.expect(t.conn.throttled);
+    try std.testing.expect(!RefusalTest.readable(&t));
+    try std.testing.expectEqual(@as(u32, 1), t.shard.throttled_count);
+    // A readable event still in the batch reads nothing.
+    t.shard.readFromClient(fd);
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(t.pair[1]));
+    // The rest go as the bucket refills; the close behind them is seen last.
+    var got = first;
+    for (0..400) |_| {
+        if (got == 30) break;
+        @import("stdx").time.sleep(5 * std.time.ns_per_ms);
+        t.shard.settleConnections();
+        got += try RefusalTest.taken(t.pair[1]);
+    }
+    try std.testing.expectEqual(@as(usize, 30), got);
+    try std.testing.expectEqual(@as(u64, 0), t.shard.peer_closed_dropped);
+}
+
+test "Shard: a client handed over by the acceptor is paused once its first 8 refusals are answered; an admin connection never is" {
+    const N = 100;
+    for ([_]bool{ false, true }) |admin| {
+        // As the acceptor hands them over, with nothing about pacing set here.
+        const pipe_fds = try acceptorPipe();
+        defer _ = std.c.close(pipe_fds[0]);
+        defer _ = std.c.close(pipe_fds[1]);
+        var shard = try Shard.init(std.testing.allocator, 0, 1, pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+        defer shard.deinit();
+        shard.wireHandlerShardPtrs();
+        _ = try shard.tick(0);
+        var pair: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+        defer _ = std.c.close(pair[1]);
+        try @import("stdx").net.sysFcntlSetNonblocking(pair[0]);
+        try @import("stdx").net.sysFcntlSetNonblocking(pair[1]);
+        for (0..N) |i| {
+            const wire = try Shard.serializeRequest(std.testing.allocator, RefusalTest.unknownOp(i + 1));
+            defer std.testing.allocator.free(wire);
+            try std.testing.expectEqual(@as(isize, @intCast(wire.len)), std.c.write(pair[1], wire.ptr, wire.len));
+        }
+        const opened = Shard.nowMs();
+        try handOver(pipe_fds[1], pair[0] | if (admin) acceptor_mod.ADMIN_TAG else 0);
+        var got: usize = 0;
+        for (0..50) |_| {
+            _ = try shard.tick(0);
+            got += try RefusalTest.taken(pair[1]);
+            const conn = shard.getConnection(pair[0]) orelse continue;
+            if (conn.throttled or got == N) break;
+        }
+        const conn = shard.getConnection(pair[0]).?;
+        if (admin) {
+            try std.testing.expectEqual(@as(usize, N), got);
+            try std.testing.expect(!conn.throttled);
+            continue;
+        }
+        // Its 8, and what it gained in the time this took.
+        try std.testing.expect(conn.throttled);
+        try std.testing.expect(got >= 8 and got <= 8 + 1 + (Shard.nowMs() - opened) * 64 / 1000);
+    }
+}
+
+test "Shard: each throttle lasts at least twice the one before, up to a second, and the first again once the bucket has filled" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    for ([_]u64{ 10, 20, 40, 80, 160, 320, 640, 1000, 1000 }) |step| {
+        // Covered again in a millisecond, so the step alone sets the wait.
+        const before = Shard.nowMs();
+        t.conn.refusals = .{ .milli = 999, .refilled_ms = std.math.maxInt(u64) };
+        t.conn.throttle_began_ms = null;
+        t.shard.throttleIfSpent(t.conn.fd, t.conn);
+        const until = t.shard.throttle_due_ms.?;
+        try std.testing.expect(until >= before + step and until <= Shard.nowMs() + step);
+        t.conn.refusals.milli = RefusalTest.FULL - 1;
+        t.shard.liftThrottles(until);
+        try std.testing.expect(!t.conn.throttled);
+    }
+    // A refusal from a bucket not full leaves the step as it is.
+    t.conn.noteRefusal();
+    try std.testing.expectEqual(@as(u64, 1000), t.conn.throttle_step_ms);
+    t.conn.refusals.milli = RefusalTest.FULL;
+    t.conn.noteRefusal();
+    try std.testing.expectEqual(@as(u64, 10), t.conn.throttle_step_ms);
+}
+
+test "Shard: a client that closed its side isn't throttled: nothing more of it is read" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    t.conn.forwards_in_flight = 1; // something still out for it
+    defer t.conn.forwards_in_flight = 0;
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expect(t.conn.peer_closed);
+    t.conn.refusals.refilled_ms = std.math.maxInt(u64);
+    RefusalTest.refuseAside(&t, 100);
+    try std.testing.expect(!t.conn.refusals.covered());
+    try std.testing.expect(!t.conn.throttled);
+    try std.testing.expectEqual(@as(u32, 0), t.shard.throttled_count);
+    try std.testing.expectEqual(@as(usize, 0), t.shard.throttled_fds.items.len);
+    // It still gets every answer.
+    try std.testing.expectEqual(@as(usize, 100), try RefusalTest.taken(t.pair[1]));
+}
+
+test "Shard: an idle connection refused from elsewhere stops being polled, and is read again when the throttle ends" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    RefusalTest.throttleAside(&t);
+    try std.testing.expect(t.conn.throttled);
+    try std.testing.expect(!RefusalTest.readable(&t));
+    // The loop sleeps no longer than the throttle.
+    const due = t.shard.throttle_due_ms.?;
+    try std.testing.expect(due <= Shard.nowMs() + 1000);
+    // (Nor does anything else a new leader has to do keep it up here.)
+    t.shard.more_work = false;
+    t.shard.producers_due = false;
+    t.shard.quota.clean = .{ .epoch = t.shard.namespace_handler.table.quotaEpoch(), .term = t.shard.raft_node.current_term };
+    t.shard.throttle_due_ms = Shard.nowMs();
+    try std.testing.expectEqual(@as(u32, 1), t.shard.loopTimeoutMs(false));
+    t.shard.throttle_due_ms = due;
+    _ = try RefusalTest.taken(t.pair[1]);
+    // Sent meanwhile, and nothing after it to announce it.
+    try t.sendGet(5);
+    RefusalTest.liftAfter(&t, 0);
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(t.pair[1]));
+    RefusalTest.liftAfter(&t, 1000);
+    try std.testing.expect(!t.conn.throttled);
+    try std.testing.expect(RefusalTest.readable(&t));
+    try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(t.pair[1]));
+    try std.testing.expectEqual(@as(usize, 0), t.shard.throttled_fds.items.len);
+    try std.testing.expectEqual(@as(?u64, null), t.shard.throttle_due_ms);
+}
+
+test "Shard: a throttled connection whose unsent answers drain stays unread" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    t.shard.pauseReads(t.conn.fd, t.conn);
+    RefusalTest.throttleAside(&t);
+    // The flush that throttled it also drained it, which ends the pause.
+    try std.testing.expect(t.conn.throttled and !t.conn.reads_paused);
+    try std.testing.expect(!RefusalTest.readable(&t));
+    try t.sendGet(1);
+    _ = try RefusalTest.taken(t.pair[1]);
+    t.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(t.pair[1]));
+}
+
+test "Shard: refusals answered during a throttle make it longer, never past its limit from when the first began" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    RefusalTest.throttleAside(&t);
+    const began = t.conn.throttle_began_ms.?;
+    RefusalTest.refuseAside(&t, 1000);
+    var at = began;
+    var moves: usize = 0;
+    while (t.conn.throttled) : (moves += 1) {
+        try std.testing.expect(moves < 10);
+        at = t.shard.throttle_due_ms.?;
+        try std.testing.expect(at <= began + Shard.MAX_THROTTLE_MS);
+        t.shard.liftThrottles(at);
+    }
+    try std.testing.expectEqual(began + Shard.MAX_THROTTLE_MS, at);
+    // Refused again before a request was taken to run: the same limit, so
+    // nothing more to wait.
+    t.conn.refusals.milli = -500_000;
+    t.conn.throttle_began_ms = Shard.nowMs() -| Shard.MAX_THROTTLE_MS;
+    t.shard.throttleIfSpent(t.conn.fd, t.conn);
+    try std.testing.expect(!t.conn.throttled);
+    // Its turn after the lift, with nothing sent yet.
+    t.shard.settleConnections();
+    // A request taken to run starts a limit of its own.
+    try t.sendGet(1);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expectEqual(@as(?u64, null), t.conn.throttle_began_ms);
+}
+
+test "Shard: a throttle entered again after its lift, before a request runs, keeps the first one's limit" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    RefusalTest.throttleAside(&t);
+    const began = t.conn.throttle_began_ms.? - 500;
+    t.conn.throttle_began_ms = began;
+    t.conn.refusals.milli = RefusalTest.FULL;
+    t.shard.liftThrottles(t.shard.throttle_due_ms.?);
+    try std.testing.expect(!t.conn.throttled);
+    t.conn.refusals = .{ .milli = -500_000, .refilled_ms = Shard.nowMs() };
+    t.shard.throttleIfSpent(t.conn.fd, t.conn);
+    try std.testing.expect(t.conn.throttled);
+    try std.testing.expectEqual(@as(?u64, began), t.conn.throttle_began_ms);
+}
+
+test "Shard: a throttled connection that closes leaves its count, and one that takes its fd isn't touched" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    RefusalTest.throttleAside(&t);
+    const fd = t.conn.fd;
+    const spare = std.c.dup(fd);
+    t.shard.closeConnection(fd);
+    try std.testing.expectEqual(@as(u32, 0), t.shard.throttled_count);
+    try std.testing.expectEqual(fd, std.c.dup2(spare, fd));
+    _ = std.c.close(spare);
+    t.conn = try t.shard.addConnection(fd);
+    t.conn.counts_refusals = true;
+    t.conn.refusals = .{ .milli = -5000, .refilled_ms = Shard.nowMs() };
+    t.shard.throttleIfSpent(fd, t.conn);
+    const until = t.shard.throttled_fds.items[1].until_ms;
+    // The old entry comes due first: only it goes.
+    t.shard.throttled_fds.items[0].until_ms = until - 1;
+    t.shard.throttle_due_ms = until - 1;
+    t.shard.liftThrottles(until - 1);
+    try std.testing.expect(t.conn.throttled);
+    try std.testing.expectEqual(@as(usize, 1), t.shard.throttled_fds.items.len);
+    try std.testing.expectEqual(t.conn.id, t.shard.throttled_fds.items[0].conn_id);
+}
+
+test "Shard: the clock of a request begun before a throttle stops while it lasts" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    try PeerClosedTest.sendWire(&t, try PeerClosedTest.get(80), @sizeOf(proto.RequestHeader) + 3);
+    t.shard.readFromClient(t.conn.fd);
+    try std.testing.expect(t.conn.frame_since_ms != null);
+    RefusalTest.throttleAside(&t);
+    try std.testing.expect(t.conn.frame_since_ms == null);
+    DeadlineTest.walkAt(&t, DeadlineTest.timeout(&t) * 2);
+    try std.testing.expect(!t.conn.closing);
+    t.shard.liftThrottles(t.shard.throttle_due_ms.? + 1000);
+    // Not read again until its turn, at the end of the tick.
+    try std.testing.expect(t.conn.frame_since_ms == null);
+    t.shard.settleConnections();
+    try std.testing.expect(t.conn.frame_since_ms != null);
+}
+
+test "Shard: only refusals a client can get again at will are counted, and only a client's" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    const r: proto.Refusal = .{ .reason = .unclassified, .ran = .no, .message = "no" };
+    inline for (@typeInfo(proto.StatusCode).@"enum".field_names) |name| {
+        const status = @field(proto.StatusCode, name);
+        if (status == .ok) continue;
+        t.conn.refusals = .{ .milli = RefusalTest.FULL, .refilled_ms = std.math.maxInt(u64) };
+        t.shard.sendRefusal(t.conn, 1, status, r);
+        const counted = switch (status) {
+            .limit, .rate_limited, .bad_request, .unauthorized => true,
+            else => false,
+        };
+        std.testing.expectEqual(@as(i64, if (counted) RefusalTest.FULL - 1000 else RefusalTest.FULL), t.conn.refusals.milli) catch |err| {
+            std.debug.print("status {s}\n", .{name});
+            return err;
+        };
+    }
+    t.conn.refusals.milli = RefusalTest.FULL;
+    t.shard.sendOkResponse(t.conn, 1, &.{0});
+    // What isn't one whole frame is sent, not counted.
+    _ = t.conn.queueWrite("short");
+    var cut: [Shard.REFUSAL_FRAME_MAX]u8 = undefined;
+    const whole = proto.Response.serializeRefusal(.limit, 1, r, &cut);
+    _ = t.conn.queueWrite(whole[0 .. whole.len - 1]);
+    try std.testing.expectEqual(@as(i64, RefusalTest.FULL), t.conn.refusals.milli);
+    // The admin socket's, and what answers other shards.
+    t.conn.counts_refusals = false;
+    t.shard.sendRefusal(t.conn, 1, .limit, r);
+    t.conn.noteRefusal();
+    try std.testing.expectEqual(@as(i64, RefusalTest.FULL), t.conn.refusals.milli);
+    try std.testing.expect(!t.shard.respond_proxy.counts_refusals);
+}
+
+test "Shard: an unknown namespace counts once wherever it is found unknown, and one being created never" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    two.settle();
+    for (&two.shards) |*s| {
+        const c = try TestClient.open(s);
+        defer _ = std.c.close(c.pair[1]);
+        c.conn.counts_refusals = true;
+        c.conn.refusals = .{ .milli = RefusalTest.FULL, .refilled_ms = std.math.maxInt(u64) };
+        var body: [64]u8 = undefined;
+        // A read, a write that creates nothing, and on shard 0, where the
+        // admin socket's requests run, an op only an operator may send.
+        var info: [64]u8 = undefined;
+        const info_body = table_run.op("namespace.info").request.encodeInto(&info, .{}) catch unreachable;
+        const reqs = [_]proto.Request{
+            edgeGet(&body, 1, "nowhere", "k"),
+            try ParkTest.request(.kv_delete, 2, "nowhere", "k", "", ""),
+            .{ .header = proto.RequestHeader.init(.namespace_info, 3), .namespace = "", .key = "nowhere", .value = info_body },
+        };
+        for (reqs[0..if (s.id == 0) 3 else 2], 1..) |req, n| {
+            const frames = try pipeline(&.{req});
+            defer std.testing.allocator.free(frames);
+            if (n == 3) s.runRequest(c.conn, req, .admin) else _ = feedClient(c.pair[1], s, c.conn.fd, frames);
+            for (0..8) |_| {
+                two.settle();
+                s.settleConnections();
+            }
+            var out: [512]u8 = undefined;
+            var answers: [1]proto.Response = undefined;
+            try ParkTest.responses(s, c.conn, c.pair[1], &out, &answers);
+            try std.testing.expectEqual(@backingInt(proto.StatusCode.no_namespace), answers[0].header.status);
+            try std.testing.expectEqual(@as(i64, RefusalTest.FULL - @as(i64, @intCast(n)) * 1000), c.conn.refusals.milli);
+        }
+        // Created by the write ahead of them, its reads wait for the publish
+        // and are answered.
+        var gets: [12][64]u8 = undefined;
+        var mixed: [13]proto.Request = undefined;
+        var name_buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "made-{d}", .{s.id});
+        mixed[0] = try ParkTest.request(.kv_put, 10, name, "k", "v", "");
+        for (mixed[1..], 0..) |*r, i| r.* = edgeGet(&gets[i], 11 + i, name, "k");
+        const frames = try pipeline(&mixed);
+        defer std.testing.allocator.free(frames);
+        const before = c.conn.refusals.milli;
+        _ = feedClient(c.pair[1], s, c.conn.fd, frames);
+        for (0..32) |_| {
+            two.settle();
+            s.sweepEdge(Shard.nowMs());
+            s.settleConnections();
+        }
+        s.flushToClient(c.conn.fd);
+        try std.testing.expectEqual(before, c.conn.refusals.milli);
+        try std.testing.expectEqual(@as(usize, 13), try RefusalTest.taken(c.pair[1]));
+        s.closeConnection(c.conn.fd);
+    }
+}
+
+test "Shard: a connection throttled while it waits for a shard's room holds nobody else back, and keeps its place" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    var key_buf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &key_buf);
+    var tickets: std.ArrayListUnmanaged(ReplyPool.Ticket) = .empty;
+    defer tickets.deinit(std.testing.allocator);
+    while (a.reply_pool.take(.ordinary, 1, -1, 0, 0, false, Shard.nowMs(), Shard.nowMs(), 3000, 0)) |t| try tickets.append(std.testing.allocator, t) else |_| {}
+    var clients: [2]TestClient = undefined;
+    for (&clients) |*cl| cl.* = try TestClient.open(a);
+    defer for (clients) |cl| {
+        _ = std.c.close(cl.pair[1]);
+    };
+    const first = try testRequest(.kv_get, 1, key, "");
+    defer std.testing.allocator.free(first);
+    _ = feedClient(clients[0].pair[1], a, clients[0].conn.fd, first);
+    try std.testing.expectEqual(@as(u32, 1), a.queued[0][1]);
+    const c = clients[0].conn;
+    c.counts_refusals = true;
+    c.refusals = .{ .milli = -50_000, .refilled_ms = Shard.nowMs() };
+    a.flushToClient(c.fd);
+    try std.testing.expect(c.throttled and c.waiting != null);
+    try std.testing.expectEqual(@as(u32, 0), a.queued[0][1]);
+    // Room for two: the other client's request goes at once.
+    for (0..2) |_| _ = a.reply_pool.release(tickets.pop().?, 1);
+    const second = try testRequest(.kv_get, 2, key, "");
+    defer std.testing.allocator.free(second);
+    _ = feedClient(clients[1].pair[1], a, clients[1].conn.fd, second);
+    try std.testing.expectEqual(@as(u16, 1), clients[1].conn.forwards_in_flight);
+    a.settleConnections();
+    try std.testing.expect(c.waiting != null);
+    try std.testing.expectEqual(@as(usize, 1), a.waiting_fds.items.len);
+    // Lifted, it goes too.
+    a.liftThrottles(a.throttle_due_ms.? + 1000);
+    a.settleConnections();
+    try std.testing.expectEqual(@as(u16, 1), c.forwards_in_flight);
+    try std.testing.expectEqual(@as(u32, 0), a.queued[0][1]);
+}
+
+test "Shard: a connection resting while it waits for a shard's room holds nobody else back, and keeps its place" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    var key_buf: [16]u8 = undefined;
+    const key = try keyOwnedBy(a, 1, &key_buf);
+    var tickets: std.ArrayListUnmanaged(ReplyPool.Ticket) = .empty;
+    defer tickets.deinit(std.testing.allocator);
+    while (a.reply_pool.take(.ordinary, 1, -1, 0, 0, false, Shard.nowMs(), Shard.nowMs(), 3000, 0)) |t| try tickets.append(std.testing.allocator, t) else |_| {}
+    var clients: [2]TestClient = undefined;
+    for (&clients) |*cl| cl.* = try TestClient.open(a);
+    defer for (clients) |cl| {
+        _ = std.c.close(cl.pair[1]);
+    };
+    const first = try testRequest(.kv_get, 1, key, "");
+    defer std.testing.allocator.free(first);
+    _ = feedClient(clients[0].pair[1], a, clients[0].conn.fd, first);
+    try std.testing.expectEqual(@as(u32, 1), a.queued[0][1]);
+    const c = clients[0].conn;
+    c.counts_refusals = true;
+    RestTest.spend(a);
+    RestTest.refuse(a, c);
+    try std.testing.expect(c.resting and c.waiting != null);
+    try std.testing.expectEqual(@as(u32, 0), a.queued[0][1]);
+    // Room for two: the other client's request goes at once.
+    for (0..2) |_| _ = a.reply_pool.release(tickets.pop().?, 1);
+    const second = try testRequest(.kv_get, 2, key, "");
+    defer std.testing.allocator.free(second);
+    _ = feedClient(clients[1].pair[1], a, clients[1].conn.fd, second);
+    try std.testing.expectEqual(@as(u16, 1), clients[1].conn.forwards_in_flight);
+    a.settleConnections();
+    try std.testing.expect(c.waiting != null);
+    // Its turn come, the wait alone holds it, and it goes too. The budget is
+    // still spent: a request that waits for room asks nothing of it.
+    a.runRestingLine();
+    try std.testing.expectEqual(@as(u32, 0), a.resting_count);
+    a.settleConnections();
+    try std.testing.expectEqual(@as(u16, 1), c.forwards_in_flight);
+    try std.testing.expectEqual(@as(u32, 0), a.queued[0][1]);
+}
+
+test "Shard: under sync, writes pipelined before the first was refused as it applied are all answered, and then nothing is read for 4 s" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s: SyncAlone = undefined;
+    try s.init(&tmp);
+    defer s.deinit();
+    // Read until there is no more, as the server's sockets are.
+    try @import("stdx").net.sysFcntlSetNonblocking(s.pair[0]);
+    const c = s.conn;
+    const store = &s.shard.defaultPartition().store;
+    try @import("../settings/machine.zig").bindForTest(store, @import("../budget/pool.zig").useOf(store) + 1);
+    c.counts_refusals = true;
+    const N = 400;
+    var key: [16]u8 = undefined;
+    for (0..N) |i| {
+        const wire = try Shard.serializeRequest(std.testing.allocator, try ParkTest.request(.kv_put, 1 + i, "", try std.fmt.bufPrint(&key, "key-{d}", .{i}), "v", ""));
+        defer std.testing.allocator.free(wire);
+        try std.testing.expectEqual(@as(isize, @intCast(wire.len)), std.c.write(s.pair[1], wire.ptr, wire.len));
+        s.shard.readFromClient(c.fd);
+    }
+    // All taken to run, none decided.
+    try std.testing.expectEqual(@as(usize, N), s.shard.pendingFor(c));
+    try std.testing.expect(!c.throttled);
+    _ = s.shard.applyCommitted();
+    // The socket holds less than all of them: a read may end inside one.
+    var sent: std.ArrayListUnmanaged(u8) = .empty;
+    defer sent.deinit(std.testing.allocator);
+    var chunk: [16 * 1024]u8 = undefined;
+    for (0..1000) |_| {
+        s.shard.flushToClient(c.fd);
+        const n = std.c.recv(s.pair[1], &chunk, chunk.len, std.c.MSG.DONTWAIT);
+        if (n <= 0) break;
+        try sent.appendSlice(std.testing.allocator, chunk[0..@intCast(n)]);
+    }
+    var got: usize = 0;
+    var off: usize = 0;
+    while (proto.Response.parse(sent.items[off..])) |a| : (got += 1) {
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.limit), a.header.status);
+        off += @sizeOf(proto.ResponseHeader) + a.data.len;
+    } else |_| {}
+    try std.testing.expectEqual(sent.items.len, off);
+    try std.testing.expectEqual(@as(usize, N), got);
+    try std.testing.expect(c.throttled);
+    const limit = c.throttle_began_ms.? + Shard.MAX_THROTTLE_MS;
+    const get = try Shard.serializeRequest(std.testing.allocator, try PeerClosedTest.get(9000));
+    defer std.testing.allocator.free(get);
+    try std.testing.expectEqual(@as(isize, @intCast(get.len)), std.c.write(s.pair[1], get.ptr, get.len));
+    while (s.shard.throttle_due_ms.? < limit) {
+        s.shard.liftThrottles(s.shard.throttle_due_ms.?);
+        try std.testing.expect(c.throttled);
+    }
+    s.shard.liftThrottles(limit - 1);
+    s.shard.settleConnections();
+    try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(s.pair[1]));
+    s.shard.liftThrottles(limit);
+    s.shard.settleConnections();
+    s.shard.flushToClient(c.fd);
+    try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(s.pair[1]));
+}
+
+test "Shard: a close behind refused requests is seen once they are answered, and ends the client's waiting dequeue then" {
+    var t: ReadTest = undefined;
+    try RefusalTest.init(&t);
+    defer t.deinit();
+    const fd = t.conn.fd;
+    var body: [64]u8 = undefined;
+    const wait = try QueuesTest.Dequeue.request.encodeInto(&body, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = 30_000, .ack = false });
+    const take = try Shard.serializeRequest(std.testing.allocator, try ParkTest.request(.queue_dequeue, 1, "", "q", wait, ""));
+    defer std.testing.allocator.free(take);
+    try std.testing.expectEqual(@as(isize, @intCast(take.len)), std.c.write(t.pair[1], take.ptr, take.len));
+    try RefusalTest.sendUnknownOps(&t, 2, 20);
+    try PeerClosedTest.shutWrite(&t);
+    t.shard.readFromClient(fd);
+    try std.testing.expect(t.conn.throttled and !t.conn.peer_closed);
+    try std.testing.expectEqual(@as(u16, 1), t.shard.waiter_pool.countByKind(.queue_dequeue));
+    var got: usize = 0;
+    for (0..400) |_| {
+        got += try RefusalTest.taken(t.pair[1]);
+        const conn = t.shard.getConnection(fd) orelse break;
+        if (conn.peer_closed) break;
+        try std.testing.expectEqual(@as(u16, 1), t.shard.waiter_pool.countByKind(.queue_dequeue));
+        @import("stdx").time.sleep(5 * std.time.ns_per_ms);
+        t.shard.settleConnections();
+    }
+    got += try RefusalTest.taken(t.pair[1]);
+    // Every refusal, and the dequeue's empty answer.
+    try std.testing.expectEqual(@as(usize, 21), got);
+    try std.testing.expectEqual(@as(u16, 0), t.shard.waiter_pool.countByKind(.queue_dequeue));
+}
+
+test "Shard: another shard's answer that a namespace is unknown counts as it reaches the client, for a request sent on whole or in parts" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    two.settle();
+    const b = &two.shards[1];
+    const c = try TestClient.open(b);
+    defer _ = std.c.close(c.pair[1]);
+    c.conn.counts_refusals = true;
+    c.conn.refusals = .{ .milli = RefusalTest.FULL, .refilled_ms = std.math.maxInt(u64) };
+    var key_buf: [16]u8 = undefined;
+    var body: [64]u8 = undefined;
+    // The second is asked of shard 0 as a gather.
+    const reqs = [_]proto.Request{
+        try ParkTest.request(.kv_get, 1, "", try keyOwnedBy(b, 0, &key_buf), "", ""),
+        edgeGet(&body, 2, "nowhere", "k"),
+    };
+    for (reqs, 1..) |req, n| {
+        const frames = try pipeline(&.{req});
+        defer std.testing.allocator.free(frames);
+        _ = feedClient(c.pair[1], b, c.conn.fd, frames);
+        // Answered in shard 0's place.
+        const proxy = b.respond_proxy;
+        b.sendRefusal(proxy, n, .no_namespace, Shard.NO_NAMESPACE);
+        const frame = try std.testing.allocator.dupe(u8, proxy.pendingWriteData());
+        proxy.consumeWritten(frame.len);
+        const slot = for (b.reply_pool.slots, 0..) |s, i| {
+            if (s.active) break i;
+        } else return error.NotSentOn;
+        try std.testing.expectEqual(n == 2, b.reply_pool.slots[slot].gather != null);
+        var msg: InboxMessage = .{ .tag = .reply, .src_shard = 0, .payload_len = @intCast(frame.len), .payload_ptr = frame.ptr };
+        msg.setReplySlot(@intCast(slot), b.reply_pool.slots[slot].gen);
+        b.deliverReply(msg);
+        try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(c.pair[1]));
+        try std.testing.expectEqual(@as(i64, RefusalTest.FULL - @as(i64, @intCast(n)) * 1000), c.conn.refusals.milli);
+        // Shard 0's own answer finds its slot gone.
+        two.settle();
+        try std.testing.expectEqual(@as(usize, 0), try RefusalTest.taken(c.pair[1]));
+    }
+}
+
+test "Shard: every answer that a namespace is unknown is counted, or is one that says to try again" {
+    const source = @embedFile("shard.zig");
+    const production = source[0 .. std.mem.indexOf(u8, source, "\ntest \"") orelse source.len];
+    // One for the refusal that counts, two for the namespace that may not
+    // have reached this node yet.
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, production, ".no_namespace,"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, production, ".no_namespace, NO_NAMESPACE)"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, production, ".no_namespace, NO_NAMESPACE_YET)"));
 }
 
 test "Shard: an admin connection is closed for neither deadline" {

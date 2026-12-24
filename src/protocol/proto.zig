@@ -301,9 +301,9 @@ pub const StatusCode = enum(u8) {
     /// The node is at a limit on what it holds: retrying won't help until
     /// something is deleted. Most limits are built in; the memory budget
     /// also rises with more memory. The reason names which limit; it never
-    /// ran. One is a rate, not a hold: `start_rate` refuses a start while
-    /// its namespace's bucket, the shard's, or (when the shard's runs short)
-    /// its namespace's share of the second is spent. A namespace's bucket
+    /// ran. Two are rates, not holds: `start_rate` refuses a start while
+    /// its namespace's bucket is spent, and `starts_busy` while the shard's
+    /// is, or (when that runs short) its namespace's share of it. A namespace's bucket
     /// on a shard starts full, its burst. A retry after a short
     /// wait may pass; while the shard is contended it isn't sure to, as
     /// held triggers, schedules and children take the refill as it comes.

@@ -964,8 +964,8 @@ pub const ShardMetrics = struct {
     /// in seconds, blocking reads aside, as of the last sweep.
     oldest_cross_shard_wait_s: Atomic(u64) = Atomic(u64).init(0),
     /// Connections not being read, by why (`PAUSE_REASONS`): their next
-    /// request waits for room to go to another shard, or their answers are
-    /// unsent.
+    /// request waits for room to go to another shard, their answers are
+    /// unsent, they were refused too often, or the shard is short of room.
     connections_paused: [PAUSE_REASONS.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
     /// On a leader, how far its clock was from the last stamp it gave, in
     /// ms: positive when the voters' clock held the stamp back, negative
@@ -998,6 +998,9 @@ pub const ShardMetrics = struct {
     /// arm failures and the reactor's deferred re-arms. Watch it for reactor
     /// back-pressure under load.
     arm_failures: Atomic(u64) = Atomic(u64).init(0),
+    /// Times a client's connection stopped being read for the refusals it
+    /// had been answered (`Shard.throttleIfSpent`).
+    connection_throttles: Atomic(u64) = Atomic(u64).init(0),
     /// Reactor completions dropped because their generation no longer matched the
     /// live source — a poll event for an fd that was closed and reused since. A
     /// nonzero value means fd-reuse races are happening and being caught before
@@ -1124,8 +1127,9 @@ pub const ShardMetrics = struct {
     read_blocked_ms_total: Atomic(u64) = Atomic(u64).init(0),
 
     /// Labels for `connections_paused`: the shard's wait reasons, in order,
-    /// then paused for unsent answers.
-    pub const PAUSE_REASONS = [_][]const u8{ "in_flight", "blocking_reads", "reply_capacity", "inbox", "namespace_ask", "earlier_write", "unsent_answers" };
+    /// then paused for unsent answers, throttled for their refusals, and
+    /// resting after one for want of room.
+    pub const PAUSE_REASONS = [_][]const u8{ "in_flight", "blocking_reads", "reply_capacity", "inbox", "namespace_ask", "earlier_write", "unsent_answers", "refusals", "shortage" };
 
     pub const CrossShardClass = enum(u2) { client_forward, engine, gather };
     pub const ReadMissOp = enum(u1) { stream_read, ts_read };
@@ -1156,6 +1160,10 @@ pub const ShardMetrics = struct {
     }
 
     // --- Convenience update methods (called by shard threads) ---
+
+    pub fn connectionThrottled(self: *ShardMetrics) void {
+        _ = self.connection_throttles.fetchAdd(1, .monotonic);
+    }
 
     pub fn connectionOpened(self: *ShardMetrics) void {
         _ = self.connections.fetchAdd(1, .monotonic);
@@ -1322,6 +1330,7 @@ pub const ShardMetrics = struct {
         duty_oldest_held_ms: u64,
         persist_failures: u64,
         arm_failures: u64,
+        connection_throttles: u64,
         stale_events_dropped: u64,
         reactor_internal_op_failures: u64,
         reactor_poll_changes_pending: u64,
@@ -1418,6 +1427,7 @@ pub const ShardMetrics = struct {
             .duty_oldest_held_ms = self.duty_oldest_held_ms.load(.monotonic),
             .persist_failures = self.persist_failures.load(.monotonic),
             .arm_failures = self.arm_failures.load(.monotonic),
+            .connection_throttles = self.connection_throttles.load(.monotonic),
             .stale_events_dropped = self.stale_events_dropped.load(.monotonic),
             .reactor_internal_op_failures = self.reactor_internal_op_failures.load(.monotonic),
             .reactor_poll_changes_pending = self.reactor_poll_changes_pending.load(.monotonic),
@@ -2438,6 +2448,7 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_duplicate_index_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.duplicate_index });
     try writer.print("flo_shard_persist_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.persist_failures });
     try writer.print("flo_shard_arm_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.arm_failures });
+    try writer.print("flo_shard_connection_throttles_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.connection_throttles });
     try writer.print("flo_shard_stale_events_dropped_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.stale_events_dropped });
     try writer.print("flo_shard_reactor_internal_op_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.reactor_internal_op_failures });
     try writer.print("flo_shard_reactor_poll_changes_pending{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.reactor_poll_changes_pending });
@@ -2551,7 +2562,7 @@ test "registry: register and export stream metrics" {
 
 test "registry: paused connections are exported by what they wait for" {
     var sm = ShardMetrics.init(3);
-    sm.setConnectionsPaused(.{ 1, 2, 3, 4, 5, 6, 7 });
+    sm.setConnectionsPaused(.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 });
     // Every shard metric, with room for more.
     var buf: [16384]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
