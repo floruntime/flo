@@ -7,8 +7,13 @@ output "public_ip" {
 }
 
 output "wire_endpoint" {
-  description = "Flo wire protocol endpoint (for SDKs and CLI)"
-  value       = "${aws_instance.flo.public_ip}:9000"
+  description = "Flo wire protocol endpoint (for SDKs and CLI), from hosts in clients_cidr inside the VPC"
+  value       = "${aws_instance.flo.private_ip}:9000"
+}
+
+output "wire_ssh_tunnel" {
+  description = "SSH command that forwards Flo's client port to the same port on your machine"
+  value       = "ssh -i ~/.ssh/${var.key_name}.pem -N -L 9000:127.0.0.1:9000 ubuntu@${aws_instance.flo.public_ip}"
 }
 
 output "dashboard_url" {
@@ -22,8 +27,8 @@ output "dashboard_ssh_tunnel" {
 }
 
 output "metrics_url" {
-  description = "Prometheus metrics endpoint"
-  value       = "http://${aws_instance.flo.public_ip}:9001/metrics"
+  description = "Prometheus metrics endpoint, from hosts in clients_cidr inside the VPC"
+  value       = "http://${aws_instance.flo.private_ip}:9001/metrics"
 }
 
 output "ssh_command" {

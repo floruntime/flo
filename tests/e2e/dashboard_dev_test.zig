@@ -2,8 +2,8 @@
 //! `[dashboard] enabled = true` or `server start --dev`, which keeps the
 //! node to loopback and out of a cluster; either way a warning names its
 //! bind. Left unset, it is off and nothing listens on its port. Off
-//! loopback it needs `[server] plaintext_clients = "trusted-network"`,
-//! which gates only that bind for now, not the client port.
+//! loopback it needs `[server] plaintext_clients = "trusted-network"`, as
+//! every listener does (listen_test.zig).
 
 const std = @import("std");
 const testing = std.testing;
@@ -83,14 +83,14 @@ test "e2e/dashboard: off loopback it starts only on the trusted-network declarat
         var out = try cmd.waitWithTimeout(10_000);
         defer out.deinit();
         try testing.expectEqual(@as(u8, 2), out.exit_code);
-        try testing.expectEqualStrings("Error: the dashboard on 0.0.0.0 authenticates no one, and [server] plaintext_clients isn't \"trusted-network\": whoever reaches it can read and change every namespace. Bind it to 127.0.0.1, or add plaintext_clients = \"trusted-network\" under [server] if only trusted hosts can reach this node. That setting gates the dashboard's bind only; the client port isn't gated yet\n", out.stderr);
+        try testing.expectEqualStrings("Error: the dashboard on 0.0.0.0 can be reached from other hosts and authenticates no one: whoever reaches it can read and change every namespace. If only trusted hosts can reach it, say so: plaintext_clients = \"trusted-network\" under [server], or FLO_PLAINTEXT_CLIENTS=trusted-network in the environment (docker run -e FLO_PLAINTEXT_CLIENTS=trusted-network ...). Otherwise bind 127.0.0.1\n", out.stderr);
     }
     {
         // The setting is read: with it, the same dashboard starts.
         const on = try started(allocator, .{ .dashboard_enabled = true, .dashboard_bind = "0.0.0.0", .extra_config = "[server]\nplaintext_clients = \"trusted-network\"\n" });
         defer on.deinit();
         try httpOk(on.getDashboardPort(), "/health");
-        try testing.expect(try on.logsContain("WRN the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)"));
+        try testing.expect(try on.logsContain("WRN the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can)"));
     }
 }
 
@@ -143,7 +143,7 @@ test "e2e/dashboard: FLO_PLAINTEXT_CLIENTS declares the network as the file sett
     server.extra_env = &.{.{ "FLO_PLAINTEXT_CLIENTS", "trusted-network" }};
     try server.start();
     try httpOk(server.getDashboardPort(), "/health");
-    try testing.expect(try server.logsContain("the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)"));
+    try testing.expect(try server.logsContain("the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can)"));
 }
 
 test "e2e/dashboard: enabled = false keeps it off under --dev" {
@@ -174,7 +174,7 @@ test "e2e/dashboard: the warning survives a log level of error" {
     server.extra_env = &.{.{ "FLO_ADMIN_KEY", key.stdoutTrimmed() }};
     try server.start();
     try httpOk(server.getDashboardPort(), "/health");
-    try testing.expect(try server.logsContain("warning: the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)\n"));
+    try testing.expect(try server.logsContain("warning: the dashboard on 0.0.0.0 authenticates no one: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can)\n"));
 }
 
 test "e2e/dashboard: --dev refuses a file that puts the node in a cluster or any listener off loopback" {
@@ -185,6 +185,9 @@ test "e2e/dashboard: --dev refuses a file that puts the node in a cluster or any
     const cases = [_]struct { toml: []const u8, args: []const []const u8, want: []const u8 }{
         .{ .toml = "[cluster]\nenabled = true\n", .args = &.{"--dev"}, .want = "Error: --dev runs one node on loopback, not a cluster member; drop --dev, or drop --cluster, --join and [cluster]\n" },
         .{ .toml = "[server]\nbind = \"0.0.0.0\"\n", .args = &.{"--dev"}, .want = "Error: --dev serves on loopback only, and the client bind is '0.0.0.0'; drop --dev, or bind 127.0.0.1\n" },
+        // The declaration doesn't lift it, for any listener.
+        .{ .toml = "[server]\nplaintext_clients = \"trusted-network\"\nbind = \"0.0.0.0\"\n", .args = &.{"--dev"}, .want = "Error: --dev serves on loopback only, and the client bind is '0.0.0.0'; drop --dev, or bind 127.0.0.1\n" },
+        .{ .toml = "[server]\nplaintext_clients = \"trusted-network\"\n\n[metrics]\nbind = \"0.0.0.0\"\n", .args = &.{"--dev"}, .want = "Error: --dev serves on loopback only, and the metrics bind is '0.0.0.0'; drop --dev, or bind it to 127.0.0.1\n" },
         .{ .toml = "[server]\nplaintext_clients = \"trusted-network\"\n\n[dashboard]\nbind = \"0.0.0.0\"\n", .args = &.{"--dev"}, .want = "Error: --dev serves on loopback only, and the dashboard bind is '0.0.0.0'; drop --dev, or bind it to 127.0.0.1\n" },
         .{ .toml = "[metrics]\nbind = \"0.0.0.0\"\n", .args = &.{"--dev"}, .want = "Error: --dev serves on loopback only, and the metrics bind is '0.0.0.0'; drop --dev, or bind it to 127.0.0.1\n" },
         .{ .toml = "[dashboard]\nenabled = false\n", .args = &.{ "--dashboard-port", "9998" }, .want = "Error: --dashboard-port names a port for the dashboard that [dashboard] enabled = false turns off; give one or the other\n" },

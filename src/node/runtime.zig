@@ -29,6 +29,7 @@ const Mailbox = @import("mailbox.zig").Mailbox;
 const InboxMessage = @import("inbox.zig").Message;
 const proto = @import("../protocol/proto.zig");
 const server_config = @import("../config/server.zig");
+const listen = @import("../config/listen.zig");
 const Durability = server_config.Durability;
 const TieredLogConfig = @import("../config/tiered_log.zig").TieredLogConfig;
 const memory_budget = @import("memory_budget.zig");
@@ -80,7 +81,11 @@ pub const RuntimeConfig = struct {
 
     /// TCP port for client connections (default: 9000)
     listen_port: u16 = 9000,
-    listen_addr: []const u8 = "0.0.0.0",
+    /// Loopback unless asked: clients aren't authenticated yet.
+    listen_addr: []const u8 = "127.0.0.1",
+    /// `[server] plaintext_clients = "trusted-network"`; without it no
+    /// listener binds off loopback.
+    trusted_network: bool = false,
 
     durability: Durability = .async_flush,
     /// Whether each shard writes a snapshot at its bars: a lone server only.
@@ -103,9 +108,6 @@ pub const RuntimeConfig = struct {
     dashboard_bind: []const u8 = "127.0.0.1",
     dashboard_cors_origins: ?[]const u8 = null,
     dashboard_hosts: ?[]const u8 = null,
-    /// `[server] plaintext_clients = "trusted-network"`; without it the
-    /// dashboard listens on loopback only.
-    dashboard_trusted_network: bool = false,
 
     /// Start the peer-facing Raft listener even without seeds. See
     /// `ClusterConfig.enabled`.
@@ -194,6 +196,28 @@ pub const RuntimeConfig = struct {
     /// single-node server leaves the port unbound.
     pub fn clusterListenerWanted(self: RuntimeConfig) bool {
         return self.cluster_enabled or self.cluster_seeds.len > 0;
+    }
+
+    /// Judges the address of every listener that is on, before a start
+    /// touches anything, and returns the client port's.
+    fn judgeBinds(self: RuntimeConfig) error{ InvalidBindAddress, UntrustedBind }![4]u8 {
+        if (self.metrics_enabled) _ = try self.judgeBind("[metrics]", self.metrics_bind);
+        if (self.dashboard_enabled) _ = try self.judgeBind("[dashboard]", self.dashboard_bind);
+        return self.judgeBind("[server]", self.listen_addr);
+    }
+
+    fn judgeBind(self: RuntimeConfig, section: []const u8, bind: []const u8) error{ InvalidBindAddress, UntrustedBind }![4]u8 {
+        switch (listen.bindRule(bind, self.trusted_network)) {
+            .ok => |ip| return ip,
+            .invalid => {
+                log.err("{s} bind '{s}' isn't an IPv4 address or localhost", .{ section, bind });
+                return error.InvalidBindAddress;
+            },
+            .untrusted => {
+                log.err("{s} bind {s} is off loopback and [server] plaintext_clients isn't \"trusted-network\"", .{ section, bind });
+                return error.UntrustedBind;
+            },
+        }
     }
 };
 
@@ -718,12 +742,10 @@ pub const Runtime = struct {
         const data_dir = try stdx.fs.expandTilde(self.allocator, self.config.data_dir);
         defer self.allocator.free(data_dir);
 
-        // `[server] bind` names the interface this node serves on — clients
-        // and peers alike. Reject a bad value before any listener exists.
-        const bind_ip = stdx.net.parseIp4Bind(self.config.listen_addr) catch {
-            log.err("invalid [server] bind '{s}': expected a dotted IPv4 address or \"localhost\"", .{self.config.listen_addr});
-            return error.InvalidBindAddress;
-        };
+        // `[server] bind` names the interface this node serves on, clients
+        // and peers alike.
+        const bind_ip = try self.config.judgeBinds();
+        if (self.config.cluster_enabled and stdx.net.isLoopback(bind_ip)) log.warn("cluster: [server] bind is loopback, so only nodes on this host can join; bind an address the others can reach", .{});
 
         @import("reactor.zig").Reactor.warnIfOldKernel();
 
@@ -1290,6 +1312,7 @@ pub const Runtime = struct {
             const metrics = self.metrics_registry.?;
             const ms = try self.allocator.create(HttpMetricsServer);
             ms.* = HttpMetricsServer.init(self.allocator, self.config.effectiveMetricsPort(), self.config.metrics_bind, metrics);
+            ms.trusted_network = self.config.trusted_network;
             ms.health = node_health;
             // A node asked for metrics that cannot serve them does not
             // start without them: /metrics and /status would be missing
@@ -1320,15 +1343,11 @@ pub const Runtime = struct {
                 .bind = self.config.dashboard_bind,
                 .cors_origins = self.config.dashboard_cors_origins orelse "",
                 .hosts = self.config.dashboard_hosts orelse "",
-                .trusted_network = self.config.dashboard_trusted_network,
+                .trusted_network = self.config.trusted_network,
             }, ctx);
             self.dashboard_server = server;
             server.start() catch |err| {
-                switch (err) {
-                    error.UntrustedBind => log.err("[dashboard] bind {s} is off loopback and [server] plaintext_clients isn't \"trusted-network\"; the dashboard authenticates no one, so it listens off loopback only on that declaration", .{self.config.dashboard_bind}),
-                    error.InvalidBindAddress => log.err("[dashboard] bind '{s}' isn't an IPv4 address or localhost", .{self.config.dashboard_bind}),
-                    else => log.err("[dashboard] cannot listen on {s}:{d}: {s}; free the port, set [dashboard] port, or set [dashboard] enabled = false", .{ self.config.dashboard_bind, self.config.effectiveDashboardPort(), @errorName(err) }),
-                }
+                log.err("[dashboard] cannot listen on {s}:{d}: {s}; free the port, set [dashboard] port, or set [dashboard] enabled = false", .{ self.config.dashboard_bind, self.config.effectiveDashboardPort(), @errorName(err) });
                 return err;
             };
         }
@@ -1632,10 +1651,49 @@ fn seedUsability(bind: [4]u8, seed_ip: [4]u8, seed_port: u16, our_raft_port: u16
     return .usable;
 }
 
-test "runtime: the dashboard binds where the config file's default does, loopback" {
-    const dashboard_config = @import("../config/dashboard.zig");
-    try std.testing.expectEqualStrings("127.0.0.1", (RuntimeConfig{}).dashboard_bind);
-    try std.testing.expectEqualStrings((dashboard_config.DashboardConfig{}).bind, (RuntimeConfig{}).dashboard_bind);
+test "runtime: every listener binds where the config file's default does, loopback" {
+    const config = @import("../config/mod.zig");
+    const c: RuntimeConfig = .{};
+    for ([_][]const u8{ c.listen_addr, c.metrics_bind, c.dashboard_bind }) |b| try std.testing.expectEqualStrings("127.0.0.1", b);
+    try std.testing.expect(!c.trusted_network);
+    var file = config.ServerConfig.init(std.testing.allocator);
+    defer file.deinit();
+    try std.testing.expectEqualStrings(file.bind, c.listen_addr);
+    try std.testing.expectEqualStrings(file.metrics.bind, c.metrics_bind);
+    try std.testing.expectEqualStrings(file.dashboard.bind, c.dashboard_bind);
+}
+
+test "runtime: a listener's bind that is refused stops the start before the data dir is made; one that is off isn't judged" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(base);
+    const dir = try std.fmt.allocPrint(std.testing.allocator, "{s}/data", .{base});
+    defer std.testing.allocator.free(dir);
+
+    const on: RuntimeConfig = .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .metrics_enabled = true, .dashboard_enabled = true };
+    var client = on;
+    client.listen_addr = "0.0.0.0";
+    var metrics = on;
+    metrics.metrics_bind = "10.0.1.5";
+    var dashboard = on;
+    dashboard.dashboard_bind = "0.0.0.0";
+    for ([_]RuntimeConfig{ client, metrics, dashboard }) |c| {
+        var runtime = try Runtime.init(std.testing.allocator, c);
+        defer runtime.deinit();
+        try std.testing.expectError(error.UntrustedBind, runtime.start());
+        try std.testing.expectError(error.FileNotFound, stdx.fs.access(dir, .{}));
+        var said = c;
+        said.trusted_network = true;
+        _ = try said.judgeBinds();
+    }
+
+    var off = on;
+    off.metrics_enabled = false;
+    off.dashboard_enabled = false;
+    off.metrics_bind = "0.0.0.0";
+    off.dashboard_bind = "::";
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, try off.judgeBinds());
 }
 
 test "seedUsability: our own listener and unreachable binds are caught" {

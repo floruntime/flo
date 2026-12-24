@@ -127,21 +127,20 @@ pub const QueuesConfig = struct {
 pub const ServerConfig = struct {
     // [server] section
     port: u16 = 9000,
-    bind: []const u8 = "0.0.0.0",
+    /// The client port's address, an IPv4 literal or "localhost". Clients
+    /// aren't authenticated yet, so off loopback it needs `trusted_network`.
+    bind: []const u8 = "127.0.0.1",
     data_dir: []const u8 = "~/.flo/data",
     /// Whether the config file set `data_dir`, rather than leaving the
     /// default: what a command that deletes the directory insists on.
     data_dir_set: bool = false,
-    /// Whether `[server] bind` was given: `--dev` takes loopback over the
-    /// default, but refuses a bind someone chose.
-    bind_set: bool = false,
     /// `server start --dev`: one node on loopback, with the dashboard on
     /// unless `[dashboard] enabled = false`.
     dev: bool = false,
     /// `[server] plaintext_clients = "trusted-network"` (or
     /// FLO_PLAINTEXT_CLIENTS): the operator says only trusted hosts can
-    /// reach this node's unauthenticated listeners. It is what lets the
-    /// dashboard bind off loopback; it does not yet gate the client port.
+    /// reach this node's listeners, which neither encrypt nor authenticate.
+    /// Without it none of them binds off loopback.
     trusted_network: bool = false,
     shards: u16 = 0, // 0 = auto-detect CPU count; defines data topology (permanent!)
     max_connections: u32 = 0, // 0 = auto from the open-file limit and memory; client connections held at once
@@ -259,7 +258,7 @@ pub const ServerConfig = struct {
             .dashboard_enabled = self.dashboard.enabled orelse self.dev,
             .dashboard_port = self.dashboard.port,
             .dashboard_bind = self.dashboard.bind,
-            .dashboard_trusted_network = self.trusted_network,
+            .trusted_network = self.trusted_network,
             .dashboard_cors_origins = self.dashboard.cors_origins,
             .dashboard_hosts = self.dashboard.hosts,
             .cluster_enabled = self.cluster.enabled,
@@ -526,7 +525,6 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
         }
         if (server.getString("bind")) |b| {
             config.bind = try config.dupeString(b);
-            config.bind_set = true;
         }
         if (server.getString("plaintext_clients")) |v| {
             if (!isTrustedNetwork(v)) {
@@ -799,12 +797,14 @@ pub fn generateDefaultConfig() []const u8 {
     \\# TCP port for client connections (binary protocol)
     \\port = 9000
     \\
-    \\# Bind address. Loopback: clients aren't authenticated yet. To serve
-    \\# other hosts, bind a private interface and keep the port behind a firewall.
+    \\# Bind address, an IPv4 address or "localhost". Loopback by default:
+    \\# clients aren't authenticated yet. Any other address also needs
+    \\# plaintext_clients below.
     \\bind = "127.0.0.1"
     \\
-    \\# "trusted-network" says only trusted hosts can reach this node. It lets
-    \\# the dashboard bind off loopback; it doesn't gate the client port yet.
+    \\# "trusted-network" says only trusted hosts can reach this node. Without
+    \\# it no listener (clients, metrics, dashboard) binds off loopback: nothing
+    \\# is encrypted, and whoever reaches a port can use it.
     \\# plaintext_clients = "trusted-network"
     \\
     \\# Data directory for WAL and storage files
@@ -883,8 +883,9 @@ pub fn generateDefaultConfig() []const u8 {
     \\enabled = true
     \\# Port for metrics HTTP server (0 = auto: listen_port + 1)
     \\# port = 9001
-    \\# Bind address for metrics server. Loopback by default — /metrics and
-    \\# /health are unauthenticated. Set "0.0.0.0" to allow remote scraping.
+    \\# Bind address for metrics server. Loopback by default: /metrics and
+    \\# /status are unauthenticated. To let other hosts scrape them, bind another
+    \\# address and set [server] plaintext_clients = "trusted-network".
     \\# bind = "127.0.0.1"
     \\
     \\[dashboard]
@@ -1020,7 +1021,7 @@ test "load default config" {
     defer config.deinit();
 
     try std.testing.expectEqual(@as(u16, 9000), config.port);
-    try std.testing.expectEqualStrings("0.0.0.0", config.bind);
+    try std.testing.expectEqualStrings("127.0.0.1", config.bind);
     try std.testing.expectEqualStrings("~/.flo/data", config.data_dir);
     try std.testing.expectEqual(@as(u16, 0), config.shards); // 0 = auto-detect
 }

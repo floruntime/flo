@@ -12,9 +12,15 @@ docker compose up -d
 
 | Port | Service |
 |------|---------|
-| 9000 | Wire protocol (clients, SDKs, CLI) |
-| 9001 | Prometheus metrics |
+| 9000 | Wire protocol (clients, SDKs, CLI), published on this host only |
+| 9001 | Prometheus metrics and health, published on this host only |
 | 9002 | Dashboard + REST API, on the container's loopback only (see `flo.toml`) |
+
+Clients aren't authenticated yet and nothing is encrypted. The server listens
+beyond the container only because `docker-compose.yml` sets
+`FLO_PLAINTEXT_CLIENTS=trusted-network`, which says that only trusted hosts can
+reach its ports. To serve other hosts, publish on a private address and keep
+that true.
 
 ## Configuration
 

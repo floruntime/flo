@@ -440,7 +440,8 @@ pub const NodeHealth = struct {
         if (tightened > 0) try w.print(",\"data_dir_tightened\":{d}", .{tightened});
         const left_open = self.data_dir_left_open.load(.monotonic);
         if (left_open > 0) try w.print(",\"data_dir_left_open\":{d}", .{left_open});
-        try w.writeAll(",\"shards\":[");
+        // The client port has no TLS, on any address.
+        try w.writeAll(",\"clients\":\"unencrypted\",\"shards\":[");
         for (self.shards, 0..) |*s, i| {
             if (i > 0) try w.writeByte(',');
             const state = s.get();

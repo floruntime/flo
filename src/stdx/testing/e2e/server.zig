@@ -283,7 +283,7 @@ pub const ServerProcess = struct {
         /// Written to `[cluster] secret_file` when set, beside `secret` if
         /// that is set too.
         cluster_secret_file: ?[]const u8 = null,
-        /// `[server] bind` for this node; null = the server default (0.0.0.0),
+        /// `[server] bind` for this node; null = the server default (127.0.0.1),
         /// reached at 127.0.0.1 by the harness.
         bind: ?[]const u8 = null,
         /// Appended to the generated flo.toml as is.

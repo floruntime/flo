@@ -34,7 +34,7 @@ resource "aws_security_group" "flo" {
     from_port   = 22
     to_port     = 22
     protocol    = "tcp"
-    cidr_blocks = [var.allowed_cidr]
+    cidr_blocks = [var.ssh_cidr]
     description = "SSH"
   }
 
@@ -43,7 +43,7 @@ resource "aws_security_group" "flo" {
     from_port   = 9000
     to_port     = 9000
     protocol    = "tcp"
-    cidr_blocks = [var.allowed_cidr]
+    cidr_blocks = [var.clients_cidr]
     description = "Flo wire protocol"
   }
 
@@ -52,7 +52,7 @@ resource "aws_security_group" "flo" {
     from_port   = 9001
     to_port     = 9001
     protocol    = "tcp"
-    cidr_blocks = [var.allowed_cidr]
+    cidr_blocks = [var.clients_cidr]
     description = "Flo metrics"
   }
 

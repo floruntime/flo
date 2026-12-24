@@ -2,9 +2,21 @@ services:
   flo:
     image: ghcr.io/floruntime/flo:latest
     container_name: flo
+    # Flo uses io_uring, which Docker's default seccomp profile blocks; this
+    # turns that filter off for the container.
+    security_opt:
+      - seccomp=unconfined
+    environment:
+      # Says that only trusted hosts can reach the ports below; without it the
+      # server doesn't start. Clients aren't authenticated yet and nothing is
+      # encrypted: whoever reaches port 9000 can read and change everything.
+      FLO_PLAINTEXT_CLIENTS: trusted-network
     ports:
-      - "9000:9000"   # Client API (server.port)
-      - "9001:9001"   # Metrics (listen_port + 1)
+      # On this host only. To serve others, publish on a private address
+      # ("10.0.1.5:9000:9000") that only trusted hosts can reach. A bare
+      # "9000:9000" opens every interface, past most host firewalls.
+      - "127.0.0.1:9000:9000"   # Client API (server.port)
+      - "127.0.0.1:9001:9001"   # Metrics (listen_port + 1)
       # - "9500:9500" # Raft RPC (listen_port + 500, only for clustering)
     volumes:
       - flo-data:/data/flo
@@ -14,7 +26,7 @@ services:
     # `depends_on: flo: condition: service_healthy` start after that. The
     # start period allows a long replay; /health is the liveness check.
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9002/ready || exit 1"]
+      test: ["CMD-SHELL", "curl -sf http://localhost:9001/ready || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10

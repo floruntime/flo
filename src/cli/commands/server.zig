@@ -27,7 +27,7 @@ const SalvageCommand = silent_loss.SalvageCommand;
 const data_format = @import("../../node/data_format.zig");
 const membership = @import("../../raft/membership.zig");
 const RuntimeConfig = @import("../../node/runtime.zig").RuntimeConfig;
-const dashboard_config = @import("../../config/dashboard.zig");
+const listen = @import("../../config/listen.zig");
 const posix = std.posix;
 
 /// Wrapper to cast *anyopaque to *Context
@@ -108,7 +108,7 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                 .uintFlag("max-txn-bytes", 0, 0, "Most key and value bytes one KV transaction may hold, up to 1048576 (default: 262144); more costs latency")
                 .stringFlag("log-level", 'l', "", "Log level: debug, info, warn, error")
                 .stringFlag("log-format", 0, "", "Log format: text, json")
-                .stringFlag("bind", 0, "", "Address to listen on (default: 0.0.0.0)")
+                .stringFlag("bind", 0, "", "Address to listen on (default: 127.0.0.1; off loopback also set [server] plaintext_clients)")
                 .boolFlag("cluster", 0, "Start as the first member of a cluster: listen for peers, lead a group of one until others join")
                 .stringFlag("join", 'j', "", "Join existing cluster (host:port[,host:port,...])")
                 .uintFlag("node-id", 0, 0, "Node ID (0=auto-generate from hostname:port)")
@@ -505,10 +505,25 @@ fn resolveSecret(ctx: *commander.Context, config: *server_config.ServerConfig) c
     if (env_secret) |s| config.cluster.secret = try config.dupeString(s);
 }
 
-/// Whether a client bind (an IPv4 literal or "localhost") is loopback.
-fn loopbackBind(bind: []const u8) bool {
-    const ip = stdx.net.parseIp4Bind(bind) catch return false;
-    return stdx.net.isLoopback(ip);
+const CLIENT_PORT_OPEN = "the client port on {s} can be reached from other hosts. Clients aren't authenticated yet and nothing is encrypted: whoever reaches it can read and change every namespace, and whoever is on the way can read what is sent";
+const METRICS_OPEN = "the metrics listener on {s} can be reached from other hosts, and whoever reaches it can read /metrics and /status";
+const DASHBOARD_OPEN = "the dashboard on {s} can be reached from other hosts and authenticates no one: whoever reaches it can read and change every namespace";
+const DECLARED = " (plaintext_clients = \"trusted-network\" declares only trusted hosts can)";
+
+/// Refuses a bind the listener would refuse, before anything starts, and
+/// says how to allow it. `open` says what other hosts could do there.
+fn checkBind(ctx: *commander.Context, config: *const server_config.ServerConfig, comptime section: []const u8, bind: []const u8, comptime open: []const u8) commander.Error!void {
+    switch (listen.bindRule(bind, config.trusted_network)) {
+        .ok => {},
+        .invalid => return outcome.usage(ctx, section ++ " bind '{s}' isn't an IPv4 address or localhost", .{bind}),
+        .untrusted => return outcome.usage(ctx, open ++ ". If only trusted hosts can reach it, say so: plaintext_clients = \"trusted-network\" under [server], or FLO_PLAINTEXT_CLIENTS=trusted-network in the environment (docker run -e FLO_PLAINTEXT_CLIENTS=trusted-network ...). Otherwise bind 127.0.0.1", .{bind}),
+    }
+}
+
+/// A warning no log level silences: an operator who turned logging down
+/// still learns what a port exposes.
+fn warnOpen(config: *const server_config.ServerConfig, comptime fmt: []const u8, args: anytype) void {
+    if (config.log_level == .err) std.debug.print("warning: " ++ fmt ++ "\n", args) else std.log.warn(fmt, args);
 }
 
 fn runStart(ctx: *commander.Context) commander.Error!void {
@@ -626,7 +641,6 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
     if (bind_override) |b| {
         if (b.len > 0) {
             config.bind = try config.dupeString(b);
-            config.bind_set = true;
         }
     }
 
@@ -634,13 +648,11 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
     // [dashboard] enabled or by --dev, which keeps the node to itself.
     if (ctx.getBool("dev")) {
         if (config.cluster.enabled or config.cluster.seeds.len > 0) return outcome.usage(ctx, "--dev runs one node on loopback, not a cluster member; drop --dev, or drop --cluster, --join and [cluster]", .{});
-        if (!config.bind_set) {
-            config.bind = try config.dupeString("127.0.0.1");
-        } else if (!loopbackBind(config.bind)) {
+        if (!listen.isLoopback(config.bind)) {
             return outcome.usage(ctx, "--dev serves on loopback only, and the client bind is '{s}'; drop --dev, or bind 127.0.0.1", .{config.bind});
         }
-        if (config.dashboard.enabled orelse true) if (!loopbackBind(config.dashboard.bind)) return outcome.usage(ctx, "--dev serves on loopback only, and the dashboard bind is '{s}'; drop --dev, or bind it to 127.0.0.1", .{config.dashboard.bind});
-        if (config.metrics.enabled) if (!loopbackBind(config.metrics.bind)) return outcome.usage(ctx, "--dev serves on loopback only, and the metrics bind is '{s}'; drop --dev, or bind it to 127.0.0.1", .{config.metrics.bind});
+        if (config.dashboard.enabled orelse true) if (!listen.isLoopback(config.dashboard.bind)) return outcome.usage(ctx, "--dev serves on loopback only, and the dashboard bind is '{s}'; drop --dev, or bind it to 127.0.0.1", .{config.dashboard.bind});
+        if (config.metrics.enabled) if (!listen.isLoopback(config.metrics.bind)) return outcome.usage(ctx, "--dev serves on loopback only, and the metrics bind is '{s}'; drop --dev, or bind it to 127.0.0.1", .{config.metrics.bind});
         config.dev = true;
     }
     if (dashboard_port_override != null and !(config.dashboard.enabled orelse config.dev)) {
@@ -652,15 +664,12 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
         if (!server_config.isTrustedNetwork(v)) return outcome.usage(ctx, "FLO_PLAINTEXT_CLIENTS is \"{s}\"; the one value is \"trusted-network\", saying only trusted hosts can reach this node", .{v});
         config.trusted_network = true;
     };
-    // The dashboard serves the same data as the client port to anyone who
-    // reaches it. Off loopback it needs the operator's word that only
-    // trusted hosts can.
+    // Nothing off loopback without the operator's word that only trusted
+    // hosts are there: each listener serves whoever reaches it.
     const dashboard_on = config.dashboard.enabled orelse config.dev;
-    if (dashboard_on) switch (dashboard_config.bindRule(config.dashboard.bind, config.trusted_network)) {
-        .ok => {},
-        .invalid => return outcome.usage(ctx, "[dashboard] bind '{s}' isn't an IPv4 address or localhost", .{config.dashboard.bind}),
-        .untrusted => return outcome.usage(ctx, "the dashboard on {s} authenticates no one, and [server] plaintext_clients isn't \"trusted-network\": whoever reaches it can read and change every namespace. Bind it to 127.0.0.1, or add plaintext_clients = \"trusted-network\" under [server] if only trusted hosts can reach this node. That setting gates the dashboard's bind only; the client port isn't gated yet", .{config.dashboard.bind}),
-    };
+    try checkBind(ctx, &config, "[server]", config.bind, CLIENT_PORT_OPEN);
+    if (config.metrics.enabled) try checkBind(ctx, &config, "[metrics]", config.metrics.bind, METRICS_OPEN);
+    if (dashboard_on) try checkBind(ctx, &config, "[dashboard]", config.dashboard.bind, DASHBOARD_OPEN);
 
     // Apply log configuration
     stdx.log.configure(.{
@@ -679,16 +688,11 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
     if (config.dashboard.enabled == null and !config.dev) {
         std.log.info("dashboard off: it authenticates no one yet; [dashboard] enabled = true or --dev turns it on", .{});
     } else if (dashboard_on) {
-        const declared: []const u8 = if (loopbackBind(config.dashboard.bind)) "" else " (plaintext_clients = \"trusted-network\" declares only trusted hosts can; it gates the dashboard's bind only, not yet the client port)";
-        const fmt = "the dashboard on {s} authenticates no one: whoever reaches it can read and change every namespace{s}";
-        // Not silenced by the log level: an operator who turned logging
-        // down still learns what the port exposes.
-        if (config.log_level == .err) {
-            std.debug.print("warning: " ++ fmt ++ "\n", .{ config.dashboard.bind, declared });
-        } else {
-            std.log.warn(fmt, .{ config.dashboard.bind, declared });
-        }
+        const declared: []const u8 = if (listen.isLoopback(config.dashboard.bind)) "" else DECLARED;
+        warnOpen(&config, "the dashboard on {s} authenticates no one: whoever reaches it can read and change every namespace{s}", .{ config.dashboard.bind, declared });
     }
+    if (!listen.isLoopback(config.bind)) warnOpen(&config, "the client port on {s} authenticates no one yet and encrypts nothing: whoever reaches it can read and change every namespace{s}", .{ config.bind, DECLARED });
+    if (config.metrics.enabled and !listen.isLoopback(config.metrics.bind)) warnOpen(&config, "the metrics listener on {s} authenticates no one: whoever reaches it can read /metrics and /status{s}", .{ config.metrics.bind, DECLARED });
 
     // Expand ~ in data_dir path
     const expanded_data_dir = expandTilde(allocator, config.data_dir) catch |err| {

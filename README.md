@@ -72,16 +72,29 @@ CPU (any x86-64 since about 2009) or ARMv8 with the CRC extension.
 flo server start
 ```
 
-Flo starts on port `9000` (client API) and `9001` (metrics). The dashboard
-(`9002`) authenticates no one yet, so it is off unless you ask for it:
-`flo server start --dev` runs one node on loopback with the dashboard on, or
-set `enabled = true` under `[dashboard]`.
+Flo starts on port `9000` (client API) and `9001` (metrics), for this host only:
+clients aren't authenticated yet and nothing is encrypted. To serve other hosts,
+see [Configuration](#configuration). The dashboard (`9002`) authenticates no one
+either, so it is off unless you ask for it: `flo server start --dev` runs one
+node on loopback with the dashboard on, or set `enabled = true` under
+`[dashboard]`.
 
 ### Docker
 
 ```bash
-docker run -p 9000:9000 -p 9001:9001 ghcr.io/floruntime/flo:latest
+docker run --security-opt seccomp=unconfined \
+  -e FLO_PLAINTEXT_CLIENTS=trusted-network \
+  -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 ghcr.io/floruntime/flo:latest
 ```
+
+Flo uses io_uring, which Docker's default seccomp profile blocks;
+`seccomp=unconfined` turns that filter off for this container.
+
+`FLO_PLAINTEXT_CLIENTS=trusted-network` says that only trusted hosts can reach
+these ports: here, this host and its containers. Without it the container stops
+and says so. To serve other hosts on purpose, publish on a private address that
+only trusted hosts can reach (`-p 10.0.1.5:9000:9000`); a bare `-p 9000:9000`
+opens every address of the host, often past its firewall.
 
 The image keeps the dashboard on the container's loopback: it authenticates
 no one yet.
@@ -92,9 +105,13 @@ Or with Docker Compose:
 services:
   flo:
     image: ghcr.io/floruntime/flo:latest
+    environment:
+      FLO_PLAINTEXT_CLIENTS: trusted-network   # only trusted hosts reach the ports
+    security_opt:
+      - seccomp=unconfined   # Docker's default profile blocks io_uring
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - flo-data:/data/flo
     restart: unless-stopped
@@ -417,7 +434,8 @@ Flo is configured via `flo.toml`:
 ```toml
 [server]
 port = 9000
-bind = "0.0.0.0"
+bind = "127.0.0.1"    # this host only. Any other address also needs the next line
+# plaintext_clients = "trusted-network"   # says only trusted hosts reach this node
 data_dir = "/data/flo"
 shards = 0            # 0 = auto-detect CPU count
 
@@ -434,15 +452,20 @@ enabled = true
 [dashboard]
 enabled = true        # off unless set, or the server starts with --dev
 # bind = "127.0.0.1"   # loopback by default: the dashboard authenticates no one yet.
-                       # Off loopback it needs plaintext_clients = "trusted-network"
-                       # under [server], which gates only this bind, not yet the client port.
+                       # Off loopback it needs plaintext_clients too.
 # hosts = "flo.example.internal, 10.0.1.5"   # names/addresses you browse to it by (besides localhost)
 ```
 
-The server takes its settings from `flo.toml` and its flags. The one
-environment variable it reads is `FLO_CLUSTER_SECRET`, the cluster's shared
-secret. The CLI reads `FLO_ENDPOINT`, `FLO_PORT` and `FLO_NAMESPACE` when
-`--endpoint`, `--port` or `--namespace` isn't given.
+Clients aren't authenticated yet and nothing is encrypted: whoever reaches the
+client port can read and change every namespace. So the client port, metrics and
+the dashboard listen beyond this host only with `plaintext_clients =
+"trusted-network"`. Set it only on a network where you trust every host.
+
+The server takes its settings from `flo.toml` and its flags. A few can come
+from the environment instead, such as `FLO_CLUSTER_SECRET`, the cluster's shared
+secret, and `FLO_PLAINTEXT_CLIENTS`, the same as `plaintext_clients`. The CLI
+reads `FLO_ENDPOINT`, `FLO_PORT` and `FLO_NAMESPACE` when `--endpoint`,
+`--port` or `--namespace` isn't given.
 
 ## Module Structure
 
