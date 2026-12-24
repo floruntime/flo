@@ -1548,6 +1548,44 @@ test "durable log: a disk timer opened inside another does nothing, so the time 
     try testing.expect(!dl.disk_timing);
 }
 
+test "durable log: creating a segment, writing its mark and sealing it each count their disk time, also when they fail" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+
+    // One at a time, not in a flush: there the entries' own write and sync
+    // count too, and would hide one of these that didn't.
+    const Call = enum { create_fails, create, mark, seal_fails, seal };
+    for (std.enums.values(Call)) |call| {
+        errdefer std.debug.print("call: {s}\n", .{@tagName(call)});
+        const from = stdx.time.monotonicNs();
+        const before = dl.disk_ns;
+        switch (call) {
+            .create_fails => {
+                dl.test_create_stop = .full;
+                defer dl.test_create_stop = null;
+                try testing.expectError(error.NoSpaceLeft, dl.createActive(1, 1));
+            },
+            .create => try dl.createActive(1, 1),
+            .mark => try dl.writeMark(&dl.active.?),
+            .seal_fails => {
+                dl.test_seal_error = error.InputOutput;
+                defer dl.test_seal_error = null;
+                try testing.expectError(error.InputOutput, dl.sealActive());
+            },
+            .seal => try dl.sealActive(),
+        }
+        const counted = dl.disk_ns - before;
+        try testing.expect(counted > 0);
+        try testing.expect(counted <= stdx.time.monotonicNs() - from);
+        try testing.expect(!dl.disk_timing);
+    }
+    try testing.expect(dl.active == null);
+}
+
 test "durable log: watermark is the highest commit index any segment was sealed under" {
     var td = try TestDir.init();
     defer td.deinit();
