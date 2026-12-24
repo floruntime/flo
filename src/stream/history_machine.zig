@@ -625,14 +625,15 @@ fn liveCharge(comptime F: type, view: *View, h: Head) ApplyError!u64 {
 /// owner's name, under a key of fixed parts and the run's id.
 pub fn endedRowCharge(owner: []const u8, run: []const u8) u64 {
     const key_len = 4 + 1 + 8 + 8 + 2 + run.len + 8;
-    return run_share.recordCharge(key_len, rowFixed() + owner.len);
+    return run_share.recordCharge(key_len, ROW_FIXED + owner.len);
 }
 
 /// A row's encoded bytes besides its owner's name.
-fn rowFixed() usize {
+const ROW_FIXED: usize = blk: {
+    @setEvalBranchQuota(1_000_000);
     var buf: [Row.max_size]u8 = undefined;
-    return (Row.encodeInto(&buf, row("")) catch unreachable).len;
-}
+    break :blk (Row.encodeInto(&buf, row("")) catch unreachable).len;
+};
 
 /// What lost folds and drops left, per namespace, as `store` holds the
 /// rows: what `leftIn` charged them. For the VOPR's rule.

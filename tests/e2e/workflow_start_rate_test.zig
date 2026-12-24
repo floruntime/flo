@@ -254,6 +254,59 @@ test "e2e/workflow_start_rate: on 12 shards a trigger over the rate is held, not
     try testing.expectEqual(@as(usize, EVENTS), try runsOf(ctx, "fed"));
 }
 
+test "e2e/workflow_start_rate: ten triggers over the rate take turns: a long backlog doesn't hold the short ones, and every event starts one run" {
+    for ([_]u8{ 1, SHARDS }) |shards| {
+        var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{
+            .shards = shards,
+            .extra_config = "[workflows]\nstart_rate = 10\nstart_burst = 1\n",
+        } });
+        defer ctx.deinit();
+        const TRIGGERS = 10;
+        const LONG = 60;
+        const SHORT = 4;
+        // The backlogs are there before the triggers.
+        for (0..TRIGGERS) |i| {
+            var nb: [16]u8 = undefined;
+            const stream = try std.fmt.bufPrint(&nb, "feed{d}", .{i});
+            for (0..if (i == 0) LONG else SHORT) |_| try ctx.exec(&.{ "stream", "append", stream, "{}" });
+        }
+        var conn: Conn = .{ .fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 2000) };
+        defer _ = std.c.close(conn.fd);
+        for (0..TRIGGERS) |i| {
+            var nb: [16]u8 = undefined;
+            var db: [512]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "fed{d}", .{i});
+            try conn.send(i + 1, .workflow_create, name, try std.fmt.bufPrint(&db, "{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"trigger\":{{\"stream\":\"feed{d}\"}},\"start\":{{\"wait_for_signal\":{{\"type\":\"never\"}},\"transitions\":{{\"success\":\"flo.Completed\"}}}}}}", .{ name, i }));
+        }
+        var created: [TRIGGERS]Answer = undefined;
+        try conn.collect(&created);
+        for (created) |c| try testing.expectEqual(proto.StatusCode.ok, c.status);
+
+        // The long one read first, so it is never overstated.
+        const deadline = stdx.time.monotonicMs() + 60_000;
+        var long: usize = 0;
+        while (true) {
+            try testing.expect(stdx.time.monotonicMs() < deadline);
+            long = try runsOf(ctx, "fed0");
+            var short: usize = 0;
+            for (1..TRIGGERS) |i| {
+                var nb: [16]u8 = undefined;
+                short += try runsOf(ctx, try std.fmt.bufPrint(&nb, "fed{d}", .{i}));
+            }
+            if (short == (TRIGGERS - 1) * SHORT) break;
+            stdx.time.sleep(100 * std.time.ns_per_ms);
+        }
+        // On one shard all ten share one rate: the others were done while
+        // most of the long backlog still waited.
+        if (shards == 1) try testing.expect(long < LONG / 2);
+        while (long < LONG and stdx.time.monotonicMs() < deadline) : (stdx.time.sleep(250 * std.time.ns_per_ms)) long = try runsOf(ctx, "fed0");
+        try testing.expectEqual(@as(usize, LONG), long);
+        // And no more: none started twice.
+        stdx.time.sleep(1500 * std.time.ns_per_ms);
+        try testing.expectEqual(@as(usize, LONG), try runsOf(ctx, "fed0"));
+    }
+}
+
 const KIDS = 6;
 
 const KID =
@@ -303,4 +356,58 @@ test "e2e/workflow_start_rate: a parent's children over the rate are held, not r
     try testing.expect(took >= 2500);
     // Each child started once.
     try testing.expectEqual(@as(usize, KIDS), try runsOf(ctx, "kid"));
+}
+
+test "e2e/workflow_start_rate: with sync durability, a server killed while its trigger is part way through a large append goes on where its last start left off, in full batches" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{
+        .durability = .sync,
+        .extra_config = "[workflows]\nstart_rate = 5\nstart_burst = 1\n",
+    } });
+    defer ctx.deinit();
+    const EVENTS = 40;
+    const BATCH = 3;
+    {
+        // All in one append, there before the trigger: no batch ends with it
+        // but the last.
+        var blob: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer blob.deinit();
+        const w = &blob.writer;
+        try w.writeInt(u32, EVENTS, .little);
+        for (0..EVENTS) |_| {
+            try w.writeInt(u32, 2, .little);
+            try w.writeAll("{}");
+            try w.writeInt(u16, 0, .little);
+        }
+        var conn: Conn = .{ .fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 2000) };
+        defer _ = std.c.close(conn.fd);
+        try conn.send(1, .stream_append, "many", blob.written());
+        try conn.send(2, .workflow_create, "thirds", std.fmt.comptimePrint(
+            \\{{"kind":"Workflow","name":"thirds","version":"1.0.0","trigger":{{"stream":"many","batch_size":{d}}},
+            \\"start":{{"wait_for_signal":{{"type":"never"}},"transitions":{{"success":"flo.Completed"}}}}}}
+        , .{BATCH}));
+        var answers: [2]Answer = undefined;
+        try conn.collect(&answers);
+        for (answers) |a| try testing.expectEqual(proto.StatusCode.ok, a.status);
+    }
+    // One run of each three events, and one of the last: a batch lost at a
+    // kill, or run again, would leave another number.
+    const RUNS = (EVENTS + BATCH - 1) / BATCH;
+    const deadline = stdx.time.monotonicMs() + 60_000;
+    for ([_]usize{ 3, 7 }) |at| {
+        while (try runsOf(ctx, "thirds") < at) {
+            try testing.expect(stdx.time.monotonicMs() < deadline);
+            stdx.time.sleep(50 * std.time.ns_per_ms);
+        }
+        ctx.server.kill();
+        try ctx.restartServer();
+        const n = try runsOf(ctx, "thirds");
+        // None that was seen is lost, and it wasn't done yet.
+        try testing.expect(n >= at and n < RUNS);
+    }
+    while (try runsOf(ctx, "thirds") < RUNS) {
+        try testing.expect(stdx.time.monotonicMs() < deadline);
+        stdx.time.sleep(100 * std.time.ns_per_ms);
+    }
+    stdx.time.sleep(1500 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(usize, RUNS), try runsOf(ctx, "thirds"));
 }

@@ -81,6 +81,7 @@ const metrics_registry = @import("../metrics/registry.zig");
 const GaveUp = metrics_registry.WorkflowMetrics.GaveUp;
 const pacing = @import("pacing.zig");
 const start_rate = @import("start_rate.zig");
+const start_line = @import("start_line.zig");
 const children_mod = runs_machine;
 const contract_view = @import("../contract/view.zig");
 const run_id_mod = @import("../node/run_id.zig");
@@ -214,8 +215,37 @@ pub const WorkflowHandler = struct {
     rate_ready_ms: i64 = 0,
     rate_shard: start_rate.Shard = start_rate.Shard.init(0),
     rate_ns: std.AutoHashMapUnmanaged(u32, start_rate.Ns) = .empty,
-    /// Until when the rate holds each namespace's child starts here, by id.
-    child_rate_until: std.AutoHashMapUnmanaged(u32, i64) = .empty,
+    /// Who starts next in each namespace with more to start than may start
+    /// now, by id (`start_line.zig`); and the number the last source to join
+    /// one took. Leader memory, begun again with the rate's (`rateBegin`).
+    lines: std.AutoHashMapUnmanaged(u32, start_line.Line) = .empty,
+    line_ids: u64 = 0,
+    /// The pass over the lines (`serveStarts`), and the namespaces it goes
+    /// round, by id.
+    line_pass: u64 = 0,
+    /// The namespace the next pass begins at, or the first past it.
+    line_from: ?u32 = null,
+    /// The shard's bucket, or a share of it, held a start since the pass
+    /// began.
+    line_shard_held: bool = false,
+    /// What the lines proposed and hasn't applied, in entries (`passRoom`).
+    /// When a start stopped for that, for a full log or for a bound they will
+    /// fill, `lines_stopped` is where the log was applied through: the next
+    /// pass goes on once more has.
+    lines_flying: u64 = 0,
+    lines_stopped: ?u64 = null,
+    line_order: std.ArrayListUnmanaged(u32) = .empty,
+    /// The last namespace found with parent records: the next look goes on
+    /// past it.
+    line_scan: ?u32 = null,
+    /// The namespace the next pass's looks at parent records begin at, or the
+    /// first past it.
+    looks_from: u32 = 0,
+    /// The pass that last gave up the asks past their deadline (`pageRoom`).
+    asks_freed: ?u64 = null,
+    /// What the pages the triggers' lines keep, and those asked for, may
+    /// take of memory, over all of them (`PAGES_MAX`).
+    page_bytes: usize = 0,
     /// The wait of the last start the rate held, for its caller to keep.
     rate_wait_ms: ?i64 = null,
     /// What held the start `rate_wait_ms` was last set for.
@@ -223,10 +253,6 @@ pub const WorkflowHandler = struct {
     /// The earliest a source the rate holds may start again: the loop
     /// sleeps no later (`nextStepDueInMs`). On `triggerNowMs`.
     rate_wake_ms: ?i64 = null,
-    /// Where the schedules' and the triggers' passes begin: past the first
-    /// the rate held last pass, so the same one isn't always first.
-    schedule_cursor: u32 = 0,
-    trigger_cursor: u32 = 0,
     /// The clock a test sets; the wall clock otherwise.
     test_now_ms: ?i64 = null,
     /// When a run's timer or signal deadline is due, earliest first, keys
@@ -295,8 +321,6 @@ pub const WorkflowHandler = struct {
     /// new term starts it empty.
     child_starting: std.StringHashMapUnmanaged(u64) = .empty,
     child_starting_term: u64 = 0,
-    /// Where the next pass over parent records resumes.
-    child_scan_after: std.ArrayListUnmanaged(u8) = .empty,
     /// The schedules and triggers this shard last counted held.
     memory_held: u64 = 0,
     /// The same for the namespace's run-history quota.
@@ -646,14 +670,38 @@ pub const WorkflowHandler = struct {
         /// read or the logged place has said; a read of one made since
         /// starts the cursor over.
         stream_made_ns: ?u64 = null,
-        /// Held by the start rate until then (`triggerNowMs`), its cursor
-        /// where it is; polled then whatever its poll interval.
-        rate_until_ms: ?i64 = null,
-        /// The read in flight's limit, when the start rate set it. A page
-        /// that fills it may have events behind it, so the trigger reads
-        /// again as soon as it may, not at its poll interval: else a
-        /// trigger the rate caps at one event a read drains one a poll.
-        rate_cap: ?usize = null,
+        /// Its place in its namespace's line, 0 for none.
+        line_id: u64 = 0,
+        /// Where its last read stopped inside an append of its stream here.
+        read_at: ?@import("../stream/handler.zig").StreamHandler.InAppend = null,
+        /// The page read for it and not all started from yet; and what of
+        /// `page_bytes` that, or the one asked for, holds.
+        page: ?KeptPage = null,
+        page_charge: usize = 0,
+        /// Its last page didn't stand: tried again once, then at its poll
+        /// interval, so one that never does can't spin.
+        dropped: bool = false,
+        /// An append's wake came while its page was asked for or kept: the
+        /// page may not hold it, so the stream is read again after it.
+        look_again: bool = false,
+        /// Held at a bound when last judged (`triggerHeld`): its page may go
+        /// to a trigger that can start.
+        at_bound: bool = false,
+    };
+
+    /// A page the owner of a trigger's stream sent, spent over its turns.
+    const KeptPage = struct {
+        /// Its records, owned, and how far they are spent: `left` from `at`.
+        items: []u8,
+        at: usize = 0,
+        left: u32,
+        /// Where the trigger's cursor is while this page goes on from it.
+        mark: StreamID,
+        /// Where the whole page reaches, and whether the stream holds more.
+        last: StreamID,
+        more: bool,
+        ns: NamespaceId,
+        made: u64,
     };
 
     /// The stream a trigger's read read: its namespace, its made stamp and
@@ -803,9 +851,11 @@ pub const WorkflowHandler = struct {
         hold: MemoryHold = .{},
         quota_hold: QuotaHold = .{},
         share_hold: ShareHold = .{},
-        /// Held by the start rate until then (`triggerNowMs`): the slot
-        /// fires once, late, as one held at the share does.
-        rate_until_ms: ?i64 = null,
+        /// Its place in its namespace's line, 0 for none, and the slot it
+        /// waits there to fire: one that comes due meanwhile takes its
+        /// place, and fires once, late.
+        line_id: u64 = 0,
+        waiting_ms: i64 = 0,
     };
 
     const Timer = struct { at_ms: i64, ns_key: []const u8 };
@@ -857,7 +907,6 @@ pub const WorkflowHandler = struct {
         self.calls_sweep_after.deinit(self.allocator);
         self.freeChildStarting();
         self.child_starting.deinit(self.allocator);
-        self.child_scan_after.deinit(self.allocator);
         self.own_store.deinit();
         self.def_scratch.deinit();
         self.walk_after.deinit(self.allocator);
@@ -892,7 +941,9 @@ pub const WorkflowHandler = struct {
         self.paced.deinit(self.allocator);
         self.paced_runs.deinit(self.allocator);
         self.rate_ns.deinit(self.allocator);
-        self.child_rate_until.deinit(self.allocator);
+        self.clearLines();
+        self.lines.deinit(self.allocator);
+        self.line_order.deinit(self.allocator);
         self.clearHeld();
         self.held.deinit(self.allocator);
         self.held_by.deinit(self.allocator);
@@ -1106,9 +1157,12 @@ pub const WorkflowHandler = struct {
         self.allocator.free(state.workflow_name_owned);
         self.allocator.free(state.stream_name_owned);
         if (state.stream_namespace_owned) |n| self.allocator.free(n);
+        self.leaveLine(state);
+        self.releasePage(state);
     }
 
     fn freeScheduleState(self: *WorkflowHandler, state: *ScheduleState) void {
+        self.leaveLine(state);
         self.allocator.free(state.workflow_name_owned);
         if (state.input_owned) |inp| self.allocator.free(inp);
     }
@@ -1707,14 +1761,11 @@ pub const WorkflowHandler = struct {
         // Saturating: a timer's time is a logged value, and arithmetic on one
         // must never trap.
         const in: ?i64 = if (at) |a| a -| self.nowMs() else null;
+        // Lines stopped for what isn't applied yet go on once more has.
+        if (self.lines_stopped) |applied| if (shard.raft_node.last_applied > applied) return 0;
         // A source the start rate holds wakes when its bucket refills: a
         // time on the monotonic clock, so its span is taken on that clock.
-        // Held children keep their own: the shared wake is taken by the
-        // trigger pass, which may run before their scan.
-        var rate_at = self.rate_wake_ms;
-        var held = self.child_rate_until.valueIterator();
-        while (held.next()) |u| rate_at = if (rate_at) |r| @min(r, u.*) else u.*;
-        const rate_in: ?i64 = if (rate_at) |w| w -| self.triggerNowMs() else null;
+        const rate_in: ?i64 = if (self.rate_wake_ms) |w| w -| self.triggerNowMs() else null;
         if (in) |a| return if (rate_in) |r| @min(a, r) else a;
         return rate_in;
     }
@@ -3624,76 +3675,117 @@ pub const WorkflowHandler = struct {
         self.child_starting.clearRetainingCapacity();
     }
 
-    /// This shard's leader starts each child a parent asked it for
-    /// (`workflow.parents`, pending) from its own thread, with the run id
-    /// and version the parent's call chose; one with no such workflow or
-    /// version is refused. A start proposed isn't proposed again while it
-    /// may yet apply. A pass looks at `CHILD_SCAN_MAX` records past where
-    /// the last stopped, so many running children don't slow every tick.
-    fn startChildren(self: *WorkflowHandler, shard: *Shard) void {
-        const raft = shard.raft_node;
-        if (!raft.leaderReady()) return;
-        if (self.child_starting_term != raft.current_term) {
-            self.freeChildStarting();
-            self.child_starting_term = raft.current_term;
-        }
-        const store = &shard.defaultPartition().store;
-        // Namespaces the start rate held whose wait is over start again.
-        const now = self.triggerNowMs();
-        var held = self.child_rate_until.iterator();
-        while (held.next()) |h| if (now >= h.value_ptr.*) self.child_rate_until.removeByPtr(h.key_ptr);
-        var it = if (self.child_scan_after.items.len > 0) store.rangeAfter(children_mod.Parents.ID, "", self.child_scan_after.items) else store.range(children_mod.Parents.ID, "");
-        var looked: usize = 0;
-        var at_end = true;
-        while (it.next()) |rec| {
-            if (looked == CHILD_SCAN_MAX) {
-                at_end = false;
+    /// The namespaces with parent records get a line, if they have none:
+    /// looked for past the last one found, over each one's records in one
+    /// step. Returns how many records it looked at.
+    fn findChildren(self: *WorkflowHandler, store: *Store) usize {
+        var hops: usize = 0;
+        var past: [KEY_PREFIX + ae.MAX_RUN_ID + 1]u8 = @splat(0xff);
+        while (hops < CHILD_SCAN_MAX / 2) {
+            if (self.line_scan) |ns| past[0..KEY_PREFIX].* = NamespaceId.of(ns).bytes();
+            var it = if (self.line_scan == null) store.range(children_mod.Parents.ID, "") else store.rangeAfter(children_mod.Parents.ID, "", &past);
+            const rec = it.next() orelse {
+                self.line_scan = null;
                 break;
-            }
-            looked += 1;
-            const k = rec.key();
-            // A namespace the start rate holds: on past all its records,
-            // not each read again.
-            if (k.len >= 4) if (self.child_rate_until.contains(std.mem.readInt(u32, k[0..4], .big))) {
-                var past: [4 + ae.MAX_RUN_ID + 1]u8 = @splat(0xff);
-                @memcpy(past[0..4], k[0..4]);
-                self.child_scan_after.clearRetainingCapacity();
-                self.child_scan_after.appendSlice(self.allocator, &past) catch {};
-                it = store.rangeAfter(children_mod.Parents.ID, "", self.child_scan_after.items);
-                continue;
             };
-            self.child_scan_after.clearRetainingCapacity();
-            self.child_scan_after.appendSlice(self.allocator, k) catch {};
+            hops += 1;
+            if (rec.key().len <= KEY_PREFIX) break;
+            const ns = keyNamespace(rec.key()).int();
+            self.line_scan = ns;
+            const gop = self.lines.getOrPut(self.allocator, ns) catch break;
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            gop.value_ptr.children = true;
+        }
+        return hops;
+    }
+
+    /// Whether a child of `ns` waits for its start, found within what this
+    /// pass may look at: its key is kept (`Line.child_at`) until it starts,
+    /// so a namespace the rate holds reads no more of its records. One
+    /// started or refused isn't again while that may yet apply.
+    fn childReady(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId, l: *start_line.Line) bool {
+        if (l.child_ready) return true;
+        const store = &shard.defaultPartition().store;
+        const prefix = ns.bytes();
+        const from_start = l.child_at.items.len == 0;
+        var it = if (from_start) store.range(children_mod.Parents.ID, &prefix) else store.rangeAfter(children_mod.Parents.ID, &prefix, l.child_at.items);
+        var any = false;
+        while (l.looks > 0) {
+            const rec = it.next() orelse {
+                // All looked at: from the first again next pass.
+                if (from_start and !any) l.children = false;
+                l.child_at.clearRetainingCapacity();
+                l.looks = 0;
+                return false;
+            };
+            any = true;
+            l.looks -= 1;
+            const k = rec.key();
+            l.child_at.clearRetainingCapacity();
+            l.child_at.appendSlice(self.allocator, k) catch {
+                l.looks = 0;
+                return false;
+            };
             const p = (children_mod.Parents.Value.decode(rec.value) catch continue).v;
             if (p.state != .pending) {
                 if (self.child_starting.fetchRemove(k)) |kv| self.allocator.free(kv.key);
                 continue;
             }
-            if (self.child_starting.get(k)) |index| if (raft.last_applied < index) continue;
-            if (k.len <= 4) continue;
-            const ns: NamespaceId = .of(std.mem.readInt(u32, k[0..4], .big));
-            const run_id = k[4..];
-            const proposed = self.startChild(shard, ns, run_id, p) catch {
-                // Held by the start rate: this namespace's children wait
-                // until its bucket refills, their records pending.
-                if (self.takeRateWait()) |u| self.child_rate_until.put(self.allocator, ns.int(), u) catch {};
-                continue;
-            };
-            const gop = self.child_starting.getOrPut(self.allocator, k) catch continue;
-            if (!gop.found_existing) gop.key_ptr.* = self.allocator.dupe(u8, k) catch {
-                self.child_starting.removeByPtr(gop.key_ptr);
-                continue;
-            };
-            gop.value_ptr.* = proposed.index;
+            if (self.child_starting.get(k)) |index| if (shard.raft_node.last_applied < index) continue;
+            if (k.len <= KEY_PREFIX) continue;
+            l.child_ready = true;
+            return true;
         }
-        if (at_end) self.child_scan_after.clearRetainingCapacity();
+        return false;
+    }
+
+    /// This shard's leader starts the child a parent asked it for
+    /// (`workflow.parents`, pending) from its own thread, with the run id
+    /// and version the parent's call chose; one with no such workflow or
+    /// version, or no room, is refused and its parent told, never passed
+    /// over: a parent not told would wait for good.
+    fn startNextChild(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId, l: *start_line.Line) enum { started, passed, rate, full } {
+        const k = l.child_at.items;
+        const asked = (self.defsRead().get(children_mod.Parents, k) catch null) orelse {
+            l.child_ready = false;
+            return .passed;
+        };
+        const p = asked.v;
+        if (p.state != .pending) {
+            l.child_ready = false;
+            return .passed;
+        }
+        const got = self.startChild(shard, ns, k[KEY_PREFIX..], p) catch |err| switch (err) {
+            // Its record stays pending, and it stays next.
+            error.StartRate => {
+                l.wait_ms = self.takeRateWait();
+                return .rate;
+            },
+            error.NotLeader, error.WritesStopped, error.Halted => return .full,
+            else => {
+                if (logRoom(shard) == 0) return .full;
+                // Its parent's outbox is full, say: the others go on.
+                l.child_ready = false;
+                return .passed;
+            },
+        };
+        l.child_ready = false;
+        if (!got.started) self.noteFlying(shard, l, 1, 0, 0) else self.noteFlying(shard, l, 1, runs_machine.startReserve(ns, k[KEY_PREFIX..], p.workflow, p.version, ""), historyReserve(p.workflow.len));
+        const gop = self.child_starting.getOrPut(self.allocator, k) catch return if (got.started) .started else .passed;
+        if (!gop.found_existing) gop.key_ptr.* = self.allocator.dupe(u8, k) catch {
+            self.child_starting.removeByPtr(gop.key_ptr);
+            return if (got.started) .started else .passed;
+        };
+        gop.value_ptr.* = got.index;
+        return if (got.started) .started else .passed;
     }
 
     /// A child's start, as its parent asked: the workflow and version this
     /// shard holds; or a refusal when it holds no such workflow, or not that
     /// version, or a run already holds the child's id, or the shard is at
     /// its memory share.
-    fn startChild(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId, run_id: []const u8, p: children_mod.Parent.Value) !persistence_mod.ProposeResult {
+    /// With whether it was started, not refused.
+    fn startChild(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId, run_id: []const u8, p: children_mod.Parent.Value) !struct { index: u64, started: bool } {
         const def_key = self.nsKey(ns, p.workflow) orelse return error.OutOfMemory;
         defer self.allocator.free(def_key);
         const def = self.defOf(def_key);
@@ -3720,9 +3812,9 @@ pub const WorkflowHandler = struct {
             const why: ?[]const u8 = if (quota) |o| hq.why(&wb, ns, shard.id, o) else if (share) |o| run_share.why(&wb, shard.id, o) else null;
             var buf: [ae.ChildRefuse.max_size]u8 = undefined;
             const payload = try ae.ChildRefuse.encodeInto(&buf, .{ .ns = ns.int(), .run = run_id, .answer = a, .why = why });
-            return shard.raft_node.propose(.child_refuse, entry_mod.Flags.NONE, payload);
+            return .{ .index = (try shard.raft_node.propose(.child_refuse, entry_mod.Flags.NONE, payload)).index, .started = false };
         }
-        return self.proposeStart(shard, ns, run_id, p.workflow, if (p.version.len > 0) p.version else "latest", p.input, null, "child_started", null);
+        return .{ .index = (try self.proposeStart(shard, ns, run_id, p.workflow, if (p.version.len > 0) p.version else "latest", p.input, null, "child_started", null)).index, .started = true };
     }
 
     /// How often a leader looks for calls whose workflow run has ended, and
@@ -3831,7 +3923,9 @@ pub const WorkflowHandler = struct {
     /// `checkPendingActions` at `now_ms`: a seam so tests needn't sleep.
     fn checkPendingActionsAt(self: *WorkflowHandler, shard: *Shard, now_ms: i64) void {
         self.sweepCalls(shard, now_ms);
-        self.startChildren(shard);
+        // Between ticks' producers too, so a child started in one step pass
+        // takes its first step in the next.
+        self.serveStarts(shard, false);
         if (shard.raft_node.role != .leader) return;
         self.releaseHeld(shard, now_ms);
 
@@ -5066,121 +5160,106 @@ pub const WorkflowHandler = struct {
         return schedule.anchor_ms + k * schedule.interval_ms;
     }
 
-    /// Start a run for each schedule whose latest slot hasn't fired. Slots
-    /// missed while no leader was ready fire once, as the latest one: a
-    /// failover or restart neither bursts nor skips. A leader whose clock
+    /// A trigger or schedule joins the back of its namespace's line, unless
+    /// it is in it. Out of memory, it joins on a later tick.
+    fn joinLine(self: *WorkflowHandler, kind: start_line.Kind, state: anytype, key: []const u8) void {
+        if (state.line_id != 0) return;
+        const gop = self.lines.getOrPut(self.allocator, state.ns.int()) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.join(self.allocator, kind, self.line_ids + 1, key) catch return;
+        self.line_ids += 1;
+        state.line_id = self.line_ids;
+    }
+
+    /// A trigger or schedule about to go leaves its line.
+    fn leaveLine(self: *WorkflowHandler, state: anytype) void {
+        defer state.line_id = 0;
+        if (state.line_id == 0) return;
+        const l = self.lines.getPtr(state.ns.int()) orelse return;
+        if (l.find(state.line_id)) |s| l.leave(self.allocator, s);
+    }
+
+    /// Every line gone, with the pages kept for them.
+    fn clearLines(self: *WorkflowHandler) void {
+        var tit = self.stream_triggers.valueIterator();
+        while (tit.next()) |t| {
+            t.line_id = 0;
+            t.read_seq = 0;
+            t.dropped = false;
+            t.look_again = false;
+            self.releasePage(t);
+        }
+        var sit = self.schedules.valueIterator();
+        while (sit.next()) |s| s.line_id = 0;
+        var lit = self.lines.valueIterator();
+        while (lit.next()) |l| l.deinit(self.allocator);
+        self.lines.clearRetainingCapacity();
+        self.line_scan = null;
+        self.looks_from = 0;
+        self.asks_freed = null;
+        self.line_from = null;
+        self.lines_flying = 0;
+        self.lines_stopped = null;
+        self.rate_wake_ms = null;
+    }
+
+    /// The latest slot of `schedule` due at `now_ms` with no start yet, as
+    /// applied and as this leader proposed in `term`.
+    fn slotToFire(schedule: *ScheduleState, term: u64, now_ms: i64) ?i64 {
+        const slot = dueSlot(schedule, now_ms) orelse return null;
+        if (slot <= schedule.fired_ms) return null;
+        if (schedule.proposed_term == term and slot <= schedule.proposed_ms) return null;
+        return slot;
+    }
+
+    /// Each schedule whose latest slot hasn't fired joins its namespace's
+    /// line. Slots missed while no leader was ready fire once, as the latest
+    /// one: a failover or restart neither bursts nor skips. So do those that
+    /// come due while it waits its turn, each counted. A leader whose clock
     /// runs ahead fires early by as much.
-    pub fn tickSchedules(self: *WorkflowHandler, shard: *Shard) void {
+    fn queueSchedules(self: *WorkflowHandler, shard: *Shard) void {
+        if (!self.lineTerm(shard)) return;
         const now_ms: i64 = @import("stdx").time.milliTimestamp();
-        const mono_now = self.triggerNowMs();
         const term = shard.raft_node.current_term;
-        defer self.countDutiesHeld(shard);
-        const at_share = gate.atShare(&shard.defaultPartition().store);
         const eased_share = self.share_eased_schedules;
         self.share_eased_schedules = .{};
-
         var it = self.schedules.iterator();
-        var rot: Rotation = .begin(self.schedule_cursor, self.schedules.capacity());
-        var first_held: ?u32 = null;
-        defer if (first_held) |at| {
-            self.schedule_cursor = at;
-        };
-        while (rot.next(&it, self.schedules.iterator())) |entry| {
+        while (it.next()) |entry| {
             const schedule = entry.value_ptr;
             // Its namespace's deletes cut its run-limit wait short, before
             // anything else this pass passes it over: the cut stays.
             if (eased_share.has(schedule.ns.int())) schedule.share_hold.until_ms = std.math.minInt(i64);
-            // Held by the start rate: idle until its bucket refills.
-            if (schedule.rate_until_ms) |u| {
-                if (mono_now < u) {
-                    self.noteRateWake(u);
-                    continue;
-                }
-                schedule.rate_until_ms = null;
+            const slot = slotToFire(schedule, term, now_ms) orelse continue;
+            if (schedule.line_id != 0) {
+                if (slot == schedule.waiting_ms) continue;
+                const lost: u64 = if (schedule.cron != null) 1 else @intCast(@max(@divTrunc(slot - schedule.waiting_ms, schedule.interval_ms), 0));
+                schedule.waiting_ms = slot;
+                if (shard.metrics_registry) |m| m.workflow.recordSlotsLost(lost);
+                continue;
             }
-            const slot = dueSlot(schedule, now_ms) orelse continue;
-            if (slot <= schedule.fired_ms) continue;
-            if (schedule.proposed_term == term and slot <= schedule.proposed_ms) continue;
-
-            // Skip disabled workflows
             if (self.isDisabled(entry.key_ptr.*)) {
-                schedule.hold.clear();
-                schedule.quota_hold.clear();
-                schedule.share_hold.clear();
+                clearHolds(schedule);
                 continue;
             }
-
-            // Held at the share: the slot fires, once and late, when memory
-            // frees, as one missed while no leader was ready.
-            if (schedule.hold.waiting(term, now_ms)) continue;
-            if (at_share) |o| {
-                if (schedule.hold.held(o.share, now_ms)) self.noteStartsHeld("schedule", .memory, schedule.ns, schedule.workflow_name_owned, shard.id, o.share);
-                continue;
-            }
-            schedule.hold.clear();
-            // Held at its namespace's quota: the same, until runs end or
-            // are deleted, or the quota is raised.
-            if (schedule.quota_hold.waiting(term, now_ms)) continue;
-            if (quotaHeld(self.defsRead(), schedule.ns, schedule.workflow_name_owned)) |part| {
-                if (schedule.quota_hold.held(part, now_ms)) self.noteStartsHeld("schedule", .quota, schedule.ns, schedule.workflow_name_owned, shard.id, part);
-                continue;
-            }
-            schedule.quota_hold.clear();
-            // Held at its namespace's run limit or the shard's run budget:
-            // the same, until runs are deleted here. Only its own deletes cut its wait
-            // short (above); another namespace's, or a share bound larger,
-            // leaves it to its backoff.
-            if (schedule.share_hold.waiting(term, now_ms)) continue;
-            if (run_share.preCheck(self.defsRead(), schedule.ns, sourceReserve(schedule.ns, schedule.workflow_name_owned), .start)) |o| {
-                const at = self.shareBound(o);
-                if (schedule.share_hold.held(at, now_ms)) self.noteStartsHeld("schedule", .share, schedule.ns, schedule.workflow_name_owned, shard.id, at);
-                continue;
-            }
-            schedule.share_hold.clear();
-
-            // Check max_concurrent
-            if (schedule.max_concurrent > 0) {
-                const active = if (runs_machine.perDefOf(self.defsRead(), entry.key_ptr.*)) |per| per.active else 0;
-                if (active >= schedule.max_concurrent) continue;
-            }
-
-            if (self.startRunFromSchedule(shard, schedule, slot)) {
-                schedule.proposed_ms = slot;
-                schedule.proposed_term = term;
-            } else if (self.takeRateWait()) |u| {
-                schedule.rate_until_ms = u;
-                self.noteRateWake(u);
-                if (first_held == null) first_held = it.index - 1;
-            }
+            if (self.atMostRuns(schedule, entry.key_ptr.*)) continue;
+            schedule.waiting_ms = slot;
+            self.joinLine(.schedule, schedule, entry.key_ptr.*);
         }
     }
 
-    /// A pass over a hash map from where the last one began, round to it:
-    /// so the rate's first tokens don't always go to the same producer.
-    const Rotation = struct {
-        start: u32,
-        wrapped: bool,
+    /// Whether a schedule has as many runs not ended as its definition lets
+    /// it have.
+    fn atMostRuns(self: *const WorkflowHandler, schedule: *const ScheduleState, key: []const u8) bool {
+        if (schedule.max_concurrent == 0) return false;
+        const active = if (runs_machine.perDefOf(self.defsRead(), key)) |per| per.active else 0;
+        return active >= schedule.max_concurrent;
+    }
 
-        fn begin(cursor: u32, capacity: usize) Rotation {
-            const start: u32 = if (cursor <= capacity) cursor else 0;
-            return .{ .start = start, .wrapped = false };
-        }
-
-        fn next(r: *Rotation, it: anytype, fresh: @TypeOf(it.*)) ?@TypeOf(it.next().?) {
-            if (!r.wrapped) {
-                if (it.index < r.start) it.index = r.start;
-                if (it.next()) |e| return e;
-                r.wrapped = true;
-                if (r.start == 0) return null;
-                it.* = fresh;
-            }
-            const e = it.next() orelse return null;
-            // Past the wrap the pass ends where it began: an entry at or
-            // after that slot was visited before it.
-            if (it.index - 1 >= r.start) return null;
-            return e;
-        }
-    };
+    fn clearHolds(state: anytype) void {
+        state.hold.clear();
+        state.quota_hold.clear();
+        state.share_hold.clear();
+    }
 
     fn noteStartsHeld(self: *WorkflowHandler, what: []const u8, bound: Bound, ns: NamespaceId, workflow: []const u8, shard_id: u16, at: u64) void {
         self.holds_said += 1;
@@ -5191,13 +5270,17 @@ pub const WorkflowHandler = struct {
         }
     }
 
-    /// Whether a leader's start of `workflow` in `ns` would pass the
-    /// namespace's quota here: its part when it would, null when it fits.
-    /// The run's id isn't made yet, so the longest a server makes is
-    /// counted: at most a few hundred bytes of the part above its own.
-    fn quotaHeld(read: @import("../contract/view.zig").ReadView, ns: NamespaceId, workflow: []const u8) ?u64 {
-        const own = @import("../budget/history_reserve.zig").workflow(workflow.len, run_id_mod.MAX_ID_LEN);
+    /// Whether starts that would send `own` bytes of history would pass the
+    /// namespace's quota here: its part when they would, null when they fit.
+    fn quotaHeld(read: @import("../contract/view.zig").ReadView, ns: NamespaceId, own: u64) ?u64 {
         return if (hq.preCheck(read, ns, own)) |o| o.part else null;
+    }
+
+    /// What one start of a workflow with a name of `name_len` bytes may send
+    /// of history. The run's id isn't made yet, so the longest a server makes
+    /// is counted: at most a few hundred bytes of the part above its own.
+    fn historyReserve(name_len: usize) u64 {
+        return @import("../budget/history_reserve.zig").workflow(name_len, run_id_mod.MAX_ID_LEN);
     }
 
     /// This node no longer runs the duties (it stepped down, or its shard
@@ -5218,20 +5301,15 @@ pub const WorkflowHandler = struct {
         }
         self.share_eased_schedules = .{};
         self.share_eased_triggers = .{};
-        // Not leading, nothing waits on a bucket: a new term begins them
-        // again.
-        sit = self.schedules.valueIterator();
-        while (sit.next()) |s| s.rate_until_ms = null;
-        tit = self.stream_triggers.valueIterator();
-        while (tit.next()) |t| t.rate_until_ms = null;
-        self.child_rate_until.clearRetainingCapacity();
+        // Not leading, nothing waits its turn: a new term's begin again.
+        self.clearLines();
         self.countDutiesHeld(shard);
     }
 
     /// Whether any gauge counts a hold of this shard's: what `dropHolds`
     /// takes back when it stops leading.
     pub fn anyHeld(self: *const WorkflowHandler) bool {
-        return self.memory_held > 0 or self.quota_held > 0 or self.rate_held > 0;
+        return self.memory_held > 0 or self.quota_held > 0 or self.rate_held > 0 or self.lines.count() > 0;
     }
 
     /// The schedules and triggers held at the share, and the sources the
@@ -5255,18 +5333,21 @@ pub const WorkflowHandler = struct {
             q += @intFromBool(t.quota_hold.share != null);
             c += @intFromBool(t.share_hold.share != null);
         }
-        // Held means a wait still ahead: a trigger read again at once
-        // (`rate_until_ms` now) isn't.
+        // Held by the rate: waiting in a line whose wait is still ahead.
         const now = self.triggerNowMs();
         var rs: u64 = 0;
         var rt: u64 = 0;
         var rc: u64 = 0;
-        sit = self.schedules.valueIterator();
-        while (sit.next()) |s| rs += @intFromBool(if (s.rate_until_ms) |u| u > now else false);
-        tit = self.stream_triggers.valueIterator();
-        while (tit.next()) |t| rt += @intFromBool(if (t.rate_until_ms) |u| u > now else false);
-        var cit = self.child_rate_until.valueIterator();
-        while (cit.next()) |u| rc += @intFromBool(u.* > now);
+        var lit = self.lines.valueIterator();
+        while (lit.next()) |l| {
+            if (l.wait_ms == null or l.wait_ms.? <= now) continue;
+            rc += @intFromBool(l.child_ready);
+            var src = l.first();
+            while (src) |v| : (src = v.after()) switch (v.kind) {
+                .schedule => rs += 1,
+                .trigger => rt += 1,
+            };
+        }
         const r = rs + rt + rc;
         // A rate hold is routine: at most one line in 30 s, however many
         // holds come and go in them.
@@ -5290,160 +5371,534 @@ pub const WorkflowHandler = struct {
     /// names the schedule and the slot's time, so a slot starts one run
     /// however many leaders propose it. The time alone names the slot: a
     /// re-anchor moves later slots off the old ones' times, and `fired_ms`
-    /// outlives it. Returns whether it was proposed.
+    /// outlives it.
     fn startRunFromSchedule(
         self: *WorkflowHandler,
         shard: *Shard,
         schedule: *const ScheduleState,
         slot_ms: i64,
-    ) bool {
+    ) !void {
         const input = schedule.input_owned orelse "{}";
 
         var key_buf: [512]u8 = undefined;
-        const idem = std.fmt.bufPrint(&key_buf, "_schedule:{d}:{s}:{d}", .{ schedule.ns.int(), schedule.workflow_name_owned, slot_ms }) catch return false;
+        const idem = std.fmt.bufPrint(&key_buf, "_schedule:{d}:{s}:{d}", .{ schedule.ns.int(), schedule.workflow_name_owned, slot_ms }) catch return error.KeyTooLarge;
 
         // Generate run ID with the definition's slot in its bits
         var run_id_buf: [run_id_mod.MAX_ID_LEN]u8 = undefined;
         const slot = router.nsKeySlot(schedule.ns, schedule.workflow_name_owned);
         const run_id_str = shard.run_id_gen.next(.workflow, slot, shard.raft_node.current_term, &run_id_buf);
 
-        return self.proposeRun(shard, schedule.ns, run_id_str, schedule.workflow_name_owned, "latest", input, idem, "schedule_started") != null;
+        _ = try self.proposeStart(shard, schedule.ns, run_id_str, schedule.workflow_name_owned, "latest", input, idem, "schedule_started", null);
     }
 
-    /// Poll all active stream triggers and start workflow runs for new events.
-    /// Called from shard.tick() on every reactor cycle.
-    pub fn tickStreamTriggers(self: *WorkflowHandler, shard: *Shard) void {
-        const now_ms = self.triggerNowMs();
-        // Holds are timed on the wall clock, as a schedule's are, and by
-        // the starts refused at apply (`startDecided`).
-        const wall_ms = self.wall_clock_ms();
+    /// The triggers and schedules with work join their namespaces' lines, and
+    /// each line's turns are taken: a leader's, every tick.
+    pub fn tickStarts(self: *WorkflowHandler, shard: *Shard) void {
+        self.queueTriggers(shard);
+        self.queueSchedules(shard);
+        self.serveStarts(shard, true);
+    }
 
-        // A `stream_appended` wake flag (push-wake) forces an immediate poll of
-        // every trigger this tick, bypassing each trigger's poll-interval timer.
-        // The timer remains as a fallback for events that arrive without a
-        // notification (e.g. appended before the trigger registered).
+    /// `tickStarts` for the triggers, or the schedules, alone: for tests.
+    pub fn tickStreamTriggers(self: *WorkflowHandler, shard: *Shard) void {
+        self.queueTriggers(shard);
+        self.serveStarts(shard, true);
+    }
+
+    pub fn tickSchedules(self: *WorkflowHandler, shard: *Shard) void {
+        self.queueSchedules(shard);
+        self.serveStarts(shard, true);
+    }
+
+    /// Whether this node's lines are its own term's to fill: begun again for
+    /// a term they weren't kept in.
+    fn lineTerm(self: *WorkflowHandler, shard: *Shard) bool {
+        const raft = shard.raft_node;
+        if (!raft.leaderReady() or shard.halted != null) return false;
+        if (self.rate_term != raft.current_term) self.rateBegin(raft.current_term);
+        return true;
+    }
+
+    /// Each stream trigger due to look at its stream joins its namespace's
+    /// line: at its poll interval, or at once when an append says so (a
+    /// `stream_appended` wake flag). The interval remains for events that
+    /// arrive without one (appended before the trigger registered).
+    fn queueTriggers(self: *WorkflowHandler, shard: *Shard) void {
+        if (!self.lineTerm(shard)) return;
+        const now_ms = self.triggerNowMs();
         const forced = self.triggers_dirty;
         self.triggers_dirty = false;
-        const at_share = gate.atShare(&shard.defaultPartition().store);
         const eased_share = self.share_eased_triggers;
         self.share_eased_triggers = .{};
-        // Each source the rate still holds says when again, below.
-        if (self.rate_wake_ms) |w| if (now_ms >= w) {
-            self.rate_wake_ms = null;
-        };
-
         var it = self.stream_triggers.iterator();
-        var rot: Rotation = .begin(self.trigger_cursor, self.stream_triggers.capacity());
-        var first_held: ?u32 = null;
-        defer if (first_held) |at| {
-            self.trigger_cursor = at;
-        };
-        while (rot.next(&it, self.stream_triggers.iterator())) |entry| {
+        while (it.next()) |entry| {
             const trigger = entry.value_ptr;
-            // As a schedule's: its namespace's deletes cut its run-limit
-            // wait short before anything else this pass passes it over.
+            // As a schedule's.
             if (eased_share.has(trigger.ns.int())) trigger.share_hold.until_ms = std.math.minInt(i64);
-
-            // Held by the start rate: idle until its bucket refills, then
-            // polled whatever its interval, so a push-wake taken while it
-            // was held can't leave it until its next poll.
-            var rate_due = false;
-            if (trigger.rate_until_ms) |u| {
-                if (now_ms < u) {
-                    self.noteRateWake(u);
-                    continue;
-                }
-                trigger.rate_until_ms = null;
-                rate_due = true;
+            if (trigger.line_id != 0) {
+                if (forced and (trigger.read_seq != 0 or trigger.page != null)) trigger.look_again = true;
+                continue;
             }
-
-            // Enforce poll interval unless a push-wake forced this poll.
-            if (!forced and !rate_due) {
-                const poll_ms: i64 = @intCast(trigger.poll_interval_ms);
-                if (now_ms - trigger.last_poll_ms < poll_ms) continue;
-            }
-
-            // Skip disabled workflows
+            if (!forced and now_ms - trigger.last_poll_ms < trigger.poll_interval_ms) continue;
             if (self.isDisabled(entry.key_ptr.*)) {
-                trigger.hold.clear();
-                trigger.quota_hold.clear();
-                trigger.share_hold.clear();
+                clearHolds(trigger);
                 continue;
             }
-
-            // Held at the share: its place stays where it is.
-            if (trigger.hold.waiting(shard.raft_node.current_term, wall_ms)) continue;
-            if (at_share) |o| {
-                if (trigger.hold.held(o.share, wall_ms)) self.noteStartsHeld("trigger", .memory, trigger.ns, trigger.workflow_name_owned, shard.id, o.share);
-                continue;
-            }
-            trigger.hold.clear();
-            if (trigger.quota_hold.waiting(shard.raft_node.current_term, wall_ms)) continue;
-            if (quotaHeld(self.defsRead(), trigger.ns, trigger.workflow_name_owned)) |part| {
-                if (trigger.quota_hold.held(part, wall_ms)) self.noteStartsHeld("trigger", .quota, trigger.ns, trigger.workflow_name_owned, shard.id, part);
-                continue;
-            }
-            trigger.quota_hold.clear();
-            if (trigger.share_hold.waiting(shard.raft_node.current_term, wall_ms)) continue;
-            if (run_share.preCheck(self.defsRead(), trigger.ns, sourceReserve(trigger.ns, trigger.workflow_name_owned), .start)) |o| {
-                const at = self.shareBound(o);
-                if (trigger.share_hold.held(at, wall_ms)) self.noteStartsHeld("trigger", .share, trigger.ns, trigger.workflow_name_owned, shard.id, at);
-                continue;
-            }
-            trigger.share_hold.clear();
-
-            // As many events as this shard can start runs for now; with room
-            // for none the trigger waits, its cursor where it is. Never none
-            // for the rate: the first start it holds sets the trigger's wait.
-            const room = triggerReadLimit(shard, trigger) orelse continue;
-            const rate_room = switch (self.rateRoom(shard, trigger.ns, room / @max(@as(usize, trigger.batch_size), 1))) {
-                .starts => |n| n *| @max(@as(usize, trigger.batch_size), 1),
-                // No start would pass: wait for one without reading.
-                .wait_until => |u| {
-                    trigger.rate_until_ms = u;
-                    self.noteRateWake(u);
-                    if (first_held == null) first_held = it.index - 1;
-                    continue;
-                },
-            };
-            // No more starts than its namespace's runs have room for, each
-            // a batch at most: the rest would be refused at apply.
-            const share_room: usize = if (run_share.roomFor(self.defsRead(), trigger.ns, sourceReserve(trigger.ns, trigger.workflow_name_owned), .start)) |n|
-                @intCast(@min(n, std.math.maxInt(u32)) *| @max(@as(usize, trigger.batch_size), 1))
-            else
-                std.math.maxInt(usize);
-            const limit = @min(room, rate_room, share_room);
-            const rate_cap: ?usize = if (rate_room < room) @min(room, rate_room) else null;
-            // A namespace the trigger names that isn't known here yet
-            // reads as empty.
-            const stream_ns = if (trigger.stream_namespace_owned) |n| shard.namespaceId(n) else trigger.ns;
-            const owner = streamOwner(shard, stream_ns, trigger.stream_name_owned);
-            if (owner != shard.id) {
-                // The shard that owns the stream reads it, on its thread.
-                self.askTrigger(shard, entry.key_ptr.*, trigger, stream_ns, owner, limit, rate_cap, now_ms);
-                continue;
-            }
-            trigger.last_poll_ms = now_ms;
-            trigger.rate_cap = rate_cap;
-            const sh = shard.stream_handler;
-            const made = sh.madeAt(stream_ns, trigger.stream_name_owned) orelse continue;
-            if (!self.sameStream(entry.key_ptr.*, trigger, stream_ns, made)) continue;
-            const cursor = self.readFrom(entry.key_ptr.*, trigger, stream_ns, shard.raft_node.current_term);
-            const result = sh.readPayloadsForStreamIn(trigger.stream_name_owned, stream_ns, cursor, limit);
-            defer result.deinit(sh.allocator);
-            self.takeRecords(shard, entry.key_ptr.*, trigger, .{ .ns = stream_ns, .made = made, .name = trigger.stream_name_owned }, result.payloads, result.ids, result.last_id);
-            if (trigger.rate_until_ms != null and first_held == null) first_held = it.index - 1;
+            self.joinLine(.trigger, trigger, entry.key_ptr.*);
         }
     }
 
-    /// How many events a trigger reads now: ahead for batching, but no more
-    /// than this shard's log has room to start runs for. Null for none.
-    fn triggerReadLimit(shard: *Shard, trigger: *const StreamTriggerState) ?usize {
+    /// How many entries this shard's log has room to propose now.
+    fn logRoom(shard: *const Shard) usize {
         const raft = shard.raft_node;
-        const room: usize = @intCast(raft_node_mod.MAX_OUTSTANDING -| (raft.log.lastIndex() -| raft.last_applied));
-        if (room == 0) return null;
-        const batch: usize = @max(@as(usize, @intCast(trigger.batch_size)), 1);
-        return @min(batch * 10, room * batch);
+        return @intCast(raft_node_mod.MAX_OUTSTANDING -| (raft.log.lastIndex() -| raft.last_applied));
+    }
+
+    /// The most entries the lines have in the log unapplied, however many
+    /// passes proposed them: the rest of its room stays clients' writes'.
+    pub const LINES_FLYING_MAX: u64 = 256;
+
+    /// How many more starts may be proposed now.
+    fn passRoom(self: *const WorkflowHandler, shard: *const Shard) usize {
+        return @min(logRoom(shard), @as(usize, @intCast(LINES_FLYING_MAX -| self.lines_flying)));
+    }
+
+    /// Entries proposed for `l`'s namespace, the last of them the log's last.
+    fn noteFlying(self: *WorkflowHandler, shard: *const Shard, l: *start_line.Line, entries: u64, runs: u64, history: u64) void {
+        self.lines_flying += entries;
+        l.flew(.{ .index = shard.raft_node.log.lastIndex(), .entries = entries, .runs = runs, .history = history });
+    }
+
+    /// Each namespace with starts waiting takes a turn, then round again,
+    /// until none may start more: what its rate admits goes round its line
+    /// (`start_line.zig`). One pass for triggers, schedules and children
+    /// alike, so none of them goes first for being looked at first. `tick`
+    /// for the pass of the tick's producers, which also asks ahead for the
+    /// pages of streams other shards own; a step pass takes turns alone.
+    pub fn serveStarts(self: *WorkflowHandler, shard: *Shard, tick: bool) void {
+        if (!self.lineTerm(shard)) return;
+        const raft = shard.raft_node;
+        if (self.child_starting_term != raft.current_term) {
+            self.freeChildStarting();
+            self.child_starting_term = raft.current_term;
+        }
+        defer if (tick) self.countDutiesHeld(shard);
+        const looked = self.findChildren(&shard.defaultPartition().store);
+        self.line_order.clearRetainingCapacity();
+        var with_children: usize = 0;
+        var kit = self.lines.iterator();
+        while (kit.next()) |e| {
+            self.line_order.append(self.allocator, e.key_ptr.*) catch return;
+            with_children += @intFromBool(e.value_ptr.children);
+        }
+        const all = self.line_order.items;
+        self.lines_flying = 0;
+        self.lines_stopped = null;
+        if (all.len == 0) {
+            self.rate_wake_ms = null;
+            return;
+        }
+        self.line_pass += 1;
+        std.mem.sortUnstable(u32, all, {}, std.sort.asc(u32));
+        self.shareLooks(all, CHILD_SCAN_MAX - looked, with_children);
+        const from = self.line_from orelse 0;
+        std.mem.rotate(u32, all, for (all, 0..) |ns, i| {
+            if (ns >= from) break i;
+        } else 0);
+        self.line_shard_held = false;
+        for (all) |ns| {
+            const l = self.lines.getPtr(ns).?;
+            l.begin(raft.last_applied);
+            self.lines_flying += l.inFlight().entries;
+            l.longest = self.longestName(.of(ns), l);
+            // Looked before the round, not at its turn: a pass the log's room
+            // ends early would leave looks unused, the same ones each time.
+            if (l.looks > 0) _ = self.childReady(shard, .of(ns), l);
+        }
+
+        var live = all.len;
+        var started: ?usize = null;
+        self.line_from = rounds: while (live > 0) {
+            for (all, 0..) |ns, i| {
+                const l = self.lines.getPtr(ns).?;
+                if (l.done) continue;
+                if (self.passRoom(shard) == 0) {
+                    self.lines_stopped = raft.last_applied;
+                    break :rounds ns;
+                }
+                const runs = l.flying[1].runs;
+                const more = self.giveTurn(shard, .of(ns), l, live == 1);
+                if (l.flying[1].runs != runs) started = i;
+                if (more) continue;
+                l.done = true;
+                live -= 1;
+            }
+        } else if (started) |i|
+            all[(i + 1) % all.len]
+        else if (self.line_shard_held)
+            // The shard had no start to give: this pass was no one's turn.
+            // Moved on for it, the round would begin at the same one each
+            // time there is one, and the others would get none.
+            all[0]
+        else
+            all[1 % all.len];
+
+        const now = self.triggerNowMs();
+        self.rate_wake_ms = null;
+        for (all) |ns| {
+            const l = self.lines.getPtr(ns).?;
+            if (tick) self.askAhead(shard, .of(ns), l);
+            if (l.wait_ms) |w| {
+                // One that ended as this pass ran is due at once.
+                const at = @max(w, now + 1);
+                self.rate_wake_ms = if (self.rate_wake_ms) |r| @min(r, at) else at;
+            }
+            if (!l.idle(raft.last_applied)) continue;
+            l.deinit(self.allocator);
+            _ = self.lines.remove(ns);
+        }
+    }
+
+    /// The least of a pass's look over parent records a namespace gets: with
+    /// many, some wait for a later pass.
+    const CHILD_LOOKS_LEAST: usize = 16;
+
+    /// Each namespace's part of what one pass looks at, while it lasts; the
+    /// next pass goes on past the last that got one. A round of its own: the
+    /// starts' begins where the last start was, so one that starts steadily
+    /// would give the looks to the same namespaces each time. `all` by id.
+    fn shareLooks(self: *WorkflowHandler, all: []const u32, looks: usize, with_children: usize) void {
+        const each = @max(looks / @max(with_children, 1), CHILD_LOOKS_LEAST);
+        const first = for (all, 0..) |ns, i| {
+            if (ns >= self.looks_from) break i;
+        } else 0;
+        var left = looks;
+        for (0..all.len) |i| {
+            const ns = all[(first + i) % all.len];
+            const l = self.lines.getPtr(ns).?;
+            l.looks = if (l.children) @min(each, left) else 0;
+            left -= l.looks;
+            if (l.looks > 0) self.looks_from = ns +| 1;
+        }
+    }
+
+    /// One turn for `ns`: one start while other namespaces are in the round,
+    /// or whoever comes first as the shard's bucket fills would take what the
+    /// others wait for. `alone`, it would have every turn left, so it takes
+    /// them at once. False when nothing more of it starts this pass: nothing
+    /// waits, none that waits can go, or a bound holds them all.
+    fn giveTurn(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId, l: *start_line.Line, alone: bool) bool {
+        // Its history's lane is full: that holds a child's start too.
+        if (shard.historyWait(ns) != null) {
+            l.lane_full = true;
+            return false;
+        }
+        const child = self.childReady(shard, ns, l);
+        const waiting = l.len + @intFromBool(child);
+        if (waiting == 0) return false;
+        const most = if (alone) self.passRoom(shard) else @min(self.passRoom(shard), 1);
+        if (most == 0) return false;
+        const room = switch (self.rateRoom(shard, ns, most)) {
+            .starts => |n| @min(n, most),
+            .wait_until => |u| {
+                l.wait_ms = u;
+                return false;
+            },
+        };
+        const part = start_line.Line.turn(room, waiting);
+        if (!child) return self.sourceTurn(shard, l, part, null) == .started;
+        // Owed still, when none could take it: theirs as soon as one can.
+        // The trigger first: a schedule's comes round again sooner.
+        for ([_]start_line.Kind{ .trigger, .schedule }) |kind| if (l.owed(kind)) switch (self.sourceTurn(shard, l, 1, kind)) {
+            .started => return true,
+            .stop => return false,
+            .none => {},
+        };
+        var left = @min(part, l.untilOwed());
+        // A refusal is an entry too, so the log's room is asked each time.
+        while (left > 0 and self.passRoom(shard) > 0 and self.childReady(shard, ns, l)) switch (self.startNextChild(shard, ns, l)) {
+            .started => {
+                left -= 1;
+                l.started(null);
+            },
+            .passed => {},
+            .rate, .full => return false,
+        };
+        return true;
+    }
+
+    /// What became of a source's turn.
+    const Turn = enum {
+        /// It started something, and has more, or has no more.
+        more,
+        last,
+        /// It can't start now: its place is kept.
+        kept,
+        /// Tried again next pass, from the back.
+        back,
+        /// Nothing to start, or never will: it joins again when next due.
+        left,
+        /// The start rate held it, its place kept; or the log took no more.
+        rate,
+        full,
+    };
+
+    /// The first trigger or schedule in line that can start, or the first of
+    /// kind `only`, takes a turn of up to `most` starts.
+    fn sourceTurn(self: *WorkflowHandler, shard: *Shard, l: *start_line.Line, most: usize, only: ?start_line.Kind) enum { started, none, stop } {
+        while (l.peek(self.line_pass, only)) |s| {
+            const kind = s.kind;
+            const turn = switch (s.kind) {
+                .trigger => self.triggerTurn(shard, l, s, most),
+                .schedule => self.scheduleTurn(shard, l, s),
+            };
+            self.settleTurn(l, s, turn);
+            switch (turn) {
+                .more, .last => {
+                    l.started(kind);
+                    return .started;
+                },
+                .rate, .full => return .stop,
+                .kept, .back, .left => {},
+            }
+        }
+        return .none;
+    }
+
+    fn settleTurn(self: *WorkflowHandler, l: *start_line.Line, s: *start_line.Source, turn: Turn) void {
+        switch (turn) {
+            .more => l.toBack(s),
+            .kept => s.passed = self.line_pass,
+            .rate => {},
+            .back, .full => {
+                s.passed = self.line_pass;
+                l.toBack(s);
+            },
+            .last, .left => {
+                switch (s.kind) {
+                    .trigger => if (self.triggerAt(s)) |t| {
+                        t.line_id = 0;
+                        t.read_seq = 0;
+                        t.look_again = false;
+                        self.releasePage(t);
+                        clearHolds(t);
+                    },
+                    .schedule => if (self.scheduleAt(s)) |c| {
+                        c.line_id = 0;
+                        clearHolds(c);
+                    },
+                }
+                l.leave(self.allocator, s);
+            },
+        }
+    }
+
+    /// The trigger a place in line is for, unless it was removed or defined
+    /// again since.
+    fn triggerAt(self: *WorkflowHandler, s: *const start_line.Source) ?*StreamTriggerState {
+        const t = self.stream_triggers.getPtr(s.key) orelse return null;
+        return if (s.kind == .trigger and t.line_id == s.id) t else null;
+    }
+
+    fn scheduleAt(self: *WorkflowHandler, s: *const start_line.Source) ?*ScheduleState {
+        const c = self.schedules.getPtr(s.key) orelse return null;
+        return if (s.kind == .schedule and c.line_id == s.id) c else null;
+    }
+
+    /// The longest workflow name in `l` whose start `ns`'s bounds would admit
+    /// with nothing else held: a name sets a start's size before it is made.
+    fn longestName(self: *const WorkflowHandler, ns: NamespaceId, l: *const start_line.Line) usize {
+        const read = self.defsRead();
+        var most: usize = 0;
+        var src = l.first();
+        while (src) |s| : (src = s.after()) {
+            const len = keyName(s.key).len;
+            if (len <= most) continue;
+            if (run_share.limits(read)) |lim| if (sourceReserve(ns, nameOf(len)) > run_share.startBound(lim, .own)) continue;
+            if (@import("../settings/machine.zig").heldPart(read, ns)) |part| if (historyReserve(len) > part) continue;
+            most = len;
+        }
+        return most;
+    }
+
+    /// A name of `len` bytes, for what asks only how long one is.
+    fn nameOf(len: usize) []const u8 {
+        const any = struct {
+            const name: [MAX_WORKFLOW_NAME_LEN]u8 = @splat('n');
+        };
+        return any.name[0..@min(len, any.name.len)];
+    }
+
+    const AtBound = enum { no, bound, flying };
+
+    /// Whether a trigger's or schedule's starts are held: at its shard's
+    /// memory share, its namespace's history quota, or its run limit or the
+    /// shard's run budget. Each until runs end or are deleted, or the bound
+    /// is raised. Judged for the longest name in line (`Line.longest`). Only
+    /// `flying`, by starts not applied yet, when they will have filled one.
+    fn boundHeld(self: *WorkflowHandler, shard: *Shard, l: *const start_line.Line, what: []const u8, state: anytype, now_ms: i64) AtBound {
+        const term = shard.raft_node.current_term;
+        const ns = state.ns;
+        const workflow = state.workflow_name_owned;
+        const len = @max(l.longest, workflow.len);
+        // A start refused there at apply waits longer each time, whatever
+        // the bound says now: this check errs to admitting.
+        if (state.hold.waiting(term, now_ms)) return .bound;
+        if (gate.atShare(&shard.defaultPartition().store)) |o| {
+            if (state.hold.held(o.share, now_ms)) self.noteStartsHeld(what, .memory, ns, workflow, shard.id, o.share);
+            return .bound;
+        }
+        state.hold.clear();
+        if (state.quota_hold.waiting(term, now_ms)) return .bound;
+        const history = historyReserve(len);
+        if (quotaHeld(self.defsRead(), ns, history)) |part| {
+            if (state.quota_hold.held(part, now_ms)) self.noteStartsHeld(what, .quota, ns, workflow, shard.id, part);
+            return .bound;
+        }
+        state.quota_hold.clear();
+        // Full once its starts in flight apply: looked at again then.
+        const flying = l.inFlight();
+        if (flying.history > 0 and quotaHeld(self.defsRead(), ns, history +| flying.history) != null) return .flying;
+        // Only its own namespace's deletes cut this wait short
+        // (`queueSchedules`, `queueTriggers`); another's, or a share bound
+        // larger, leaves it to its backoff.
+        if (state.share_hold.waiting(term, now_ms)) return .bound;
+        const runs = sourceReserve(ns, nameOf(len));
+        if (run_share.preCheck(self.defsRead(), ns, runs, .start)) |o| {
+            const at = self.shareBound(o);
+            if (state.share_hold.held(at, now_ms)) self.noteStartsHeld(what, .share, ns, workflow, shard.id, at);
+            return .bound;
+        }
+        state.share_hold.clear();
+        if (flying.runs > 0 and run_share.preCheck(self.defsRead(), ns, runs +| flying.runs, .start) != null) return .flying;
+        return .no;
+    }
+
+    /// `boundHeld` for a trigger, remembered for `pageRoom`.
+    fn triggerHeld(self: *WorkflowHandler, shard: *Shard, l: *const start_line.Line, trigger: *StreamTriggerState) AtBound {
+        const held = self.boundHeld(shard, l, "trigger", trigger, self.wall_clock_ms());
+        trigger.at_bound = held == .bound;
+        return held;
+    }
+
+    /// Its place kept, and looked at again once more has applied.
+    fn waitForFlying(self: *WorkflowHandler, shard: *const Shard) Turn {
+        self.lines_stopped = shard.raft_node.last_applied;
+        return .kept;
+    }
+
+    /// A schedule fires its latest slot: it has no more until the next.
+    fn scheduleTurn(self: *WorkflowHandler, shard: *Shard, l: *start_line.Line, s: *start_line.Source) Turn {
+        const schedule = self.scheduleAt(s) orelse return .left;
+        if (self.isDisabled(s.key)) return .left;
+        const now_ms: i64 = @import("stdx").time.milliTimestamp();
+        const term = shard.raft_node.current_term;
+        const slot = slotToFire(schedule, term, now_ms) orelse return .left;
+        switch (self.boundHeld(shard, l, "schedule", schedule, now_ms)) {
+            .no => {},
+            .flying => return self.waitForFlying(shard),
+            .bound => return .kept,
+        }
+        if (self.atMostRuns(schedule, s.key)) return .left;
+        self.startRunFromSchedule(shard, schedule, slot) catch |err| switch (err) {
+            error.StartRate => {
+                l.wait_ms = self.takeRateWait();
+                return .rate;
+            },
+            error.Overloaded => return .full,
+            error.NotLeader, error.WritesStopped, error.Halted => {
+                if (!shard.quietHalted(err)) log.err("workflow {s}: its schedule's run not started: {s}", .{ schedule.workflow_name_owned, @errorName(err) });
+                return .full;
+            },
+            else => {
+                log.err("workflow {s}: its schedule's run not started: {s}", .{ schedule.workflow_name_owned, @errorName(err) });
+                return .left;
+            },
+        };
+        schedule.proposed_ms = slot;
+        schedule.proposed_term = term;
+        self.noteFlying(shard, l, 1, sourceReserve(schedule.ns, schedule.workflow_name_owned), historyReserve(schedule.workflow_name_owned.len));
+        return .last;
+    }
+
+    /// A trigger starts up to `most` runs, a batch of events each, from its
+    /// stream here or from the page the shard that owns it sent.
+    fn triggerTurn(self: *WorkflowHandler, shard: *Shard, l: *start_line.Line, s: *start_line.Source, most: usize) Turn {
+        const trigger = self.triggerAt(s) orelse return .left;
+        if (self.isDisabled(s.key)) return .left;
+        switch (self.triggerHeld(shard, l, trigger)) {
+            .no => {},
+            .flying => return self.waitForFlying(shard),
+            // Its page is kept too: asked for again each time room came, it
+            // would arrive after a trigger with its stream here took it.
+            .bound => return .kept,
+        }
+        // No more starts than its namespace's runs and their history have
+        // room for: the rest would be refused at apply, each an entry.
+        const flying = l.inFlight();
+        const reserve = sourceReserve(trigger.ns, trigger.workflow_name_owned);
+        const history = historyReserve(trigger.workflow_name_owned.len);
+        const runs_room = roomLeft(run_share.roomFor(self.defsRead(), trigger.ns, reserve, .start), flying.runs, reserve);
+        const history_room = roomLeft(hq.roomFor(self.defsRead(), trigger.ns, history), flying.history, history);
+        // Nor than it reads at a time: its turn comes round again.
+        const starts = @max(@min(most, runs_room, history_room, READ_STARTS), 1);
+        const limit = starts *| @max(@as(usize, trigger.batch_size), 1);
+        // A namespace the trigger names that isn't known here yet reads as
+        // empty.
+        const stream_ns = if (trigger.stream_namespace_owned) |n| shard.namespaceId(n) else trigger.ns;
+        const owner = streamOwner(shard, stream_ns, trigger.stream_name_owned);
+        if (owner != shard.id) {
+            if (trigger.page != null) return self.spendPage(shard, l, s.key, trigger, limit);
+            return self.askTrigger(shard, l, s, trigger, stream_ns, owner, true);
+        }
+        trigger.last_poll_ms = self.triggerNowMs();
+        const sh = shard.stream_handler;
+        const made = sh.madeAt(stream_ns, trigger.stream_name_owned) orelse return .left;
+        if (!self.sameStream(s.key, trigger, stream_ns, made)) return self.droppedTurn(trigger);
+        const cursor = self.readFrom(s.key, trigger, stream_ns, shard.raft_node.current_term);
+        // One append may hold more than the turn: the next goes on inside it.
+        const result = sh.readSomeIn(trigger.stream_name_owned, stream_ns, cursor, limit, .{
+            .at = &trigger.read_at,
+            // Whatever this turn takes: a trigger that waits for the disk
+            // leaves its line until its next poll.
+            .ahead = READ_STARTS *| @max(trigger.batch_size, 1),
+        });
+        defer result.deinit(sh.allocator);
+        const took = self.takeRecords(shard, s.key, trigger, .{ .ns = stream_ns, .made = made, .name = trigger.stream_name_owned }, result.payloads, result.ids, result.last_id);
+        return self.turnOf(shard, l, trigger, took, result.more);
+    }
+
+    /// Of `room` starts of `each` bytes, those left once `flying` bytes of
+    /// starts in flight apply. No limit when `room` is null.
+    fn roomLeft(room: ?u64, flying: u64, each: u64) usize {
+        const n = room orelse return std.math.maxInt(usize);
+        return @intCast(n -| (std.math.divCeil(u64, flying, @max(each, 1)) catch unreachable));
+    }
+
+    fn turnOf(self: *WorkflowHandler, shard: *Shard, l: *start_line.Line, trigger: *StreamTriggerState, took: Took, more: bool) Turn {
+        trigger.dropped = false;
+        if (took.starts > 0) self.noteFlying(shard, l, took.starts, took.starts *| sourceReserve(trigger.ns, trigger.workflow_name_owned), took.starts *| historyReserve(trigger.workflow_name_owned.len));
+        return switch (took.stop) {
+            .rate => {
+                l.wait_ms = self.takeRateWait();
+                return .rate;
+            },
+            .full => .full,
+            // Past events it couldn't read, with more behind: next pass.
+            .none => if (more) (if (took.starts > 0) .more else .back) else (if (took.starts > 0) .last else .left),
+        };
+    }
+
+    /// What it read doesn't go on from its cursor: read again next pass,
+    /// once, then at its interval.
+    fn droppedTurn(self: *WorkflowHandler, trigger: *StreamTriggerState) Turn {
+        if (!trigger.dropped) {
+            trigger.dropped = true;
+            return .back;
+        }
+        trigger.dropped = false;
+        trigger.last_poll_ms = self.triggerNowMs();
+        return .left;
     }
 
     /// The shard that owns stream `name` in `ns`, as the dispatcher routes
@@ -5498,127 +5953,253 @@ pub const WorkflowHandler = struct {
     /// before it is asked again: the answer may have found an inbox full.
     pub const TRIGGER_READ_DEADLINE_MS: i64 = 5_000;
 
+    /// The most starts' worth of events one read of a trigger's takes.
+    const READ_STARTS: u32 = 10;
+
+    /// What a page asked for counts for until it comes: no page is larger
+    /// (`source_page.TRIGGER_PAGE_BYTES`), so the most below is never passed.
+    pub const PAGE_BYTES: usize = source_page.TRIGGER_PAGE_BYTES;
+    /// The most the shard's triggers keep in pages, those asked for too:
+    /// none is asked for that there's no room to keep.
+    pub const PAGES_MAX: usize = 4 << 20;
+
+    /// A trigger's kept page, or what it asked for one, given back.
+    fn releasePage(self: *WorkflowHandler, trigger: *StreamTriggerState) void {
+        if (trigger.page) |p| self.allocator.free(p.items);
+        trigger.page = null;
+        self.page_bytes -= trigger.page_charge;
+        trigger.page_charge = 0;
+    }
+
+    /// Room for one more page. At the most, it is taken from asks past their
+    /// deadline, all of them once a pass, so a shard that stopped answering
+    /// doesn't keep it from the others. Then one that can start now takes it
+    /// from the pages of namespaces that can't and of triggers held at a
+    /// bound: theirs are asked for again in time.
+    fn pageRoom(self: *WorkflowHandler, can_start: bool) bool {
+        if (self.page_bytes + PAGE_BYTES <= PAGES_MAX) return true;
+        if (self.asks_freed != self.line_pass) {
+            self.asks_freed = self.line_pass;
+            const now_ms = self.triggerNowMs();
+            var tit = self.stream_triggers.valueIterator();
+            while (tit.next()) |t| {
+                if (t.read_seq == 0 or now_ms - t.read_sent_ms < TRIGGER_READ_DEADLINE_MS) continue;
+                // Its page is no longer taken, should it come.
+                t.read_seq = 0;
+                self.releasePage(t);
+            }
+            if (self.page_bytes + PAGE_BYTES <= PAGES_MAX) return true;
+        }
+        if (!can_start) return false;
+        var lit = self.lines.valueIterator();
+        while (lit.next()) |l| {
+            var src = l.first();
+            while (src) |s| : (src = s.after()) {
+                const t = self.triggerAt(s) orelse continue;
+                if (t.page == null or !(l.cantStart() or t.at_bound)) continue;
+                self.releasePage(t);
+                if (self.page_bytes + PAGE_BYTES <= PAGES_MAX) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Pages for the triggers in `l` whose streams other shards own, asked
+    /// for while they wait, so a turn isn't spent on the round trip.
+    fn askAhead(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId, l: *start_line.Line) void {
+        if (l.len == 0 or shard.historyWait(ns) != null) return;
+        var src = l.first();
+        while (src) |s| : (src = s.after()) {
+            const t = self.triggerAt(s) orelse continue;
+            if (t.page != null or (t.read_seq != 0 and self.triggerNowMs() - t.read_sent_ms < TRIGGER_READ_DEADLINE_MS)) continue;
+            const stream_ns = if (t.stream_namespace_owned) |n| shard.namespaceId(n) else t.ns;
+            const owner = streamOwner(shard, stream_ns, t.stream_name_owned);
+            if (owner == shard.id or self.isDisabled(s.key)) continue;
+            if (self.triggerHeld(shard, l, t) != .no) continue;
+            _ = self.askTrigger(shard, l, s, t, stream_ns, owner, l.wait_ms == null);
+        }
+    }
+
     /// A stream another shard owns: ask that shard for a page from the
-    /// trigger's cursor, at most one at a time. The page starts runs when it
-    /// comes (`takeTriggerPage`).
-    fn askTrigger(self: *WorkflowHandler, shard: *Shard, key: []const u8, trigger: *StreamTriggerState, ns: NamespaceId, owner: u16, limit: usize, rate_cap: ?usize, now_ms: i64) void {
+    /// trigger's cursor (`READ_STARTS`), one at a time from each owner.
+    /// It is kept when it comes (`takeTriggerPage`) and spent a turn at a
+    /// time.
+    fn askTrigger(self: *WorkflowHandler, shard: *Shard, l: *start_line.Line, s: *const start_line.Source, trigger: *StreamTriggerState, ns: NamespaceId, owner: u16, can_start: bool) Turn {
         const raft = shard.raft_node;
-        if (raft.role != .leader) return;
-        if (trigger.read_seq != 0 and trigger.read_term == raft.current_term and now_ms - trigger.read_sent_ms < TRIGGER_READ_DEADLINE_MS) return;
-        const mailboxes = shard.peer_mailboxes orelse return;
-        if (owner >= mailboxes.len) return;
-        const ns_name = trigger.stream_namespace_owned orelse (shard.namespace_handler.table.nameOf(ns) orelse return);
+        const now_ms = self.triggerNowMs();
+        if (l.askOf(owner, now_ms, TRIGGER_READ_DEADLINE_MS) != null) return .kept;
+        // One of its own the deadline passed, whose page never came.
+        trigger.read_seq = 0;
+        self.releasePage(trigger);
+        const mailboxes = shard.peer_mailboxes orelse return .left;
+        const ns_name = trigger.stream_namespace_owned orelse shard.namespace_handler.table.nameOf(ns);
+        if (owner >= mailboxes.len or ns_name == null) {
+            trigger.last_poll_ms = now_ms;
+            return .left;
+        }
+        if (!self.pageRoom(can_start)) return .kept;
+        l.asks.ensureUnusedCapacity(self.allocator, 1) catch return .back;
         const seq = trigger.next_read_seq + 1;
         // From the same made stamp the page is taken against.
-        self.seedMade(key, trigger, ns);
-        const from = self.readFrom(key, trigger, ns, raft.current_term);
+        self.seedMade(s.key, trigger, ns);
+        const from = self.readFrom(s.key, trigger, ns, raft.current_term);
         const bytes = (source_page.Read{
             .term = raft.current_term,
             .seq = seq,
             .kind = .stream,
             .asker = .trigger,
-            .key = key,
-            .namespace = ns_name,
+            .key = s.key,
+            .namespace = ns_name.?,
             .source = trigger.stream_name_owned,
             .from_a = from.timestamp_ms,
             .from_b = from.sequence,
-            .limit = @intCast(limit),
-        }).encode(shard.allocator) orelse return;
+            .limit = @max(trigger.batch_size, 1) *| READ_STARTS,
+        }).encode(shard.allocator) orelse return .back;
         if (!mailboxes[owner].inbox.send(.{ .tag = .source_read, .src_shard = @intCast(shard.id), .payload_len = @intCast(bytes.len), .payload_ptr = bytes.ptr })) {
-            // A full inbox: asked again next tick.
+            // A full inbox.
             shard.allocator.free(bytes);
-            return;
+            return .back;
         }
+        l.asks.appendAssumeCapacity(.{ .owner = owner, .id = s.id, .sent_ms = now_ms });
+        trigger.page_charge = PAGE_BYTES;
+        self.page_bytes += PAGE_BYTES;
         trigger.last_poll_ms = now_ms;
-        trigger.rate_cap = rate_cap;
         trigger.next_read_seq = seq;
         trigger.read_seq = seq;
+        trigger.look_again = false;
         trigger.read_term = raft.current_term;
         trigger.read_ns = ns;
         trigger.read_sent_ms = now_ms;
+        return .kept;
     }
 
-    /// A page the owner of a trigger's stream sent. Taken only if it
-    /// answers that trigger's read in flight, this node still leads in the
-    /// term it asked in, the workflow isn't disabled, the trigger's cursor
-    /// is still where the read began, and the owner read the stream (an
-    /// owner that couldn't says so, and the cursor stays); dropped
-    /// otherwise, and the next tick asks again.
+    /// A page the owner of a trigger's stream sent, kept for its turns. Only
+    /// if it answers that trigger's read in flight and the owner read the
+    /// stream; one that couldn't says so, and the trigger looks again at its
+    /// interval. Whether it goes on from the cursor is asked as it is spent.
     pub fn takeTriggerPage(self: *WorkflowHandler, shard: *Shard, page: source_page.Page) void {
-        const entry = self.stream_triggers.getEntry(page.key) orelse return;
-        const trigger = entry.value_ptr;
-        if (trigger.read_seq != page.seq or trigger.read_term != page.term) return;
+        const trigger = self.stream_triggers.getPtr(page.key) orelse return;
+        if (trigger.read_seq == 0 or trigger.read_seq != page.seq or trigger.read_term != page.term) return;
         trigger.read_seq = 0;
+        self.releasePage(trigger);
+        const l = self.lines.getPtr(trigger.ns.int()) orelse return;
+        const s = l.find(trigger.line_id) orelse return;
+        l.forgetAsk(s.id);
         const raft = shard.raft_node;
         if (raft.role != .leader or raft.current_term != page.term) return;
-        if (self.isDisabled(entry.key_ptr.*)) return;
-        if (page.kind != .stream or page.status != .ok) return;
+        if (page.kind != .stream or page.status != .ok) return self.settleTurn(l, s, .left);
         // The stream it read is the one the trigger reads now.
-        if (page.ns != trigger.read_ns.int() or !std.mem.eql(u8, page.source, trigger.stream_name_owned)) return;
-        const from = self.readFrom(entry.key_ptr.*, trigger, trigger.read_ns, page.term);
-        if (from.timestamp_ms != page.from_a or from.sequence != page.from_b) return;
-        if (!self.sameStream(entry.key_ptr.*, trigger, trigger.read_ns, page.made_ns)) return;
-        _ = triggerReadLimit(shard, trigger) orelse return;
-        const records = self.allocator.alloc(source_page.Page.Record, page.count) catch return;
-        defer self.allocator.free(records);
-        const got = page.records(records) orelse return;
-        const payloads = self.allocator.alloc([]const u8, got.len) catch return;
-        defer self.allocator.free(payloads);
-        const ids = self.allocator.alloc(StreamID, got.len) catch return;
-        defer self.allocator.free(ids);
-        for (got, payloads, ids) |r, *p, *id| {
-            p.* = r.payload;
-            id.* = .{ .timestamp_ms = r.ms, .sequence = r.seq };
-        }
-        self.takeRecords(shard, entry.key_ptr.*, trigger, .{ .ns = trigger.read_ns, .made = page.made_ns, .name = page.source }, payloads, ids, .{ .timestamp_ms = page.last_a, .sequence = page.last_b });
+        if (page.ns != trigger.read_ns.int() or !std.mem.eql(u8, page.source, trigger.stream_name_owned)) return self.settleTurn(l, s, self.droppedTurn(trigger));
+        // Out of memory: asked again.
+        std.debug.assert(page.items.len <= PAGE_BYTES);
+        const items = self.allocator.dupe(u8, page.items) catch return;
+        trigger.page = .{
+            .items = items,
+            .left = page.count,
+            .mark = .{ .timestamp_ms = page.from_a, .sequence = page.from_b },
+            .last = .{ .timestamp_ms = page.last_a, .sequence = page.last_b },
+            .more = page.more,
+            .ns = trigger.read_ns,
+            .made = page.made_ns,
+        };
+        trigger.page_charge = items.len;
+        self.page_bytes += items.len;
     }
+
+    /// Up to `limit` more events of the trigger's kept page. It goes on only
+    /// from the trigger's cursor, in the stream as it was made: a start
+    /// refused at apply moves the one, a stream made again the other, and
+    /// the page is then dropped. A stream deleted since still starts what is
+    /// left of the page: its owner is asked only for the next.
+    fn spendPage(self: *WorkflowHandler, shard: *Shard, l: *start_line.Line, def_key: []const u8, trigger: *StreamTriggerState, limit: usize) Turn {
+        const p = &trigger.page.?;
+        const from = self.readFrom(def_key, trigger, p.ns, shard.raft_node.current_term);
+        if (!from.eql(p.mark) or !self.sameStream(def_key, trigger, p.ns, p.made)) {
+            self.releasePage(trigger);
+            return self.droppedTurn(trigger);
+        }
+        const n: usize = @min(limit, p.left);
+        const payloads = self.allocator.alloc([]const u8, n) catch return .back;
+        defer self.allocator.free(payloads);
+        const ids = self.allocator.alloc(StreamID, n) catch return .back;
+        defer self.allocator.free(ids);
+        const ends = self.allocator.alloc(usize, n) catch return .back;
+        defer self.allocator.free(ends);
+        var records: source_page.Records = .{ .buf = p.items, .at = p.at };
+        for (payloads, ids, ends) |*payload, *id, *end| {
+            const r = records.next() orelse {
+                self.releasePage(trigger);
+                return self.droppedTurn(trigger);
+            };
+            payload.* = r.payload;
+            id.* = .{ .timestamp_ms = r.ms, .sequence = r.seq };
+            end.* = records.at;
+        }
+        const whole = n == p.left;
+        const took = self.takeRecords(shard, def_key, trigger, .{ .ns = p.ns, .made = p.made, .name = trigger.stream_name_owned }, payloads, ids, if (whole) p.last else ids[n - 1]);
+        if (whole and took.stop == .none) {
+            const more = p.more or trigger.look_again;
+            self.releasePage(trigger);
+            return self.turnOf(shard, l, trigger, took, more);
+        }
+        if (took.events > 0) {
+            p.left -= @intCast(took.events);
+            p.at = ends[took.events - 1];
+            p.mark = ids[took.events - 1];
+        }
+        return self.turnOf(shard, l, trigger, took, true);
+    }
+
+    const TriggerStart = enum {
+        started,
+        /// It never can: passed over, or it would hold the trigger for good.
+        passed,
+        rate,
+        full,
+    };
+
+    /// What a read of a trigger's events came to: the runs started, how many
+    /// events its cursor is past, and what stopped it.
+    const Took = struct { starts: usize = 0, events: usize = 0, stop: enum { none, rate, full } = .none };
 
     /// Starts the runs for events read from the trigger's cursor through
     /// `last`, and moves this leader's read position there (`proposed`). A read that found no events but
     /// reached past appends it couldn't read moves the cursor past them, so
-    /// the trigger doesn't stall. A start the log refuses (full for now)
-    /// leaves the cursor where the read began: the next read takes these
-    /// events again, and those already started are the same runs, by their
-    /// idempotency keys.
-    fn takeRecords(self: *WorkflowHandler, shard: *Shard, def_key: []const u8, trigger: *StreamTriggerState, read: ReadStream, payloads: []const []const u8, ids: []const StreamID, last: StreamID) void {
+    /// the trigger doesn't stall. Stopped partway, by the start rate or a
+    /// log full for now, it reads on from the last start proposed: those
+    /// before it aren't proposed again, each spending a token.
+    fn takeRecords(self: *WorkflowHandler, shard: *Shard, def_key: []const u8, trigger: *StreamTriggerState, read: ReadStream, payloads: []const []const u8, ids: []const StreamID, last: StreamID) Took {
         const term = shard.raft_node.current_term;
         var chain = self.chainFrom(def_key, trigger, read.ns, read.made, term);
-        const began = chain;
-        // Held by the start rate partway: read on from the last start
-        // proposed, not the page's start, so those already proposed aren't
-        // proposed again, each spending a token.
-        defer if (self.takeRateWait()) |u| {
-            trigger.rate_until_ms = u;
-            self.noteRateWake(u);
-            if (!std.meta.eql(chain, began)) trigger.proposed = .{ .at = chain, .term = term, .chain = chain };
-        };
-        if (payloads.len > 0) {
-            if (trigger.batch_size <= 1) {
-                // One run per event
-                for (payloads, ids) |payload, event_id| {
-                    if (!self.startRunFromTrigger(shard, trigger, read, payload, event_id, &chain)) return;
-                }
-            } else {
-                // Batch mode: collect batch_size events into a JSON array per run
-                const batch_limit: usize = @intCast(trigger.batch_size);
-                var i: usize = 0;
-                while (i < payloads.len) {
-                    const end = @min(i + batch_limit, payloads.len);
-                    // Out of memory: read again, as for a log full for now.
-                    const batch_json = self.buildBatchJson(payloads[i..end]) orelse return;
-                    defer self.allocator.free(batch_json);
-                    if (!self.startRunFromTrigger(shard, trigger, read, batch_json, ids[end - 1], &chain)) return;
-                    i = end;
-                }
+        var took: Took = .{};
+        // One run per event, or per `batch_size` of them as a JSON array.
+        const batch: usize = @max(@as(usize, trigger.batch_size), 1);
+        var i: usize = 0;
+        while (i < payloads.len) {
+            const end = @min(i + batch, payloads.len);
+            const array: ?[]u8 = if (batch == 1) null else self.buildBatchJson(payloads[i..end]) orelse {
+                // Out of memory: read again, as for a log full for now.
+                took.stop = .full;
+                break;
+            };
+            defer if (array) |b| self.allocator.free(b);
+            switch (self.startRunFromTrigger(shard, trigger, read, array orelse payloads[i], ids[end - 1], &chain)) {
+                .started => {
+                    took.starts += 1;
+                    took.events = end;
+                },
+                .passed => {},
+                .rate => took.stop = .rate,
+                .full => took.stop = .full,
             }
+            if (took.stop != .none) break;
+            i = end;
         }
-        trigger.proposed = .{ .at = last, .term = term, .chain = chain };
-        if (trigger.rate_cap) |cap| if (payloads.len >= cap) {
-            const now = self.triggerNowMs();
-            trigger.rate_until_ms = now;
-            self.noteRateWake(now);
-        };
-        trigger.rate_cap = null;
+        if (took.stop == .none) {
+            took.events = payloads.len;
+            trigger.proposed = .{ .at = last, .term = term, .chain = chain };
+        } else if (took.starts > 0) trigger.proposed = .{ .at = chain, .term = term, .chain = chain };
+        return took;
     }
 
     /// Build a JSON array from a batch of payloads: ["payload1","payload2",...]
@@ -5665,8 +6246,7 @@ pub const WorkflowHandler = struct {
     /// there, so a restart or a new leader neither re-runs consumed events
     /// nor skips unconsumed ones. Its idempotency key
     /// ("_trigger:<ns>:<made>:<stream>@<ts>:<seq>") makes the same event,
-    /// read again, the same run. False when the start was refused for now:
-    /// the trigger reads the event again next tick.
+    /// read again, the same run.
     fn startRunFromTrigger(
         self: *WorkflowHandler,
         shard: *Shard,
@@ -5675,7 +6255,7 @@ pub const WorkflowHandler = struct {
         input: []const u8,
         event_id: StreamID,
         chain: *StreamID,
-    ) bool {
+    ) TriggerStart {
         // Generate run ID with the definition's slot in its bits
         var run_id_buf: [run_id_mod.MAX_ID_LEN]u8 = undefined;
         const slot = router.nsKeySlot(trigger.ns, trigger.workflow_name_owned);
@@ -5686,7 +6266,7 @@ pub const WorkflowHandler = struct {
         var idem_buf: [parser.MAX_TRIGGER_STREAM + "_trigger:::@:".len + 4 * 20]u8 = undefined;
         const idem = std.fmt.bufPrint(&idem_buf, "_trigger:{d}:{d}:{s}@{d}:{d}", .{ read.ns.int(), read.made, read.name, event_id.timestamp_ms, event_id.sequence }) catch {
             log.err("workflow {s}: trigger on stream of {d} bytes not started: its key doesn't fit", .{ trigger.workflow_name_owned, read.name.len });
-            return true;
+            return .passed;
         };
         const at: runs_machine.TriggerAt = .{ .ns = read.ns.int(), .made = read.made, .stream = read.name, .ts = event_id.timestamp_ms, .seq = event_id.sequence, .after_ts = chain.timestamp_ms, .after_seq = chain.sequence };
 
@@ -5696,12 +6276,13 @@ pub const WorkflowHandler = struct {
             // this node not leading or not writing) is read again; one that
             // can't is passed over, or it would hold the trigger for good.
             return switch (err) {
-                error.Overloaded, error.StartRate, error.NotLeader, error.WritesStopped, error.Halted => false,
-                else => true,
+                error.StartRate => .rate,
+                error.Overloaded, error.NotLeader, error.WritesStopped, error.Halted => .full,
+                else => .passed,
             };
         };
         chain.* = event_id;
-        return true;
+        return .started;
     }
 
     // ── Plan Health Helpers ─────────────────────────────────────────────
@@ -5862,41 +6443,19 @@ pub const WorkflowHandler = struct {
         return persistence_mod.proposeEntryIn(shard, .workflow_create, flags, ns, writeKey(&key_buf, ns, name), yaml);
     }
 
-    /// Start a run for a producer (a schedule, a trigger, a parent run):
-    /// the start is proposed and the tick takes its first step once it
-    /// applies, as for a client's. Returns the start's log index.
-    fn proposeRun(
-        self: *WorkflowHandler,
-        shard: *Shard,
-        ns: NamespaceId,
-        run_id: []const u8,
-        wf_name: []const u8,
-        version: []const u8,
-        input: []const u8,
-        idempotency_key: ?[]const u8,
-        event_type: []const u8,
-    ) ?u64 {
-        const proposed = self.proposeStart(shard, ns, run_id, wf_name, version, input, idempotency_key, event_type, null) catch |err| {
-            // Held for room, or by the start rate (its wait in
-            // `rate_wait_ms`): asked again on a later tick.
-            if (err == error.Overloaded or err == error.StartRate) return null;
-            if (!shard.quietHalted(err)) log.err("workflow {s}: run {s} not started: {s}", .{ wf_name, run_id, @errorName(err) });
-            return null;
-        };
-        return proposed.index;
-    }
-
-    /// The most a run's start may take in its log entry.
-    const START_LIMIT: usize = 65_000;
     comptime {
         // A schedule's start fits with the longest input it may give: beside
         // the names, the version and the event `startRunFromSchedule` gives
         // it, and its key (a namespace, the name and a time).
         const key = "_schedule:".len + 10 + 1 + MAX_WORKFLOW_NAME_LEN + 1 + 20;
         const rest = 2 + MAX_WORKFLOW_NAME_LEN + 2 + "latest".len + 1 + 2 + "schedule_started".len + 2 + key + 1 + 1 + start_rate.ENCODED_LEN;
-        std.debug.assert(rest + parser.MAX_SCHEDULE_INPUT <= START_LIMIT);
+        std.debug.assert(rest + parser.MAX_SCHEDULE_INPUT <= runs_machine.MAX_START_VALUE);
     }
 
+    /// Start a run for a producer (a schedule, a trigger, a parent run):
+    /// the start is proposed and the tick takes its first step once it
+    /// applies, as for a client's. Returns the start's log index.
+    ///
     /// Start entry, keyed as the runs map keys the run.
     /// Value: [wf_name_len:u16][wf_name][ver_len:u16][ver][status:u8][created_at_ms:i64]
     ///   [event_len:u16][event_type][idem_len:u16][idempotency_key][input...]
@@ -5927,8 +6486,12 @@ pub const WorkflowHandler = struct {
         errdefer self.untakeStart(ns);
         // The run is created at the entry's stamp, by the applier.
         const start: runs_machine.Start = .{ .workflow = wf_name, .version = version, .status = .running, .event = event_type, .idem = idempotency_key, .trigger = trigger, .rate = rate, .input = input };
-        var value_buf: [65536]u8 = undefined;
-        const value = start.encode(value_buf[0..START_LIMIT]) orelse return error.PayloadTooLarge;
+        // A safe build fills a buffer as it is made, so one for the largest
+        // start is made only for a start that needs it.
+        var small: [1024]u8 = undefined;
+        if (start.encode(&small)) |value| return persistence_mod.proposeEntryIn(shard, .workflow_start, entry_mod.Flags.NONE, ns, ns_key, value);
+        var large: [runs_machine.MAX_START_VALUE]u8 = undefined;
+        const value = start.encode(&large) orelse return error.PayloadTooLarge;
         return persistence_mod.proposeEntryIn(shard, .workflow_start, entry_mod.Flags.NONE, ns, ns_key, value);
     }
 
@@ -5936,12 +6499,12 @@ pub const WorkflowHandler = struct {
     /// every namespace's seeded again on its first start. 0 clears it.
     /// Once a term: a second call would empty a bucket its starts already
     /// took from.
-    fn rateBegin(self: *WorkflowHandler, term: u64) void {
+    pub fn rateBegin(self: *WorkflowHandler, term: u64) void {
         self.rate_term = term;
         self.rate_ready_ms = self.triggerNowMs();
         self.rate_shard = start_rate.Shard.init(self.rate_ready_ms);
         self.rate_ns.clearRetainingCapacity();
-        self.child_rate_until.clearRetainingCapacity();
+        self.clearLines();
         self.rate_wait_ms = null;
         self.rate_wake_ms = null;
     }
@@ -5962,6 +6525,7 @@ pub const WorkflowHandler = struct {
             .wait => |w| {
                 self.rate_wait_ms = w.at;
                 self.rate_wait_by = w.by;
+                if (w.by != .namespace) self.line_shard_held = true;
                 return error.StartRate;
             },
         }
@@ -5995,18 +6559,12 @@ pub const WorkflowHandler = struct {
         return self.rate_wait_ms;
     }
 
-    fn noteRateWake(self: *WorkflowHandler, at: i64) void {
-        self.rate_wake_ms = if (self.rate_wake_ms) |w| @min(w, at) else at;
-    }
-
     const RateRoom = union(enum) { starts: usize, wait_until: i64 };
 
     /// Starts `ns` may make here now, one after another, from 1 to `most`
-    /// (the starts the caller has room for): what a trigger reads ahead for;
-    /// or, when its next start wouldn't pass, when it would. Decided on
-    /// copies, so asking takes nothing. A start the rate then holds partway
-    /// sets the trigger's wait; a page it read in full is read again at once
-    /// (`takeRecords`).
+    /// (the starts the caller has room for); or, when its next start wouldn't
+    /// pass, when to ask again. Decided on copies, so asking takes nothing,
+    /// and each pass sees contention that has since lifted.
     fn rateRoom(self: *WorkflowHandler, shard: *Shard, ns: NamespaceId, most: usize) RateRoom {
         if (@import("builtin").is_test and self.test_start_rate_off) return .{ .starts = std.math.maxInt(usize) };
         // A term not begun yet: its first start begins it.
@@ -6021,7 +6579,17 @@ pub const WorkflowHandler = struct {
             // A namespace with no bucket yet is seeded again on each ask, so
             // one seeded empty would never pass here: its start, held, sets
             // the wait.
-            .wait => |w| return if (known != null) .{ .wait_until = w.at } else .{ .starts = 1 },
+            .wait => |w| {
+                if (known == null) return .{ .starts = 1 };
+                // Held by the shard, it may go sooner than the wait says:
+                // once the window turns, its first start needs one token. By
+                // its own bucket it can't, and would wake for nothing.
+                if (w.by == .namespace) return .{ .wait_until = w.at };
+                self.line_shard_held = true;
+                const rate = @max(l.shard_rate, 1);
+                const token = start_rate.Bucket.dueAt(sh.bucket.at(now, rate, l.shard_burst), start_rate.START, now, rate);
+                return .{ .wait_until = @min(w.at, @max(token, sh.window_ms + start_rate.WINDOW_MS)) };
+            },
         }
         var n: usize = 1;
         while (n < most and start_rate.decide(&sh, &nb, now, l) == .take) n += 1;
@@ -7517,7 +8085,7 @@ test "a producer's start leaves its run to step; its first step is logged, and t
     createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
 
     // Proposed, not yet applied: there is no run to step.
-    try testing.expect(handler.proposeRun(&shard, .default, "run-p", "test-wf", "latest", "{}", null, "schedule_started") != null);
+    _ = try handler.proposeStart(&shard, .default, "run-p", "test-wf", "latest", "{}", null, "schedule_started", null);
     handler.advanceStartedRuns(&shard);
     try testing.expect(!handler.to_step.contains(testKey(.default, "run-p")));
     try testing.expectEqual(@as(u32, 0), handler.runs.count());
@@ -12012,7 +12580,7 @@ test "workflow handler: a trigger's start of an event in a stream made again, or
     }) |read| {
         // Each the first of its stream's chain.
         var chain: StreamID = .{ .timestamp_ms = 0, .sequence = 0 };
-        try testing.expect(handler.startRunFromTrigger(&shard, t, read, "{}", event, &chain));
+        try testing.expectEqual(WorkflowHandler.TriggerStart.started, handler.startRunFromTrigger(&shard, t, read, "{}", event, &chain));
     }
     settleTest(&shard);
     // The same event of the same stream once; the others are their own.
@@ -13098,7 +13666,7 @@ test "a step's wait for room: with its time spent neither site settles a refusal
     t.begin();
     while (try t.waited() < WorkflowHandler.roomDeadlineMs("run-r")) try t.next();
     // The last ask refused, with no pass over the parent since.
-    t.handler.startChildren(&t.shard);
+    t.handler.serveStarts(&t.shard, false);
     settleTest(&t.shard);
     try testing.expectEqual(calls_mod.State.over_quota, t.call().?.state);
     const due = WorkflowHandler.ceilMs(t.call().?.last_ns + WorkflowHandler.ROOM_SPENT_MS * std.time.ns_per_ms);
@@ -13540,7 +14108,6 @@ test "workflow history: past its history lane's cap, a shard holds new runs and 
     signalTestRun(&handler, key, SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
     try testing.expect(shard.historyWait(.default) != null);
     try testing.expectError(error.Overloaded, handler.proposeStart(&shard, .default, "run-r", "test-wf", "latest", "{}", null, "workflow_started", null));
-    try testing.expect(handler.proposeRun(&shard, .default, "run-r", "test-wf", "latest", "{}", null, "schedule_started") == null);
     const run = handler.takeRun(&shard, key).?;
     try testing.expectError(error.HeldForHistory, handler.proposeStep(&shard, run));
     _ = handler.commitRun(&shard, key);
@@ -13548,7 +14115,7 @@ test "workflow history: past its history lane's cap, a shard holds new runs and 
     // Drained: both go.
     settleTest(&shard);
     try testing.expect(shard.historyWait(.default) == null);
-    try testing.expect(handler.proposeRun(&shard, .default, "run-r", "test-wf", "latest", "{}", null, "schedule_started") != null);
+    _ = try handler.proposeStart(&shard, .default, "run-r", "test-wf", "latest", "{}", null, "schedule_started", null);
 }
 
 /// A step of run `key` (of `wf`) at `rev`, one event with `detail`, applied
@@ -15508,7 +16075,7 @@ test "workflow start rate: a start the log refuses gives both its tokens back" {
     _ = try handler.proposeStart(&shard, .default, "r1", "test-wf", "latest", "{}", null, "workflow_started", null);
 }
 
-test "workflow start rate: a trigger held partway reads on from its last start, passes no record over, and polls once its bucket refills" {
+test "workflow start rate: a trigger held partway reads on from its last start, and passes no record over" {
     const allocator = testing.allocator;
     var handler = WorkflowHandler.init(allocator);
     defer handler.deinit();
@@ -15528,28 +16095,14 @@ test "workflow start rate: a trigger held partway reads on from its last start, 
     const payloads = [_][]const u8{ "{}", "{}", "{}", "{}", "{}" };
     const read: WorkflowHandler.ReadStream = .{ .ns = .default, .made = 1, .name = "events" };
     const before = shard.raft_node.log.lastIndex();
-    handler.takeRecords(&shard, testKey(.default, "wf"), t, read, &payloads, &ids, ids[4]);
+    const took = handler.takeRecords(&shard, testKey(.default, "wf"), t, read, &payloads, &ids, ids[4]);
     // Two started; the third held, not passed over: the read goes on from
     // the second, so neither is proposed again.
+    try testing.expectEqual(WorkflowHandler.Took{ .starts = 2, .events = 2, .stop = .rate }, took);
     try testing.expectEqual(before + 2, shard.raft_node.log.lastIndex());
     try testing.expect(t.proposed.?.at.eql(ids[1]));
     try testing.expect(t.proposed.?.chain.eql(ids[1]));
-    try testing.expectEqual(@as(?i64, 1_001), t.rate_until_ms);
-    // It notes its own wake: no tick between need run for the loop to wake.
-    try testing.expectEqual(@as(?i64, 1_001), handler.rate_wake_ms);
-
-    // Held, it is idle: not polled, and the loop wakes for its refill.
-    const polled = t.last_poll_ms;
-    handler.tickStreamTriggers(&shard);
-    try testing.expectEqual(polled, t.last_poll_ms);
-    try testing.expectEqual(@as(?i64, 1_001), handler.rate_wake_ms);
-    handler.caches_built = true;
-    try testing.expectEqual(@as(?i64, 1), handler.nextStepDueInMs(&shard));
-    // Refilled, it polls at once, inside its poll interval.
-    RateClock.ms = 1_001;
-    handler.tickStreamTriggers(&shard);
-    try testing.expectEqual(@as(i64, 1_001), t.last_poll_ms);
-    try testing.expect(t.rate_until_ms == null);
+    try testing.expectEqual(@as(?i64, 1_001), handler.takeRateWait());
 }
 
 test "workflow start rate: a trigger's start held by the rate is read again, never passed over" {
@@ -15568,7 +16121,7 @@ test "workflow start rate: a trigger's start held by the rate is read again, nev
     handler.rateBegin(shard.raft_node.current_term);
     var chain: StreamID = .{ .timestamp_ms = 0, .sequence = 0 };
     const read: WorkflowHandler.ReadStream = .{ .ns = .default, .made = 1, .name = "events" };
-    try testing.expect(!handler.startRunFromTrigger(&shard, t, read, "{}", .{ .timestamp_ms = 10, .sequence = 0 }, &chain));
+    try testing.expectEqual(.rate, handler.startRunFromTrigger(&shard, t, read, "{}", .{ .timestamp_ms = 10, .sequence = 0 }, &chain));
     try testing.expectEqual(@as(u64, 0), chain.timestamp_ms);
     _ = handler.takeRateWait();
 }
@@ -15767,38 +16320,6 @@ test "workflow start rate: a logged bucket that can't be read holds none, and it
     _ = handler.takeRateWait();
 }
 
-test "workflow start rate: a trigger whose read the rate capped, and which took a full page, reads again at once, not at its poll interval" {
-    const allocator = testing.allocator;
-    var handler = WorkflowHandler.init(allocator);
-    defer handler.deinit();
-    var actions = ActionsHandler.init(allocator);
-    defer actions.deinit();
-    var shard = try rateTestShard(&handler, &actions);
-    defer destroyTestShard(&shard);
-    shard.workflow_handler = &handler;
-    createTestDef(&handler, testKey(.default, "wf"), "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}");
-    const t = handler.stream_triggers.getPtr(testKey(.default, "wf")).?;
-    handler.start_limits = .{ .rate = 1000, .burst = 10, .shard_rate = 1000, .shard_burst = 1000 };
-    handler.rateBegin(shard.raft_node.current_term);
-    handler.rate_shard.bucket.tokens_milli = 1000 * start_rate.START;
-    try handler.rate_ns.put(allocator, NamespaceId.default.int(), .{ .bucket = .{ .tokens_milli = 10 * start_rate.START, .since_ms = 1_000 } });
-    const read: WorkflowHandler.ReadStream = .{ .ns = .default, .made = 1, .name = "events" };
-    const payloads = [_][]const u8{"{}"};
-
-    // A page as long as the cap: there may be more behind it.
-    t.rate_cap = 1;
-    handler.takeRecords(&shard, testKey(.default, "wf"), t, read, &payloads, &[_]StreamID{.{ .timestamp_ms = 10, .sequence = 0 }}, .{ .timestamp_ms = 10, .sequence = 0 });
-    try testing.expectEqual(@as(?i64, 1_000), t.rate_until_ms);
-    try testing.expectEqual(@as(?i64, 1_000), handler.rate_wake_ms);
-    try testing.expect(t.rate_cap == null);
-
-    // One shorter than the cap reached the stream's end: polled as usual.
-    t.rate_until_ms = null;
-    t.rate_cap = 2;
-    handler.takeRecords(&shard, testKey(.default, "wf"), t, read, &payloads, &[_]StreamID{.{ .timestamp_ms = 11, .sequence = 0 }}, .{ .timestamp_ms = 11, .sequence = 0 });
-    try testing.expect(t.rate_until_ms == null);
-}
-
 test "workflow start rate: a trigger whose next start the rate would hold doesn't read, and waits as the start would" {
     const allocator = testing.allocator;
     var handler = WorkflowHandler.init(allocator);
@@ -15828,12 +16349,12 @@ test "workflow start rate: a trigger whose next start the rate would hold doesn'
     var buf: [start_rate.ENCODED_LEN]u8 = undefined;
     try testing.expectError(error.StartRate, handler.takeStart(&shard, .default, &buf));
     const would = handler.takeRateWait().?;
-    try testing.expectEqual(@as(?i64, would), t.rate_until_ms);
+    try testing.expectEqual(@as(?i64, would), handler.lines.getPtr(NamespaceId.default.int()).?.wait_ms);
     try testing.expectEqual(@as(?i64, would), handler.rate_wake_ms);
     try testing.expectEqual(@as(i64, 1_100), would);
 }
 
-test "workflow start rate: a full page read again sleeps no time; a held child's wake outlives the trigger pass" {
+test "workflow start rate: a schedule the rate holds keeps its place and its wake, counts the slots it loses, and fires once" {
     const allocator = testing.allocator;
     var handler = WorkflowHandler.init(allocator);
     defer handler.deinit();
@@ -15842,32 +16363,9 @@ test "workflow start rate: a full page read again sleeps no time; a held child's
     var shard = try rateTestShard(&handler, &actions);
     defer destroyTestShard(&shard);
     shard.workflow_handler = &handler;
-    handler.caches_built = true;
-    handler.rateBegin(shard.raft_node.current_term);
-
-    handler.noteRateWake(1_000);
-    try testing.expectEqual(@as(?i64, 0), handler.nextStepDueInMs(&shard));
-
-    // The trigger pass takes the passed wake; the child's own stays.
-    try handler.child_rate_until.put(allocator, NamespaceId.default.int(), 1_050);
-    handler.tickStreamTriggers(&shard);
-    try testing.expect(handler.rate_wake_ms == null);
-    try testing.expectEqual(@as(?i64, 50), handler.nextStepDueInMs(&shard));
-    // Passed, the child scan drops it.
-    RateClock.ms = 1_050;
-    handler.startChildren(&shard);
-    try testing.expectEqual(@as(u32, 0), handler.child_rate_until.count());
-}
-
-test "workflow start rate: a schedule the rate holds notes its own wake, each pass it is held" {
-    const allocator = testing.allocator;
-    var handler = WorkflowHandler.init(allocator);
-    defer handler.deinit();
-    var actions = ActionsHandler.init(allocator);
-    defer actions.deinit();
-    var shard = try rateTestShard(&handler, &actions);
-    defer destroyTestShard(&shard);
-    shard.workflow_handler = &handler;
+    var reg = @import("../metrics/registry.zig").MetricsRegistry.init(allocator);
+    defer reg.deinit();
+    shard.metrics_registry = &reg;
     const interval: i64 = 3_600_000;
     try testing.expectEqual(.created, shard.namespace_handler.applyCreate("a"));
     try handler.registerSchedule(TEST_NS_A, "wf", .{ .interval_ms = interval, .max_concurrent = 0 }, @import("stdx").time.milliTimestamp() - 2 * interval);
@@ -15878,43 +16376,28 @@ test "workflow start rate: a schedule the rate holds notes its own wake, each pa
     const before = shard.raft_node.log.lastIndex();
     handler.tickSchedules(&shard);
     try testing.expectEqual(before, shard.raft_node.log.lastIndex());
-    try testing.expectEqual(@as(?i64, 1_001), sched.rate_until_ms);
     try testing.expectEqual(@as(?i64, 1_001), handler.rate_wake_ms);
     try testing.expectEqual(@as(u64, 1), handler.rate_held);
-    // Taken by a trigger pass, the wake comes back on the schedule's next.
-    handler.rate_wake_ms = null;
+    const place = sched.line_id;
+    try testing.expect(place != 0);
+    handler.caches_built = true;
+    try testing.expectEqual(@as(?i64, 1), handler.nextStepDueInMs(&shard));
+    // Three slots on, still waiting: the same place, for the latest.
+    sched.anchor_ms -= 3 * interval;
+    sched.waiting_ms -= 3 * interval;
     handler.tickSchedules(&shard);
-    try testing.expectEqual(@as(?i64, 1_001), handler.rate_wake_ms);
+    try testing.expectEqual(place, sched.line_id);
+    try testing.expectEqual(@as(u64, 3), reg.workflow.schedule_slots_lost_total.load(.monotonic));
     RateClock.ms = 1_001;
     handler.tickSchedules(&shard);
     try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
-    try testing.expect(sched.rate_until_ms == null);
-}
-
-test "workflow start rate: a pass in rotation visits each entry once, from where it began" {
-    const allocator = testing.allocator;
-    var map: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer map.deinit(allocator);
-    for (0..5) |i| try map.put(allocator, @intCast(i * 7), {});
-    var it = map.iterator();
-    var slots: [8]u32 = undefined;
-    var n: usize = 0;
-    while (it.next()) |_| : (n += 1) slots[n] = it.index - 1;
-    try testing.expectEqual(@as(usize, 5), n);
-    // From each entry's slot, and from slot 0.
-    for ([_]u32{0} ++ slots[0..5].*) |start| {
-        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer seen.deinit(allocator);
-        var rit = map.iterator();
-        var rot: WorkflowHandler.Rotation = .begin(start, map.capacity());
-        var first: ?u32 = null;
-        while (rot.next(&rit, map.iterator())) |e| {
-            if (first == null) first = rit.index - 1;
-            try testing.expect(!(try seen.getOrPut(allocator, e.key_ptr.*)).found_existing);
-        }
-        try testing.expectEqual(@as(u32, 5), seen.count());
-        if (start != 0) try testing.expectEqual(@as(?u32, start), first);
-    }
+    try testing.expectEqual(@as(u64, 0), sched.line_id);
+    try testing.expect(handler.rate_wake_ms == null);
+    // Its line counts the start until it applies, then goes.
+    try testing.expectEqual(@as(usize, 1), handler.lines.count());
+    _ = shard.applyCommitted();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(@as(usize, 0), handler.lines.count());
 }
 
 test "workflow start rate: new namespaces' first starts go at once, together no more than the shard's bucket" {
@@ -15984,20 +16467,20 @@ test "workflow start rate: a child the rate holds waits for its namespace's refi
     handler.rateBegin(shard.raft_node.current_term);
     const raft = shard.raft_node;
     const before = raft.log.lastIndex();
-    handler.startChildren(&shard);
+    handler.serveStarts(&shard, false);
     try testing.expectEqual(before, raft.log.lastIndex());
-    try testing.expectEqual(@as(?i64, 1_001), handler.child_rate_until.get(NamespaceId.default.int()));
+    try testing.expectEqual(@as(?i64, 1_001), handler.lines.getPtr(NamespaceId.default.int()).?.wait_ms);
     handler.caches_built = true;
     try testing.expectEqual(@as(?i64, 1), handler.nextStepDueInMs(&shard));
     // Before the refill a pass leaves it be.
-    handler.startChildren(&shard);
+    handler.serveStarts(&shard, false);
     try testing.expectEqual(before, raft.log.lastIndex());
     // Refilled, the pass starts it.
     RateClock.ms = 1_001;
-    handler.startChildren(&shard);
+    handler.serveStarts(&shard, false);
     try testing.expectEqual(before + 1, raft.log.lastIndex());
     try testing.expectEqual(@backingInt(entry_mod.EntryType.workflow_start), raft.log.getEntry(before + 1).?.header.entry_type);
-    try testing.expectEqual(@as(u32, 0), handler.child_rate_until.count());
+    try testing.expect(handler.rate_wake_ms == null);
 }
 
 test "workflow start rate: holds that come and go say one line in 30 s, count only a wait still ahead, and a leader that steps down holds none" {
@@ -16012,33 +16495,37 @@ test "workflow start rate: holds that come and go say one line in 30 s, count on
     createTestDef(&handler, testKey(.default, "wf"), "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}");
     const t = handler.stream_triggers.getPtr(testKey(.default, "wf")).?;
 
-    // Read again at once is no hold.
-    t.rate_until_ms = @intCast(RateClock.now());
+    handler.joinLine(.trigger, t, testKey(.default, "wf"));
+    const l = handler.lines.getPtr(NamespaceId.default.int()).?;
+
+    // A wait that is over is no hold.
+    l.wait_ms = @intCast(RateClock.now());
     handler.countDutiesHeld(&shard);
     try testing.expectEqual(@as(u64, 0), handler.rate_held);
     try testing.expectEqual(@as(u64, 0), handler.rate_said);
     // Forty holds over 20 s, none between: one line.
     for (0..40) |_| {
-        t.rate_until_ms = @intCast(RateClock.ms + 10);
+        l.wait_ms = @intCast(RateClock.ms + 10);
         handler.countDutiesHeld(&shard);
         try testing.expectEqual(@as(u64, 1), handler.rate_held);
-        t.rate_until_ms = null;
+        l.wait_ms = null;
         handler.countDutiesHeld(&shard);
         RateClock.ms += 500;
     }
     try testing.expectEqual(@as(u64, 1), handler.rate_said);
     RateClock.ms += 10_000;
-    t.rate_until_ms = @intCast(RateClock.ms + 10);
+    l.wait_ms = @intCast(RateClock.ms + 10);
     handler.countDutiesHeld(&shard);
     try testing.expectEqual(@as(u64, 2), handler.rate_said);
     // Stepped down, nothing stays held for the gauge.
-    try handler.child_rate_until.put(allocator, NamespaceId.default.int(), @intCast(RateClock.ms + 10));
+    l.child_ready = true;
     handler.countDutiesHeld(&shard);
     try testing.expectEqual(@as(u64, 2), handler.rate_held);
     try testing.expect(handler.anyHeld());
     handler.dropHolds(&shard);
     try testing.expectEqual(@as(u64, 0), handler.rate_held);
-    try testing.expect(t.rate_until_ms == null);
+    try testing.expectEqual(@as(u64, 0), t.line_id);
+    try testing.expectEqual(@as(usize, 0), handler.lines.count());
 }
 
 test "workflow start rate: a namespace new to a shard starts back to back up to its burst, then at its rate" {
@@ -16057,4 +16544,443 @@ test "workflow start rate: a namespace new to a shard starts back to back up to 
     for (0..32) |_| _ = try handler.takeStart(&shard, .of(100), &buf);
     try testing.expectError(error.StartRate, handler.takeStart(&shard, .of(100), &buf));
     try testing.expectEqual(@as(?i64, 100_250), handler.takeRateWait());
+}
+
+test "workflow start rate: a wait for the shard ends with the window if it holds a start by then; one for its own bucket isn't cut" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    const ns = NamespaceId.default;
+    handler.start_limits = .{};
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.bucket.tokens_milli = 0;
+    // Past its eighth, late in the window, the shard's bucket empty: the
+    // slice fills after the window turns, but its first start then needs one.
+    RateClock.ms = 1_900;
+    handler.rate_shard.bucket.since_ms = 1_900;
+    try handler.rate_ns.put(allocator, ns.int(), .{ .bucket = .{ .tokens_milli = 100 * start_rate.START, .since_ms = 1_900 }, .window_ms = 1_000, .taken = start_rate.LIGHT });
+    try testing.expectEqual(WorkflowHandler.RateRoom{ .wait_until = 2_000 }, handler.rateRoom(&shard, ns, 10));
+    // Out of its own, it waits for its own.
+    handler.start_limits = .{ .rate = 1, .burst = 1, .shard_rate = 1000, .shard_burst = 1000 };
+    handler.rate_shard.bucket.tokens_milli = 1000 * start_rate.START;
+    handler.rate_ns.getPtr(ns.int()).?.bucket.tokens_milli = 0;
+    try testing.expectEqual(WorkflowHandler.RateRoom{ .wait_until = 2_900 }, handler.rateRoom(&shard, ns, 10));
+}
+
+test "workflow start line: a source removed or defined again leaves its place and its page, and a new one joins behind" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    const def = "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}";
+    const key = testKey(.default, "wf");
+    createTestDef(&handler, key, "wf", def);
+    const t = handler.stream_triggers.getPtr(key).?;
+    handler.joinLine(.trigger, t, key);
+    const l = handler.lines.getPtr(NamespaceId.default.int()).?;
+    const id = t.line_id;
+    try testing.expectEqual(@as(usize, 1), l.len);
+    // Joined already: one place.
+    handler.joinLine(.trigger, t, key);
+    try testing.expectEqual(@as(usize, 1), l.len);
+    t.page = .{ .items = try allocator.dupe(u8, "page"), .left = 0, .mark = .{ .timestamp_ms = 0, .sequence = 0 }, .last = .{ .timestamp_ms = 0, .sequence = 0 }, .more = false, .ns = .default, .made = 0 };
+    t.page_charge = 4;
+    handler.page_bytes = 4;
+    // A place met with another number is nobody's.
+    t.line_id += 1;
+    try testing.expect(handler.triggerAt(l.first().?) == null);
+    t.line_id = id;
+    const old = handler.stream_triggers.fetchRemove(key).?;
+    allocator.free(old.key);
+    var gone = old.value;
+    handler.freeTriggerState(&gone);
+    _ = global_stream_trigger_count.fetchSub(1, .monotonic);
+    try testing.expectEqual(@as(usize, 0), l.len);
+    try testing.expectEqual(@as(usize, 0), handler.page_bytes);
+}
+
+test "workflow start line: at the most its pages may take, a namespace that can start takes one from a namespace that can't" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    const key = testKey(.default, "wf");
+    createTestDef(&handler, key, "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}");
+    const t = handler.stream_triggers.getPtr(key).?;
+    handler.joinLine(.trigger, t, key);
+    const l = handler.lines.getPtr(NamespaceId.default.int()).?;
+    // Held by the rate, or its history waiting for its lane.
+    for ([_]bool{ true, false }) |by_rate| {
+        t.page = .{ .items = try allocator.dupe(u8, "page"), .left = 0, .mark = .{ .timestamp_ms = 0, .sequence = 0 }, .last = .{ .timestamp_ms = 0, .sequence = 0 }, .more = false, .ns = .default, .made = 0 };
+        t.page_charge = WorkflowHandler.PAGE_BYTES;
+        // The rest is other triggers'.
+        const others = WorkflowHandler.PAGES_MAX - WorkflowHandler.PAGE_BYTES;
+        handler.page_bytes = WorkflowHandler.PAGES_MAX;
+        // Its own can start too: its page stays.
+        try testing.expect(!handler.pageRoom(true));
+        if (by_rate) l.wait_ms = 2_000 else l.lane_full = true;
+        // One that can't start takes nothing.
+        try testing.expect(!handler.pageRoom(false));
+        try testing.expect(t.page != null);
+        try testing.expect(handler.pageRoom(true));
+        try testing.expect(t.page == null);
+        try testing.expectEqual(others, handler.page_bytes);
+        // Its place is kept.
+        try testing.expect(t.line_id != 0);
+        handler.page_bytes = 0;
+        l.begin(0);
+    }
+}
+
+/// A schedule due now, in `ns`, started at once when its turn comes.
+fn dueSchedule(handler: *WorkflowHandler, ns: NamespaceId, name: []const u8) !void {
+    const hour: i64 = 3_600_000;
+    try handler.registerSchedule(ns, name, .{ .interval_ms = hour, .max_concurrent = 0 }, @import("stdx").time.milliTimestamp() - 2 * hour);
+}
+
+test "workflow start line: children's refusals count toward the most a pass may have unapplied" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    const STARTS = 200;
+    for (0..STARTS) |i| try dueSchedule(&handler, .of(@intCast(100 + i)), "wf");
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before + STARTS, shard.raft_node.log.lastIndex());
+    // Children of a workflow this shard doesn't hold: each is refused.
+    for (0..WorkflowHandler.CHILD_SCAN_MAX) |i| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var ks = contract_view.KeySet.init(arena.allocator());
+        var view = contract_view.View.init(&shard.defaultPartition().store, arena.allocator(), &ks);
+        view.strict = false;
+        var nb: [16]u8 = undefined;
+        var kb: [64]u8 = undefined;
+        const k = try contract_view.idKey(&kb, .default, try std.fmt.bufPrint(&nb, "r{d:0>6}", .{i}));
+        try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "none", .version = "", .input = "", .state = .pending, .pace_tokens = pacing.CAP, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false } });
+        try view.commit();
+    }
+    for (0..3) |_| handler.serveStarts(&shard, false);
+    try testing.expectEqual(before + WorkflowHandler.LINES_FLYING_MAX, shard.raft_node.log.lastIndex());
+}
+
+test "workflow start line: a pending child behind 5,000 running ones is found in later passes, and the others start meanwhile" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
+    const RUNNING = 5_000;
+    for (0..RUNNING + 1) |i| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var ks = contract_view.KeySet.init(arena.allocator());
+        var view = contract_view.View.init(&shard.defaultPartition().store, arena.allocator(), &ks);
+        view.strict = false;
+        var nb: [16]u8 = undefined;
+        var kb: [64]u8 = undefined;
+        const k = try contract_view.idKey(&kb, .default, try std.fmt.bufPrint(&nb, "r{d:0>6}", .{i}));
+        try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "test-wf", .version = "", .input = "", .state = if (i == RUNNING) .pending else .started, .pace_tokens = pacing.CAP, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false } });
+        try view.commit();
+    }
+    try dueSchedule(&handler, .default, "wf");
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    // The first pass looked at a few of them, and started the schedule's.
+    try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
+    var passes: usize = 1;
+    while (shard.raft_node.log.lastIndex() == before + 1 and passes < 100) : (passes += 1) handler.serveStarts(&shard, false);
+    try testing.expectEqual(before + 2, shard.raft_node.log.lastIndex());
+    try testing.expect(passes > 10 and passes <= RUNNING / 200);
+}
+
+test "workflow start line: with one namespace starting each pass, the looks at children still reach every namespace" {
+    const allocator = testing.allocator;
+    const FIRST = 100;
+    const SPACES = 30;
+    for ([_]u32{ 1, 15, 22, SPACES - 1 }) |far| {
+        var handler = WorkflowHandler.init(allocator);
+        defer handler.deinit();
+        var actions = ActionsHandler.init(allocator);
+        defer actions.deinit();
+        var shard = try createTestShard(&actions);
+        defer destroyTestShard(&shard);
+        handler.store = &shard.defaultPartition().store;
+        handler.history = shard.stream_handler;
+        shard.workflow_handler = &handler;
+        var db: [64]u8 = undefined;
+        createTestDef(&handler, try contract_view.idKey(&db, .of(FIRST + far), "test-wf"), "test-wf", test_workflow_json);
+        for (0..SPACES) |i| {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            var ks = contract_view.KeySet.init(arena.allocator());
+            var view = contract_view.View.init(&shard.defaultPartition().store, arena.allocator(), &ks);
+            view.strict = false;
+            var kb: [64]u8 = undefined;
+            const k = try contract_view.idKey(&kb, .of(@intCast(FIRST + i)), "r");
+            try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "test-wf", .version = "", .input = "", .state = if (i == far) .pending else .started, .pace_tokens = pacing.CAP, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false } });
+            try view.commit();
+        }
+        const before = shard.raft_node.log.lastIndex();
+        // The lowest one starts one in each pass; a pass's looks reach about
+        // half of the namespaces.
+        const PASSES = 3;
+        for (0..PASSES) |i| {
+            var nb: [8]u8 = undefined;
+            try dueSchedule(&handler, .of(FIRST), try std.fmt.bufPrint(&nb, "wf{d}", .{i}));
+            handler.tickSchedules(&shard);
+        }
+        try testing.expectEqual(before + PASSES + 1, shard.raft_node.log.lastIndex());
+    }
+}
+
+test "workflow start line: with room in the log for one start each pass, the looks at children still reach every namespace" {
+    const allocator = testing.allocator;
+    const FIRST = 100;
+    const SPACES = 100;
+    const STARTERS = 5;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    const raft = shard.raft_node;
+    while (raft.log.lastIndex() < raft_node_mod.MAX_OUTSTANDING) {
+        _ = try raft.propose(.raft_noop, entry_mod.Flags.NONE, "");
+        raft.last_applied = raft.log.lastIndex();
+    }
+    handler.child_starting_term = raft.current_term;
+    for (0..SPACES) |i| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var ks = contract_view.KeySet.init(arena.allocator());
+        var view = contract_view.View.init(&shard.defaultPartition().store, arena.allocator(), &ks);
+        view.strict = false;
+        var kb: [64]u8 = undefined;
+        const k = try contract_view.idKey(&kb, .of(@intCast(FIRST + i)), "r");
+        try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "test-wf", .version = "", .input = "", .state = .started, .pace_tokens = pacing.CAP, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false } });
+        try view.commit();
+        // A look that finds the child started forgets this.
+        try handler.child_starting.put(allocator, try allocator.dupe(u8, k), 1);
+    }
+    const PASSES = 20;
+    for (0..STARTERS) |i| for (0..PASSES) |j| {
+        var nb: [8]u8 = undefined;
+        try dueSchedule(&handler, .of(@intCast(FIRST + i * (SPACES / STARTERS))), try std.fmt.bufPrint(&nb, "wf{d}", .{j}));
+    };
+    for (0..PASSES) |_| {
+        const before = raft.log.lastIndex();
+        raft.last_applied = before - (raft_node_mod.MAX_OUTSTANDING - 1);
+        handler.tickSchedules(&shard);
+        try testing.expectEqual(before + 1, raft.log.lastIndex());
+    }
+    try testing.expectEqual(@as(usize, 0), handler.child_starting.count());
+}
+
+test "workflow start line: a namespace whose history waits for its lane keeps its places, and starts once it drains" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    registerTestAction(&shard, "step-a");
+    createTestDef(&handler, testKey(.default, "test-wf"), "test-wf", test_workflow_json);
+    shard.outbox_caps.other.channel = 64;
+    createTestRun(&handler, testKey(.default, "run-q"), "run-q", "test-wf");
+    signalTestRun(&handler, testKey(.default, "run-q"), SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
+    try testing.expect(shard.historyWait(.default) != null);
+    try dueSchedule(&handler, .default, "wf");
+    const sched = handler.schedules.getPtr(testKey(.default, "wf")).?;
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    const place = sched.line_id;
+    try testing.expect(place != 0);
+    // Its triggers' pages may go to a namespace that can start.
+    try testing.expect(handler.lines.getPtr(NamespaceId.default.int()).?.lane_full);
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(place, sched.line_id);
+    try testing.expectEqual(before, shard.raft_node.log.lastIndex());
+    settleTest(&shard);
+    try testing.expect(shard.historyWait(.default) == null);
+    const drained = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(drained + 1, shard.raft_node.log.lastIndex());
+    try testing.expectEqual(@as(u64, 0), sched.line_id);
+}
+
+test "workflow start rate: two namespaces held to different times each start at their own, the wake the sooner" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    try testing.expectEqual(.created, shard.namespace_handler.applyCreate("a"));
+    try testing.expectEqual(.created, shard.namespace_handler.applyCreate("b"));
+    try dueSchedule(&handler, TEST_NS_A, "wf");
+    try dueSchedule(&handler, TEST_NS_B, "wf");
+    handler.start_limits = .{ .rate = 10, .burst = 1, .shard_rate = 1000, .shard_burst = 1000 };
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.bucket.tokens_milli = 1000 * start_rate.START;
+    try handler.rate_ns.put(allocator, TEST_NS_A.int(), .{ .bucket = .{ .tokens_milli = 0, .since_ms = 1_000 } });
+    try handler.rate_ns.put(allocator, TEST_NS_B.int(), .{ .bucket = .{ .tokens_milli = start_rate.START / 2, .since_ms = 1_000 } });
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before, shard.raft_node.log.lastIndex());
+    try testing.expectEqual(@as(?i64, 1_050), handler.rate_wake_ms);
+    RateClock.ms = 1_050;
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
+    try testing.expectEqual(@as(u64, 0), handler.schedules.getPtr(testKey(TEST_NS_B, "wf")).?.line_id);
+    try testing.expectEqual(@as(?i64, 1_100), handler.rate_wake_ms);
+    RateClock.ms = 1_100;
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before + 2, shard.raft_node.log.lastIndex());
+    try testing.expect(handler.rate_wake_ms == null);
+}
+
+test "workflow start line: at the most its pages may take, an ask past its deadline gives its room up, and its page isn't taken" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    RateClock.ms = 10_000;
+    handler.mono_ms = RateClock.now;
+    const key = testKey(.default, "wf");
+    createTestDef(&handler, key, "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"trigger\":{\"stream\":\"events\"},\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}}");
+    const t = handler.stream_triggers.getPtr(key).?;
+    handler.joinLine(.trigger, t, key);
+    t.read_seq = 7;
+    t.read_sent_ms = 10_000;
+    t.page_charge = WorkflowHandler.PAGE_BYTES;
+    handler.page_bytes = WorkflowHandler.PAGES_MAX;
+    RateClock.ms = 10_000 + WorkflowHandler.TRIGGER_READ_DEADLINE_MS - 1;
+    try testing.expect(!handler.pageRoom(true));
+    RateClock.ms += 1;
+    // All were looked at once this pass.
+    try testing.expect(!handler.pageRoom(true));
+    handler.line_pass += 1;
+    // For one that can't start either: nobody uses it.
+    try testing.expect(handler.pageRoom(false));
+    try testing.expectEqual(@as(u64, 0), t.read_seq);
+    try testing.expectEqual(WorkflowHandler.PAGES_MAX - WorkflowHandler.PAGE_BYTES, handler.page_bytes);
+    // Its place is kept.
+    try testing.expect(t.line_id != 0);
+    handler.page_bytes = 0;
+}
+
+test "workflow start rate: a wait that ends while the pass runs still wakes the loop, at once" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    try dueSchedule(&handler, .default, "wf");
+    // Each look at the clock finds it past the wait of the look before.
+    const Slow = struct {
+        var ms: u64 = 1_000;
+        fn now() u64 {
+            ms += 200;
+            return ms;
+        }
+    };
+    handler.start_limits = .{ .rate = 10, .burst = 1, .shard_rate = 1000, .shard_burst = 1000 };
+    handler.rateBegin(shard.raft_node.current_term);
+    handler.rate_shard.bucket.tokens_milli = 1000 * start_rate.START;
+    try handler.rate_ns.put(allocator, NamespaceId.default.int(), .{ .bucket = .{ .tokens_milli = 0, .since_ms = 1_000_000 } });
+    handler.mono_ms = Slow.now;
+    handler.tickSchedules(&shard);
+    try testing.expect(handler.schedules.getPtr(testKey(.default, "wf")).?.line_id != 0);
+    try testing.expect(handler.rate_wake_ms.? <= Slow.ms + 1);
+}
+
+test "workflow start line: with applying held, a schedule's start still counts in the next pass, so the next schedule's isn't started past the limit" {
+    const settings = @import("../settings/machine.zig");
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    const store = &shard.defaultPartition().store;
+    try settings.bindForTest(store, 64 << 20);
+    // Room for one start and a half.
+    const one = WorkflowHandler.sourceReserve(.default, "wf1");
+    const top = run_share.startBound(run_share.limits(.{ .store = store }).?, .own);
+    try run_share.setForTest(store, .default, top - one - one / 2);
+    try dueSchedule(&handler, .default, "wf1");
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
+    // Nobody waits now, and nothing applied: the next one due waits for it.
+    try dueSchedule(&handler, .default, "wf2");
+    for (0..3) |_| handler.tickSchedules(&shard);
+    try testing.expectEqual(before + 1, shard.raft_node.log.lastIndex());
+    const second = handler.schedules.getPtr(testKey(.default, "wf2")).?;
+    try testing.expect(second.line_id != 0);
+    // It isn't held at the bound yet, nor said to be.
+    try testing.expectEqual(@as(?u64, null), second.share_hold.share);
+    try testing.expect(handler.lines_stopped != null);
+}
+
+test "workflow start line: a pass stopped at the most it may have unapplied begins the next at the namespace it stopped at" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try createTestShard(&actions);
+    defer destroyTestShard(&shard);
+    handler.store = &shard.defaultPartition().store;
+    handler.history = shard.stream_handler;
+    shard.workflow_handler = &handler;
+    const MOST = 300;
+    for (0..MOST) |i| try dueSchedule(&handler, .of(@intCast(100 + i)), "wf");
+    const before = shard.raft_node.log.lastIndex();
+    handler.tickSchedules(&shard);
+    try testing.expectEqual(before + WorkflowHandler.LINES_FLYING_MAX, shard.raft_node.log.lastIndex());
+    const next = handler.line_from.?;
+    try testing.expectEqual(@as(usize, 1), handler.lines.getPtr(next).?.len);
+    // More passes propose no more until some apply.
+    for (0..3) |_| handler.serveStarts(&shard, false);
+    try testing.expectEqual(before + WorkflowHandler.LINES_FLYING_MAX, shard.raft_node.log.lastIndex());
+    handler.caches_built = true;
+    try testing.expect(handler.nextStepDueInMs(&shard) != @as(?i64, 0));
+    _ = shard.applyCommitted();
+    try testing.expectEqual(@as(?i64, 0), handler.nextStepDueInMs(&shard));
+    handler.serveStarts(&shard, false);
+    try testing.expectEqual(before + MOST, shard.raft_node.log.lastIndex());
 }

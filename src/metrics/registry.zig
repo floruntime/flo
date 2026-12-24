@@ -220,11 +220,18 @@ pub const WorkflowMetrics = struct {
     /// Schedules, triggers, and namespaces' child starts, the start rate
     /// holds until their buckets refill. As of the leader's last pass.
     starts_rate_held: Atomic(u64) = Atomic(u64).init(0),
+    /// A schedule's slots that came due while an earlier one waited to
+    /// start: the schedule fires once, for the latest.
+    schedule_slots_lost_total: Atomic(u64) = Atomic(u64).init(0),
     /// Client starts the start rate refused, by what held each.
     starts_rate_refused: [std.enums.values(StartHeldBy).len]Atomic(u64) = @splat(.init(0)),
 
     pub fn init() WorkflowMetrics {
         return .{};
+    }
+
+    pub fn recordSlotsLost(self: *WorkflowMetrics, n: u64) void {
+        _ = self.schedule_slots_lost_total.fetchAdd(n, .monotonic);
     }
 
     pub fn recordRateRefused(self: *WorkflowMetrics, by: StartHeldBy) void {
@@ -319,6 +326,7 @@ pub const WorkflowMetrics = struct {
         duties_quota_held: u64,
         duties_share_held: u64,
         starts_rate_held: u64,
+        schedule_slots_lost_total: u64,
         starts_rate_refused: [std.enums.values(StartHeldBy).len]u64,
     };
 
@@ -344,6 +352,7 @@ pub const WorkflowMetrics = struct {
             .duties_quota_held = self.duties_quota_held.load(.monotonic),
             .duties_share_held = self.duties_share_held.load(.monotonic),
             .starts_rate_held = self.starts_rate_held.load(.monotonic),
+            .schedule_slots_lost_total = self.schedule_slots_lost_total.load(.monotonic),
             .starts_rate_refused = refused: {
                 var n: [std.enums.values(StartHeldBy).len]u64 = undefined;
                 for (&n, &self.starts_rate_refused) |*to, *from| to.* = from.load(.monotonic);
@@ -2253,6 +2262,9 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_starts_rate_held Schedules, triggers, and namespaces' child starts the start rate holds until their buckets refill\n", .{});
     try writer.print("# TYPE flo_workflow_starts_rate_held gauge\n", .{});
     try writer.print("flo_workflow_starts_rate_held {d}\n", .{snapshot.starts_rate_held});
+    try writer.print("# HELP flo_workflow_schedule_slots_lost_total Schedule slots that came due while an earlier one waited to start: the schedule fires once, for the latest\n", .{});
+    try writer.print("# TYPE flo_workflow_schedule_slots_lost_total counter\n", .{});
+    try writer.print("flo_workflow_schedule_slots_lost_total {d}\n", .{snapshot.schedule_slots_lost_total});
     try writer.print("# HELP flo_workflow_starts_rate_refused_total Client starts the start rate refused, by what held each: its namespace's rate, the shard's, or the namespace's share of the shard's\n", .{});
     try writer.print("# TYPE flo_workflow_starts_rate_refused_total counter\n", .{});
     for (std.enums.values(StartHeldBy), snapshot.starts_rate_refused) |by, n| try writer.print("flo_workflow_starts_rate_refused_total{{by=\"{t}\"}} {d}\n", .{ by, n });

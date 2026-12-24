@@ -8598,14 +8598,12 @@ pub const Shard = struct {
         const built = self.workflow_handler.caches_built;
         // Halted, nothing is held at the share: the halt holds it.
         if (self.halted != null and self.workflow_handler.anyHeld()) self.workflow_handler.dropHolds(self);
-        if (!self.heldIfHalted(.stream_triggers, self.workflow_handler.stream_triggers.count() > 0)) {
-            if (built) self.workflow_handler.tickStreamTriggers(self);
-            self.duties.note(.stream_triggers, null, now);
-        }
-        if (!self.heldIfHalted(.schedules, self.workflow_handler.schedules.count() > 0)) {
-            if (built) self.workflow_handler.tickSchedules(self);
-            self.duties.note(.schedules, null, now);
-        }
+        const triggers_held = self.heldIfHalted(.stream_triggers, self.workflow_handler.stream_triggers.count() > 0);
+        const schedules_held = self.heldIfHalted(.schedules, self.workflow_handler.schedules.count() > 0);
+        if (triggers_held or schedules_held) return;
+        if (built) self.workflow_handler.tickStarts(self);
+        self.duties.note(.stream_triggers, null, now);
+        self.duties.note(.schedules, null, now);
     }
 
     /// A halted shard's duties stop: state before the halt is all there is,
@@ -39297,7 +39295,8 @@ test "shard: a committed entry that cannot be read is held unapplied, applies on
     try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
 }
 
-/// A lone node with no data dir, answering a client over a socket pair.
+/// A lone node, with no data dir unless given one, answering a client over a
+/// socket pair.
 const AsyncAlone = struct {
     pipe_fds: [2]i32,
     pair: [2]std.posix.fd_t,
@@ -39305,8 +39304,12 @@ const AsyncAlone = struct {
     conn: *Connection,
 
     fn init(self: *AsyncAlone) !void {
+        return self.initIn(null, Partition.DEFAULT_UAL_CAPACITY);
+    }
+
+    fn initIn(self: *AsyncAlone, data_dir: ?[]const u8, ring: usize) !void {
         self.pipe_fds = try @import("stdx").io.pipe();
-        self.shard = try Shard.init(std.testing.allocator, 0, 1, self.pipe_fds[0], null, Partition.DEFAULT_UAL_CAPACITY, 0, 0, .async_flush, 1, .single, .{}, .{});
+        self.shard = try Shard.init(std.testing.allocator, 0, 1, self.pipe_fds[0], data_dir, ring, 0, 0, .async_flush, 1, .single, .{}, .{});
         self.shard.wireHandlerShardPtrs();
         try std.testing.expect(self.shard.applyCommitted());
         try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &self.pair));
@@ -39748,50 +39751,70 @@ test "Shard: a duty with an entry in flight during a window isn't proposed again
 }
 
 test "Shard: a stream trigger whose shard is capped while apply is suspended keeps its cursor, and starts a run for every event once room comes back" {
-    var t: AsyncAlone = undefined;
-    try t.init();
-    defer t.deinit();
-    const sh = &t.shard;
-    try @import("../budget/history_quota.zig").setForTest(&sh.defaultPartition().store, .default, settings_machine.NO_QUOTA, 0);
-    const r = sh.raft_node;
-    var buf: [2048]u8 = undefined;
-    var one: [1]proto.Response = undefined;
-    const triggered =
-        \\{"kind":"Workflow","name":"on-events","version":"1.0.0","trigger":{"stream":"events"},
-        \\"start":{"wait_for_signal":{"type":"never"},"transitions":{"success":"flo.Completed"}}}
-    ;
-    try ParkTest.send(sh, t.conn, .workflow_create, 1, "on-events", triggered);
-    try ParkTest.responses(sh, t.conn, t.pair[1], &buf, &one);
-    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    // The log filled by other writes but for five entries, fewer than the
+    // events a trigger reads at a time; or by the trigger's own starts as far
+    // as they may, and then by others.
+    for ([_]usize{ 5, WorkflowHandler.LINES_FLYING_MAX }) |starts| {
+        var t: AsyncAlone = undefined;
+        try t.init();
+        defer t.deinit();
+        const sh = &t.shard;
+        try @import("../budget/history_quota.zig").setForTest(&sh.defaultPartition().store, .default, settings_machine.NO_QUOTA, 0);
+        const r = sh.raft_node;
+        var buf: [2048]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        const triggered =
+            \\{"kind":"Workflow","name":"on-events","version":"1.0.0","trigger":{"stream":"events"},
+            \\"start":{"wait_for_signal":{"type":"never"},"transitions":{"success":"flo.Completed"}}}
+        ;
+        try ParkTest.send(sh, t.conn, .workflow_create, 1, "on-events", triggered);
+        try ParkTest.responses(sh, t.conn, t.pair[1], &buf, &one);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
 
-    const events = 1500;
-    for (0..events) |k| {
-        var pbuf: [16]u8 = undefined;
-        _ = try sh.stream_handler.appendPayloadToStream("events", "default", try std.fmt.bufPrint(&pbuf, "ev-{d}", .{k}));
-        if (k % 256 == 0) _ = sh.applyCommitted();
-    }
-    var passes: u32 = 0;
-    while (r.last_applied < r.commit_index and passes < 100) : (passes += 1) _ = sh.applyCommitted();
-
-    _ = try suspendAtTestBar(sh);
-    const Tick = struct {
-        fn triggers(s: *Shard) void {
-            s.workflow_handler.triggers_dirty = true;
-            s.workflow_handler.tickStreamTriggers(s);
+        const events = 1500;
+        for (0..events) |k| {
+            var pbuf: [16]u8 = undefined;
+            _ = try sh.stream_handler.appendPayloadToStream("events", "default", try std.fmt.bufPrint(&pbuf, "ev-{d}", .{k}));
+            if (k % 256 == 0) _ = sh.applyCommitted();
         }
-    };
-    // Ten events a tick: enough ticks to reach the cap while suspended.
-    for (0..200) |_| Tick.triggers(sh);
-    try std.testing.expectEqual(raft_node_mod.MAX_OUTSTANDING, r.log.lastIndex() - r.last_applied);
-
-    try stepWindowClosed(sh);
-    for (0..400) |_| {
-        Tick.triggers(sh);
-        passes = 0;
+        var passes: u32 = 0;
         while (r.last_applied < r.commit_index and passes < 100) : (passes += 1) _ = sh.applyCommitted();
-        if (sh.workflow_handler.runCount() >= events) break;
+
+        _ = try suspendAtTestBar(sh);
+        const Tick = struct {
+            fn triggers(s: *Shard) void {
+                s.workflow_handler.triggers_dirty = true;
+                s.workflow_handler.tickStreamTriggers(s);
+            }
+        };
+        const from = r.log.lastIndex() + 1;
+        const key = sh.workflow_handler.nsKey(.default, "on-events").?;
+        defer std.testing.allocator.free(key);
+        const trigger = sh.workflow_handler.stream_triggers.getPtr(key).?;
+        const first = starts == WorkflowHandler.LINES_FLYING_MAX;
+        if (first) {
+            for (0..100) |_| Tick.triggers(sh);
+            try std.testing.expectEqual(starts, entriesOf(sh, .workflow_start, from));
+        }
+        const left: usize = if (first) 0 else starts;
+        while (r.log.lastIndex() - r.last_applied < raft_node_mod.MAX_OUTSTANDING - left) _ = try r.propose(.raft_noop, entry_mod.Flags.NONE, "");
+        Tick.triggers(sh);
+        // Full: what it proposed stands, and it reads no further.
+        const at = trigger.proposed.?.at;
+        for (0..20) |_| Tick.triggers(sh);
+        try std.testing.expectEqual(raft_node_mod.MAX_OUTSTANDING, r.log.lastIndex() - r.last_applied);
+        try std.testing.expectEqual(starts, entriesOf(sh, .workflow_start, from));
+        try std.testing.expect(trigger.proposed.?.at.eql(at));
+
+        try stepWindowClosed(sh);
+        for (0..400) |_| {
+            Tick.triggers(sh);
+            passes = 0;
+            while (r.last_applied < r.commit_index and passes < 100) : (passes += 1) _ = sh.applyCommitted();
+            if (sh.workflow_handler.runCount() >= events) break;
+        }
+        try std.testing.expectEqual(@as(usize, events), sh.workflow_handler.runCount());
     }
-    try std.testing.expectEqual(@as(usize, events), sh.workflow_handler.runCount());
 }
 
 test "Shard: a stream trigger's starts lost to a step-down are proposed again when the node leads again, one run per event" {
@@ -43136,8 +43159,17 @@ const TriggerPair = struct {
         a.workflow_handler.tickStreamTriggers(a);
     }
 
+    /// Asked, answered and spent; a page that didn't stand asked for again.
     fn round(t: *TriggerPair) void {
         t.ask();
+        t.two.settle();
+        for (0..2) |_| t.spend();
+    }
+
+    /// One pass over the line, unforced, and what it asked or started.
+    fn spend(t: *TriggerPair) void {
+        const a = &t.two.shards[0];
+        a.workflow_handler.serveStarts(a, true);
         t.two.settle();
     }
 
@@ -43223,7 +43255,7 @@ const RatedTrigger = struct {
     }
 
     fn heldUntil(t: *RatedTrigger) ?i64 {
-        return t.two.shards[0].workflow_handler.stream_triggers.getPtr(t.key).?.rate_until_ms;
+        return (t.two.shards[0].workflow_handler.lines.getPtr(ns_table.DEFAULT.int()) orelse return null).wait_ms;
     }
 };
 
@@ -43231,10 +43263,10 @@ test "Shard: start rate: a trigger of two events a run reads both events of each
     var t: RatedTrigger = .{};
     try t.init(2, 30, 99, 0);
     defer t.deinit();
-    // 99 starts in the bucket admit three. Reading six events exactly, it
-    // was held by none of its starts: it reads on at once.
+    // 99 starts in the bucket admit three: six events. It waits in line for
+    // the next, its place kept.
     try std.testing.expectEqual(@as(usize, 3), t.pass());
-    try std.testing.expectEqual(@as(?i64, 1_000), t.heldUntil());
+    try std.testing.expect(t.heldUntil().? > 1_000);
 }
 
 test "Shard: start rate: a trigger past its eighth start waits for the shard's slice, and starts again with the next window's first token" {
@@ -43249,6 +43281,1278 @@ test "Shard: start rate: a trigger past its eighth start waits for the shard's s
     RatedTrigger.ms = 2_000;
     h.rate_shard.bucket = .{ .tokens_milli = RatedTrigger.start_rate.START, .since_ms = 2_000 };
     try std.testing.expectEqual(@as(usize, 1), t.pass());
+}
+
+/// One namespace at ten starts a second, burst one, every source with more to
+/// start than that: triggers on this shard's streams, triggers on the other
+/// shard's, a schedule due each time, and two parents' children.
+const Turns = struct {
+    const Rig = @This();
+    const SPAN_MS = 8_000;
+    const MOST = 104;
+    /// `calls`: each trigger's run calls that many children, one after
+    /// another, each ending at once. `trip_ms`: how long the other shard
+    /// takes to answer.
+    const Sources = struct { local: usize = 0, far: usize = 0, schedules: usize = 0, kids: usize = 0, calls: usize = 0, step_ms: u64 = 5, trip_ms: u64 = 0 };
+    var ms: u64 = 1_000;
+    fn now() u64 {
+        return ms;
+    }
+
+    two: TwoShards = undefined,
+    c: TestClient = undefined,
+    of: Sources = .{},
+    names: [MOST][160]u8 = undefined,
+    wf: [MOST][]const u8 = undefined,
+    n: usize = 0,
+    /// The wall clock at `ms` 1,000: a run's pace is counted on it.
+    wall_ms: i64 = 0,
+    /// The other shard answers nothing any more.
+    away: bool = false,
+
+    fn add(t: *Rig, prefix: []const u8, part: []const u8) ![]const u8 {
+        const a = &t.two.shards[0];
+        const name = try workflowOn(&t.two, 0, prefix, &t.names[t.n]);
+        t.wf[t.n] = name;
+        t.n += 1;
+        var yb: [2048]u8 = undefined;
+        try createWorkflow(&t.two, a, t.c, t.n, try std.fmt.bufPrint(&yb, "{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",{s}}}", .{ name, part }), name);
+        return name;
+    }
+
+    const WAITS = "\"start\":{\"wait_for_signal\":{\"type\":\"never\"},\"transitions\":{\"success\":\"flo.Completed\"}}";
+
+    fn init(t: *Rig, of: Sources, events: usize) !void {
+        t.of = of;
+        try t.two.init();
+        for (&t.two.shards) |*x| x.wireHandlerShardPtrs();
+        const a = &t.two.shards[0];
+        t.c = try TestClient.open(a);
+        const h = a.workflow_handler;
+        var db: [1024]u8 = undefined;
+        var does: []const u8 = WAITS;
+        if (of.calls > 0) {
+            var kb: [24]u8 = undefined;
+            const kid = try workflowOn(&t.two, 0, "ends", &kb);
+            var yb: [512]u8 = undefined;
+            try createWorkflow(&t.two, a, t.c, 300, try std.fmt.bufPrint(&yb, "{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"start\":{{\"run\":\"@workflow/none\",\"transitions\":{{\"success\":\"flo.Completed\",\"failure\":\"flo.Completed\",\"target_not_found\":\"flo.Completed\"}}}}}}", .{kid}), kid);
+            var w: std.Io.Writer = .fixed(&db);
+            for (0..of.calls) |i| {
+                if (i == 0) try w.writeAll("\"start\":") else try w.print("{s}\"k{d}\":", .{ if (i == 1) ",\"steps\":{" else ",", i });
+                try w.print("{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"", .{kid});
+                if (i + 1 == of.calls) try w.writeAll("flo.Completed") else try w.print("k{d}", .{i + 1});
+                try w.writeAll("\",\"failure\":\"flo.Failed\"}}");
+            }
+            if (of.calls > 1) try w.writeAll("}");
+            does = w.buffered();
+        }
+        for (0..of.local + of.far) |i| {
+            var pb: [2][8]u8 = undefined;
+            var sb: [24]u8 = undefined;
+            const on: u16 = if (i < of.local) 0 else 1;
+            const stream = try workflowOn(&t.two, on, try std.fmt.bufPrint(&pb[0], "ev{d}x", .{i}), &sb);
+            var tb: [1200]u8 = undefined;
+            _ = try t.add(try std.fmt.bufPrint(&pb[1], "wf{d}x", .{i}), try std.fmt.bufPrint(&tb, "\"trigger\":{{\"stream\":\"{s}\"}},{s}", .{ stream, does }));
+            for (0..events) |_| _ = try t.two.shards[on].stream_handler.appendPayloadToStream(stream, "default", "{}");
+            t.two.settle();
+        }
+        for (0..of.schedules) |i| {
+            var pb: [8]u8 = undefined;
+            _ = try t.add(try std.fmt.bufPrint(&pb, "sch{d}x", .{i}), "\"schedule\":{\"interval\":1,\"max_concurrent\":100000}," ++ WAITS);
+        }
+        if (of.kids > 0) for (0..2) |i| {
+            var pb: [2][8]u8 = undefined;
+            const kid = try t.add(try std.fmt.bufPrint(&pb[0], "kid{d}x", .{i}), WAITS);
+            var nb: [24]u8 = undefined;
+            const par = try workflowOn(&t.two, 0, try std.fmt.bufPrint(&pb[1], "par{d}x", .{i}), &nb);
+            var yb: [512]u8 = undefined;
+            try createWorkflow(&t.two, a, t.c, 210 + i, try std.fmt.bufPrint(&yb, "{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"start\":{{\"run\":\"@workflow/{s}\",\"transitions\":{{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}}}}", .{ par, kid }), par);
+            for (0..of.kids) |k| {
+                a.runRequest(t.c.conn, try ParkTest.request(.workflow_start, 1000 + k, proto.DEFAULT_NAMESPACE, par, "", ""), .client);
+                t.two.settle();
+                var out: [4096]u8 = undefined;
+                _ = try nextAnswer(t.c, a, &out);
+            }
+        };
+        ms = 1_000;
+        t.wall_ms = h.wall_clock_ms();
+        h.mono_ms = now;
+        h.test_start_rate_off = false;
+        h.start_limits = .{ .rate = 10, .burst = 1, .shard_rate = 1000, .shard_burst = 1000 };
+    }
+
+    fn deinit(t: *Rig) void {
+        _ = std.c.close(t.c.pair[1]);
+        t.two.deinit();
+    }
+
+    fn run(t: *Rig) void {
+        t.runFor(SPAN_MS);
+    }
+
+    fn runFor(t: *Rig, span_ms: u64) void {
+        const a = &t.two.shards[0];
+        for (1..span_ms / t.of.step_ms + 1) |i| {
+            ms += t.of.step_ms;
+            a.workflow_handler.test_now_ms = t.wall_ms + @as(i64, @intCast(ms - 1_000));
+            // Its slots are the wall clock's.
+            if (t.of.schedules > 0) @import("stdx").time.sleep(100 * std.time.ns_per_us);
+            a.workflow_handler.tickStarts(a);
+            if (t.of.kids > 0 or t.of.calls > 0) t.advance();
+            if (t.of.trip_ms == 0 or i % @max(t.of.trip_ms / t.of.step_ms, 1) == 0) t.two.settle() else _ = a.applyCommitted();
+        }
+    }
+
+    /// Runs take their steps, and what they call reaches its shard.
+    fn advance(t: *Rig) void {
+        for (&t.two.shards) |*x| {
+            x.workflow_handler.advanceStartedRuns(x);
+            x.workflow_handler.checkPendingActions(x);
+        }
+        if (t.away) {
+            _ = t.two.shards[0].applyCommitted();
+            return;
+        }
+        t.two.settle();
+        pumpChannels(&t.two);
+    }
+
+    fn starts(t: *Rig, i: usize) !usize {
+        const h = t.two.shards[0].workflow_handler;
+        const key = h.nsKey(.default, t.wf[i]).?;
+        defer std.testing.allocator.free(key);
+        const per = @import("../workflow/runs_machine.zig").perDefOf(h.defsRead(), key) orelse return 0;
+        return @intCast(per.active);
+    }
+};
+
+test "Shard: start line: triggers and schedules of one namespace share its rate equally, wherever their streams are" {
+    for ([_]Turns.Sources{
+        .{ .local = 4 },
+        .{ .far = 4 },
+        .{ .local = 2, .far = 2 },
+        .{ .local = 1, .far = 5 },
+        .{ .local = 1, .schedules = 1 },
+        .{ .far = 1, .schedules = 1 },
+    }) |of| {
+        var t: Turns = .{};
+        try t.init(of, 200);
+        defer t.deinit();
+        t.run();
+        var sum: usize = 0;
+        var least: usize = std.math.maxInt(usize);
+        var most: usize = 0;
+        for (0..t.n) |i| {
+            const n = try t.starts(i);
+            sum += n;
+            least = @min(least, n);
+            most = @max(most, n);
+        }
+        errdefer std.debug.print("{any}: {d} to {d} of {d}\n", .{ of, least, most, sum });
+        // Turns changed who starts, not how many.
+        try std.testing.expect(sum >= 79 and sum <= 81);
+        try std.testing.expect(most - least <= 2);
+    }
+}
+
+test "Shard: start line: children start first; while they wait, triggers together get one start in sixteen and schedules together one in four, however many of each wait" {
+    for ([_]Turns.Sources{
+        .{ .kids = 100 },
+        .{ .local = 1, .kids = 100 },
+        .{ .far = 1, .kids = 100 },
+        .{ .schedules = 1, .kids = 100 },
+        .{ .local = 2, .schedules = 1, .kids = 100 },
+        .{ .local = 1, .schedules = 100, .kids = 100 },
+        .{ .local = 40, .schedules = 1, .kids = 100 },
+        // No page ever comes for it: the others don't wait for it.
+        .{ .far = 1, .schedules = 1, .kids = 100, .trip_ms = 1_000_000 },
+    }) |of| {
+        var t: Turns = .{};
+        try t.init(of, if (of.local > 2) 10 else 200);
+        defer t.deinit();
+        if (of.trip_ms > 0) {
+            // Every parent has asked for its child first.
+            for (0..20) |_| t.advance();
+            t.away = true;
+        }
+        t.run();
+        const triggers = of.local + of.far;
+        var n: usize = 0;
+        for (0..triggers) |i| n += try t.starts(i);
+        var fired: usize = 0;
+        var most: usize = 0;
+        for (triggers..triggers + of.schedules) |i| {
+            const f = try t.starts(i);
+            fired += f;
+            most = @max(most, f);
+        }
+        const kids = try t.starts(t.n - 2) + try t.starts(t.n - 1);
+        errdefer std.debug.print("{any}: {d} triggers', {d} schedules', {d} children\n", .{ of, n, fired, kids });
+        try std.testing.expect(n + fired + kids >= 79 and n + fired + kids <= 81);
+        if (triggers == 0 or of.trip_ms > 0) try std.testing.expectEqual(@as(usize, 0), n) else try std.testing.expect(n >= 4 and n <= 6);
+        if (of.schedules == 0) try std.testing.expectEqual(@as(usize, 0), fired) else try std.testing.expect(fired >= 19 and fired <= 21);
+        // Many take theirs in turn.
+        if (of.schedules > 1) try std.testing.expectEqual(@as(usize, 1), most);
+    }
+}
+
+test "Shard: start line: a trigger and a schedule long owed get one start each, the trigger's first, then their shares again" {
+    // Every start since none of theirs, however many: the counts at their top.
+    // Then a trigger alone, its page away while 30 others start.
+    for ([_]Turns.Sources{
+        .{ .local = 1, .schedules = 1, .kids = 100, .step_ms = 100 },
+        .{ .far = 1, .kids = 100, .step_ms = 100, .trip_ms = 100 },
+    }, [_][]const u8{ "tscccscccscccscctsccc", "tccccccccccccccct" }) |of, want| {
+        var t: Turns = .{};
+        try t.init(of, 200);
+        defer t.deinit();
+        // Every parent has asked for its child first.
+        for (0..20) |_| t.advance();
+        const h = t.two.shards[0].workflow_handler;
+        if (of.far > 0) {
+            t.of.trip_ms = 1_000_000;
+            t.away = true;
+            t.runFor(3_000);
+            try std.testing.expectEqual(@as(usize, 0), try t.starts(0));
+            t.away = false;
+            t.advance();
+            t.of.trip_ms = of.trip_ms;
+        } else {
+            h.lines.getPtr(ns_table.DEFAULT.int()).?.since = .initFill(std.math.maxInt(u32));
+        }
+        var buf: [32]u8 = undefined;
+        var got: std.ArrayList(u8) = .initBuffer(&buf);
+        var was: [2]usize = .{ try t.starts(0), try t.starts(1) };
+        while (got.items.len < want.len) {
+            t.runFor(100);
+            const is: [2]usize = .{ try t.starts(0), try t.starts(1) };
+            got.appendAssumeCapacity(if (is[0] != was[0]) 't' else if (of.schedules > 0 and is[1] != was[1]) 's' else 'c');
+            was = is;
+        }
+        try std.testing.expectEqualStrings(want, got.items);
+    }
+}
+
+test "Shard: start line: triggers and schedules get the same shares when many starts are admitted at once" {
+    var t: Turns = .{};
+    try t.init(.{ .local = 1, .schedules = 40, .kids = 100 }, 200);
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const h = a.workflow_handler;
+    h.start_limits = .{ .rate = 100, .burst = 100, .shard_rate = 1000, .shard_burst = 1000 };
+    // The first pass begins the bucket, empty; a second later it is full,
+    // and every parent has asked for its child.
+    h.tickStarts(a);
+    for (0..20) |_| t.advance();
+    Turns.ms += 1_000;
+    h.tickStarts(a);
+    _ = a.applyCommitted();
+    const n = try t.starts(0);
+    var fired: usize = 0;
+    for (1..41) |i| fired += try t.starts(i);
+    const kids = try t.starts(41) + try t.starts(42);
+    errdefer std.debug.print("{d} triggers', {d} schedules', {d} children\n", .{ n, fired, kids });
+    try std.testing.expectEqual(@as(usize, 100), n + fired + kids);
+    try std.testing.expectEqual(@as(usize, 100 / 16), n);
+    // One of theirs can come a start late, after the trigger's.
+    try std.testing.expect(fired == 24 or fired == 25);
+}
+
+test "Shard: start line: an owner that doesn't answer holds back only its own streams, and nobody ready sets no wake" {
+    var t: Turns = .{};
+    try t.init(.{ .local = 1, .far = 3 }, 10);
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const h = a.workflow_handler;
+    // The first pass begins the bucket, empty.
+    for (0..10) |_| {
+        Turns.ms += 100;
+        h.tickStarts(a);
+        _ = a.applyCommitted();
+    }
+    try std.testing.expectEqual(@as(usize, 9), try t.starts(0));
+    const l = h.lines.getPtr(ns_table.DEFAULT.int()).?;
+    // One read out to it, for the first of the three.
+    try std.testing.expectEqual(@as(usize, 1), l.asks.items.len);
+    try std.testing.expectEqual(WorkflowHandler.PAGE_BYTES, h.page_bytes);
+    // Its last event, then a start admitted and none to take it.
+    for (0..2) |_| {
+        Turns.ms += 100;
+        h.tickStarts(a);
+        _ = a.applyCommitted();
+    }
+    try std.testing.expectEqual(@as(usize, 10), try t.starts(0));
+    try std.testing.expect(h.lines.getPtr(ns_table.DEFAULT.int()).?.len >= 3);
+    try std.testing.expectEqual(@as(?i64, null), h.rate_wake_ms);
+    // Answered, the page is kept and its trigger starts.
+    t.two.settle();
+    Turns.ms += 100;
+    h.tickStarts(a);
+    _ = a.applyCommitted();
+    try std.testing.expectEqual(@as(usize, 1), try t.starts(1) + try t.starts(2) + try t.starts(3));
+}
+
+test "Shard: start line: at most 256 starts are in the log unapplied, however many passes propose them, so clients' writes have room" {
+    var t: Turns = .{};
+    // More than 256, and within its namespace's history quota.
+    try t.init(.{ .local = 1 }, 300);
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const h = a.workflow_handler;
+    h.test_start_rate_off = true;
+    const before = a.raft_node.log.lastIndex();
+    h.tickStarts(a);
+    for (0..4) |_| h.serveStarts(a, false);
+    try std.testing.expectEqual(before + 256, a.raft_node.log.lastIndex());
+    // They may take more than one apply pass, and their room comes back
+    // once all of them have applied.
+    for (0..4) |_| _ = a.applyCommitted();
+    try std.testing.expectEqual(before + 256, a.raft_node.last_applied);
+    h.tickStarts(a);
+    try std.testing.expectEqual(before + 300, a.raft_node.log.lastIndex());
+    t.two.settle();
+    try std.testing.expectEqual(@as(usize, 300), try t.starts(0));
+}
+
+test "Shard: start line: neither the tick's pass nor a step's starts anything while the shard is halted or doesn't lead" {
+    var t: Turns = .{};
+    try t.init(.{ .local = 1 }, 10);
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const h = a.workflow_handler;
+    h.tickStarts(a);
+    const before = a.raft_node.log.lastIndex();
+    Turns.ms += 1_000;
+    a.halted = .{ .index = 1, .term = a.raft_node.current_term, .crc = 0 };
+    h.tickStarts(a);
+    h.serveStarts(a, false);
+    a.halted = null;
+    try std.testing.expectEqual(before, a.raft_node.log.lastIndex());
+    const ready = a.raft_node.ready_index;
+    a.raft_node.ready_index = a.raft_node.last_applied + 1000;
+    h.tickStarts(a);
+    h.serveStarts(a, false);
+    try std.testing.expectEqual(before, a.raft_node.log.lastIndex());
+    // Nor does a term's bucket begin before all the last leader logged of it
+    // has applied.
+    const term = h.rate_term;
+    a.raft_node.current_term += 1;
+    h.tickStarts(a);
+    try std.testing.expectEqual(term, h.rate_term);
+    a.raft_node.current_term -= 1;
+    a.raft_node.ready_index = ready;
+    h.serveStarts(a, false);
+    try std.testing.expectEqual(before + 1, a.raft_node.log.lastIndex());
+}
+
+test "Shard: start line: a trigger whose page takes long to come still starts over half what a local one does, and the rate is spent" {
+    for ([_]u64{ 5, 20, 99, 101, 300 }) |trip| {
+        var t: Turns = .{};
+        // One millisecond a step where the trip isn't whole fives.
+        try t.init(.{ .local = 1, .far = 1, .trip_ms = trip, .step_ms = if (trip % 5 == 0) 5 else 1 }, 200);
+        defer t.deinit();
+        t.run();
+        const near = try t.starts(0);
+        const far = try t.starts(1);
+        errdefer std.debug.print("trip {d} ms: {d} local, {d} far\n", .{ trip, near, far });
+        try std.testing.expect(near + far >= 79 and near + far <= 81);
+        try std.testing.expect(far * 2 >= near);
+        if (trip <= 20) try std.testing.expect(near - @min(near, far) <= 2 and far - @min(near, far) <= 2);
+    }
+}
+
+test "Shard: start line: runs that call up to ten children each end as fast as their trigger starts more" {
+    for ([_]Turns.Sources{
+        .{ .local = 1, .calls = 1, .step_ms = 20 },
+        .{ .local = 1, .calls = 3, .step_ms = 20 },
+        .{ .local = 1, .calls = 10, .step_ms = 20 },
+        .{ .local = 1, .calls = 10, .step_ms = 100 },
+    }) |of| {
+        var t: Turns = .{};
+        try t.init(of, 400);
+        defer t.deinit();
+        t.runFor(30_000);
+        const half = try t.starts(0);
+        t.runFor(30_000);
+        const end = try t.starts(0);
+        errdefer std.debug.print("{any}: {d} unfinished at 30 s, {d} at 60 s\n", .{ of, half, end });
+        // Unfinished runs level off.
+        try std.testing.expect(end <= 16);
+        try std.testing.expect(end <= half + 4);
+        const h = t.two.shards[0].workflow_handler;
+        try std.testing.expect(h.runCount() > 100);
+    }
+}
+
+test "Shard: start line: at a full run limit the room freed goes by the line, not to the shortest name" {
+    const settings = @import("../settings/machine.zig");
+    const run_share = @import("../budget/run_share.zig");
+    var t: Turns = .{};
+    try t.init(.{}, 0);
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const h = a.workflow_handler;
+    const long: [120]u8 = @splat('n');
+    for ([_][]const u8{ &long, "w" }, 0..) |prefix, i| {
+        var pb: [8]u8 = undefined;
+        var sb: [24]u8 = undefined;
+        const stream = try workflowOn(&t.two, 0, try std.fmt.bufPrint(&pb, "ev{d}x", .{i}), &sb);
+        var tb: [256]u8 = undefined;
+        _ = try t.add(prefix, try std.fmt.bufPrint(&tb, "\"trigger\":{{\"stream\":\"{s}\"}},{s}", .{ stream, Turns.WAITS }));
+        for (0..20) |_| _ = try a.stream_handler.appendPayloadToStream(stream, "default", "{}");
+    }
+    t.two.settle();
+    const store = &a.defaultPartition().store;
+    try settings.bindForTest(store, 64 << 20);
+    const top = run_share.startBound(run_share.limits(.{ .store = store }).?, .own);
+    const most = WorkflowHandler.sourceReserve(.default, t.wf[0]);
+    try std.testing.expect(WorkflowHandler.sourceReserve(.default, t.wf[1]) < most);
+    // Room for the short name alone: neither starts.
+    try run_share.setForTest(store, .default, top - most + 1);
+    for (0..5) |_| {
+        Turns.ms += 1_000;
+        h.tickStarts(a);
+        _ = a.applyCommitted();
+    }
+    try std.testing.expectEqual(@as(usize, 0), try t.starts(0) + try t.starts(1));
+    // Room for one of either, ten times: five each.
+    for (0..10) |_| {
+        try run_share.setForTest(store, .default, top - most);
+        Turns.ms += 1_000;
+        h.tickStarts(a);
+        _ = a.applyCommitted();
+    }
+    try std.testing.expectEqual(@as(usize, 5), try t.starts(0));
+    try std.testing.expectEqual(@as(usize, 5), try t.starts(1));
+}
+
+test "Shard: start line: a trigger whose read didn't stand goes behind the others" {
+    var t: Turns = .{};
+    try t.init(.{ .local = 3 }, 10);
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const h = a.workflow_handler;
+    // The first pass begins the bucket, empty: all three wait.
+    h.tickStarts(a);
+    const first = h.lines.getPtr(ns_table.DEFAULT.int()).?.first().?;
+    const at = for (t.wf[0..t.n], 0..) |name, i| {
+        if (std.mem.endsWith(u8, first.key, name)) break i;
+    } else unreachable;
+    const trig = h.stream_triggers.getPtr(first.key).?;
+    // As if its cursor were in a stream made later than the one it reads.
+    trig.stream_made_ns = std.math.maxInt(u64);
+    for (0..2) |i| {
+        Turns.ms += 100;
+        h.tickStarts(a);
+        _ = a.applyCommitted();
+        trig.stream_made_ns = null;
+        try std.testing.expectEqual(@as(usize, 0), try t.starts(at));
+        try std.testing.expectEqual(i + 1, try t.starts(0) + try t.starts(1) + try t.starts(2));
+    }
+    Turns.ms += 100;
+    h.tickStarts(a);
+    _ = a.applyCommitted();
+    for (0..t.n) |i| try std.testing.expectEqual(@as(usize, 1), try t.starts(i));
+}
+
+test "Shard: start line: at a full history quota, each run's history that leaves lets one start in, and nothing more is written" {
+    const hq = @import("../budget/history_quota.zig");
+    for ([_]Turns.Sources{ .{ .local = 1 }, .{ .local = 2 }, .{ .far = 1 } }) |of| {
+        var t: Turns = .{};
+        try t.init(of, 40);
+        defer t.deinit();
+        const a = &t.two.shards[0];
+        const h = a.workflow_handler;
+        h.test_start_rate_off = true;
+        const store = &a.defaultPartition().store;
+        const read: @import("../contract/view.zig").ReadView = .{ .store = store };
+        const each = @import("../budget/history_reserve.zig").workflow(t.wf[0].len, run_id_mod.MAX_ID_LEN);
+        const part: u64 = 1 << 30;
+        try hq.setForTest(store, .default, part, part);
+        // Full: a far trigger's page is asked for once there is room.
+        for (0..2) |_| {
+            Turns.ms += 1_000;
+            h.tickStarts(a);
+            t.two.settle();
+        }
+        var started: usize = 0;
+        // A far trigger's page holds ten events.
+        for (0..11) |i| {
+            // Room for one run's history and half another's.
+            const used = hq.inFlight(read, .default) - @import("../stream/history_machine.zig").usageOf(read, .default).bytes +
+                hq.reservedOf(hq.WorkflowReserved, read, .default) + hq.reservedOf(hq.ActionReserved, read, .default);
+            try hq.setForTest(store, .default, part, part - used - each - each / 2);
+            const before = a.raft_node.log.lastIndex();
+            Turns.ms += 1_000;
+            h.tickStarts(a);
+            const wrote = a.raft_node.log.lastIndex() - before;
+            _ = a.applyCommitted();
+            var n: usize = 0;
+            for (0..t.n) |k| n += try t.starts(k);
+            errdefer std.debug.print("{any} round {d}: {d} entries, {d} started\n", .{ of, i, wrote, n - started });
+            // The far one's first round only asks for its page.
+            const want: usize = if (of.far > 0 and i == 0) 0 else 1;
+            try std.testing.expectEqual(want, n - started);
+            try std.testing.expectEqual(want, wrote);
+            started = n;
+            t.two.settle();
+        }
+    }
+}
+
+/// Namespaces on a shard of its own, each with a trigger on its own stream
+/// and more events than it may start: the shard's start rate is the limit,
+/// not theirs.
+const Spaces = struct {
+    const Limits = @import("../workflow/start_rate.zig").Limits;
+    var ms: u64 = 1_000;
+    fn now() u64 {
+        return ms;
+    }
+
+    t: AsyncAlone = undefined,
+    n: usize = 0,
+    /// Its data dir, if it has a disk: with a ring and a warm store that
+    /// `chill` empties.
+    tmp: ?std.testing.TmpDir = null,
+    landed: usize = 0,
+
+    fn init(s: *Spaces, n: usize, events: usize, shard_rate: u32, shard_burst: u32) !void {
+        if (s.tmp) |*tmp| {
+            const dir = try testDataDir(tmp);
+            defer std.testing.allocator.free(dir);
+            try s.t.initIn(dir, 64 * 1024);
+            s.t.shard.durable_log.?.max_segment_bytes = 1;
+            s.t.shard.defaultPartition().setWarmBudget(4096);
+        } else try s.t.init();
+        s.n = n;
+        const sh = &s.t.shard;
+        const h = sh.workflow_handler;
+        var buf: [2048]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        for (0..n) |i| {
+            var nb: [4]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "n{d}", .{i});
+            sh.runRequest(s.t.conn, try ParkTest.request(.namespace_create, 2 * i + 1, "", name, "", ""), .admin);
+            _ = sh.applyCommitted();
+            // Published, and answered then, as a tick does.
+            sh.namespace_handler.settle(sh);
+            try ParkTest.responses(sh, s.t.conn, s.t.pair[1], &buf, &one);
+            sh.runRequest(s.t.conn, try ParkTest.request(.workflow_create, 2 * i + 2, name, "wf",
+                \\{"kind":"Workflow","name":"wf","version":"1","trigger":{"stream":"ev"},"start":{"wait_for_signal":{"type":"never"},"transitions":{"success":"flo.Completed"}}}
+            , ""), .client);
+            try ParkTest.responses(sh, s.t.conn, s.t.pair[1], &buf, &one);
+            try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+            for (0..events) |_| _ = try sh.stream_handler.appendPayloadToStream("ev", name, "{}");
+            while (sh.raft_node.last_applied < sh.raft_node.commit_index) _ = sh.applyCommitted();
+        }
+        ms = 1_000;
+        h.mono_ms = now;
+        h.test_start_rate_off = false;
+        h.start_limits = .{ .rate = 1000, .burst = 1000, .shard_rate = shard_rate, .shard_burst = shard_burst };
+    }
+
+    fn deinit(s: *Spaces) void {
+        s.t.deinit();
+        if (s.tmp) |*tmp| tmp.cleanup();
+    }
+
+    /// Everything so far out of the ring and the warm store, onto disk.
+    fn chill(s: *Spaces) !void {
+        const sh = &s.t.shard;
+        const big: [2048]u8 = @splat('f');
+        for (0..80) |_| _ = {
+            _ = try sh.stream_handler.appendPayloadToStream("f", "default", &big);
+            _ = sh.applyCommitted();
+        };
+        try sh.flushSegmentToDisk();
+    }
+
+    /// A tenth of a second: a pass, what it proposed applied, and then the
+    /// disk reads it asked for landed, as the shard's tick does. No event is
+    /// proposed that a run has, nor twice.
+    fn tenth(s: *Spaces) !void {
+        const sh = &s.t.shard;
+        ms += 100;
+        sh.workflow_handler.tickStarts(sh);
+        try proposedOnce(sh);
+        while (sh.raft_node.last_applied < sh.raft_node.commit_index) _ = sh.applyCommitted();
+        if (sh.stream_disk) |d| s.landed += @intFromBool(d.drain());
+    }
+
+    fn trigger(s: *Spaces, ns: []const u8) !*@import("../workflow/handler.zig").WorkflowHandler.StreamTriggerState {
+        const h = s.t.shard.workflow_handler;
+        const key = h.nsKey(s.t.shard.namespaceId(ns), "wf").?;
+        defer std.testing.allocator.free(key);
+        return h.stream_triggers.getPtr(key).?;
+    }
+
+    /// The fewest any started, the most, and all together.
+    fn starts(s: *Spaces) ![3]usize {
+        const h = s.t.shard.workflow_handler;
+        var out: [3]usize = .{ std.math.maxInt(usize), 0, 0 };
+        for (0..s.n) |i| {
+            var nb: [4]u8 = undefined;
+            const key = h.nsKey(s.t.shard.namespaceId(try std.fmt.bufPrint(&nb, "n{d}", .{i})), "wf").?;
+            defer std.testing.allocator.free(key);
+            const per = @import("../workflow/runs_machine.zig").perDefOf(h.defsRead(), key);
+            const n: usize = if (per) |p| @intCast(p.active) else 0;
+            out = .{ @min(out[0], n), @max(out[1], n), out[2] + n };
+        }
+        return out;
+    }
+};
+
+test "Shard: start line: when the shard's rate is the limit its namespaces share it equally, however many passes follow a start" {
+    const Case = struct { rate: u32, burst: u32, n: usize, passes: usize = 1 };
+    for ([_]Case{
+        // As many passes a start as namespaces, or one more, is what would
+        // bring the round back to the same one each time.
+        .{ .rate = 10, .burst = 1, .n = 2, .passes = 3 },
+        .{ .rate = 10, .burst = 1, .n = 3, .passes = 3 },
+        .{ .rate = 10, .burst = 1, .n = 6 },
+        .{ .rate = 10, .burst = 3, .n = 4 },
+        .{ .rate = 10, .burst = 3, .n = 6 },
+        .{ .rate = 10, .burst = 3, .n = 7 },
+        .{ .rate = 10, .burst = 12, .n = 3 },
+        .{ .rate = 3, .burst = 4, .n = 2 },
+        .{ .rate = 3, .burst = 12, .n = 2 },
+        .{ .rate = 20, .burst = 3, .n = 7 },
+        .{ .rate = 50, .burst = 16, .n = 6 },
+        // The loop sleeps to its next start, at most its idle time; and with
+        // no such limit, so each start is as late as the rate allows.
+    }) |c| for ([_]u64{ 100, 60_000 }) |idle| for (1..c.passes + 1) |passes| {
+        const SECONDS = 10;
+        var s: Spaces = .{};
+        try s.init(c.n, (SECONDS + 2) * c.rate / c.n + c.burst + 10, c.rate, c.burst);
+        defer s.deinit();
+        const sh = &s.t.shard;
+        const h = sh.workflow_handler;
+        while (Spaces.ms < 1_000 + SECONDS * 1_000) {
+            const before = sh.raft_node.log.lastIndex();
+            h.tickStarts(sh);
+            if (sh.raft_node.log.lastIndex() != before) for (0..passes) |_| {
+                _ = sh.applyCommitted();
+                h.serveStarts(sh, false);
+            };
+            const wake: u64 = if (h.rate_wake_ms) |w| @intCast(w) else Spaces.ms + 100;
+            Spaces.ms = @min(wake, Spaces.ms + idle);
+        }
+        _ = sh.applyCommitted();
+        const got = try s.starts();
+        errdefer std.debug.print("rate {d}, burst {d}, {d} namespaces, idle {d}, {d} passes: {d} to {d} of {d}\n", .{ c.rate, c.burst, c.n, idle, passes, got[0], got[1], got[2] });
+        try std.testing.expect(got[1] - got[0] <= 2);
+        // What an even share leaves over isn't handed on.
+        try std.testing.expect(got[2] >= SECONDS * (c.rate / c.n) * c.n - c.n and got[2] <= SECONDS * c.rate + c.burst);
+    };
+}
+
+test "Shard: start line: the loop sleeps to each start the rate holds, no longer and not in between, and none of its namespaces waits for the others" {
+    var s: Spaces = .{};
+    // One start each 50 ms: a loop that slept its idle 100 would lose half.
+    try s.init(4, 130, 20, 1);
+    defer s.deinit();
+    const sh = &s.t.shard;
+    var ticks: usize = 0;
+    while (Spaces.ms < 11_000) : (ticks += 1) {
+        _ = try sh.tick(0);
+        Spaces.ms += sh.loopTimeoutMs(false);
+    }
+    const got = try s.starts();
+    errdefer std.debug.print("{d} to {d} of {d}, in {d} ticks\n", .{ got[0], got[1], got[2], ticks });
+    try std.testing.expect(got[2] >= 195 and got[2] <= 201);
+    try std.testing.expect(got[1] - got[0] <= 2);
+    try std.testing.expect(ticks <= 3 * got[2]);
+}
+
+test "Shard: a trigger's stream deleted, or deleted and made again, while a page of it is kept: the page is spent, and then only the new stream is read" {
+    for ([_]bool{ false, true }) |again| {
+        var t: TriggerPair = .{};
+        try t.init();
+        defer t.deinit();
+        const a = &t.two.shards[0];
+        const h = a.workflow_handler;
+        try t.append(15);
+        Turns.ms = 1_000;
+        h.mono_ms = Turns.now;
+        h.test_start_rate_off = false;
+        h.start_limits = .{ .rate = 10, .burst = 1, .shard_rate = 1000, .shard_burst = 1000 };
+        t.ask();
+        t.two.settle();
+        for (0..3) |_| {
+            Turns.ms += 100;
+            t.spend();
+        }
+        try std.testing.expectEqual(@as(usize, 3), t.runs());
+        try std.testing.expectEqual(@as(u32, 7), t.trigger().page.?.left);
+        const b = &t.two.shards[1];
+        _ = try persistence_mod.proposeEntryIn(b, .stream_delete, entry_mod.Flags.FORCE, .default, t.stream, "");
+        t.two.settle();
+        if (again) try t.append(2);
+        for (0..30) |_| {
+            Turns.ms += 100;
+            t.ask();
+            t.two.settle();
+        }
+        // The ten the page held, not the five behind them.
+        try std.testing.expectEqual(@as(usize, if (again) 12 else 10), t.runs());
+    }
+}
+
+/// Appends events `from` to `from + n`, each padded with up to `pad` bytes,
+/// to stream "ev" of namespace "n0", all in one append.
+fn appendAtOnce(sh: *Shard, from: usize, n: usize, r: std.Random, pad: usize) !void {
+    return appendAtOnceTo(sh, "n0", "ev", from, n, r, pad);
+}
+
+fn appendAtOnceTo(sh: *Shard, ns: []const u8, stream: []const u8, from: usize, n: usize, r: std.Random, pad: usize) !void {
+    const a = std.testing.allocator;
+    var blob: std.ArrayList(u8) = .empty;
+    defer blob.deinit(a);
+    try blob.appendSlice(a, std.mem.asBytes(&std.mem.nativeToLittle(u32, @intCast(n))));
+    for (from..from + n) |k| {
+        const xs: [2048]u8 = @splat('x');
+        var pb: [2100]u8 = undefined;
+        const event = try std.fmt.bufPrint(&pb, "{{\"k\":{d},\"p\":\"{s}\"}}", .{ k, xs[0..r.uintAtMost(usize, pad)] });
+        try blob.appendSlice(a, std.mem.asBytes(&std.mem.nativeToLittle(u32, @intCast(event.len))));
+        try blob.appendSlice(a, event);
+        try blob.appendSlice(a, &.{ 0, 0 });
+    }
+    const value = try stream_mod.encodeAppendValue(a, 0, blob.items);
+    defer a.free(value);
+    _ = try persistence_mod.proposeEntry(sh, .stream_append, entry_mod.Flags.NONE, ns, stream, value);
+    while (sh.raft_node.last_applied < sh.raft_node.commit_index) _ = sh.applyCommitted();
+}
+
+const MOST_EVENTS = 300;
+
+/// Counts each event in `text` by its own number, not its id: how many.
+fn countEvents(text: []const u8, into: *[MOST_EVENTS]u8) !usize {
+    var n: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, "\"k\":")) |p| : (n += 1) {
+        from = p + 4;
+        const end = std.mem.indexOfScalarPos(u8, text, from, ',').?;
+        into[try std.fmt.parseInt(usize, text[from..end], 10)] += 1;
+    }
+    return n;
+}
+
+/// How many runs were started with each event.
+fn startsByEvent(sh: *Shard, into: *[MOST_EVENTS]u8) !void {
+    @memset(into, 0);
+    var it = sh.workflow_handler.defsRead().range(@import("../workflow/runs_machine.zig").RunFam, "");
+    while (try it.next()) |item| try std.testing.expect(try countEvents(item.value.v.input, into) > 0);
+}
+
+/// No start waiting to apply has an event that a run or another of them has.
+/// The runs alone wouldn't show it: a second start of an event has the first
+/// one's key, and starts nothing.
+fn proposedOnce(sh: *Shard) !void {
+    var got: [MOST_EVENTS]u8 = undefined;
+    try startsByEvent(sh, &got);
+    const buf = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(buf);
+    const r = sh.raft_node;
+    for (r.last_applied + 1..r.log.lastIndex() + 1) |index| {
+        const e = r.log.getEntryCopy(index, buf).?;
+        if (e.header.entry_type != @backingInt(entry_mod.EntryType.workflow_start)) continue;
+        _ = try countEvents(e.payload, &got);
+    }
+    for (got, 0..) |n, k| {
+        errdefer std.debug.print("event {d}: proposed {d} times\n", .{ k, n });
+        try std.testing.expect(n <= 1);
+    }
+}
+
+fn expectStarted(sh: *Shard, ranges: []const [2]usize) !void {
+    var got: [MOST_EVENTS]u8 = undefined;
+    try startsByEvent(sh, &got);
+    for (got, 0..) |n, k| {
+        errdefer std.debug.print("event {d}: {d} runs\n", .{ k, n });
+        const read = for (ranges) |x| {
+            if (k >= x[0] and k < x[1]) break true;
+        } else false;
+        try std.testing.expectEqual(@intFromBool(read), n);
+    }
+}
+
+/// A trigger of "n0" that took events 100 to 104 of the 40 in one append.
+fn insideAppend(s: *Spaces, r: std.Random, pad: usize) !void {
+    try s.init(1, 0, 10, 1);
+    try appendAtOnce(&s.t.shard, 100, 40, r, pad);
+    // The bucket is empty in the first round.
+    for (0..6) |_| {
+        s.t.shard.workflow_handler.triggers_dirty = true;
+        try s.tenth();
+    }
+    try std.testing.expectEqual(@as(u32, 5), (try s.trigger("n0")).read_at.?.next);
+}
+
+test "Shard: a stream deleted and made again while its trigger is inside an append: each event read of either starts one run" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    // The new append with as many records, with fewer than were taken of the
+    // first, and with the same bytes.
+    for ([_]struct { n: usize, pad: usize }{ .{ .n = 40, .pad = 30 }, .{ .n = 3, .pad = 30 }, .{ .n = 40, .pad = 0 } }) |new| {
+        var s: Spaces = .{};
+        defer s.deinit();
+        try insideAppend(&s, r, new.pad);
+        const sh = &s.t.shard;
+        _ = try persistence_mod.proposeEntryIn(sh, .stream_delete, entry_mod.Flags.FORCE, sh.namespaceId("n0"), "ev", "");
+        _ = sh.applyCommitted();
+        try appendAtOnce(sh, 200, new.n, r, new.pad);
+        for (0..60) |_| {
+            sh.workflow_handler.triggers_dirty = true;
+            try s.tenth();
+        }
+        try expectStarted(sh, &.{ .{ 100, 105 }, .{ 200, 200 + new.n } });
+    }
+}
+
+test "Shard: a trigger inside an append that a trim cuts, or cuts away, starts one run of each event still there" {
+    for ([_]u32{ 10, 30 }) |keep| {
+        var prng = std.Random.DefaultPrng.init(keep);
+        const r = prng.random();
+        var s: Spaces = .{};
+        defer s.deinit();
+        try insideAppend(&s, r, 30);
+        const sh = &s.t.shard;
+        try appendAtOnce(sh, 200, 10, r, 30);
+        var ob: [16]u8 = undefined;
+        var opts = proto.OptionsBuilder.init(&ob);
+        try opts.addU64(.limit, keep);
+        sh.runRequest(s.t.conn, try ParkTest.request(.stream_trim, 90, "n0", "ev", "", opts.getOptions()), .client);
+        _ = sh.applyCommitted();
+        var buf: [2048]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        try ParkTest.responses(sh, s.t.conn, s.t.pair[1], &buf, &one);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+        const there = sh.stream_handler.readPayloadsForStreamIn("ev", sh.namespaceId("n0"), StreamID.MIN, 100);
+        defer there.deinit(sh.stream_handler.allocator);
+        var want: [MOST_EVENTS]u8 = @splat(0);
+        for (there.payloads) |p| _ = try countEvents(p, &want);
+        // The one trim leaves the append out whole, the other doesn't.
+        try std.testing.expectEqual(@as(u8, @intFromBool(keep > 10)), want[139]);
+        for (100..105) |k| want[k] = 1;
+        for (0..60) |_| {
+            sh.workflow_handler.triggers_dirty = true;
+            try s.tenth();
+        }
+        var got: [MOST_EVENTS]u8 = undefined;
+        try startsByEvent(sh, &got);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+    }
+}
+
+test "Shard: a trigger inside an append that can't be read any more passes it over, and starts one run of each event after it" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    var s: Spaces = .{ .tmp = std.testing.tmpDir(.{}) };
+    defer s.deinit();
+    try insideAppend(&s, r, 30);
+    const sh = &s.t.shard;
+    try s.chill();
+    const d = sh.stream_disk.?;
+    try d.gone.put(d.allocator, (try s.trigger("n0")).read_at.?.ual_index, {});
+    try appendAtOnce(sh, 200, 10, r, 30);
+    for (0..60) |_| {
+        sh.workflow_handler.triggers_dirty = true;
+        try s.tenth();
+    }
+    try std.testing.expectEqual(@as(u64, 1), sh.stream_handler.skipped_appends);
+    try expectStarted(sh, &.{ .{ 100, 105 }, .{ 200, 210 } });
+}
+
+test "Shard: appends that can't be read, among others in one read, are passed over: the trigger goes on in the same poll and starts one run of each event it can read" {
+    for ([_]u32{ 1, 10 }) |batch| {
+        errdefer std.debug.print("batch {d}\n", .{batch});
+        var prng = std.Random.DefaultPrng.init(batch);
+        const r = prng.random();
+        var s: Spaces = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer s.deinit();
+        try s.init(2, 0, 1000, 1000);
+        const sh = &s.t.shard;
+        const d = sh.stream_disk.?;
+        // Six appends of 6 each; the second and the fourth are damaged once
+        // they are back from disk, and not to be read again.
+        var lost: [4]u64 = undefined;
+        for ([_][]const u8{ "n0", "n1" }, 0..) |ns, i| {
+            (try s.trigger(ns)).batch_size = batch;
+            for (0..6) |j| {
+                try appendAtOnceTo(sh, ns, "ev", 150 * i + 6 * j, 6, r, 30);
+                if (j == 1 or j == 3) lost[2 * i + j / 2] = sh.raft_node.last_applied;
+            }
+        }
+        try s.chill();
+        // One poll finds the first append on disk, and the next reads on to
+        // the end: past those two, not stopped at them until another.
+        var polled: usize = 0;
+        var last = (try s.trigger("n0")).last_poll_ms;
+        while (polled < 2) {
+            sh.workflow_handler.triggers_dirty = false;
+            try s.tenth();
+            for (lost) |index| if (d.cache.map.getPtr(index)) |c| {
+                @memset(c.payload, 0xff);
+                try d.gone.put(d.allocator, index, {});
+            };
+            const at = (try s.trigger("n0")).last_poll_ms;
+            polled += @intFromBool(at - last > 1_000);
+            last = at;
+        }
+        for (0..20) |_| {
+            sh.workflow_handler.triggers_dirty = false;
+            try s.tenth();
+        }
+        // Counted by the highest index, so at least the last.
+        try std.testing.expect(sh.stream_handler.skipped_appends > 0);
+        try expectStarted(sh, &.{ .{ 0, 6 }, .{ 12, 18 }, .{ 24, 36 }, .{ 150, 156 }, .{ 162, 168 }, .{ 174, 186 } });
+        // Nothing is left to read again: neither waits in its line.
+        for ([_][]const u8{ "n0", "n1" }) |ns| try std.testing.expectEqual(@as(u64, 0), (try s.trigger(ns)).line_id);
+    }
+}
+
+test "Shard: a workflow defined again onto another stream while its trigger is inside an append reads the other from its start" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    var s: Spaces = .{};
+    defer s.deinit();
+    try insideAppend(&s, r, 30);
+    const sh = &s.t.shard;
+    var buf: [2048]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    sh.runRequest(s.t.conn, try ParkTest.request(.workflow_create, 90, "n0", "wf",
+        \\{"kind":"Workflow","name":"wf","version":"2","trigger":{"stream":"ev2"},"start":{"wait_for_signal":{"type":"never"},"transitions":{"success":"flo.Completed"}}}
+    , ""), .client);
+    try ParkTest.responses(sh, s.t.conn, s.t.pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    try appendAtOnceTo(sh, "n0", "ev2", 200, 40, r, 30);
+    for (0..60) |_| {
+        sh.workflow_handler.triggers_dirty = true;
+        try s.tenth();
+    }
+    try expectStarted(sh, &.{ .{ 100, 105 }, .{ 200, 240 } });
+}
+
+test "Shard: triggers whose backlog goes from memory to disk each start ten events a poll, however few a turn takes, and each event once" {
+    // Every event an append of its own, and all of them in one.
+    for ([_]usize{ 40, 1 }) |appends| {
+        var prng = std.Random.DefaultPrng.init(appends);
+        const r = prng.random();
+        var s: Spaces = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer s.deinit();
+        try s.init(2, 0, 10, 1);
+        const sh = &s.t.shard;
+        const h = sh.workflow_handler;
+        for ([_][]const u8{ "n0", "n1" }, 0..) |ns, i| for (0..appends) |j| {
+            try appendAtOnceTo(sh, ns, "ev", 100 * i + j * (40 / appends), 40 / appends, r, 30);
+        };
+        h.triggers_dirty = true;
+        for (0..10) |_| try s.tenth();
+        var got: [MOST_EVENTS]u8 = undefined;
+        try startsByEvent(sh, &got);
+        // Both have begun, in memory.
+        try std.testing.expect(got[2] == 1 and got[102] == 1 and got[10] == 0 and got[110] == 0);
+        try std.testing.expectEqual(@as(usize, 0), s.landed);
+        try s.chill();
+        h.start_limits = .{ .rate = 1000, .burst = 1000, .shard_rate = 1000, .shard_burst = 1000 };
+        // Nothing is appended meanwhile, so each looks once in 5 s: the first
+        // finds its next on disk, and four more read ten each.
+        for (0..300) |_| try s.tenth();
+        try std.testing.expect(s.landed >= 1);
+        try expectStarted(sh, &.{ .{ 0, 40 }, .{ 100, 140 } });
+    }
+}
+
+test "Shard: triggers that take turns fill each run's batch across appends, whatever the appends' sizes" {
+    for ([_]u64{ 1, 2, 3, 4 }) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var s: Spaces = .{};
+        defer s.deinit();
+        try s.init(2, 0, 1000, 1000);
+        const sh = &s.t.shard;
+        var ends: [2]usize = undefined;
+        for ([_][]const u8{ "n0", "n1" }, 0..) |ns, i| {
+            (try s.trigger(ns)).batch_size = 10;
+            var k: usize = 150 * i;
+            for (0..12) |_| {
+                const n = ([_]usize{ 1, 6, 16 })[r.uintLessThan(usize, 3)];
+                if (k + n > 150 * i + 150) break;
+                try appendAtOnceTo(sh, ns, "ev", k, n, r, 30);
+                k += n;
+            }
+            ends[i] = k;
+        }
+        for (0..30) |_| {
+            sh.workflow_handler.triggers_dirty = true;
+            try s.tenth();
+        }
+        try expectStarted(sh, &.{ .{ 0, ends[0] }, .{ 150, ends[1] } });
+        var short: usize = 0;
+        var it = sh.workflow_handler.defsRead().range(@import("../workflow/runs_machine.zig").RunFam, "");
+        while (try it.next()) |item| {
+            var got: [MOST_EVENTS]u8 = @splat(0);
+            const n = try countEvents(item.value.v.input, &got);
+            try std.testing.expect(n <= 10);
+            short += @intFromBool(n < 10);
+        }
+        try std.testing.expect(short <= 2);
+    }
+}
+
+test "Shard: starts refused at apply take the trigger's cursor back inside an append: each event starts one run" {
+    const settings = @import("../settings/machine.zig");
+    var went_back: usize = 0;
+    for ([_]u64{ 1, 2, 3, 4, 5, 6 }) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var s: Spaces = .{};
+        try s.init(1, 0, 1000, 1000);
+        defer s.deinit();
+        const sh = &s.t.shard;
+        const h = sh.workflow_handler;
+        const store = &sh.defaultPartition().store;
+        // Data fills most of the share, so memory is what refuses starts,
+        // not the runs' part of it.
+        const filler: [1 << 20]u8 = @splat('d');
+        store.link(@import("../kv/machine.zig").Values.ID, try store.allocRecord("\x00\x00\x00\x01filler"), try store.allocator.dupe(u8, &filler));
+        const key = h.nsKey(sh.namespaceId("n0"), "wf").?;
+        defer std.testing.allocator.free(key);
+        const EVENTS = 120;
+        for (0..3) |i| try appendAtOnce(sh, i * 40, 40, r, 1800);
+        for (0..200) |i| {
+            // Past the use by a few starts, so a read's are refused part way.
+            const use = pool.useOf(store);
+            try settings.bindForTest(store, if (i >= 100) std.math.maxInt(u64) else use + r.uintLessThan(u64, 12_000));
+            const t = h.stream_triggers.getPtr(key).?;
+            t.hold.until_ms = 0;
+            const resync = t.resync_index;
+            h.triggers_dirty = true;
+            try s.tenth();
+            // The next read begins in the kept place's own append, before it.
+            if (t.resync_index != resync) if (t.read_at) |in| {
+                const c = h.triggerCursor(key, sh.namespaceId("n0"));
+                if (sh.stream_handler.stream.streamAppendOf(stream_mod.streamKey(sh.namespaceId("n0"), "ev"), c)) |rec|
+                    went_back += @intFromBool(rec.ual_index == in.ual_index and c.sequence - rec.id.sequence + 1 < in.next);
+            };
+        }
+        try expectStarted(sh, &.{.{ 0, EVENTS }});
+    }
+    try std.testing.expect(went_back > 5);
+}
+
+test "Shard: an append after a trigger's page was read is read once the page is spent, not at the poll interval" {
+    var t: TriggerPair = .{};
+    try t.init();
+    defer t.deinit();
+    t.trigger().poll_interval_ms = 60_000;
+    try t.append(1);
+    t.ask();
+    t.two.settle();
+    try std.testing.expectEqual(@as(u32, 1), t.trigger().page.?.left);
+    try std.testing.expect(!t.trigger().page.?.more);
+    // Its wake comes while the page is kept.
+    try t.append(1);
+    t.ask();
+    t.two.settle();
+    try std.testing.expectEqual(@as(usize, 1), t.runs());
+    t.spend();
+    try std.testing.expectEqual(@as(usize, 2), t.runs());
+    // Nothing more came: out of the line.
+    t.spend();
+    try std.testing.expectEqual(@as(u64, 0), t.trigger().line_id);
+    try std.testing.expect(!t.trigger().look_again);
+}
+
+test "Shard: start line: at the run limit, room freed a start at a time goes evenly to a trigger with its stream here and one with it on another shard" {
+    const settings = @import("../settings/machine.zig");
+    const run_share = @import("../budget/run_share.zig");
+    var t: Turns = .{};
+    try t.init(.{ .local = 1, .far = 1 }, 100);
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const h = a.workflow_handler;
+    h.test_start_rate_off = true;
+    const store = &a.defaultPartition().store;
+    try settings.bindForTest(store, 64 << 20);
+    const top = run_share.startBound(run_share.limits(.{ .store = store }).?, .own);
+    const r = @max(WorkflowHandler.sourceReserve(.default, t.wf[0]), WorkflowHandler.sourceReserve(.default, t.wf[1]));
+    const ROOMS = 60;
+    for (0..ROOMS) |_| {
+        // Room for one start and a half: the far one's page, asked for now,
+        // comes after the local one's turn.
+        try run_share.setForTest(store, .default, top - r - r / 2);
+        h.tickStarts(a);
+        t.two.settle();
+        // At the limit again, for a few ticks.
+        try run_share.setForTest(store, .default, top);
+        for (0..3) |_| {
+            h.tickStarts(a);
+            t.two.settle();
+        }
+    }
+    const local = try t.starts(0);
+    const far = try t.starts(1);
+    errdefer std.debug.print("{d} local, {d} far\n", .{ local, far });
+    try std.testing.expect(local + far >= ROOMS - 2 and local + far <= ROOMS);
+    // The far one loses a turn for each page it asks for, ten starts' worth.
+    try std.testing.expect(far >= 24 and local >= 24);
+}
+
+test "Shard: start line: a namespace at its run limit with every page kept gives them up to another that can start" {
+    const settings = @import("../settings/machine.zig");
+    const run_share = @import("../budget/run_share.zig");
+    var t: Turns = .{};
+    try t.init(.{}, 0);
+    defer t.deinit();
+    const a = &t.two.shards[0];
+    const b = &t.two.shards[1];
+    const h = a.workflow_handler;
+    // Held by its rate, the first namespace asks ahead until its pages take
+    // all they may: one large event each.
+    h.start_limits = .{ .rate = 1, .burst = 1, .shard_rate = 1000, .shard_burst = 1000 };
+    h.rateBegin(a.raft_node.current_term);
+    try h.rate_ns.put(std.testing.allocator, ns_table.DEFAULT.int(), .{ .bucket = .{ .tokens_milli = 0, .since_ms = @intCast(Turns.ms) } });
+    const big = @as([64_900]u8, @splat('1'));
+    const PAGES = 64;
+    for (0..PAGES) |i| {
+        var pb: [8]u8 = undefined;
+        var wb: [24]u8 = undefined;
+        var sb: [24]u8 = undefined;
+        const wf = try workflowOn(&t.two, 0, try std.fmt.bufPrint(&pb, "wf{d}x", .{i}), &wb);
+        const stream = try workflowOn(&t.two, 1, try std.fmt.bufPrint(&pb, "ev{d}x", .{i}), &sb);
+        var yb: [512]u8 = undefined;
+        try createWorkflow(&t.two, a, t.c, i + 1, try std.fmt.bufPrint(&yb, "{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"trigger\":{{\"stream\":\"{s}\"}},{s}}}", .{ wf, stream, Turns.WAITS }), wf);
+        _ = try b.stream_handler.appendPayloadToStream(stream, "default", &big);
+        t.two.settle();
+        h.triggers_dirty = true;
+        h.tickStarts(a);
+        t.two.settle();
+    }
+    try std.testing.expect(h.page_bytes + WorkflowHandler.PAGE_BYTES > WorkflowHandler.PAGES_MAX);
+    try std.testing.expect(h.page_bytes <= WorkflowHandler.PAGES_MAX);
+    // Then at its run limit, not its rate: nothing it has starts until runs
+    // are deleted.
+    h.test_start_rate_off = true;
+    const store = &a.defaultPartition().store;
+    try settings.bindForTest(store, 64 << 20);
+    try run_share.setForTest(store, .default, run_share.startBound(run_share.limits(.{ .store = store }).?, .own));
+
+    // Another namespace's trigger on the other shard's stream.
+    try std.testing.expectEqual(.created, a.namespace_handler.applyCreate("other"));
+    t.two.settle();
+    const other = a.namespaceId("other");
+    var names: [2][24]u8 = undefined;
+    var found: [2][]const u8 = undefined;
+    for (&found, &names, [_]u16{ 0, 1 }) |*f, *buf, on| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            f.* = try std.fmt.bufPrint(buf, "o{d}", .{i});
+            if (a.router.slotToShard(node_router.nsKeySlot(other, f.*)) == on) break;
+        }
+    }
+    var yb: [512]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&yb, "{{\"kind\":\"Workflow\",\"name\":\"{s}\",\"version\":\"1.0.0\",\"trigger\":{{\"stream\":\"{s}\"}},{s}}}", .{ found[0], found[1], Turns.WAITS });
+    a.runRequest(t.c.conn, try ParkTest.request(.workflow_create, 99, "other", found[0], yaml, ""), .client);
+    t.two.settle();
+    var out: [512]u8 = undefined;
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), (try nextAnswer(t.c, a, &out)).header.status);
+    _ = try b.stream_handler.appendPayloadToStream(found[1], "other", "{}");
+    t.two.settle();
+    h.triggers_dirty = true;
+    for (0..4) |_| {
+        h.tickStarts(a);
+        t.two.settle();
+    }
+    try std.testing.expectEqual(@as(usize, 1), h.runCount());
+}
+
+test "Shard: a trigger's page that didn't stand is asked for again once at once, then at its interval; a new term keeps none" {
+    var t: TriggerPair = .{};
+    try t.init();
+    defer t.deinit();
+    t.trigger().poll_interval_ms = 60_000;
+    const a = &t.two.shards[0];
+    const h = a.workflow_handler;
+    try t.append(3);
+    const none: StreamID = .{ .timestamp_ms = 0, .sequence = 0 };
+    const last = try t.lastId();
+    t.ask();
+    t.two.settle();
+    try std.testing.expect(t.trigger().page != null);
+    // Its cursor moves off the page's mark, twice. The pass that drops the
+    // page asks for the next, from where the cursor is.
+    t.trigger().proposed = .{ .at = last, .term = a.raft_node.current_term, .chain = none };
+    t.spend();
+    try std.testing.expect(t.trigger().line_id != 0);
+    try std.testing.expect(t.trigger().page.?.mark.eql(last));
+    t.trigger().proposed = null;
+    t.spend();
+    // Out of the line until its interval.
+    try std.testing.expectEqual(@as(u64, 0), t.trigger().line_id);
+    h.tickStreamTriggers(a);
+    try std.testing.expectEqual(@as(u64, 0), t.trigger().line_id);
+    try std.testing.expectEqual(@as(usize, 0), t.runs());
+    t.ask();
+    t.two.settle();
+    try std.testing.expect(h.page_bytes > 0);
+    a.raft_node.current_term += 1;
+    a.raft_node.ready_index = a.raft_node.last_applied;
+    const before = a.raft_node.log.lastIndex();
+    h.serveStarts(a, true);
+    try std.testing.expect(t.trigger().page == null);
+    try std.testing.expectEqual(@as(usize, 0), h.page_bytes);
+    // Let go, not spent.
+    try std.testing.expectEqual(before, a.raft_node.log.lastIndex());
+    t.round();
+    try std.testing.expectEqual(@as(usize, 3), t.runs());
+}
+
+test "Shard: a trigger's page ends at 64 KiB, an event no run can hold cut to fit, and says there is more" {
+    var t: TriggerPair = .{};
+    try t.init();
+    defer t.deinit();
+    const b = &t.two.shards[1];
+    const big = @as([30_000]u8, @splat('1'));
+    for (0..5) |_| _ = try b.stream_handler.appendPayloadToStream(t.stream, "default", &big);
+    t.two.settle();
+    t.ask();
+    t.two.settle();
+    try std.testing.expectEqual(@as(u32, 2), t.trigger().page.?.left);
+    try std.testing.expect(t.trigger().page.?.more);
+    try std.testing.expectEqual(t.trigger().page.?.items.len, t.two.shards[0].workflow_handler.page_bytes);
+    for (0..3) |_| t.spend();
+    try std.testing.expectEqual(@as(usize, 5), t.runs());
+    try std.testing.expectEqual(@as(usize, 0), t.two.shards[0].workflow_handler.page_bytes);
+
+    // No append is larger than 64 KiB, but the page's bound is its own: it
+    // holds whatever the log does.
+    const alloc = std.testing.allocator;
+    const buf = try alloc.alloc(u8, 1_000_000);
+    defer alloc.free(buf);
+    // [partition] then the batch: [count][length][payload][header count].
+    const stored = try alloc.alloc(u8, 4 + 4 + 4 + 900_000 + 2);
+    defer alloc.free(stored);
+    @memset(stored, '1');
+    std.mem.writeInt(u32, stored[0..4], 0, .little);
+    std.mem.writeInt(u32, stored[4..8], 1, .little);
+    std.mem.writeInt(u32, stored[8..12], 900_000, .little);
+    std.mem.writeInt(u16, stored[stored.len - 2 ..][0..2], 0, .little);
+    const larger = entry_mod.buildCommandEntry(.stream_append, entry_mod.Flags.SINK, 0, 0, 0, .default, t.stream, stored, buf).?;
+    _ = try b.raft_node.propose(.stream_append, entry_mod.Flags.SINK, larger.payload);
+    _ = try b.stream_handler.appendPayloadToStream(t.stream, "default", "{}");
+    t.two.settle();
+    t.ask();
+    t.two.settle();
+    try std.testing.expectEqual(@as(u32, 1), t.trigger().page.?.left);
+    try std.testing.expect(t.trigger().page.?.more);
+    try std.testing.expect(t.two.shards[0].workflow_handler.page_bytes <= WorkflowHandler.PAGE_BYTES);
+    // No run can hold it: passed over, and the one behind it starts.
+    for (0..3) |_| t.spend();
+    try std.testing.expectEqual(@as(usize, 6), t.runs());
 }
 
 test "Shard: a trigger over a stream another shard owns asks that shard, and starts a run per event from its page" {
@@ -43553,11 +44857,9 @@ test "Shard: a trigger's page answering its read, but naming another stream or n
     }) |c| {
         // A read of the trigger's stream is out, and a page comes with its
         // number and term.
+        for (0..2) |_| if (t.trigger().read_seq == 0) t.ask();
         const trig = t.trigger();
-        trig.next_read_seq += 1;
-        trig.read_seq = trig.next_read_seq;
-        trig.read_term = a.raft_node.current_term;
-        trig.read_ns = .default;
+        try std.testing.expect(trig.read_seq != 0);
         var b: source_page_mod.Page.Builder = .{ .made_ns = 1, .ns = c.ns };
         defer b.deinit(alloc);
         try b.begin(alloc, .{ .term = trig.read_term, .seq = trig.read_seq, .kind = .stream, .asker = .trigger, .key = t.key, .namespace = "default", .source = c.source, .from_a = 0, .from_b = 0, .limit = 10 });
@@ -43565,7 +44867,8 @@ test "Shard: a trigger's page answering its read, but naming another stream or n
         const bytes = try b.finish(alloc, 1, 0, 0);
         defer alloc.free(bytes);
         a.workflow_handler.takeTriggerPage(a, source_page_mod.Page.decode(bytes).?);
-        t.two.settle();
+        a.workflow_handler.tickStreamTriggers(a);
+        _ = a.applyCommitted();
         try std.testing.expectEqual(c.runs, t.runs());
     }
 }
@@ -43582,14 +44885,17 @@ test "Shard: a trigger whose stream is deleted and made again reads the new one 
     _ = try persistence_mod.proposeEntryIn(b, .stream_delete, entry_mod.Flags.FORCE, .default, t.stream, "");
     t.two.settle();
     try t.append(1);
-    // The page names another stream: the cursor starts over, and the next
-    // read takes the new stream's event.
-    t.round();
+    // The page names another stream: the cursor starts over, and the page
+    // asked for then holds the new stream's event.
+    t.ask();
+    t.two.settle();
+    t.spend();
     try std.testing.expect(t.trigger().stream_made_ns.? != made0);
-    try std.testing.expectEqual(@as(u64, 0), t.cursor().timestamp_ms);
-    try std.testing.expectEqual(@as(u64, 0), t.cursor().sequence);
+    try std.testing.expect(t.trigger().proposed == null);
+    const none: StreamID = .{ .timestamp_ms = 0, .sequence = 0 };
+    try std.testing.expect(t.trigger().page.?.mark.eql(none));
     try std.testing.expectEqual(@as(usize, 2), t.runs());
-    t.round();
+    t.spend();
     try std.testing.expectEqual(@as(usize, 3), t.runs());
 }
 
@@ -43647,6 +44953,7 @@ test "Shard: a trigger on another shard's stream polls at its interval, unforced
     try std.testing.expect(t.trigger().read_seq != seq);
     try std.testing.expectEqual(@as(i64, @intCast(500 + every)), t.trigger().last_poll_ms);
     t.two.settle();
+    t.spend();
     try std.testing.expectEqual(@as(usize, 2), t.runs());
 }
 
@@ -43683,6 +44990,7 @@ test "Shard: a trigger's read with no answer is asked again after the deadline, 
     t.ask();
     try std.testing.expect(t.trigger().read_seq != seq);
     t.two.settle();
+    t.spend();
     try std.testing.expectEqual(@as(usize, 1), t.runs());
 }
 

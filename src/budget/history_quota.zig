@@ -130,6 +130,14 @@ pub fn preCheck(read: ReadView, ns: NamespaceId, own: u64) ?Over {
     return null;
 }
 
+/// How many admissions of `ns`, each reserving `own`, `preCheck` admits one
+/// after another; null for a namespace with no quota.
+pub fn roomFor(read: ReadView, ns: NamespaceId, own: u64) ?u64 {
+    const part = settings.heldPart(read, ns) orelse return null;
+    const reserved = reservedOf(WorkflowReserved, read, ns) +| reservedOf(ActionReserved, read, ns);
+    return (part -| (inFlight(read, ns) +| reserved)) / @max(own, 1);
+}
+
 /// Whether `ns`'s in-flight history has reached its part, as committed:
 /// what holds a namespace's runs' steps (the step hold). A signal's arm
 /// isn't this alone: `verdict` adds the chunk the signal itself sends.
@@ -263,6 +271,26 @@ test "history quota: a leader's check sums both machines' reserves and its own a
     try setForTest(&store, .default, 1000, 1000);
     try testing.expect(preCheck(read, .default, 0) != null);
     try testing.expect(atUsage(read, .default));
+}
+
+test "history quota: the room for starts is as many as the leader's check admits, one after another" {
+    var store = @import("../contract/store.zig").Store.init(testing.allocator);
+    defer store.deinit();
+    const read: ReadView = .{ .store = &store };
+    for ([_]u64{ 0, 99, 100, 101, 350, 999, 1000, 1001 }) |use| {
+        try setForTest(&store, .default, 1000, use);
+        try setReservedForTest(ActionReserved, &store, .default, 50);
+        try setReservedForTest(WorkflowReserved, &store, .default, 0);
+        const room = roomFor(read, .default, 100).?;
+        var n: u64 = 0;
+        while (preCheck(read, .default, 100) == null) {
+            n += 1;
+            try setReservedForTest(WorkflowReserved, &store, .default, n * 100);
+        }
+        try testing.expectEqual(n, room);
+    }
+    try setForTest(&store, .default, settings.NO_QUOTA, 1000);
+    try testing.expectEqual(@as(?u64, null), roomFor(read, .default, 100));
 }
 
 test "history quota: a namespace with no part bound yet is held to the unbound part; a quota of none admits everything" {

@@ -354,6 +354,9 @@ pub const Parent = Record(&.{
     .{ .name = "pace_in_stretch", .T = schema.Bool },
 });
 
+/// The most a start's entry holds: its input, and all else it names.
+pub const MAX_START_VALUE: usize = 65_000;
+
 pub const Parents = view_mod.Family(26, "workflow.parents", .id, Stored(Parent));
 pub const RunFam = view_mod.Family(28, "workflow.run", .id, Stored(Run));
 pub const IdemFam = view_mod.Family(64, "workflow.idem", .id, Stored(Idem));
@@ -1754,7 +1757,7 @@ fn completedBytes(view: *View, n: Named, run_key: []const u8, run: *const Run.Va
 pub fn startReserve(ns: NamespaceId, run: []const u8, workflow: []const u8, version: []const u8, idem: []const u8) u64 {
     _ = ns;
     const charge = run_share.recordCharge;
-    const record = emptyRunLen() + workflow.len + version.len + idem.len + OUTPUT_PREVIEW + STEP_KEPT;
+    const record = EMPTY_RUN_LEN + workflow.len + version.len + idem.len + OUTPUT_PREVIEW + STEP_KEPT;
     var total = charge(KEY_PREFIX + run.len, record);
     total += charge(KEY_PREFIX + 2 + workflow.len + 8 + run.len, 0); // run_at
     total += charge(KEY_PREFIX + 8 + run.len, 0); // run_all
@@ -1773,7 +1776,13 @@ comptime {
     if (startReserve(.default, &id, &name, &version, "") > run_share.LEAST_KEPT) @compileError("a child run outgrew run_share.LEAST_KEPT: raise it");
 }
 
-/// A run record's encoded bytes with every bytes field empty.
+/// A run record's encoded bytes with every bytes field empty. Worked out
+/// once: each start is charged with it, and each look at a bound asks.
+const EMPTY_RUN_LEN: usize = blk: {
+    @setEvalBranchQuota(1_000_000);
+    break :blk emptyRunLen();
+};
+
 fn emptyRunLen() usize {
     var buf: [512]u8 = undefined;
     const empty: Run.Value = .{
@@ -1809,8 +1818,11 @@ fn emptyRunLen() usize {
 }
 
 fn idemLen(run: []const u8) usize {
-    var buf: [64]u8 = undefined;
-    return (Idem.encodeInto(&buf, .{ .run = "" }) catch unreachable).len + run.len;
+    const empty = comptime blk: {
+        var buf: [64]u8 = undefined;
+        break :blk (Idem.encodeInto(&buf, .{ .run = "" }) catch unreachable).len;
+    };
+    return empty + run.len;
 }
 
 /// The bytes a store record of family `F` holding `value` is.
