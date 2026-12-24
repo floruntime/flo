@@ -59,13 +59,16 @@ fn ranOnce(allocator: std.mem.Allocator) !*ServerProcess {
     return server;
 }
 
-/// Waits until `server` has written its first admin key, which it does just
-/// after it starts: the tests below count what a data directory holds.
+/// Waits until `server` has written its first admin key and removed the
+/// file it was made in, which it does just after it starts: the tests below
+/// count what a data directory holds, and a slow disk leaves both a while.
 fn waitForKey(server: *ServerProcess) !void {
     const path = try std.fmt.allocPrint(testing.allocator, "{s}/admin.key", .{server.data_dir});
     defer testing.allocator.free(path);
+    const made_in = try std.fmt.allocPrint(testing.allocator, "{s}.tmp", .{path});
+    defer testing.allocator.free(made_in);
     for (0..200) |_| {
-        if (exists(path)) return;
+        if (exists(path) and !exists(made_in)) return;
         stdx.time.sleep(50 * std.time.ns_per_ms);
     }
     return error.NoAdminKey;
@@ -142,6 +145,7 @@ test "e2e/data-dir: wipe refuses a running server's directory, and deletes nothi
     defer server.deinit();
     try server.start();
     defer server.stop();
+    try waitForKey(server);
     const before = try listing(allocator, server.data_dir);
     defer allocator.free(before);
 

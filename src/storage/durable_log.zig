@@ -130,6 +130,18 @@ pub const DurableLog = struct {
     /// Flushes appended, and segments created, for tests and benches.
     appends: u64 = 0,
     creates: u64 = 0,
+    /// Time this log's thread has spent in the disk calls a flush makes:
+    /// writing, syncing, creating, renaming and deleting files. It tells a
+    /// flush the disk held from one its own work held. Each call is counted
+    /// once, whether it fails or not. Of a cut, made in a flush or not, only
+    /// the deletes, their directory sync, clearing the intent and an owed
+    /// mark are counted: not the segment it rewrites, which is encoded and
+    /// written in one, nor closing the active one. Nor are reads (a listing,
+    /// a segment reopened, the bytes a seal sums) or encoding. A thread
+    /// given no CPU inside a call looks like a slow disk here.
+    disk_ns: u64 = 0,
+    /// A `DiskTimer` is counting.
+    disk_timing: bool = false,
     /// Truncations that did not reach every file; each one is a replay
     /// that may apply a suffix the leader discarded.
     truncate_failures: u64 = 0,
@@ -166,6 +178,8 @@ pub const DurableLog = struct {
     test_seal_error: ?anyerror = null,
     /// Tests only: where creating a segment stops. Null in production.
     test_create_stop: ?CreateStop = null,
+    /// Tests only: holds a flush on its way. Null in production.
+    test_hold: ?*Hold = null,
     /// Tests only: an error the next mark write after an append returns.
     test_mark_error: ?anyerror = null,
     /// The active segment's newest mark failed to write: its entries are
@@ -273,6 +287,7 @@ pub const DurableLog = struct {
             self.mark_owed = false;
         };
         if (self.writer.entry_count == 0) return;
+        self.holdAt(.before_disk);
         self.writer.commit_index_at_seal = commit_index;
         const a = try self.activeFor(self.writer.first_index, self.writer.first_ts_ns);
         try self.append(a, commit_index);
@@ -313,7 +328,11 @@ pub const DurableLog = struct {
                 // One with no entry may be a create whose directory sync
                 // failed, kept by a cut just below it: its name may not be
                 // on disk.
-                if (newest.last_index < newest.first_index) try self.syncName();
+                if (newest.last_index < newest.first_index) {
+                    const timer = self.timeDisk();
+                    defer timer.end();
+                    try self.syncName();
+                }
                 try self.openActive(newest.path);
                 return &self.active.?;
             }
@@ -321,6 +340,42 @@ pub const DurableLog = struct {
         }
         try self.createActive(first, first_ts_ns);
         return &self.active.?;
+    }
+
+    /// Tests only: a flush that comes to `at` says so, then waits: before
+    /// any disk call, or where it would sync its entries.
+    pub const Hold = struct {
+        at: enum { before_disk, sync },
+        reached: std.atomic.Value(bool) = .init(false),
+        go: std.atomic.Value(bool) = .init(false),
+    };
+
+    fn holdAt(self: *const DurableLog, comptime at: @FieldType(Hold, "at")) void {
+        const h = self.test_hold orelse return;
+        if (h.at != at) return;
+        h.reached.store(true, .release);
+        while (!h.go.load(.acquire)) stdx.time.sleep(std.time.ns_per_ms);
+    }
+
+    /// Adds the time from here to `end` to `disk_ns`. One opened inside
+    /// another does nothing: the outer one counts the time, once. `end` is
+    /// deferred on the next line, so every way out closes it.
+    const DiskTimer = struct {
+        log: *DurableLog,
+        /// Null for one opened inside another.
+        from: ?u64,
+
+        fn end(t: DiskTimer) void {
+            const from = t.from orelse return;
+            t.log.disk_ns += stdx.time.monotonicNs() -| from;
+            t.log.disk_timing = false;
+        }
+    };
+
+    fn timeDisk(self: *DurableLog) DiskTimer {
+        if (self.disk_timing) return .{ .log = self, .from = null };
+        self.disk_timing = true;
+        return .{ .log = self, .from = stdx.time.monotonicNs() };
     }
 
     /// Tests only: `full` and `dir_sync` are errors, returned as a disk's
@@ -348,6 +403,8 @@ pub const DurableLog = struct {
         var tmp_buf: [520]u8 = undefined;
         const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return error.PathTooLong;
         const header = segment.encodeHeader(fixed, empty);
+        const timer = self.timeDisk();
+        defer timer.end();
         const file = try stdx.fs.createFile(tmp_path, .{ .read = true, .truncate = true });
         errdefer stdx.fs.closeFile(file);
         {
@@ -387,7 +444,8 @@ pub const DurableLog = struct {
         self.creates += 1;
     }
 
-    /// Sync the directory, so a segment's name outlives a power cut.
+    /// Sync the directory, so a segment's name outlives a power cut. The
+    /// caller times it.
     fn syncName(self: *DurableLog) !void {
         try self.stopAt(.dir_sync);
         try stdx.fs.syncDir(self.segs_path);
@@ -448,8 +506,13 @@ pub const DurableLog = struct {
         const data = w.data.items;
         // Room first: once the bytes are on disk, counting them can't fail.
         try a.reserve(self.allocator, w.entry_count);
-        try stdx.fs.writeAt(a.file, data, segment.HEADER_SIZE + a.data_size);
-        try stdx.fs.sync(a.file);
+        {
+            const timer = self.timeDisk();
+            defer timer.end();
+            try stdx.fs.writeAt(a.file, data, segment.HEADER_SIZE + a.data_size);
+            self.holdAt(.sync);
+            try stdx.fs.sync(a.file);
+        }
         did(.entries_synced);
         self.appends += 1;
         var off: usize = 0;
@@ -477,6 +540,8 @@ pub const DurableLog = struct {
         }
         const slot: u1 = a.slot ^ 1;
         const m = a.mark(a.seq + 1).withCrc();
+        const timer = self.timeDisk();
+        defer timer.end();
         try stdx.fs.writeAt(a.file, std.mem.asBytes(&m), segment.MARK_OFFSETS[slot]);
         a.seq += 1;
         a.slot = slot;
@@ -494,6 +559,8 @@ pub const DurableLog = struct {
         var tail: std.ArrayList(u8) = .empty;
         defer tail.deinit(self.allocator);
         try SegmentWriter.appendSealTail(self.allocator, &tail, a.sparse.items, @intCast(a.data_size), &a.crc, &a.fixed, a.bitmap);
+        const timer = self.timeDisk();
+        defer timer.end();
         try stdx.fs.writeAt(a.file, tail.items, segment.HEADER_SIZE + a.data_size);
         try stdx.fs.sync(a.file);
         if (self.test_seal_error) |e| return e;
@@ -921,18 +988,22 @@ pub const DurableLog = struct {
                 rewritten += 1;
             }
         }
-        for (files) |f| {
-            if (f.first_index > after_index) {
-                try stdx.fs.deleteFile(f.path);
-                deleted += 1;
+        {
+            const timer = self.timeDisk();
+            defer timer.end();
+            for (files) |f| {
+                if (f.first_index > after_index) {
+                    try stdx.fs.deleteFile(f.path);
+                    deleted += 1;
+                }
             }
+            // The intent is cleared next; if these unlinks were still only in
+            // memory, a power loss would bring the deleted segments back with
+            // no intent left to delete them again. Synced even when this pass
+            // deleted nothing: a retry finds the files already gone after an
+            // earlier pass unlinked them and then failed to sync.
+            try stdx.fs.syncDir(self.segs_path);
         }
-        // The intent is cleared next; if these unlinks were still only in
-        // memory, a power loss would bring the deleted segments back with no
-        // intent left to delete them again. Synced even when this pass
-        // deleted nothing: a retry finds the files already gone after an
-        // earlier pass unlinked them and then failed to sync.
-        try stdx.fs.syncDir(self.segs_path);
         log.info("durable log: truncated after index {d}: {d} segment(s) rewritten, {d} deleted", .{ after_index, rewritten, deleted });
     }
 
@@ -1281,6 +1352,8 @@ pub const DurableLog = struct {
     fn clearIntent(self: *DurableLog) !void {
         var path_buf: [512]u8 = undefined;
         const path = try self.intentPath(&path_buf);
+        const timer = self.timeDisk();
+        defer timer.end();
         stdx.fs.deleteFile(path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
@@ -1445,6 +1518,34 @@ fn fileNames(dir_path: []const u8, out: *std.ArrayListUnmanaged([]const u8)) !vo
             return std.mem.lessThan(u8, a, b);
         }
     }.lt);
+}
+
+test "durable log: a disk timer opened inside another does nothing, so the time is counted once and the outer one still closes" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+    const from = stdx.time.monotonicNs();
+    const outer = dl.timeDisk();
+    const inner = dl.timeDisk();
+    stdx.time.sleep(20 * std.time.ns_per_ms);
+    inner.end();
+    try testing.expectEqual(@as(u64, 0), dl.disk_ns);
+    try testing.expect(dl.disk_timing);
+    outer.end();
+    const once = dl.disk_ns;
+    // All of the sleep, and no more than went by.
+    try testing.expect(once >= 20 * std.time.ns_per_ms);
+    try testing.expect(once <= stdx.time.monotonicNs() - from);
+    try testing.expect(!dl.disk_timing);
+    // The next one counts again.
+    const next = dl.timeDisk();
+    stdx.time.sleep(std.time.ns_per_ms);
+    next.end();
+    try testing.expect(dl.disk_ns > once);
+    try testing.expect(!dl.disk_timing);
 }
 
 test "durable log: watermark is the highest commit index any segment was sealed under" {
