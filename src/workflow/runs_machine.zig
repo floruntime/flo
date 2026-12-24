@@ -367,6 +367,24 @@ pub const Parent = Record(&.{
 /// The most a start's entry holds: its input, and all else it names.
 pub const MAX_START_VALUE: usize = 65_000;
 
+/// A trigger's start may hold more: any one event of its stream, whole. A
+/// refusal here would be of an append the stream has taken already.
+pub const MAX_TRIGGER_START: usize = 2 + he.MAX_OWNER + 2 + parser.MAX_VERSION + 1 + 2 + "trigger_started".len + 2 + MAX_TRIGGER_KEY +
+    1 + 4 + 8 + 2 + parser.MAX_TRIGGER_STREAM + 4 * 8 + 1 + MAX_START_RATE + 2 + ae.MAX_INPUT;
+/// The longest key a trigger's start has:
+/// `_trigger:<ns>:<made>:<stream>@<ts>:<seq>`.
+pub const MAX_TRIGGER_KEY: usize = parser.MAX_TRIGGER_STREAM + "_trigger:::@:".len + 10 + 3 * 20;
+/// The longest a start says why its run starts failed.
+pub const MAX_START_REASON: usize = parser.MAX_TRIGGER_STREAM + limits.MAX_NAMESPACE_NAME + 256;
+
+comptime {
+    // It is one log entry, and its input goes in the run's record and its
+    // first history event.
+    std.debug.assert(entry_mod.COMMAND_PREFIX_SIZE + KEY_PREFIX + MAX_RUN_ID + MAX_TRIGGER_START <= limits.MAX_LOG_ENTRY_PAYLOAD);
+    // A start that says why holds no more than one with an input.
+    std.debug.assert(MAX_START_REASON <= ae.MAX_INPUT and ae.MAX_INPUT <= hp.MAX_DETAIL);
+}
+
 pub const Parents = view_mod.Family(26, "workflow.parents", .id, Stored(Parent));
 pub const RunFam = view_mod.Family(28, "workflow.run", .id, Stored(Run));
 pub const IdemFam = view_mod.Family(64, "workflow.idem", .id, Stored(Idem));
@@ -559,6 +577,9 @@ pub const Start = struct {
     /// The namespace's start bucket as its leader's decision left it
     /// (`start_rate.zig`): stored as bytes, never read here.
     rate: ?[]const u8 = null,
+    /// Why its run starts failed: its first event says this, not its input.
+    /// Empty for every other start.
+    reason: []const u8 = "",
     input: []const u8,
 
     pub fn parse(value: []const u8) ?Start {
@@ -583,6 +604,7 @@ pub const Start = struct {
             else => return null,
         };
         const rate = c.take((c.take(1) orelse return null)[0]) orelse return null;
+        const reason = c.take(c.int(u16) orelse return null) orelse return null;
         const rest = value[c.off..];
         return .{
             .workflow = workflow,
@@ -592,6 +614,7 @@ pub const Start = struct {
             .idem = if (idem.len > 0) idem else null,
             .trigger = trigger,
             .rate = if (rate.len > 0) rate else null,
+            .reason = reason,
             .input = if (rest.len > 0) rest else "{}",
         };
     }
@@ -627,8 +650,19 @@ pub const Start = struct {
         if (rate.len > std.math.maxInt(u8)) return null;
         w.writeByte(@intCast(rate.len)) catch return null;
         w.writeAll(rate) catch return null;
+        if (s.reason.len > std.math.maxInt(u16)) return null;
+        w.writeInt(u16, @intCast(s.reason.len), .little) catch return null;
+        w.writeAll(s.reason) catch return null;
         w.writeAll(s.input) catch return null;
         return w.buffered();
+    }
+
+    /// The bytes `encode` writes.
+    pub fn size(s: Start) usize {
+        const at: usize = if (s.trigger) |t| 4 + 8 + 2 + t.stream.len + 4 * 8 else 0;
+        const idem: usize = if (s.idem) |k| k.len else 0;
+        const rate: usize = if (s.rate) |r| r.len else 0;
+        return 2 + s.workflow.len + 2 + s.version.len + 1 + 2 + s.event.len + 2 + idem + 1 + at + 1 + rate + 2 + s.reason.len + s.input.len;
     }
 
     fn isChild(s: *const Start) bool {
@@ -1059,7 +1093,7 @@ pub fn heldSums(store: *const @import("../contract/store.zig").Store, a: std.mem
     return null;
 }
 
-fn statusOf(r: Run.Value) RunStatus {
+pub fn statusOf(r: Run.Value) RunStatus {
     return std.enums.fromInt(RunStatus, r.status) orelse .failed;
 }
 
@@ -1074,6 +1108,9 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     if (n.run.len > MAX_RUN_ID) return out.refuse(.bad_request, .unclassified, RUN_ID_TOO_LONG);
     // Its bucket is stored, never read: only its length is held.
     if (s.rate) |r| if (r.len > MAX_START_RATE) return out.refuse(.bad_request, .unclassified, "a start's rate bucket is past its bound");
+    // Only a failed run says why, and only as long as its leader may make it.
+    if (s.reason.len > MAX_START_REASON or (s.reason.len > 0 and s.status != .failed))
+        return out.refuse(.bad_request, .unclassified, "a start's reason is past its bound, or its run hasn't failed");
     // Only a trigger's start says where it read, and every one does.
     if ((s.trigger != null) != std.mem.eql(u8, s.event, "trigger_started")) return error.Halt;
     // A server's key on a start the server didn't make: refused.
@@ -1192,7 +1229,13 @@ fn applyStart(view: *View, n: Named, cmd: entry_mod.CommandPayload, stamp_ns: u6
     };
     // The run's first history event, as the start path recorded it. A run
     // that starts ended sends it as its last.
-    if (s.event.len > 0) try appendHist(view, n, &run, s.event, s.input, stamp_ms);
+    // One that starts failed says why instead, held for its one chunk however
+    // long that is.
+    if (s.reason.len > 0) {
+        var h = histOf(&run);
+        try hp.append(view, ownerOf(n, &run), &h, .{ .event = s.event, .detail = s.reason, .at_ms = stamp_ms }, .hold);
+        setHist(&run, h);
+    } else if (s.event.len > 0) try appendHist(view, n, &run, s.event, s.input, stamp_ms);
     if (attributes.left_out.len > 0) try appendHist(view, n, &run, ATTRIBUTES_LEFT_OUT, attributes.left_out, stamp_ms);
     if (s.status.isTerminal()) {
         run.completed_at_ms = stamp_ms;
@@ -2683,6 +2726,102 @@ test "workflow runs machine: a completion whose detail is past a cancel reason's
     const at: Complete = .{ .status = .cancelled, .output = null, .event = "workflow_cancelled", .detail = long[0..MAX_COMPLETE_DETAIL], .workflow = "wf", .created_ns = 0 };
     try testing.expect((try f.complete("r2", at.encode(&vb).?, 60)).refused() == null);
     try testing.expect(statusOf(f.get("r2").?).isTerminal());
+}
+
+test "workflow runs machine: a start's size is what it encodes to, and it reads back whole" {
+    const at: TriggerAt = .{ .ns = 16, .made = 7, .stream = "ev", .ts = 1, .seq = 2, .after_ts = 3, .after_seq = 4 };
+    for ([_]Start{
+        .{ .workflow = "wf", .version = "1", .status = .running, .event = "workflow_started", .idem = null, .input = "{}" },
+        .{ .workflow = "wf", .version = "latest", .status = .running, .event = "trigger_started", .idem = "_trigger:k", .trigger = at, .rate = "12345", .input = "[1,2]" },
+        .{ .workflow = "wf", .version = "latest", .status = .failed, .event = "trigger_started", .idem = "_trigger:k", .trigger = at, .rate = "12345", .reason = "why", .input = "{}" },
+    }) |s| {
+        var buf: [256]u8 = undefined;
+        const bytes = s.encode(&buf).?;
+        try testing.expectEqual(s.size(), bytes.len);
+        try testing.expectEqualDeep(s, Start.parse(bytes).?);
+    }
+}
+
+test "workflow runs machine: a start of a failed run says why in its one event, sent as one chunk, and holds none of it" {
+    const long: [MAX_START_REASON]u8 = @splat('y');
+    var held: [2]u64 = undefined;
+    for ([_][]const u8{ "why", &long }, &held) |reason, *kept| {
+        var f = Fixture.init();
+        defer f.deinit();
+        var kb: [64]u8 = undefined;
+        var vb: [2 * MAX_START_REASON]u8 = undefined;
+        const at: TriggerAt = .{ .ns = 16, .made = 1, .stream = "ev", .ts = 5, .seq = 0, .after_ts = 0, .after_seq = 0 };
+        var start: Start = .{ .workflow = "wf", .version = "1", .status = .failed, .event = "trigger_started", .idem = "_trigger:16:1:ev@5:0", .trigger = at, .reason = reason, .input = "{}" };
+        const key = view_mod.idKey(&kb, .default, "r1") catch unreachable;
+        try testing.expect((try f.command(.workflow_start, key, start.encode(&vb).?, 1000)).refused() == null);
+        const run = f.get("r1").?;
+        try testing.expectEqual(RunStatus.failed, statusOf(run));
+        try testing.expectEqualStrings("", run.input);
+        try testing.expectEqual(@as(u64, 1), run.hist_next);
+        try testing.expectEqual(@as(u64, 1), run.hist_flushed);
+        try testing.expectEqual(@as(usize, 0), run.hist_pending.len);
+        const sent = try f.chunks();
+        try testing.expectEqual(@as(usize, 1), sent.len);
+        try testing.expect(sent[0].final and std.mem.indexOf(u8, sent[0].records, reason) != null);
+        const per = perDefOf(.{ .store = &f.store }, view_mod.idKey(&kb, .default, "wf") catch unreachable).?;
+        try testing.expectEqual(@as(u64, 5), per.trig_ts);
+        try testing.expectEqual(@as(u32, 0), per.active);
+        kept.* = Run.encodedSize(run) catch unreachable;
+        // Only a failed run's start may say why, within its bound.
+        start.status = .running;
+        start.trigger.?.after_ts = 5;
+        start.idem = null;
+        const second = view_mod.idKey(&kb, .default, "r2") catch unreachable;
+        try testing.expectEqual(@import("../protocol/proto.zig").StatusCode.bad_request, (try f.command(.workflow_start, second, start.encode(&vb).?, 1001)).refused().?.status);
+        try testing.expect(f.get("r2") == null);
+    }
+    try testing.expectEqual(held[0], held[1]);
+}
+
+test "workflow runs machine: a trigger's largest start applies, its input whole in its run, and in a store filled from a snapshot" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = testing.allocator;
+    const input = try a.alloc(u8, ae.MAX_INPUT);
+    defer a.free(input);
+    @memset(input, 'x');
+    const long: [parser.MAX_TRIGGER_STREAM]u8 = @splat('s');
+    const start: Start = .{
+        .workflow = "wf",
+        .version = long[0..parser.MAX_VERSION],
+        .status = .running,
+        .event = "trigger_started",
+        .idem = &(@as([MAX_TRIGGER_KEY]u8, @splat('_'))),
+        .trigger = .{ .ns = 16, .made = 1, .stream = &long, .ts = 5, .seq = 0, .after_ts = 0, .after_seq = 0 },
+        .rate = long[0..MAX_START_RATE],
+        .input = input,
+    };
+    try testing.expectEqual(MAX_TRIGGER_START - he.MAX_OWNER + "wf".len, start.size());
+    const vb = try a.alloc(u8, start.size());
+    defer a.free(vb);
+    const eb = try a.alloc(u8, start.size() + 1024);
+    defer a.free(eb);
+    var kb: [64]u8 = undefined;
+    const e = entry_mod.buildCommandEntry(.workflow_start, entry_mod.Flags.NONE, 1, 1, 1000 * std.time.ns_per_ms, .default, view_mod.idKey(&kb, .default, "r1") catch unreachable, start.encode(vb).?, eb).?;
+    try testing.expect((try Fixture.run(&machine, &f, &e)).refused() == null);
+    try testing.expectEqualStrings(input, f.get("r1").?.input);
+
+    // And from a snapshot, though it is larger than a piece.
+    const snapshot = @import("../storage/snapshot.zig");
+    var scratch: std.heap.ArenaAllocator = .init(a);
+    defer scratch.deinit();
+    var back = Store.init(a);
+    defer back.deinit();
+    var enc = snapshot.Encoder.init(scratch.allocator(), &f.store);
+    var step: snapshot.Encoder.Step = .more;
+    while (step != .done) {
+        var body: std.ArrayListUnmanaged(u8) = .empty;
+        step = .more;
+        while (step == .more) step = try enc.next(&body, 4096, 4096);
+        if (body.items.len > 0) try snapshot.fill(&back, body.items);
+    }
+    const read: ReadView = .{ .store = &back };
+    try testing.expectEqualStrings(input, (try read.get(RunFam, view_mod.idKey(&kb, .default, "r1") catch unreachable)).?.v.input);
 }
 
 test "workflow runs machine: a start creates its run, first event, idempotency key and count; one with a used key or id creates nothing" {

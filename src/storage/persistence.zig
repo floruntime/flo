@@ -243,6 +243,21 @@ pub fn proposeEntryIn(
     return shard.raft_node.propose(entry_type, flags, payload_buf[0..payload_len]);
 }
 
+/// `proposeEntryIn` for a value its caller has bounded itself, which may
+/// make an entry longer than the shard's own buffer: that one is built in a
+/// buffer of its own.
+pub fn proposeLargeIn(shard: anytype, entry_type: EntryType, flags: u16, ns_id: NamespaceId, key: []const u8, value: []const u8) !ProposeResult {
+    const size = entry_mod.COMMAND_PREFIX_SIZE + key.len + value.len;
+    if (size <= shard.entry_buf.len) return proposeEntryIn(shard, entry_type, flags, ns_id, key, value);
+    if (key.len > MAX_ENTRY_KEY) return error.KeyTooLarge;
+    if (ns_id == .invalid) return error.NamespaceUnknown;
+    const buf = try shard.allocator.alloc(u8, size);
+    defer shard.allocator.free(buf);
+    const cmd: CommandPayload = .{ .namespace_id = ns_id, .key_length = @intCast(key.len), .value_length = @intCast(value.len), .key = key, .value = value };
+    const len = cmd.serialize(buf) orelse return error.PayloadTooLarge;
+    return shard.raft_node.propose(entry_type, flags, buf[0..len]);
+}
+
 /// What a client is told when its write cannot be proposed. The Raft
 /// outcomes are retryable and say so; a write too large to encode is the
 /// request's fault and fails the same way every time; anything else is the
