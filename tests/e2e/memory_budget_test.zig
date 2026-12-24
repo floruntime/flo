@@ -671,7 +671,10 @@ fn callRetries(ctx: *stdx.testing.TestContext) !u64 {
 fn waitsAtShare(shards: u16) !void {
     const env: []const [2][]const u8 = &.{.{ src.node.test_faults.SHARE_ENV, "262144" }};
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
-        .server = .{ .dashboard_enabled = true, .metrics_enabled = true, .faults = true, .shards = @intCast(shards) },
+        // A message to another shard goes once its write is on disk: with
+        // the default, at the next flush, up to a second each way. Some
+        // twenty calls in a row would take up to 40 s.
+        .server = .{ .dashboard_enabled = true, .metrics_enabled = true, .faults = true, .shards = @intCast(shards), .durability = if (shards > 1) .sync else .async_flush },
         .env = env,
     });
     defer ctx.deinit();
