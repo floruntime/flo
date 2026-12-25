@@ -351,6 +351,20 @@ pub const Connection = struct {
     /// the node's admin socket, nor what answers another shard's or node's
     /// requests: no client is behind its reads.
     counts_refusals: bool = false,
+    /// This client has shown a key that is good, whatever its grants.
+    showed_good_key: bool = false,
+    /// Since when it has had to show one; null once it has, and where none is
+    /// asked for (`Shard.closeIfKeyOverdue`).
+    key_wait_since_ms: ?u64 = null,
+    /// Refused for its key, and when: nothing more of its runs. It is
+    /// answered what it is owed, then its side is half-closed, and what still
+    /// comes is dropped until the client closes too (`Shard.refuseClient`).
+    refused_at_ms: ?u64 = null,
+    half_closed_at_ms: ?u64 = null,
+    /// Refused, and the shard's tables were walked once for what it is owed.
+    refused_walked: bool = false,
+    /// Half-closed, and its socket may hold bytes to drop.
+    drop_due: bool = false,
     refusals: Bucket,
     /// Its refusals used up the bucket: nothing more of this connection's is
     /// read or run until `Shard.liftThrottles` clears it. Answers still go
@@ -602,6 +616,12 @@ pub const Connection = struct {
         self.write_buf.deinit();
     }
 
+    /// Whether nothing more this client sends will run: it closed its side,
+    /// or was refused.
+    pub fn ended(self: *const Connection) bool {
+        return self.peer_closed or self.refused_at_ms != null;
+    }
+
     /// The client's IPv4 address, network order, or 0 where the system
     /// doesn't say. Asked of it once.
     pub fn clientAddress(self: *Connection) u32 {
@@ -614,6 +634,11 @@ pub const Connection = struct {
         return self.address;
     }
 
+    /// Whether the client is on this machine; false where the system doesn't say.
+    pub fn onLoopback(self: *Connection) bool {
+        return std.mem.asBytes(&self.clientAddress())[0] == 127;
+    }
+
     /// Detect protocol from the read buffer contents.
     pub fn detectAndSetProtocol(self: *Connection) void {
         const data = self.read_buf.peek();
@@ -624,11 +649,16 @@ pub const Connection = struct {
 
     /// A refusal was answered to this client.
     pub fn noteRefusal(self: *Connection) void {
+        self.noteRefusals(1);
+    }
+
+    /// One refusal that counts as `n`.
+    pub fn noteRefusals(self: *Connection, n: u32) void {
         if (!self.counts_refusals) return;
         const now = monotonicMs();
         self.refusals.refill(now);
         if (self.refusals.full()) self.throttle_step_ms = THROTTLE_MIN_MS;
-        self.refusals.take(now);
+        self.refusals.takeMany(now, n);
     }
 
     /// Count `frame`, an answer just queued, if it is a refusal a client can
@@ -644,8 +674,10 @@ pub const Connection = struct {
         switch (statusOf(frame) orelse return) {
             // A shard starting all the runs it may isn't the client's doing.
             .limit => if (reasonOf(frame) == .starts_busy) self.noteShortage() else self.noteRefusal(),
-            .rate_limited, .bad_request, .unauthorized => self.noteRefusal(),
-            .overloaded, .unavailable, .internal_error => self.noteShortage(),
+            .rate_limited, .bad_request, .unauthorized, .forbidden => self.noteRefusal(),
+            // Other clients don't pay for one whose key can't be judged yet.
+            .unavailable => if (reasonOf(frame) == .keys_behind) self.noteRefusal() else self.noteShortage(),
+            .overloaded, .internal_error => self.noteShortage(),
             else => {},
         }
     }

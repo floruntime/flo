@@ -405,6 +405,8 @@ pub fn dispatchRead(shard_ptr: *anyopaque, conn_ptr: *anyopaque, req: Request) v
         .kind = .stream_group_read,
         .reply_to = conn.replyTo(),
         .request_id = req.header.request_id,
+        .op = req.header.op_code,
+        .ns = req.ns_id,
         .key = key,
         .min_version = 0,
         .timeout_ms = @intCast(block_ms),

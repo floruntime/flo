@@ -33,6 +33,9 @@ pub const Slot = struct {
 pub const List = struct {
     slots: [MAX]Slot = undefined,
     len: Atomic(u32) = .init(0),
+    /// Raised by each denial and each one taken back, after its slot is
+    /// stored: a shard that finds it moved judges its waiting reads again.
+    moves: Atomic(u64) = .init(0),
     /// The file, owned; none on a node that keeps nothing on disk.
     path: ?[]const u8 = null,
 
@@ -49,6 +52,15 @@ pub const List = struct {
         return false;
     }
 
+    /// Any shard: whether a key of this id is denied, for one whose hash
+    /// isn't known there.
+    pub fn hasId(l: *const List, id: u64) bool {
+        for (l.slots[0..l.len.load(.acquire)]) |*s| {
+            if (s.key.id == id and s.on.load(.acquire)) return true;
+        }
+        return false;
+    }
+
     /// Shard 0: every slot, those taken back included.
     pub fn all(l: *List) []Slot {
         return l.slots[0..l.len.raw];
@@ -61,6 +73,7 @@ pub const List = struct {
             if (!s.on.raw) {
                 s.saved = false;
                 s.on.store(true, .release);
+                _ = l.moves.fetchAdd(1, .release);
             }
             return s;
         };
@@ -68,6 +81,7 @@ pub const List = struct {
         if (n == MAX) return error.Full;
         l.slots[n] = .{ .key = key, .on = .init(true), .saved = false };
         l.len.store(n + 1, .release);
+        _ = l.moves.fetchAdd(1, .release);
         return &l.slots[n];
     }
 
@@ -78,6 +92,7 @@ pub const List = struct {
         errdefer slot.saved = false;
         try l.write(slot);
         slot.on.store(false, .release);
+        _ = l.moves.fetchAdd(1, .release);
     }
 
     /// Writes the list whole. When it fails the file is the old one or the
@@ -212,6 +227,28 @@ test "denied keys: one denied is found by its id and hash together, until it is 
     defer none.deinit(testing.allocator);
     try none.load(testing.allocator, d.path);
     try testing.expectEqual(@as(usize, 0), none.all().len);
+}
+
+test "denied keys: each change, once its slot shows it, moves the count that shards judge their waiting reads by; saying it again doesn't" {
+    var d: Dir = undefined;
+    try d.init();
+    defer d.tmp.cleanup();
+    var l: List = .{};
+    defer l.deinit(testing.allocator);
+    try l.load(testing.allocator, d.path);
+    try testing.expectEqual(@as(u64, 0), l.moves.raw);
+    try testing.expect(!l.hasId(7));
+    const slot = try l.deny(keyOf(7));
+    try testing.expect(l.hasId(7) and !l.hasId(8));
+    try testing.expectEqual(@as(u64, 1), l.moves.raw);
+    _ = try l.deny(keyOf(7));
+    try testing.expectEqual(@as(u64, 1), l.moves.raw);
+    try l.undo(slot);
+    try testing.expect(!l.hasId(7));
+    try testing.expectEqual(@as(u64, 2), l.moves.raw);
+    _ = try l.deny(keyOf(7));
+    try testing.expect(l.hasId(7));
+    try testing.expectEqual(@as(u64, 3), l.moves.raw);
 }
 
 test "denied keys: a file that can't be written leaves the key denied and says which aren't saved, and one that can't be taken back stays denied" {

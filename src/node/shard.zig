@@ -1025,6 +1025,19 @@ pub const Shard = struct {
     /// names the connection too: one closed another way leaves its entry,
     /// and its fd may be reused. Reserved like `closing_fds`.
     peer_closed_fds: std.ArrayListUnmanaged(ConnRef) = .empty,
+    /// Connections refused for their key (`refuseClient`), as
+    /// `peer_closed_fds` holds the others: those still owed something, then
+    /// those whose side is half-closed.
+    refused_fds: std.ArrayListUnmanaged(ConnRef) = .empty,
+    half_closed_fds: std.ArrayListUnmanaged(ConnRef) = .empty,
+    /// The last pass over them left some it had no time for: the next poll
+    /// doesn't wait. Its own flag, as nothing clears `more_work` on a shard
+    /// that takes no steps.
+    refused_due: bool = false,
+    /// The removal mark of the key table, and the count of the deny list's
+    /// changes, that the waiting reads were last judged by (`sweepWaiters`).
+    swept_removed_through: u64 = 0,
+    swept_denials: u64 = 0,
     /// Connections lately closed as owing nothing, and how many answers were
     /// found owed to one anyway: at its close or arriving after. Nonzero is a
     /// bug: an answer the drained check didn't count was dropped.
@@ -1264,6 +1277,7 @@ pub const Shard = struct {
         var waiter_pool = try WaiterPool.init(allocator);
         errdefer waiter_pool.deinit(allocator);
         waiter_pool.owner = shard_id;
+        waiter_pool.guard = refusedSince;
         waiter_pool.split = shard_count > 1 or cluster_role != .single;
         const mailbox = try Mailbox.create(allocator, 1024, reply_pool.ringCapacity(), shard_count);
         errdefer mailbox.destroy(allocator);
@@ -2530,6 +2544,8 @@ pub const Shard = struct {
         self.skips.deinit(self.allocator);
         self.closing_fds.deinit(self.allocator);
         self.peer_closed_fds.deinit(self.allocator);
+        self.refused_fds.deinit(self.allocator);
+        self.half_closed_fds.deinit(self.allocator);
         self.resume_fds.deinit(self.allocator);
         self.waiting_fds.deinit(self.allocator);
         self.throttled_fds.deinit(self.allocator);
@@ -2689,6 +2705,8 @@ pub const Shard = struct {
         // past them.
         try self.closing_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.closing_fds.items.len);
         try self.peer_closed_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.peer_closed_fds.items.len);
+        try self.refused_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.refused_fds.items.len);
+        try self.half_closed_fds.ensureTotalCapacity(self.allocator, self.connections.count() + 1 + self.half_closed_fds.items.len);
         const resume_room = self.connections.count() + 1 + self.resume_fds.items.len;
         try self.resume_fds.ensureTotalCapacity(self.allocator, resume_room);
         try self.resume_running.ensureTotalCapacity(self.allocator, resume_room);
@@ -2757,7 +2775,7 @@ pub const Shard = struct {
             if (self.connections.get(fd)) |conn| self.dropReentriesFor(fd, conn.id, conn);
         }
         if (self.connections.get(fd)) |conn| {
-            if (conn.blocking_in_flight > 0) self.releaseForwardsFor(conn);
+            if (conn.blocking_in_flight > 0) self.releaseForwardsFor(conn, .all);
         }
         self.reactor.removeSource(fd);
         self.removeConnection(fd);
@@ -2781,15 +2799,25 @@ pub const Shard = struct {
     /// never overtakes them; with none left it waits its turn
     /// (`sendPendingCancels`). The slots stay held until answered, so they
     /// never count for less than what is parked.
-    fn releaseForwardsFor(self: *Shard, conn: *Connection) void {
+    ///
+    /// `but_takes` leaves alone what may have taken something for a client
+    /// that is still there: its answer is to reach it.
+    fn releaseForwardsFor(self: *Shard, conn: *Connection, which: enum { all, but_takes }) void {
         var told = std.bit_set.Static(@import("../config/server.zig").MAX_SHARDS).empty;
+        var kept: @TypeOf(conn.blocking_in_flight) = 0;
         for (conn.blocking_slots[0..conn.blocking_in_flight]) |t| {
+            var buf: [64]u8 = undefined;
+            if (which == .but_takes) if (self.reply_pool.held(t)) |slot| if (tookNothing(slot.op, &buf) != null) {
+                conn.blocking_slots[kept] = t;
+                kept += 1;
+                continue;
+            };
             const target = self.reply_pool.orphan(t) orelse continue;
             if (told.isSet(target)) continue;
             told.set(target);
             self.cancelOn(target, .cancel_reads, conn);
         }
-        conn.blocking_in_flight = 0;
+        conn.blocking_in_flight = kept;
     }
 
     /// An ask of another shard about a closed client's requests there:
@@ -2815,11 +2843,11 @@ pub const Shard = struct {
     // ─── A closed client's takes ─────────────────────────────────────────
 
     /// Whether the client `reply_to` names has closed, its side or the whole
-    /// connection: nothing more is taken for it. Another shard's or node's
-    /// client is that one's to tell.
+    /// connection, or was refused: nothing more is taken for it. Another
+    /// shard's or node's client is that one's to tell.
     pub fn clientClosed(self: *Shard, reply_to: ReplyTo) bool {
         return switch (reply_to) {
-            .socket => |s| s.shard == self.id and if (self.localConnection(reply_to)) |conn| conn.peer_closed else true,
+            .socket => |s| s.shard == self.id and if (self.localConnection(reply_to)) |conn| conn.ended() else true,
             .remote => false,
         };
     }
@@ -2898,9 +2926,9 @@ pub const Shard = struct {
     pub fn runRequest(self: *Shard, conn: *Connection, req_in: proto.Request, origin: run_mod.Origin) void {
         var req = req_in;
         req.ns_id = self.namespaceIdOf(req);
-        const auth = switch (run_mod.authorize(conn.askedBy(), origin, req)) {
+        const auth = switch (run_mod.authorize(conn.askedBy(), origin, self.keySays(conn, origin, req), req)) {
             .ok => |a| a,
-            .refused => |r| return self.sendRefusal(conn, req.header.request_id, r.status, r.refusal),
+            .refused => |r| return self.refuseLate(conn, req.header.request_id, r),
         };
 
         // A wait longer than the server keeps a waiter is refused here, once
@@ -4049,8 +4077,10 @@ pub const Shard = struct {
     }
 
     /// Whether `conn`'s socket is to be read. A client that closed its side
-    /// has nothing more to read.
+    /// has nothing more to read; what a refused one sends is read only to be
+    /// dropped, once it has its answers.
     fn wantsRead(conn: *const Connection) bool {
+        if (conn.refused_at_ms != null and conn.half_closed_at_ms == null) return false;
         return !gated(conn) and !conn.peer_closed;
     }
 
@@ -4200,11 +4230,11 @@ pub const Shard = struct {
                 const size_before = conn.answering_size;
                 conn.answering_size = wireSize(req);
                 defer conn.answering_size = size_before;
-                switch (run_mod.authorize(conn.askedBy(), ctx.origin, req)) {
+                switch (run_mod.authorize(conn.askedBy(), ctx.origin, self.keySays(conn, ctx.origin, req), req)) {
                     .ok => |auth| if (target == self.id) {
                         answered_deferred = self.runFound(conn, req, auth);
                     } else self.forwardToShard(target, conn, req, auth),
-                    .refused => |r| self.sendRefusal(conn, req.header.request_id, r.status, r.refusal),
+                    .refused => |r| self.refuseLate(conn, req.header.request_id, r),
                 }
             },
             .rerun => answered_deferred = self.dispatchNoted(conn, req, ctx.origin),
@@ -4213,7 +4243,10 @@ pub const Shard = struct {
         if (!held_again and conn.bytes_queued - conn.deferred_queued == queued_before and !conn.response_deferred and !conn.write_overflow and !conn.closing) {
             if (answered_deferred) self.answeredAsDeferred(req.header.request_id, req.header.op_code) else self.sendErrorSized(conn, wireSize(req), req.header.request_id, .internal_error, self.noAnswer(req));
         }
-        if (self.dispatching == null) conn.response_deferred = false;
+        if (self.dispatching == null) {
+            conn.response_deferred = false;
+            self.buildRemoval();
+        }
         self.flushToClient(conn.fd);
         if (conn.reentries_held == 0) self.queueResume(conn.fd, conn);
         return !held_again;
@@ -4364,6 +4397,7 @@ pub const Shard = struct {
         self.gathers.get(ticket).?.asker = conn.askedBy();
         self.gathers.get(ticket).?.since_ms = self.firstRead(conn, req.header.request_id, nowMs());
         self.gathers.get(ticket).?.op_code = req.header.op_code;
+        self.gathers.get(ticket).?.setNamespace(req.namespace);
         if (conn.proxy_for == null) conn.forwards_in_flight += 1;
         const entry_slot = @intFromPtr(self.gathers.get(ticket).?);
         self.noteNsAsk(conn, req, entry_slot, ticket.gen, op == &EnsureThenRun.gather_op or op == &EdgeAsk.op);
@@ -4466,6 +4500,7 @@ pub const Shard = struct {
             if (e.context.op.orphaned) |o| o(self, e.context.state, bodies[0..e.answers.len]);
             return self.endGather(e);
         };
+        if (self.refusedMerge(e, bodies[0..e.answers.len])) return;
         const was_stale = proto.answering_stale;
         proto.answering_stale = was_stale or e.stale;
         defer proto.answering_stale = was_stale;
@@ -4484,11 +4519,23 @@ pub const Shard = struct {
         self.endGather(e);
     }
 
+    /// Whether `e`'s client had its key taken away while the parts were out:
+    /// then it is refused, what the parts took is handed back, and the gather
+    /// is over.
+    fn refusedMerge(self: *Shard, e: *Gathers.Entry, bodies: []const []const u8) bool {
+        const hub = self.access_hub orelse return false;
+        const r = run_mod.keyRefusal(self.stillSays(hub, e.asker, e.op_code, e.namespace())) orelse return false;
+        if (e.context.op.orphaned) |o| o(self, e.context.state, bodies);
+        self.failGather(e, 0, r.status, r.refusal);
+        return true;
+    }
+
     /// A forwarded request's gather: the op answers on a proxy, as the
     /// request first ran, and the answer goes back where it came from.
     fn completeForwardedGather(self: *Shard, e: *Gathers.Entry, reply_to: ReplyTo) void {
         var bodies: [gather_mod.MAX_PARTS][]const u8 = undefined;
         for (e.answers, 0..) |a, i| bodies[i] = a.?;
+        if (self.refusedMerge(e, bodies[0..e.answers.len])) return;
         const was_stale = proto.answering_stale;
         proto.answering_stale = was_stale or e.stale;
         defer proto.answering_stale = was_stale;
@@ -4721,6 +4768,9 @@ pub const Shard = struct {
         self.apply_past_budget = true;
         defer self.apply_past_budget = false;
         _ = self.applyThrough(index);
+        // Before the request this was for is judged. `runFound`'s was judged
+        // already, but a revoke is answered only later in the tick.
+        self.buildRemoval();
         // Committed with it and past `index`: the loop doesn't sleep on it.
         if (self.raft_node.commit_index > self.raft_node.last_applied and self.applyCanMove()) self.apply_behind = true;
     }
@@ -4813,7 +4863,11 @@ pub const Shard = struct {
     pub fn drainInbox(self: *Shard) usize {
         const flags = self.mailbox.wake.take();
         // First, before replies and forwards: they authorize against it.
-        if (flags & mailbox_mod.Flag.access_published.bit() != 0) self.takeAccessCopy();
+        if (flags & mailbox_mod.Flag.access_published.bit() != 0) {
+            self.takeAccessCopy();
+            // Now: until a sweep is done, every wake judges every wait.
+            self.sweepWaiters();
+        }
         if (flags & mailbox_mod.Flag.stream_appended.bit() != 0) self.workflow_handler.triggers_dirty = true;
         if (flags & mailbox_mod.Flag.action_invoked.bit() != 0) ActionsHandler.wakeFromPeer(self);
         if (flags & mailbox_mod.Flag.stream_disk_read.bit() != 0) self.streamDiskReadsBack();
@@ -4861,6 +4915,7 @@ pub const Shard = struct {
                     self.batch_share_back = true;
                     return false;
                 }
+                self.buildRemoval();
             } else self.handleInboxMessage(msg);
             // Past it only now, as one that waits stays. A shutdown message
             // only sets a flag, so what is left is refused once this has
@@ -5115,7 +5170,6 @@ pub const Shard = struct {
                 return .done;
             }
         } else self.flushEarly();
-        self.judgeForwarded(by, msg.src_shard, req);
 
         const proxy = self.forward_proxy;
         const was = loadProxy(proxy, reply_to);
@@ -5246,7 +5300,7 @@ pub const Shard = struct {
             return;
         };
         // Its client may be gone: a task goes back, and it is told of none.
-        if (conn.peer_closed and ActionsHandler.orphanedAnswer(self, slot.op, bytes)) {
+        if (conn.ended() and ActionsHandler.orphanedAnswer(self, slot.op, bytes)) {
             self.sendOkResponse(conn, slot.request_id, &.{0});
             return self.flushToClient(slot.fd);
         }
@@ -5862,9 +5916,11 @@ pub const Shard = struct {
     const ASK_FAILED = "unavailable: this node could not ask the leader about this namespace; the request was not run — retry";
 
     /// Whether `op` runs within a namespace: every op but the node's own
-    /// (system, namespace, cluster) and those another shard sends.
+    /// (system, namespace, cluster) and those another shard sends. Nor one no
+    /// handler serves: it is answered as unknown, not by whether the namespace
+    /// exists, which a client without a key must not learn.
     fn namespaced(op: u16) bool {
-        return op > ops.Family.range(.cluster).hi and !table.isInternal(op) and !table.serverScoped(op) and !removedGroupOp(op);
+        return op_class.of(op) != null and op > ops.Family.range(.cluster).hi and !table.isInternal(op) and !table.serverScoped(op) and !removedGroupOp(op);
     }
 
     /// A group op that's gone is answered with what replaces it, whatever
@@ -8719,6 +8775,35 @@ pub const Shard = struct {
         if (self.id != 0 and hub.install_waiters.load(.seq_cst) > 0) if (self.peer_mailboxes) |all| all[0].wake.set(.access_published);
     }
 
+    /// End the waits of clients whose key was taken away since the last sweep:
+    /// a table with a newer removal was installed, or the deny list changed.
+    /// Each is answered why. No connection is closed here: that would end
+    /// waits in the array being swept. Its client's next request does that.
+    pub fn sweepWaiters(self: *Shard) void {
+        const hub = self.access_hub orelse return;
+        // Before any is judged: a denial made meanwhile owes another sweep.
+        const denials = hub.denied.moves.load(.acquire);
+        const removed = self.installedRemoval();
+        if (denials == self.swept_denials and removed == self.swept_removed_through) return;
+        if (hub.client_keys != .count) self.waiter_pool.removeAnswered(refusedNow, @ptrCast(self));
+        self.swept_denials = denials;
+        self.swept_removed_through = removed;
+    }
+
+    fn nameOfNamespace(self: *const Shard, ns: ns_table.Id) ?[]const u8 {
+        const h = self.namespace_handler;
+        return h.table.nameOf(ns) orelse h.createdName(ns);
+    }
+
+    fn installedRemoval(self: *const Shard) u64 {
+        return if (self.access_local.copy) |c| c.stamp.removed_through else 0;
+    }
+
+    /// Shard 0 changed the deny list: every shard is to look at it now.
+    pub fn denialsMoved(self: *Shard) void {
+        self.wakeAccessPeers();
+    }
+
     /// Wake every other shard that sleeps: shard 0 published a quota, which
     /// each shard's walk binds. A flag, not a bare ring: a shard about to
     /// sleep re-checks the flags, so one that read the old epoch doesn't
@@ -9042,7 +9127,10 @@ pub const Shard = struct {
 
         // Shard 0's newest key table first: what woke this shard may be that
         // table, and these requests would be judged by the one it replaces.
-        if (events.len > 0) self.takeAccessCopy();
+        if (events.len > 0) {
+            self.takeAccessCopy();
+            self.sweepWaiters();
+        }
 
         // Process all I/O events. Past the pass's time a client's requests
         // are left for later; accepts, closes and writable sockets are not.
@@ -9133,6 +9221,8 @@ pub const Shard = struct {
 
         if (leads or holds) self.runStepping();
 
+        // This tick's removals end their waits now, not at the next wake.
+        self.sweepWaiters();
         self.settleConnections();
         self.noteChannelBehind(leads or holds);
         // Last, after everything this tick applied: what the pipelines do
@@ -9170,7 +9260,7 @@ pub const Shard = struct {
     /// How long the next tick may sleep: 0 while there's work (counted
     /// when a due pipeline is all of it), else `sleepMs`.
     fn loopTimeoutMs(self: *Shard, slicing: bool) u32 {
-        const others = self.more_work or self.batch_at < self.batch_len or self.apply_behind or self.channel_behind or slicing or self.resume_fds.items.len > 0 or self.quotaWalkDue();
+        const others = self.more_work or self.batch_at < self.batch_len or self.apply_behind or self.channel_behind or slicing or self.resume_fds.items.len > 0 or self.refused_due or self.quotaWalkDue();
         if (others) return 0;
         const rest_ms = self.restDueInMs(nowMs());
         if (rest_ms == 0) return 0;
@@ -9567,7 +9657,8 @@ pub const Shard = struct {
         while (it.next()) |e| {
             const fd = e.key_ptr.*;
             const conn = e.value_ptr.*;
-            self.refuseUnread(fd, conn);
+            // What a refused client sent was wiped; it has its answer.
+            if (conn.refused_at_ms == null) self.refuseUnread(fd, conn);
             while (true) {
                 self.flushToClient(fd);
                 if (!conn.hasPendingWrites() or conn.closing or nowMs() >= give_up) break;
@@ -9626,7 +9717,8 @@ pub const Shard = struct {
     /// only.
     fn noteStuckAtStop(self: *Shard, fd: i32, conn: *Connection, say: bool) bool {
         if (conn.closing) return false;
-        const kernel_bytes = unreadBytes(fd);
+        // A refused client's are never answered.
+        const kernel_bytes = if (conn.refused_at_ms == null) unreadBytes(fd) else 0;
         const buffered = conn.read_buf.readable();
         const unsent = conn.write_buf.readable();
         const commits = self.pendingFor(conn);
@@ -10182,6 +10274,7 @@ pub const Shard = struct {
             conn.admin = tagged & acceptor_mod.ADMIN_TAG != 0;
             conn.counts_refusals = !conn.admin;
             conn.peer = h.peer;
+            if (self.keyNeeded(conn)) conn.key_wait_since_ms = nowMs();
 
             self.reactor.addSource(.{
                 .fd = client_fd,
@@ -10217,6 +10310,11 @@ pub const Shard = struct {
             // or an interest change not yet submitted); what it would read
             // could not drain, and would look like one oversized request.
             if (!wantsRead(conn)) return;
+            if (conn.refused_at_ms != null) {
+                // Dropped by the settle, which bounds what all of them cost.
+                conn.drop_due = true;
+                return;
+            }
 
             // More may wait. It is read at the end of the tick, so one busy
             // client doesn't hold the shard's others back, nor all of them
@@ -10406,7 +10504,25 @@ pub const Shard = struct {
                 }
             };
 
-            const held = self.holdForward(conn, req);
+            // Before anything looks at the request: one that is refused never
+            // waits, asks shard 0 or reaches a handler. The admin socket goes
+            // by who may open it: a key there is cut and otherwise ignored.
+            if (taken) |known| if (!conn.admin) {
+                // Compared with the key sent first, not with the table: it may
+                // be one the node can't judge just now.
+                if (conn.claimed) |had| if (!had.eql(known)) {
+                    conn.read_buf.consumeWiped(@intCast(promised.frameSize()));
+                    self.sendRefusal(conn, req.header.request_id, .bad_request, .{ .reason = .conflicting_fields, .ran = .no, .message = "bad request: this connection already sent another key; use a new connection for this one" });
+                    // Closed so that it is read, whatever came behind it.
+                    return self.refuseClient(fd, conn);
+                };
+                conn.claimed = known;
+            };
+            // Judged again each time a head that waits is looked at, so that
+            // no wait outlives its key; counted once, when it is taken.
+            const judged = self.judgeKey(conn, req);
+
+            const held = if (judged.refused == null) self.holdForward(conn, req) else null;
             if (held) |w| {
                 // One behind its own write is refused alone: what is behind
                 // it may run.
@@ -10417,22 +10533,9 @@ pub const Shard = struct {
 
             // What the client sent, its key with it.
             const consumed: usize = @intCast(promised.frameSize());
-            if (taken) |known| {
-                conn.read_buf.consumeWiped(consumed);
-                // The admin socket goes by who may open it: a key there is
-                // cut and otherwise ignored.
-                if (conn.admin) {} else if (conn.claimed) |had| {
-                    // Compared with the key sent first, not with the table:
-                    // it may be one the node can't judge just now.
-                    if (!had.eql(known)) {
-                        self.sendRefusal(conn, req.header.request_id, .bad_request, .{ .reason = .conflicting_fields, .ran = .no, .message = "bad request: this connection already sent another key; use a new connection for this one" });
-                        self.flushToClient(fd);
-                        return self.markClosing(fd);
-                    }
-                } else conn.claimed = known;
-            } else conn.read_buf.consume(consumed);
-            // Once a request, here: it can pass what follows more than once.
-            const asker = self.judgeKey(conn, req);
+            if (taken != null) conn.read_buf.consumeWiped(consumed) else conn.read_buf.consume(consumed);
+            if (judged.would_deny) |why| self.noteWouldDeny(self.access_hub.?, conn, req, why, if (conn.claimed) |k| k.id else 0);
+            if (judged.charge > 0) conn.noteRefusals(judged.charge);
             conn.give_up_bytes -|= consumed;
             conn.throttle_began_ms = null;
             // Taken whole: what comes next starts a clock of its own.
@@ -10443,11 +10546,14 @@ pub const Shard = struct {
             const queued_before = conn.bytes_queued - conn.deferred_queued;
             const forwards_before = conn.forwards_in_flight;
             var answered_deferred = false;
-            conn.asking = asker;
+            conn.asking = judged.asker;
             defer conn.asking = .nobody;
-            if (held) |w| self.refuseWaited(conn, req, w, waited) else answered_deferred = self.dispatchNoted(conn, req, if (conn.admin) .admin else .client);
+            if (judged.refused) |r| {
+                self.sendRefusalCharged(conn, req.header.request_id, r);
+                if (r.refusal.reason == .bad_key) return self.refuseClient(fd, conn);
+            } else if (held) |w| self.refuseWaited(conn, req, w, waited) else answered_deferred = self.dispatchNoted(conn, req, if (conn.admin) .admin else .client);
             // Parked here as a blocking read: one more toward its cap.
-            if (held == null and conn.response_deferred and conn.forwards_in_flight == forwards_before and blockingWait(req) != null) conn.local_reads +|= 1;
+            if (held == null and judged.refused == null and conn.response_deferred and conn.forwards_in_flight == forwards_before and blockingWait(req) != null) conn.local_reads +|= 1;
             // Its wait is spent (counted into its deadline if it went to
             // another shard); the next request, should it wait, starts its
             // own clock at the back of the line.
@@ -10469,8 +10575,14 @@ pub const Shard = struct {
             // Each request says for itself whether it parked.
             conn.response_deferred = false;
 
+            // Until a removal is built no shard accepts a key: not left to the
+            // end of a pass that may have many requests to run.
+            self.buildRemoval();
             // Try to flush writes immediately
             self.flushToClient(fd);
+            // Here too, as the walk passes over a client that is always busy.
+            const ran_at = nowMs();
+            if (!self.deadlinesLate(ran_at) and self.closeIfKeyOverdue(fd, conn, ran_at)) return;
             // What is behind a resumed head runs after the others' heads.
             if (conn.head_alone) return;
         }
@@ -10487,10 +10599,14 @@ pub const Shard = struct {
     }
 
     /// What this shard makes of the key `conn` sent, for `req`. A verdict of
-    /// `fenced` may only say that shard 0's new copy is still in its slot.
+    /// `fenced`, or that the key isn't known, may only say that shard 0's new
+    /// copy is still in its slot.
     fn keyVerdict(self: *Shard, hub: *access_hub_mod.Hub, known: key_text.Known, ns: []const u8, need: ?access_hub_mod.table.Role) access_hub_mod.Verdict {
         const v = self.access_local.check(hub, false, known.id, &known.sha256, ns, need);
-        if (v != .fenced) return v;
+        switch (v) {
+            .fenced, .not_visible, .unknown_key => {},
+            else => return v,
+        }
         self.takeAccessCopy();
         return self.access_local.check(hub, false, known.id, &known.sha256, ns, need);
     }
@@ -10521,23 +10637,100 @@ pub const Shard = struct {
         };
     }
 
-    /// What this shard makes of a request shard `from` let in, or would
-    /// have refused, by the same key. Only counted yet, and not in the list
-    /// of clients to be given a key: their own shard has it there already.
-    fn judgeForwarded(self: *Shard, by: Asker, from: u16, req: proto.Request) void {
+    /// Whether a key this node doesn't know may be made known to it by
+    /// waiting, without anyone doing more.
+    fn mayComeLater(self: *const Shard, key_id: u64) bool {
+        return self.raft_network != null or self.maybeFirstAdmin(key_id);
+    }
+
+    /// What this shard says of `req` by who asked for it, wherever it was
+    /// let in and however long ago.
+    fn keySays(self: *Shard, conn: *const Connection, origin: run_mod.Origin, req: proto.Request) run_mod.KeySays {
+        // A shard with no hub is a test's: the runtime gives every shard one.
+        const hub = self.access_hub orelse return .yes;
+        const by = conn.askedBy();
+        const from: u16 = switch (conn.replyTo()) {
+            .socket => |s| s.shard,
+            .remote => self.id,
+        };
+        if (origin.isAdmin() or by.is == .admin or by.is == .system) return .yes;
+        if (hub.client_keys == .count) {
+            if (origin == .shard) _ = self.judgeCarried(hub, by, from, req);
+            return .yes;
+        }
+        const info = op_class.of(req.header.op_code) orelse return .yes;
+        if (by.is == .nobody) {
+            if (by.home == .no) return .{ .bad_key = 0 };
+            return if (hub.client_keys == .require) .{ .no_key = .{} } else .yes;
+        }
+        // A part that one shard asks of another may need less than the whole
+        // request, so its own yes isn't enough.
+        if (info.origin == .internal and by.home != .yes) return .behind;
+        return self.judgeCarried(hub, by, from, req);
+    }
+
+    /// What this shard makes of a request let in elsewhere, or here before
+    /// it waited, by the ids of its key. This shard judging otherwise than
+    /// shard `from` by the same table is a bug, and counted.
+    fn judgeCarried(self: *Shard, hub: *access_hub_mod.Hub, by: Asker, from: u16, req: proto.Request) run_mod.KeySays {
         const known = switch (by.is) {
             .known => |k| k,
-            .nobody, .admin, .system, .unsettled => return,
+            .unsettled => return .behind,
+            .nobody, .admin, .system => return .yes,
         };
-        if (by.home == .unjudged) return;
-        const hub = self.access_hub orelse return;
-        const info = judgedOp(req.header.op_code) orelse return;
+        const info = judgedOp(req.header.op_code) orelse return .yes;
         var got = self.access_local.checkCarried(hub, known, by.seen, req.namespace, roleFor(info));
         // The newest copy may still be in this shard's slot.
         if (got.verdict == .fenced or got.copy == .older) {
             self.takeAccessCopy();
             got = self.access_local.checkCarried(hub, known, by.seen, req.namespace, roleFor(info));
         }
+        // Another node's judged it: the two copies can't be compared, so this
+        // one's no may be of a grant or key it hasn't come to.
+        if (by.home == .unjudged) got.copy = .older;
+        if (from != self.id and by.home != .unjudged) self.noteJudgedApart(hub, by, from, info, got, req);
+        return switch (got.says()) {
+            .yes => .yes,
+            .ask_again => .behind,
+            .no => switch (got.verdict) {
+                .no_namespace => .no_namespace,
+                .forbidden => .role_too_low,
+                .unknown_key, .revoked, .disabled, .denied => .{ .bad_key = known.key },
+                .ok, .not_ready, .fenced, .not_visible => unreachable, // never a no
+            },
+        };
+    }
+
+    /// What this shard says now of a request it let in, which has waited since:
+    /// a yes or a final no, never to wait more for an answer.
+    fn stillSays(self: *Shard, hub: *access_hub_mod.Hub, by: Asker, op: u16, ns: ?[]const u8) run_mod.KeySays {
+        if (hub.client_keys == .count) return .yes;
+        const info = judgedOp(op) orelse return .yes;
+        const known = switch (by.is) {
+            .admin, .system => return .yes,
+            .nobody => return if (hub.client_keys == .require) .{ .no_key = .{} } else .yes,
+            .unsettled => return .behind,
+            .known => |k| k,
+        };
+        // Another node's shard judged it, by a table that can't be compared
+        // with this one's. This shard's let it in as well, so its no holds,
+        // but it is for the client's own shard to say why.
+        const apart = by.home == .unjudged;
+        const verdict = self.access_local.checkHeld(hub, known, if (apart) 0 else by.seen, ns, roleFor(info));
+        if (verdict == .ok) return .yes;
+        if (apart) return .behind;
+        return switch (verdict) {
+            .ok => unreachable,
+            .not_ready, .fenced, .not_visible => .behind,
+            .no_namespace => .no_namespace,
+            .forbidden => .role_too_low,
+            .unknown_key, .revoked, .disabled, .denied => .{ .bad_key = known.key },
+        };
+    }
+
+    /// Not in the list of clients to be given a key: their own shard has it
+    /// there already.
+    fn noteJudgedApart(self: *Shard, hub: *access_hub_mod.Hub, by: Asker, from: u16, info: op_class.Info, got: access_hub_mod.Carried, req: proto.Request) void {
         const yes = switch (got.says()) {
             .yes => true,
             .no => false,
@@ -10560,7 +10753,7 @@ pub const Shard = struct {
         }
         if (self.shard_metrics) |sm| sm.recordJudgedApart(if (yes) .allowed_here else .refused_here);
         if (hub.apart_line.due(nowMs()))
-            log.warn("shard {d}: op 0x{x} of client {d} would be {s} here ({t}) and {s} on shard {d}, by the same key table. This is a bug", .{ self.id, req.header.op_code, known.principal, if (yes) "let in" else "refused", got.verdict, if (yes) "refused" else "let in", from });
+            log.warn("shard {d}: op 0x{x} of client {d} would be {s} here ({t}) and {s} on shard {d}, by the same key table. This is a bug", .{ self.id, req.header.op_code, by.is.known.principal, if (yes) "let in" else "refused", got.verdict, if (yes) "refused" else "let in", from });
     }
 
     /// A request named a KV transaction begun by another client, or by the
@@ -10571,22 +10764,71 @@ pub const Shard = struct {
         if (hub.txn_line.due(nowMs())) log.info("shard {d}: a request named a transaction begun by another client or without its key, which a later version refuses", .{self.id});
     }
 
-    /// Who asked for `req`, which `conn`'s client just sent. Counts one that a
-    /// node asking for keys would refuse; nothing is refused for it yet.
-    fn judgeKey(self: *Shard, conn: *Connection, req: proto.Request) Asker {
-        if (conn.admin) return .admin;
-        const hub = self.access_hub orelse return if (conn.claimed) |k| .{ .is = .{ .unsettled = k.id } } else .nobody;
+    /// What a client's shard makes of a request it just sent.
+    const Judged = struct {
+        asker: Asker,
+        /// For the count of what a node asking for keys refuses.
+        would_deny: ?would_deny.Why = null,
+        /// Answered so, and not run.
+        refused: ?run_mod.Refused = null,
+        /// Refusals it is charged for, however it is answered.
+        charge: u32 = 0,
+    };
+
+    /// Who asked for `req`, which `conn`'s client just sent, and whether it
+    /// is refused for its key.
+    fn judgeKey(self: *Shard, conn: *Connection, req: proto.Request) Judged {
+        var out, const says = self.judgeSent(conn, req);
+        const hub = self.access_hub orelse return out;
+        if (hub.client_keys == .count or conn.admin) return out;
+        const sized = 1 + wireSize(req) / Connection.CHARGE_BYTES;
+        if (run_mod.needsKey(req.header.op_code, .client)) out.refused = run_mod.keyRefusal(says);
+        // Its key may be good, and it is told to try again: it has its time
+        // anew.
+        if (out.refused != null and says == .behind and conn.key_wait_since_ms != null) conn.key_wait_since_ms = nowMs();
+        out.charge = if (out.refused != null)
+            // One who has shown a good key isn't to blame for the wait.
+            (if (says == .behind and conn.showed_good_key) 1 else sized)
+        else if (says == .bad_key and openToAll(req.header.op_code)) sized else 0;
+        return out;
+    }
+
+    /// Whether any client is answered op `op`, whatever its key.
+    fn openToAll(op: u16) bool {
+        const info = op_class.of(op) orelse return false;
+        return info.capability == .open;
+    }
+
+    fn judgeSent(self: *Shard, conn: *Connection, req: proto.Request) struct { Judged, run_mod.KeySays } {
+        if (conn.admin) return .{ .{ .asker = .admin }, .yes };
+        const hub = self.access_hub orelse return .{ .{ .asker = if (conn.claimed) |k| .{ .is = .{ .unsettled = k.id } } else .nobody }, .yes };
         // An op shards send each other is refused from a client whatever its key.
         const judged = if (judgedOp(req.header.op_code)) |info| (if (info.origin == .internal) null else info) else null;
         const known = conn.claimed orelse {
             // Asking whether a key is needed isn't going without one.
-            if (judged != null and req.header.op_code != @backingInt(proto.OpCode.system_auth)) self.noteWouldDeny(hub, conn, req, .no_key, 0);
-            return .nobody;
+            const counted = judged != null and req.header.op_code != @backingInt(proto.OpCode.system_auth);
+            const says: run_mod.KeySays = if (hub.client_keys == .require) .{ .no_key = .{ .loopback = conn.onLoopback() } } else .yes;
+            return .{ .{ .asker = .nobody, .would_deny = if (counted) .no_key else null }, says };
         };
-        const info = judged orelse return self.askerOf(known, self.keyVerdict(hub, known, "", null), .unjudged);
-        const verdict = self.keyVerdict(hub, known, req.namespace, roleFor(info));
+        const verdict = if (judged) |info| self.keyVerdict(hub, known, req.namespace, roleFor(info)) else self.keyVerdict(hub, known, "", null);
+        const says: run_mod.KeySays = switch (verdict) {
+            .ok => .yes,
+            .no_namespace => .no_namespace,
+            .forbidden => .role_too_low,
+            .not_ready, .fenced => .behind,
+            .not_visible => if (self.maybeFirstAdmin(known.id)) .behind else if (self.raft_network != null) .not_visible else .{ .bad_key = known.id },
+            .unknown_key, .revoked, .disabled, .denied => .{ .bad_key = known.id },
+        };
+        switch (says) {
+            .yes, .no_namespace, .role_too_low => {
+                conn.showed_good_key = true;
+                conn.key_wait_since_ms = null;
+            },
+            .no_key, .bad_key, .behind, .not_visible => {},
+        }
+        if (judged == null) return .{ .{ .asker = self.askerOf(known, verdict, .unjudged) }, says };
         const why: would_deny.Why = switch (verdict) {
-            .ok => return self.askerOf(known, verdict, .yes),
+            .ok => return .{ .{ .asker = self.askerOf(known, verdict, .yes) }, says },
             .not_ready => .not_ready,
             .fenced => .fenced,
             .not_visible => .not_visible,
@@ -10597,8 +10839,7 @@ pub const Shard = struct {
             .forbidden => .forbidden,
             .denied => .denied,
         };
-        self.noteWouldDeny(hub, conn, req, why, known.id);
-        return self.askerOf(known, verdict, .no);
+        return .{ .{ .asker = self.askerOf(known, verdict, .no), .would_deny = why }, says };
     }
 
     /// Who sent the key `known`, given what this shard's copy just said of it.
@@ -10610,7 +10851,7 @@ pub const Shard = struct {
             // It may be a good key: what it asks for isn't nobody's.
             .not_ready, .fenced => .{ .is = .{ .unsettled = known.id }, .seen = seen },
             // Mostly an id this node never gave out, which no wait settles.
-            .not_visible => if (self.maybeFirstAdmin(known.id)) .{ .is = .{ .unsettled = known.id }, .seen = seen } else .{ .is = .nobody, .seen = seen, .home = home },
+            .not_visible => if (self.mayComeLater(known.id)) .{ .is = .{ .unsettled = known.id }, .seen = seen } else .{ .is = .nobody, .seen = seen, .home = home },
             .unknown_key, .revoked, .disabled, .denied => .{ .is = .nobody, .seen = seen, .home = home },
         };
     }
@@ -10728,7 +10969,7 @@ pub const Shard = struct {
             t.charged += n;
             return;
         };
-        if (conn.resting or conn.closing or conn.peer_closed) return;
+        if (conn.resting or conn.closing or conn.ended()) return;
         if (self.resting_count == 0 and self.shortage_budget.covers()) return;
         self.joinLine(fd, conn, now);
     }
@@ -10848,7 +11089,7 @@ pub const Shard = struct {
             conn.shrinkReadBuffer();
             // Bytes that came while it rested get no event of their own on
             // Linux: its socket is read until empty before it leaves.
-            if (conn.peer_closed) return false;
+            if (conn.ended()) return false;
             switch (self.fillFromSocket(fd, conn)) {
                 .got => {},
                 .empty => {
@@ -10889,7 +11130,7 @@ pub const Shard = struct {
     /// reads off, not a gate that leaves it unread and polled for ever.
     fn throttleIfSpent(self: *Shard, fd: i32, conn: *Connection) void {
         if (!conn.counts_refusals or conn.throttled or conn.refusals.covered()) return;
-        if (conn.closing or conn.peer_closed) return;
+        if (conn.closing or conn.ended()) return;
         const now = nowMs();
         conn.refusals.refill(now);
         if (conn.refusals.covered()) return;
@@ -11272,6 +11513,7 @@ pub const Shard = struct {
         if (ran and self.raft_node.role == .leader) self.more_work = true;
         // Before the close loop, so a connection it marks closes this tick.
         if (self.peer_closed_fds.items.len > 0) self.settlePeerClosed(nowMs());
+        if (self.refused_fds.items.len + self.half_closed_fds.items.len > 0) self.settleRefused(nowMs());
         for (self.closing_fds.items) |fd| {
             const conn = self.getConnection(fd) orelse continue;
             if (conn.closing) self.closeConnection(fd);
@@ -11354,18 +11596,25 @@ pub const Shard = struct {
         } else if (!stopped) conn.frame_since_ms = now;
     }
 
+    /// Whether the check of the deadlines is a second or more past due: the
+    /// shard itself was late, and what its clients sent meanwhile may not have
+    /// been read.
+    fn deadlinesLate(self: *const Shard, now: u64) bool {
+        return self.deadline_check_ms != 0 and now -| self.deadline_check_ms >= DEADLINE_CHECK_MS;
+    }
+
     /// Once a second, close what holds a slot with nothing coming:
     /// a request begun and not sent in full within
     /// `request_receive_timeout_ms` of reads being on, and answers no byte
-    /// of which was taken for `WRITE_STALL_MS`. A connection whose client
-    /// closed its side has its linger instead. Marked here, closed by the
-    /// settle's close loop.
+    /// of which was taken for `WRITE_STALL_MS`, and, where a key is asked for,
+    /// a client that has shown no good one in time. A connection whose client
+    /// closed its side, or was refused, has its linger instead. Marked here,
+    /// closed by the settle's close loop.
     fn checkDeadlines(self: *Shard, now: u64) void {
         if (now < self.deadline_check_ms) return;
-        // A pass a second or more past due: the shard itself was late, and
-        // what its clients sent meanwhile may not have been read. It closes
-        // nothing; the next pass comes after every connection was read.
-        const late = self.deadline_check_ms != 0 and now - self.deadline_check_ms >= DEADLINE_CHECK_MS;
+        // It then closes nothing; the next pass comes after every connection
+        // was read.
+        const late = self.deadlinesLate(now);
         self.deadline_check_ms = now + DEADLINE_CHECK_MS;
         var it = self.connections.iterator();
         while (it.next()) |entry| {
@@ -11374,7 +11623,7 @@ pub const Shard = struct {
             // One queued to read again (stopped at the read cap, or just
             // resumed) may have more in its socket than its buffer shows:
             // it is read at this settle, and walked next pass.
-            if (conn.closing or conn.peer_closed or conn.resume_queued) continue;
+            if (conn.closing or conn.ended() or conn.resume_queued) continue;
             // The deadlines keep the client port's slots free. An admin
             // connection takes none, and an operator's command may take as
             // long as it takes.
@@ -11394,6 +11643,7 @@ pub const Shard = struct {
                 self.markClosing(fd);
                 continue;
             }
+            if (!late and !conn.throttled and !conn.resting and conn.waiting == null and conn.reentries_held == 0 and self.closeIfKeyOverdue(fd, conn, now)) continue;
             noteFrameClock(conn, now);
             const since = conn.frame_since_ms orelse continue;
             if (late or conn.frame_spent_ms +| (now -| since) < self.request_receive_timeout_ms) continue;
@@ -11539,6 +11789,161 @@ pub const Shard = struct {
         }
         self.peer_closed_fds.shrinkRetainingCapacity(kept);
         if (first_unscanned) |f| std.mem.rotate(ConnRef, self.peer_closed_fds.items, f);
+    }
+
+    /// How long a client may hold a connection without showing a good key,
+    /// where one is asked for.
+    const KEY_WAIT_MS: u64 = 5_000;
+    /// How long a refused client has, once it has all its answers, to close
+    /// its side.
+    const HALF_CLOSED_MS: u64 = 1_000;
+
+    /// Refuse `conn`'s client, if it had its time to show a good key and
+    /// hasn't. Whether it did. The refusal answers no request: its id is 0.
+    fn closeIfKeyOverdue(self: *Shard, fd: i32, conn: *Connection, now: u64) bool {
+        const since = conn.key_wait_since_ms orelse return false;
+        if (now -| since < KEY_WAIT_MS or conn.closing or conn.ended()) return false;
+        // Judged once more: its key may be good since it was last asked.
+        const ask: proto.Request = .{ .header = proto.RequestHeader.init(.system_auth, 0), .namespace = "", .key = "", .value = "" };
+        _, const says = self.judgeSent(conn, ask);
+        const r = run_mod.keyRefusal(says) orelse return false;
+        self.sendRefusalCharged(conn, 0, r);
+        self.refuseClient(fd, conn);
+        return true;
+    }
+
+    /// `conn`'s client was just refused for its key, for good: the refusal is
+    /// queued, and nothing more of its runs. Closing at once could lose the
+    /// refusal: a socket closed with bytes unread resets the connection, and
+    /// a client that never reads why would come back for ever. So it is
+    /// answered what it is owed, its side is half-closed (`settleRefused`),
+    /// and what it still sends is dropped until it closes too.
+    ///
+    /// Not `notePeerClosed`, which the client's own close brings on and which
+    /// happens once.
+    fn refuseClient(self: *Shard, fd: i32, conn: *Connection) void {
+        if (conn.closing or conn.ended()) return;
+        // Whole requests may be in it, and part of a key.
+        conn.read_buf.consumeWiped(conn.read_buf.readable());
+        conn.shrinkReadBuffer();
+        conn.frame_spent_ms = 0;
+        conn.frame_since_ms = null;
+        // Before anything is flushed: a flush may throttle the connection
+        // for the refusal, or queue it to run again.
+        conn.refused_at_ms = nowMs();
+        self.refused_fds.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id });
+        // What waits to take something ends now, and one that took it already
+        // is still answered: the client is there. Its other blocking reads end
+        // unanswered; on other shards their slots are let go first, so no
+        // answer comes back for them.
+        self.endTakes(conn);
+        self.waiter_pool.removeByConnection(@intCast(self.id), fd, conn.id, null, @ptrCast(self));
+        conn.local_reads = 0;
+        const out = conn.blocking_in_flight;
+        self.releaseForwardsFor(conn, .but_takes);
+        conn.forwards_in_flight -|= out - conn.blocking_in_flight;
+        self.flushToClient(fd);
+        if (!conn.closing) self.rearm(fd, conn);
+    }
+
+    /// Reads of what refused clients still send, in one pass over all of them:
+    /// their bytes may have piled up unread, and none of it is of use.
+    const REFUSED_READS_PER_PASS: u32 = 32;
+
+    /// Half-close each refused connection that has all it is owed, then close
+    /// it when its client does or `HALF_CLOSED_MS` later; and at its linger
+    /// whatever it is owed, so that none holds its slot for long. As in
+    /// `settlePeerClosed`, only so many are walked a pass.
+    fn settleRefused(self: *Shard, now: u64) void {
+        self.refused_due = false;
+        var kept: usize = 0;
+        var scans: usize = 0;
+        var first_unscanned: ?usize = null;
+        for (self.refused_fds.items) |ref| {
+            const conn = self.getConnection(ref.fd) orelse continue;
+            if (conn.id != ref.conn_id or conn.closing) continue;
+            const began = conn.refused_at_ms orelse continue;
+            if (now -| began >= PEER_CLOSED_LINGER_MS) {
+                self.markClosing(ref.fd);
+                continue;
+            }
+            if (conn.write_buf.readable() == 0 and self.owedCounted(conn) == 0) {
+                if (scans < PEER_CLOSED_SCANS_PER_PASS) {
+                    scans += 1;
+                    conn.refused_walked = true;
+                    if (self.owedListed(conn) == 0) {
+                        _ = std.c.shutdown(ref.fd, std.c.SHUT.WR);
+                        conn.half_closed_at_ms = now;
+                        conn.drop_due = true;
+                        conn.drained_close = true;
+                        self.half_closed_fds.appendAssumeCapacity(ref);
+                        self.rearm(ref.fd, conn);
+                        continue;
+                    }
+                } else {
+                    if (first_unscanned == null) first_unscanned = kept;
+                    // Most are owed nothing: each is walked once without a
+                    // sleep between. One found owed something waits for it.
+                    if (!conn.refused_walked) self.refused_due = true;
+                }
+            }
+            self.refused_fds.items[kept] = ref;
+            kept += 1;
+        }
+        self.refused_fds.shrinkRetainingCapacity(kept);
+        // The next pass starts with those this one didn't walk.
+        if (first_unscanned) |f| std.mem.rotate(ConnRef, self.refused_fds.items, f);
+        self.settleHalfClosed(now);
+    }
+
+    /// Drop what half-closed clients still send, so many reads for all of them
+    /// together; the next pass starts with those this one had none left for.
+    fn settleHalfClosed(self: *Shard, now: u64) void {
+        var reads = REFUSED_READS_PER_PASS;
+        var kept: usize = 0;
+        var first_left: ?usize = null;
+        for (self.half_closed_fds.items) |ref| {
+            const conn = self.getConnection(ref.fd) orelse continue;
+            if (conn.id != ref.conn_id or conn.closing) continue;
+            const at = conn.half_closed_at_ms orelse continue;
+            if (now -| at >= HALF_CLOSED_MS) {
+                self.markClosing(ref.fd);
+                continue;
+            }
+            // A gated one's socket isn't watched, so nothing says that more came.
+            if (conn.drop_due or gated(conn)) {
+                if (reads == 0 and first_left == null) first_left = kept;
+                self.dropWhatComes(ref.fd, conn, &reads);
+                if (conn.closing) continue;
+                if (conn.drop_due) self.refused_due = true;
+            }
+            self.half_closed_fds.items[kept] = ref;
+            kept += 1;
+        }
+        self.half_closed_fds.shrinkRetainingCapacity(kept);
+        if (first_left) |f| std.mem.rotate(ConnRef, self.half_closed_fds.items, f);
+    }
+
+    /// Read and wipe what a half-closed client still sends, with at most
+    /// `left` reads; it may hold a key. At its end of stream the connection
+    /// closes.
+    fn dropWhatComes(self: *Shard, fd: i32, conn: *Connection, left: *u32) void {
+        var mine = @min(self.reads_per_event, left.*);
+        while (mine > 0) {
+            mine -= 1;
+            left.* -= 1;
+            const n = std.c.read(fd, self.read_buf.ptr, self.read_buf.len);
+            if (n < 0) switch (posix.errno(n)) {
+                .INTR => continue,
+                .AGAIN => {
+                    conn.drop_due = false;
+                    return;
+                },
+                else => return self.markClosing(fd),
+            };
+            if (n == 0) return self.markClosing(fd);
+            std.crypto.secureZero(u8, self.read_buf[0..@intCast(n)]);
+        }
     }
 
     /// Answers `conn` is still owed, and whole requests it has not run:
@@ -12040,6 +12445,22 @@ pub const Shard = struct {
         _ = conn.queueWrite(proto.Response.serializeRefusal(status, request_id, r, &buf));
     }
 
+    /// A refusal its connection is charged for already, by size: not once
+    /// more as an answer.
+    fn sendRefusalCharged(self: *Shard, conn: *Connection, request_id: u64, r: run_mod.Refused) void {
+        const counts = conn.counts_refusals;
+        conn.counts_refusals = false;
+        defer conn.counts_refusals = counts;
+        self.sendRefusal(conn, request_id, r.status, r.refusal);
+    }
+
+    /// One `authorize` refused after its client's shard let it in. The site
+    /// counts a missing namespace, as its status isn't counted by itself.
+    fn refuseLate(self: *Shard, conn: *Connection, request_id: u64, r: run_mod.Refused) void {
+        if (r.status == .no_namespace) conn.noteRefusal();
+        self.sendRefusal(conn, request_id, r.status, r.refusal);
+    }
+
     /// Noted for `dispatchNoted`, which checks the request was parked.
     fn noteDeferred(self: *Shard, reply_to: ReplyTo, request_id: u64) void {
         if (self.dispatching) |*d| {
@@ -12222,30 +12643,24 @@ pub const Shard = struct {
         _ = op.request.decodeAll(req.value, &diag) catch
             return self.sendErrorResponse(conn, req.header.request_id, .bad_request, "bad request: system.auth takes no body");
         const state = self.keyState(conn);
-        table_run.answer(op.response, self, conn, req.header.request_id, .{ .key = state, .principal = if (state == .ok) self.principalOf(conn) else null, .key_needed = keyNeeded(conn) });
+        table_run.answer(op.response, self, conn, req.header.request_id, .{ .key = state, .principal = if (state == .ok) self.principalOf(conn) else null, .key_needed = self.keyNeeded(conn) });
     }
 
     /// Whether a request without a key would be refused for that on `conn`:
-    /// what refuses one must ask here, so `system.auth` tells the truth.
-    /// Nothing is refused for it yet.
-    fn keyNeeded(_: *const Connection) bool {
-        return false;
+    /// what `judgeSent` refuses for it.
+    fn keyNeeded(self: *const Shard, conn: *const Connection) bool {
+        const hub = self.access_hub orelse return false;
+        return !conn.admin and hub.client_keys == .require;
     }
 
     fn keyState(self: *Shard, conn: *const Connection) @import("../protocol/system_ops.zig").KeyState {
         const known = conn.claimed orelse return .none;
         const hub = self.access_hub orelse return .unsettled;
-        var verdict = self.keyVerdict(hub, known, "", null);
-        // A key made since this shard took its copy may be in the newest.
-        if (verdict == .not_visible) {
-            self.takeAccessCopy();
-            verdict = self.keyVerdict(hub, known, "", null);
-        }
-        return switch (verdict) {
+        return switch (self.keyVerdict(hub, known, "", null)) {
             .ok => .ok,
             // One the newest copy doesn't know never settles, and a client
             // told that it might would wait for ever.
-            .not_visible => if (self.maybeFirstAdmin(known.id)) .unsettled else .bad,
+            .not_visible => if (self.mayComeLater(known.id)) .unsettled else .bad,
             .unknown_key, .revoked, .disabled, .denied => .bad,
             .not_ready, .fenced => .unsettled,
             // Asked of no namespace, so with nothing to be refused on.
@@ -12291,6 +12706,25 @@ const NOT_LEADING_NOT_RUN = "unavailable: this node stopped leading while the re
 fn answerNotLeading(waiter: *const Waiter, ctx: *anyopaque) void {
     const shard: *Shard = @ptrCast(@alignCast(ctx));
     shard.deliverDeferredRefusal(waiter.reply_to, waiter.request_id, .unavailable, proto.notRun(NOT_LEADING_NOT_RUN));
+}
+
+/// Before `waiter` is answered (`WaiterPool.guard`): whether it was refused by
+/// what changed since the last sweep. Looked at for each one, as a key can be
+/// denied while a loop over them runs.
+fn refusedSince(waiter: *const Waiter, ctx: *anyopaque) bool {
+    const shard: *Shard = @ptrCast(@alignCast(ctx));
+    const hub = shard.access_hub orelse return false;
+    if (hub.denied.moves.load(.acquire) == shard.swept_denials and shard.installedRemoval() == shard.swept_removed_through) return false;
+    return refusedNow(waiter, ctx);
+}
+
+/// Refuse `waiter` if its client's key was taken away; whether it was.
+fn refusedNow(waiter: *const Waiter, ctx: *anyopaque) bool {
+    const shard: *Shard = @ptrCast(@alignCast(ctx));
+    const hub = shard.access_hub orelse return false;
+    const r = run_mod.keyRefusal(shard.stillSays(hub, waiter.reply_to.askerOf(), waiter.op, shard.nameOfNamespace(waiter.ns))) orelse return false;
+    shard.deliverDeferredRefusal(waiter.reply_to, waiter.request_id, r.status, r.refusal);
+    return true;
 }
 
 /// Timeout callback: send an appropriate "no data" response based on waiter kind.
@@ -15343,7 +15777,7 @@ test "Shard: a stream read held on a disk read answers retryable unavailable, ra
     defer shard.deinit();
     const c = try TestClient.open(&shard);
     defer _ = std.c.close(c.pair[1]);
-    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .stream_disk_read, .reply_to = c.conn.replyTo(), .request_id = 9, .key = "s", .timeout_ms = 1 }));
+    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .stream_disk_read, .reply_to = c.conn.replyTo(), .request_id = 9, .op = 0, .ns = .default, .key = "s", .timeout_ms = 1 }));
     shard.waiter_pool.waiters[0].expires_at_ms = 0;
     shard.waiter_pool.expireTimeouts(handleWaiterTimeout, &shard);
     var out: [512]u8 = undefined;
@@ -15379,7 +15813,7 @@ test "Shard: a KV watch that times out answers the value still there, and a wait
     // A TTL far off, so the timeout's answer must carry it.
     const expires_at_ms: i64 = 4_000_000_000_000;
     try shard.defaultPartition().kv.setExpiryForTest(present, @as(u64, @intCast(expires_at_ms)) * std.time.ns_per_ms);
-    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = 7, .key = present, .min_version = version, .timeout_ms = 1 }));
+    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = 7, .op = 0, .ns = .default, .key = present, .min_version = version, .timeout_ms = 1 }));
     shard.waiter_pool.waiters[0].expires_at_ms = 0;
     shard.waiter_pool.expireTimeouts(handleWaiterTimeout, &shard);
     var n = try readAnswer(pair[1], &shard, conn.fd, &out, @sizeOf(proto.ResponseHeader) + 8 + 2);
@@ -15394,7 +15828,7 @@ test "Shard: a KV watch that times out answers the value still there, and a wait
 
     var mbuf: [limits.MAX_KV_KEY]u8 = undefined;
     const missing = testKvKey(&mbuf, "nope");
-    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = 8, .key = missing, .min_version = 0, .timeout_ms = 1 }));
+    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = 8, .op = 0, .ns = .default, .key = missing, .min_version = 0, .timeout_ms = 1 }));
     shard.waiter_pool.waiters[0].expires_at_ms = 0;
     shard.waiter_pool.expireTimeouts(handleWaiterTimeout, &shard);
     n = try readAnswer(pair[1], &shard, conn.fd, &out, @sizeOf(proto.ResponseHeader));
@@ -15414,7 +15848,7 @@ test "Shard: on a halted shard a read whose wait runs out is answered marked sta
     haltForTest(&shard, shard.raft_node.last_applied + 1);
     var mbuf: [limits.MAX_KV_KEY]u8 = undefined;
     const missing = testKvKey(&mbuf, "nope");
-    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = c.conn.replyTo(), .request_id = 8, .key = missing, .min_version = 0, .timeout_ms = 1 }));
+    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = c.conn.replyTo(), .request_id = 8, .op = 0, .ns = .default, .key = missing, .min_version = 0, .timeout_ms = 1 }));
     shard.waiter_pool.waiters[0].expires_at_ms = 0;
     shard.expireWaiters();
     var out: [512]u8 = undefined;
@@ -15500,7 +15934,7 @@ test "Shard: a proxy answer comes out whole; one the proxy refused comes out as 
 /// Sends `bytes` to shard `target` as `route` would, once authorized.
 fn forwardForTest(s: *Shard, target: u16, conn: *Connection, bytes: []const u8) !void {
     const req = try proto.Request.parse(bytes);
-    s.forwardToShard(target, conn, req, run_mod.authorize(.nobody, .client, req).ok);
+    s.forwardToShard(target, conn, req, run_mod.authorize(.nobody, .client, .yes, req).ok);
 }
 
 fn testRequest(op: proto.OpCode, request_id: u64, key: []const u8, value: []const u8) ![]u8 {
@@ -16211,7 +16645,7 @@ fn applyAccess(shard: *Shard, comptime P: type, etype: entry_mod.EntryType, v: P
 
 test "Shard: an access removal applied on shard 0 moves the fence without building; its tick builds and wakes shard 1, which installs and refuses the key" {
     const ae = @import("../protocol/access_entries.zig");
-    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 2);
+    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 2, .count);
     // After the shards' deinit, which releases into it.
     defer hub.destroy();
     var two: TwoShards = undefined;
@@ -16308,7 +16742,7 @@ const AccessTest = struct {
 
     fn initBoot(t: *AccessTest, data_dir: ?[]const u8, snapshots: @import("../config/server.zig").Snapshots) !void {
         t.id = 0;
-        t.hub = try access_hub_mod.Hub.create(std.testing.allocator, 2);
+        t.hub = try access_hub_mod.Hub.create(std.testing.allocator, 2, .count);
         try t.two.initFrom(data_dir, t.hub, snapshots);
         for (&t.two.shards) |*s| s.wireHandlerShardPtrs();
         try installAccessAtBoot(&t.two.shards);
@@ -16683,7 +17117,7 @@ test "Shard: a key first sent when it can't be judged counts later without being
     try ParkTest.responses(s1, c.conn, c.pair[1], &out, answers[0..1]);
     try std.testing.expectEqual(proto.StatusCode.bad_request, answers[0].getStatus());
     try std.testing.expectEqual(proto.Reason.conflicting_fields, (try answers[0].refused()).reason);
-    try std.testing.expect(c.conn.closing);
+    try std.testing.expect(c.conn.refused_at_ms != null);
     try std.testing.expectEqual(@as(u64, 3), KeyedTest.counted(&t, null));
 }
 
@@ -16872,7 +17306,7 @@ test "Shard: system.auth says no key is needed, on the admin socket or off it, w
         var diag: schema.Diagnostic = .{};
         const v = try table_run.op("system.auth").response.decodeAll(answers[0].data, &diag);
         try std.testing.expect(!v.key_needed and v.principal == null);
-        try std.testing.expect(!Shard.keyNeeded(c.conn));
+        try std.testing.expect(!s1.keyNeeded(c.conn));
     };
 }
 
@@ -17082,29 +17516,29 @@ test "Shard: shards that judge one request differently by one copy count it, and
     const may = testReq(.kv_get, 1, "orders", "k", "", "");
     const may_not = testReq(.kv_put, 1, "orders", "k", "v", "");
 
-    s1.judgeForwarded(.{ .is = is, .seen = seq, .home = .yes }, 0, may);
-    s1.judgeForwarded(.{ .is = is, .seen = seq, .home = .no }, 0, may_not);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq, .home = .yes }, 0, may);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq, .home = .no }, 0, may_not);
     try f.expectApart(0, 0, 0);
-    s1.judgeForwarded(.{ .is = is, .seen = seq, .home = .yes }, 0, may_not);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq, .home = .yes }, 0, may_not);
     try f.expectApart(1, 0, 0);
-    s1.judgeForwarded(.{ .is = is, .seen = seq, .home = .no }, 0, may);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq, .home = .no }, 0, may);
     try f.expectApart(1, 1, 0);
-    s1.judgeForwarded(.{ .is = is, .seen = seq - 1, .home = .yes }, 0, may_not);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq - 1, .home = .yes }, 0, may_not);
     try f.expectApart(1, 1, 1);
 
     // An older copy, a removal not built, and a request nobody judged.
-    s1.judgeForwarded(.{ .is = is, .seen = seq + 1, .home = .yes }, 0, may_not);
-    s1.judgeForwarded(.{ .is = is, .seen = seq + 1, .home = .no }, 0, may);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq + 1, .home = .yes }, 0, may_not);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq + 1, .home = .no }, 0, may);
     // One that would be let in, or it would agree with no word on it.
-    s1.judgeForwarded(.{ .is = is, .seen = seq }, 0, may);
-    for ([_]Asker.Is{ .nobody, .admin, .system, .{ .unsettled = f.key_id } }) |other| s1.judgeForwarded(.{ .is = other, .seen = seq, .home = .yes }, 0, may_not);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq }, 0, may);
+    for ([_]Asker.Is{ .nobody, .admin, .system, .{ .unsettled = f.key_id } }) |other| _ = s1.judgeCarried(s1.access_hub.?, .{ .is = other, .seen = seq, .home = .yes }, 0, may_not);
     // What a shard asks shard 0 for on a write's account isn't the client's,
     // whose own request was let in.
     var ensure = may;
     ensure.header.op_code = table_run.op("namespace.ensure").code;
-    s1.judgeForwarded(.{ .is = is, .seen = seq, .home = .yes }, 0, ensure);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq, .home = .yes }, 0, ensure);
     _ = f.t.hub.removed_through.fetchAdd(1, .release);
-    s1.judgeForwarded(.{ .is = is, .seen = seq, .home = .yes }, 0, may_not);
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq, .home = .yes }, 0, may_not);
     _ = f.t.hub.removed_through.fetchSub(1, .release);
     try f.expectApart(1, 1, 1);
     try std.testing.expectEqual(denied, KeyedTest.counted(&f.t, null));
@@ -17129,7 +17563,7 @@ test "Shard: a shard that couldn't build after a revoke, halted or not, asks aga
             if (halted) sh.halted = .{ .index = sh.raft_node.last_applied + 1, .term = 1, .crc = 0 };
             defer sh.halted = null;
             try std.testing.expectEqual(.ask_again, sh.access_local.checkCarried(f.t.hub, f.known(), by.seen, "", .reader).says());
-            sh.judgeForwarded(by, 1 - sh.id, req);
+            _ = sh.judgeCarried(sh.access_hub.?, by, 1 - sh.id, req);
         }
         try f.expectApart(0, 0, 0);
         try std.testing.expectEqual(@as(u64, 0), f.t.hub.apart_line.last.load(.monotonic));
@@ -17141,7 +17575,7 @@ test "Shard: a shard that couldn't build after a revoke, halted or not, asks aga
         }
         _ = try f.t.answer();
         // Now a no, and by a newer table than let it in.
-        f.t.two.shards[1].judgeForwarded(by, 0, req);
+        _ = f.t.two.shards[1].judgeCarried(f.t.two.shards[1].access_hub.?, by, 0, req);
         try f.expectApart(0, 0, 1);
     }
 }
@@ -17175,15 +17609,1480 @@ test "Shard: what a shard asks another on a request's account isn't judged as th
     try std.testing.expect(table.isInternal(@backingInt(holds)));
     const copy = s1.access_local.copy.?;
     const by: Asker = .{ .is = .{ .known = .{ .principal = f.known().principal, .key = f.key_id + 100 } }, .seen = copy.stamp.build_seq, .home = .yes };
-    s1.judgeForwarded(by, 0, .{ .header = proto.RequestHeader.init(holds, 1), .namespace = "", .key = "myrun", .value = "" });
+    _ = s1.judgeCarried(s1.access_hub.?, by, 0, .{ .header = proto.RequestHeader.init(holds, 1), .namespace = "", .key = "myrun", .value = "" });
     try f.expectApart(1, 0, 0);
 
     // Sent by a client, such an op is refused whatever its key: on no list.
-    const before = KeyedTest.counted(&f.t, null);
     for (0..std.math.maxInt(u16)) |op| if (table.isInternal(@intCast(op))) {
-        _ = s1.judgeKey(c.conn, .{ .header = proto.RequestHeader.init(@fromBackingInt(@as(u16, @intCast(op))), 1), .namespace = "", .key = "", .value = "" });
+        const judged = s1.judgeKey(c.conn, .{ .header = proto.RequestHeader.init(@fromBackingInt(@as(u16, @intCast(op))), 1), .namespace = "", .key = "", .value = "" });
+        try std.testing.expectEqual(@as(?would_deny.Why, null), judged.would_deny);
     };
-    try std.testing.expectEqual(before, KeyedTest.counted(&f.t, null));
+}
+
+/// The one answer to `req`, sent by a new client of shard `i`, and what
+/// that client was charged for it.
+const AskedOnce = struct {
+    out: [2048]u8 = undefined,
+    answer: proto.Response = undefined,
+    closing: bool = false,
+    charged: i64 = 0,
+    /// Another shard was asked, or waited for.
+    asked_on: bool = false,
+
+    fn ask(a: *AskedOnce, two: *TwoShards, i: usize, req: proto.Request, text: ?*const [key_text.LEN]u8) !proto.Refusal {
+        return a.askShard(&two.shards[i], two, req, text);
+    }
+
+    /// `two` is null for a lone shard.
+    fn askShard(a: *AskedOnce, sh: *Shard, two: ?*TwoShards, req: proto.Request, text: ?*const [key_text.LEN]u8) !proto.Refusal {
+        const c = try TestClient.open(sh);
+        defer _ = std.c.close(c.pair[1]);
+        defer sh.closeConnection(c.conn.fd);
+        c.conn.counts_refusals = true;
+        // Full, and not refilled while this runs.
+        c.conn.refusals = .{ .milli = 64_000, .refilled_ms = std.math.maxInt(u64) };
+        try CarriedTest.send(sh, c, req, text);
+        a.asked_on = c.conn.forwards_in_flight > 0 or sh.gathers.inUse() > 0 or sh.waiter_pool.count > 0;
+        if (two) |t| t.settle();
+        var one: [1]proto.Response = undefined;
+        try ParkTest.responses(sh, c.conn, c.pair[1], &a.out, &one);
+        a.answer = one[0];
+        a.closing = c.conn.refused_at_ms != null;
+        a.charged = @divExact(64_000 - c.conn.refusals.milli, 1000);
+        try std.testing.expectEqual(@as(u32, 0), c.conn.shortages);
+        return if (one[0].getStatus() == .ok) .{ .reason = .unclassified, .ran = .no, .message = "" } else one[0].refused();
+    }
+};
+
+test "Shard: on a node that asks for keys, no op without one reaches a handler or the log, and only what any client may ask is answered" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    var n: usize = 0;
+    for (&f.t.two.shards) |*sh| for (0..proto.MAX_OPCODES) |code| {
+        errdefer std.debug.print("shard {d}, op 0x{x}\n", .{ sh.id, code });
+        const last = sh.raft_node.log.lastIndex();
+        const req: proto.Request = .{ .header = proto.RequestHeader.init(@fromBackingInt(@as(u16, @intCast(code))), 1), .namespace = "made-by-nobody", .key = "k", .value = "" };
+        var a: AskedOnce = .{};
+        const why = try a.ask(&f.t.two, sh.id, req, null);
+        const info = op_class.of(@intCast(code));
+        const reason: proto.Reason = if (info == null or table.isInternal(@intCast(code))) .unknown_op else if (info.?.capability) |cap| switch (cap) {
+            .open => .unclassified,
+            .internal => .unknown_op,
+            .operator, .node_admin, .access => .admin_only,
+        } else .no_key;
+        try std.testing.expectEqual(reason, why.reason);
+        try std.testing.expectEqual(proto.Ran.no, why.ran);
+        try std.testing.expect(!a.closing);
+        if (reason == .no_key) {
+            n += 1;
+            try std.testing.expectEqual(proto.StatusCode.unauthorized, a.answer.getStatus());
+            try std.testing.expect(std.mem.indexOf(u8, why.message, "--dev") == null); // not known to be on this machine
+        }
+        try std.testing.expectEqual(last, sh.raft_node.log.lastIndex());
+        try std.testing.expectEqual(@as(usize, 0), sh.waiter_pool.count);
+        try std.testing.expectEqual(@as(usize, 0), sh.gathers.inUse());
+    };
+    try std.testing.expect(n > 100);
+    f.t.two.settle();
+    try std.testing.expectEqual(ns_table.Id.invalid, f.t.two.shards[0].namespaceId("made-by-nobody"));
+}
+
+/// Sends every op code, and some past the last, with each kind of body, wait
+/// and routing key: once naming a namespace that exists, once one that doesn't.
+/// The two answers, what they cost, and that no other shard is asked must be
+/// the same.
+fn expectNamespaceUntold(sh: *Shard, two: ?*TwoShards, text: ?*const [key_text.LEN]u8) !void {
+    try std.testing.expect(sh.namespaceId("default") != ns_table.Id.invalid);
+    try std.testing.expectEqual(ns_table.Id.invalid, sh.namespaceId("missing"));
+    var waits: [2][16]u8 = undefined;
+    var short = proto.OptionsBuilder.init(&waits[0]);
+    try short.addU32(.block_ms, 1000);
+    var long = proto.OptionsBuilder.init(&waits[1]);
+    try long.addU32(.block_ms, waiter_pool_mod.MAX_BLOCK_MS + 1);
+    const high = [_]u16{ proto.MAX_OPCODES, proto.MAX_OPCODES + 1, 0x7fff, 0xffff };
+    for (0..proto.MAX_OPCODES + high.len) |i| {
+        const code: u16 = if (i < proto.MAX_OPCODES) @intCast(i) else high[i - proto.MAX_OPCODES];
+        for ([_][]const u8{ "", "k" }) |key| for ([_][]const u8{ "", "\xff\xff\xff\xff" }) |value| for ([_][]const u8{ "", short.getOptions(), long.getOptions() }) |options| {
+            errdefer std.debug.print("shard {d}, op 0x{x}, key '{s}', {d} bytes of body, {d} of options\n", .{ sh.id, code, key, value.len, options.len });
+            var said: [2]AskedOnce = .{ .{}, .{} };
+            // Names of one length, so that a size says nothing either.
+            for (&said, [_][]const u8{ "default", "missing" }) |*a, ns| {
+                _ = try a.askShard(sh, two, .{ .header = proto.RequestHeader.init(@fromBackingInt(code), 1), .namespace = ns, .key = key, .value = value, .options = options }, text);
+                try std.testing.expect(!a.asked_on);
+            }
+            try std.testing.expectEqual(said[0].answer.header.status, said[1].answer.header.status);
+            try std.testing.expectEqualStrings(said[0].answer.data, said[1].answer.data);
+            try std.testing.expectEqual(said[0].charged, said[1].charged);
+            try std.testing.expectEqual(said[0].closing, said[1].closing);
+            try std.testing.expectEqual(@as(i64, @intFromBool(said[0].answer.getStatus() != .ok)), said[0].charged);
+        };
+    }
+    try std.testing.expectEqual(ns_table.Id.invalid, sh.namespaceId("missing"));
+}
+
+test "Shard: a client without a key, or whose key has no role there, can't tell a namespace that exists from one that doesn't, whatever it sends, and pays for each refusal" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    var gb: [64]u8 = undefined;
+    _ = try f.t.ok("auth.principal.create", "elsewhere", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .writer, .pattern = "orders" }}) });
+    var other: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("elsewhere", 0xac, &other);
+    for (&f.t.two.shards) |*sh| for ([_]?*const [key_text.LEN]u8{ null, &other }) |text| try expectNamespaceUntold(sh, &f.t.two, text);
+}
+
+test "Shard: a lone shard doesn't tell a client without a key which namespaces exist either" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1, .require);
+    defer hub.destroy();
+    t.shard.access_hub = hub;
+    defer t.shard.access_hub = null;
+    try expectNamespaceUntold(&t.shard, null, null);
+}
+
+test "Shard: who needs a key: a client where one is asked for; not the admin socket, nor a client of a node that asks for none; and system.auth says the same" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s1 = &f.t.two.shards[1];
+    var kb: [16]u8 = undefined;
+    const get = testReq(.kv_get, 1, "", try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 1, &kb), "", "");
+    const wrong: [32]u8 = @splat(0xcd);
+    var bad: [key_text.LEN]u8 = undefined;
+    key_text.format(&bad, f.key_id, &wrong);
+    for ([_]access_hub_mod.ClientKeys{ .count, .check, .require }) |keys| for ([_]bool{ false, true }) |admin| for ([_]enum { none, good, bad }{ .none, .good, .bad }) |sent| {
+        errdefer std.debug.print("{t}, admin {}, key {t}\n", .{ keys, admin, sent });
+        f.t.hub.client_keys = keys;
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        defer s1.closeConnection(c.conn.fd);
+        c.conn.admin = admin;
+        const text: ?*const [key_text.LEN]u8 = switch (sent) {
+            .none => null,
+            .good => &f.text,
+            .bad => &bad,
+        };
+        var body: [16]u8 = undefined;
+        var req = get;
+        req.value = try kv_ops.plainGetBody(&body);
+        try CarriedTest.send(s1, c, req, text);
+        var out: [1024]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        try ParkTest.responses(s1, c.conn, c.pair[1], &out, &one);
+        const want: ?proto.Reason = if (admin or keys == .count) null else switch (sent) {
+            .good => null,
+            .bad => .bad_key,
+            .none => if (keys == .require) .no_key else null,
+        };
+        if (want) |reason| {
+            try std.testing.expectEqual(reason, (try one[0].refused()).reason);
+        } else try std.testing.expectEqual(proto.StatusCode.not_found, one[0].getStatus());
+        try std.testing.expectEqual(want == .bad_key, c.conn.refused_at_ms != null);
+        try std.testing.expectEqual(keys == .require and !admin, s1.keyNeeded(c.conn));
+        try std.testing.expect(!KeyedTest.left(s1, c, &f.text) and !KeyedTest.left(s1, c, &bad));
+    };
+}
+
+test "Shard: a bad key is told as one, the same whatever is wrong with it, and nothing its client sent behind it runs" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const f = &d.f;
+    f.t.hub.client_keys = .require;
+    const s1 = &f.t.two.shards[1];
+    const wrong: [32]u8 = @splat(0xcd);
+    var text: [key_text.LEN]u8 = undefined;
+    var first: [512]u8 = undefined;
+    var first_len: usize = 0;
+    for ([_]enum { wrong_secret, never_made, denied, disabled, revoked, deleted }{ .wrong_secret, .never_made, .denied, .disabled, .revoked, .deleted }) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        text = f.text;
+        switch (case) {
+            .wrong_secret => key_text.format(&text, f.key_id, &wrong),
+            .never_made => key_text.format(&text, f.key_id + 1000, &wrong),
+            .denied => _ = try d.deny(),
+            .disabled => {
+                _ = try d.undo();
+                _ = try f.t.ok("auth.principal.disable", "ci", .{});
+            },
+            .revoked => _ = try f.t.ok("auth.key.revoke", "", .{ .id = f.key_id }),
+            .deleted => _ = try f.t.ok("auth.key.delete", "", .{ .id = f.key_id }),
+        }
+        const last = s1.raft_node.log.lastIndex();
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        defer s1.closeConnection(c.conn.fd);
+        var kb: [16]u8 = undefined;
+        const put = testReq(.kv_put, 7, "", try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 1, &kb), "v", "");
+        var buf: [1024]u8 = undefined;
+        const one = try put.serializeWithKey(&text, &buf);
+        const two = try put.serialize(buf[one.len..]);
+        try KeyedTest.feed(s1, c, buf[0 .. one.len + two.len]);
+        var out: [512]u8 = undefined;
+        const n: usize = @intCast(std.c.read(c.pair[1], &out, out.len));
+        const why = try (try proto.Response.parse(out[0..n])).refused();
+        try std.testing.expectEqual(proto.Reason.bad_key, why.reason);
+        // The id it sent is all that may differ.
+        var mb: [96]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&mb, "key {d} isn't accepted by this server: ask an admin for a new key", .{key_text.parse(&text).?.id}), why.message);
+        try std.testing.expect(c.conn.refused_at_ms != null and !c.conn.closing);
+        try std.testing.expectEqual(last, s1.raft_node.log.lastIndex());
+        if (case == .never_made) continue;
+        if (first_len == 0) {
+            first_len = n;
+            @memcpy(first[0..n], out[0..n]);
+        }
+        try std.testing.expectEqualSlices(u8, first[0..first_len], out[0..n]);
+    }
+}
+
+test "Shard: a good key is refused where its grants don't reach: the same for a namespace that exists and one that doesn't, and by role, on every shard and for every kind of op" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    var gb: [64]u8 = undefined;
+    _ = try f.t.ok("auth.principal.create", "app", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "team-a-*" }}) });
+    var app: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("app", 0x5e, &app);
+    // Made by a client that may.
+    const c = try TestClient.open(&f.t.two.shards[1]);
+    defer _ = std.c.close(c.pair[1]);
+    defer f.t.two.shards[1].closeConnection(c.conn.fd);
+    try CarriedTest.send(&f.t.two.shards[1], c, testReq(.kv_put, 1, "team-b-x", "k", "v", ""), &f.text);
+    try f.run();
+    try std.testing.expect(f.t.two.shards[1].namespaceId("team-b-x") != .invalid);
+
+    f.t.hub.client_keys = .require;
+    for (&f.t.two.shards) |*sh| {
+        const last = sh.raft_node.log.lastIndex();
+        for ([_]proto.OpCode{ .kv_get, .kv_put, .kv_scan, .stream_read, .stream_append, .queue_enqueue, .action_await, .workflow_start, .workflow_list_runs, .ts_query, .processing_submit }) |op| {
+            errdefer std.debug.print("shard {d}, {t}\n", .{ sh.id, op });
+            var there: AskedOnce = .{};
+            var not: AskedOnce = .{};
+            const why = try there.ask(&f.t.two, sh.id, testReq(op, 1, "team-b-x", "k", "v", ""), &app);
+            _ = try not.ask(&f.t.two, sh.id, testReq(op, 1, "team-b-none", "k", "v", ""), &app);
+            try std.testing.expectEqual(proto.StatusCode.no_namespace, there.answer.getStatus());
+            try std.testing.expectEqual(proto.Reason.not_found, why.reason);
+            try std.testing.expectEqual(there.answer.header, not.answer.header);
+            try std.testing.expectEqualSlices(u8, there.answer.data, not.answer.data);
+            try std.testing.expect(!there.closing);
+            if (op_class.of(@backingInt(op)).?.class != .write) continue;
+            var low: AskedOnce = .{};
+            const role = try low.ask(&f.t.two, sh.id, testReq(op, 1, "team-a-new", "k", "v", ""), &app);
+            try std.testing.expectEqual(proto.StatusCode.forbidden, low.answer.getStatus());
+            try std.testing.expectEqual(proto.Reason.role_too_low, role.reason);
+            try std.testing.expect(!low.closing);
+        }
+        try std.testing.expectEqual(last, sh.raft_node.log.lastIndex());
+    }
+    try f.run();
+    try std.testing.expectEqual(ns_table.Id.invalid, f.t.two.shards[0].namespaceId("team-a-new"));
+}
+
+test "Shard: a key just made works on a shard that hasn't taken the table with it, and one that can't be judged just now is told so, never run as nobody's" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s1 = &f.t.two.shards[1];
+    const secret: [32]u8 = @splat(0x44);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&secret, &sha, .{});
+    try f.t.ask("auth.key.create", "ci", .{ .sha256 = &sha });
+    for (0..4) |_| try f.t.build();
+    var fresh: [key_text.LEN]u8 = undefined;
+    key_text.format(&fresh, f.key_id + 1, &secret);
+    try std.testing.expect(s1.access_local.copy.?.key(f.key_id + 1) == null);
+    f.t.hub.client_keys = .require;
+    var a: AskedOnce = .{};
+    var kb: [16]u8 = undefined;
+    var body: [16]u8 = undefined;
+    const get = testReq(.kv_get, 1, "", try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 1, &kb), try kv_ops.plainGetBody(&body), "");
+    _ = try a.ask(&f.t.two, 1, get, &fresh);
+    try std.testing.expectEqual(proto.StatusCode.not_found, a.answer.getStatus());
+    try f.t.install();
+    _ = try f.t.answer();
+
+    // A removal no shard has built for yet.
+    _ = f.t.hub.removed_through.fetchAdd(1, .release);
+    defer _ = f.t.hub.removed_through.fetchSub(1, .release);
+    for ([_]access_hub_mod.ClientKeys{ .check, .require }) |keys| {
+        f.t.hub.client_keys = keys;
+        const why = try a.ask(&f.t.two, 1, testReq(.kv_put, 1, "made-by-nobody", "k", "v", ""), &f.text);
+        try std.testing.expectEqual(proto.StatusCode.unavailable, a.answer.getStatus());
+        try std.testing.expectEqual(proto.Reason.keys_behind, why.reason);
+        try std.testing.expect(!a.closing);
+    }
+    f.t.two.settle();
+    try std.testing.expectEqual(ns_table.Id.invalid, f.t.two.shards[0].namespaceId("made-by-nobody"));
+}
+
+/// What a refused client reads: whole answers, then the end if it came.
+const RefusedTest = struct {
+    answers: usize = 0,
+    /// A bit for each request answered.
+    ids: u64 = 0,
+    /// The last refusal's.
+    reason: ?proto.Reason = null,
+    id: u64 = 0,
+    ended: bool = false,
+
+    fn read(fd: std.posix.fd_t) !RefusedTest {
+        var buf: [16 * 1024]u8 = undefined;
+        var total: usize = 0;
+        var r: RefusedTest = .{};
+        while (true) {
+            const n = std.c.recv(fd, buf[total..].ptr, buf.len - total, std.c.MSG.DONTWAIT);
+            if (n == 0) r.ended = true;
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        var off: usize = 0;
+        while (off < total) {
+            const a = try proto.Response.parse(buf[off..total]);
+            off += @sizeOf(proto.ResponseHeader) + a.data.len;
+            r.answers += 1;
+            r.id = a.header.request_id;
+            r.ids |= @as(u64, 1) << @intCast(@min(r.id, 63));
+            if (a.getStatus() != .ok) r.reason = (try a.refused()).reason;
+        }
+        return r;
+    }
+
+    fn bad(f: *CarriedTest) [key_text.LEN]u8 {
+        const wrong: [32]u8 = @splat(0xcd);
+        var text: [key_text.LEN]u8 = undefined;
+        key_text.format(&text, f.key_id, &wrong);
+        return text;
+    }
+
+    fn waiting(f: *CarriedTest) usize {
+        var n: usize = 0;
+        for (&f.t.two.shards) |*sh| n += sh.waiter_pool.count;
+        return n;
+    }
+};
+
+test "Shard: a client with a bad key reads why, though it sent much more behind it, then the end; it is gone when it closes, or in a second if it goes on sending" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    const s1 = &f.t.two.shards[1];
+    const bad = RefusedTest.bad(&f);
+    for ([_]enum { closes, closes_first, goes_on, resets }{ .closes, .closes_first, .goes_on, .resets }) |then| {
+        errdefer std.debug.print("{t}\n", .{then});
+        const c = try TestClient.open(s1);
+        var open = true;
+        defer if (open) {
+            _ = std.c.close(c.pair[1]);
+        };
+        const fd = c.conn.fd;
+        const id = c.conn.id;
+        c.conn.counts_refusals = true;
+        // One token: the refusal takes it, and isn't to throttle it as well.
+        c.conn.refusals = .{ .milli = 1000, .refilled_ms = std.math.maxInt(u64) };
+        try s1.reactor.addSource(.{ .fd = fd, .tag = .client_read, .interests = .{ .readable = true } });
+        var buf: [16 * 1024]u8 = undefined;
+        var len: usize = 0;
+        for (0..64) |i| len += (try KeyedTest.frame(buf[len..], i + 1, "", "k", if (i == 0) &bad else null)).len;
+        // The last one is cut short, and comes later.
+        try std.testing.expectEqual(@as(isize, @intCast(len - 5)), std.c.write(c.pair[1], &buf, len - 5));
+        if (then == .closes_first) try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(c.pair[1], std.c.SHUT.WR));
+        if (then == .resets) {
+            _ = std.c.close(c.pair[1]);
+            open = false;
+        }
+        const ran = s1.requests_dispatched;
+        s1.readFromClient(fd);
+        try std.testing.expect(c.conn.closing or c.conn.refused_at_ms != null);
+        try std.testing.expect(!c.conn.throttled);
+        // Not read until its side is half-closed.
+        s1.readFromClient(fd);
+        s1.settleConnections();
+        try std.testing.expectEqual(ran, s1.requests_dispatched);
+        if (open) {
+            const got = try RefusedTest.read(c.pair[1]);
+            try std.testing.expectEqual(@as(usize, 1), got.answers);
+            try std.testing.expectEqual(proto.Reason.bad_key, got.reason.?);
+            try std.testing.expect(got.ended);
+        }
+        switch (then) {
+            .closes => {
+                try std.testing.expect(s1.getConnection(fd) != null);
+                try std.testing.expect(c.conn.drained_close); // owed nothing more
+                try std.testing.expectEqual(@as(isize, 5), std.c.write(c.pair[1], buf[len - 5 ..].ptr, 5));
+                s1.readFromClient(fd);
+                s1.settleConnections();
+                try std.testing.expect(s1.getConnection(fd) != null and !c.conn.closing);
+                try std.testing.expect(!KeyedTest.left(s1, c, &bad));
+                _ = std.c.shutdown(c.pair[1], std.c.SHUT.WR);
+                s1.readFromClient(fd);
+                s1.settleConnections();
+            },
+            .closes_first, .resets => {},
+            .goes_on => {
+                for (0..3) |_| {
+                    _ = std.c.write(c.pair[1], &buf, len);
+                    s1.readFromClient(fd);
+                    s1.settleConnections();
+                    try std.testing.expect(s1.getConnection(fd).?.id == id);
+                    try std.testing.expectEqual(@as(c_int, 0), unreadBytes(fd));
+                    try std.testing.expectEqual(@as(usize, 0), c.conn.read_buf.readable());
+                }
+                const at = c.conn.half_closed_at_ms.?;
+                s1.settleRefused(at + 999);
+                try std.testing.expect(!c.conn.closing);
+                s1.settleRefused(at + 1000);
+                s1.settleConnections();
+            },
+        }
+        try std.testing.expect(s1.getConnection(fd) == null);
+        s1.settleConnections();
+        try std.testing.expectEqual(@as(usize, 0), s1.refused_fds.items.len + s1.half_closed_fds.items.len);
+    }
+}
+
+test "Shard: a refused client is answered what it is owed before the end, its blocking reads end here and on another shard, and it holds its place no longer than its linger" {
+    for ([_]bool{ false, true }) |revoked| {
+        errdefer std.debug.print("revoked {}\n", .{revoked});
+        var f: CarriedTest = undefined;
+        try f.init();
+        defer f.deinit();
+        const s1 = &f.t.two.shards[1];
+        f.t.hub.client_keys = .require;
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        const fd = c.conn.fd;
+        try s1.reactor.addSource(.{ .fd = fd, .tag = .client_read, .interests = .{ .readable = true } });
+        var kb: [2][16]u8 = undefined;
+        // A wait on each shard, let in by a good key.
+        for (0..2) |i| {
+            var obuf: [32]u8 = undefined;
+            var ob = proto.OptionsBuilder.init(&obuf);
+            const key = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), @intCast(i), &kb[i]);
+            try CarriedTest.send(s1, c, try CarriedTest.wait(&ob, i + 1, "", key), if (i == 0) &f.text else null);
+        }
+        f.t.two.settle();
+        try std.testing.expectEqual(@as(usize, 2), RefusedTest.waiting(&f));
+        try std.testing.expectEqual(@as(u16, 1), c.conn.blocking_in_flight);
+        const another = RefusedTest.bad(&f);
+        if (revoked) _ = try f.t.ok("auth.key.revoke", "", .{ .id = f.key_id });
+        // One more request out, not a read: it is owed its answer.
+        c.conn.forwards_in_flight += 1;
+        try CarriedTest.send(s1, c, testReq(.kv_put, 3, "", "k", "v", ""), if (revoked) null else &another);
+        try std.testing.expect(c.conn.refused_at_ms != null);
+        try std.testing.expectEqual(@as(u16, 1), c.conn.forwards_in_flight);
+        try std.testing.expectEqual(@as(u16, 0), c.conn.blocking_in_flight);
+        f.t.two.settle();
+        try std.testing.expectEqual(@as(usize, 0), RefusedTest.waiting(&f));
+        try std.testing.expectEqual(@as(usize, 0), s1.reply_pool.taken());
+        s1.settleConnections();
+        try std.testing.expect(c.conn.half_closed_at_ms == null);
+        const first = try RefusedTest.read(c.pair[1]);
+        // The revoke has answered each wait, once. Else they end with the
+        // connection, and its end is their answer.
+        try std.testing.expectEqual(@as(usize, if (revoked) 3 else 1), first.answers);
+        try std.testing.expectEqual(@as(u64, if (revoked) 0b1110 else 0b1000), first.ids);
+        try std.testing.expectEqual(@as(u64, 3), first.id);
+        try std.testing.expectEqual(if (revoked) proto.Reason.bad_key else .conflicting_fields, first.reason.?);
+        try std.testing.expect(!first.ended);
+        // Its answer comes, and with it the end.
+        c.conn.forwards_in_flight -= 1;
+        s1.sendOkResponse(c.conn, 9, "");
+        s1.settleConnections();
+        try std.testing.expect(c.conn.half_closed_at_ms == null); // not before it is sent
+        s1.flushToClient(fd);
+        s1.settleConnections();
+        const second = try RefusedTest.read(c.pair[1]);
+        try std.testing.expectEqual(@as(usize, 1), second.answers);
+        try std.testing.expectEqual(@as(u64, 9), second.id);
+        try std.testing.expect(second.ended);
+        s1.closeConnection(fd);
+
+        // One whose answer never comes.
+        const slow = try TestClient.open(s1);
+        defer _ = std.c.close(slow.pair[1]);
+        slow.conn.forwards_in_flight = 1;
+        const bad = RefusedTest.bad(&f);
+        try CarriedTest.send(s1, slow, testReq(.kv_put, 1, "", "k", "v", ""), &bad);
+        const at = slow.conn.refused_at_ms.?;
+        s1.settleRefused(at + PEER_CLOSED_LINGER_MS - 1);
+        try std.testing.expect(!slow.conn.closing);
+        s1.settleRefused(at + PEER_CLOSED_LINGER_MS);
+        try std.testing.expect(slow.conn.closing);
+        const slow_fd = slow.conn.fd;
+        s1.settleConnections();
+        try std.testing.expect(s1.getConnection(slow_fd) == null);
+    }
+}
+
+test "Shard: refused clients still owed something don't keep one behind them from its end" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    // Fds no process can have open, each owed a parked read.
+    for (0..PEER_CLOSED_SCANS_PER_PASS + 1) |i| {
+        const fd: i32 = @intCast(1_000_000 + i);
+        const conn = try t.shard.addConnection(fd);
+        conn.refused_at_ms = Shard.nowMs();
+        t.shard.refused_fds.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id });
+        if (i < PEER_CLOSED_SCANS_PER_PASS) try std.testing.expect(t.shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = i + 1, .op = 0, .ns = .default, .key = "parked", .timeout_ms = 30_000 }));
+    }
+    const last = t.shard.getConnection(1_000_000 + PEER_CLOSED_SCANS_PER_PASS).?;
+    t.shard.settleRefused(Shard.nowMs());
+    try std.testing.expect(last.half_closed_at_ms == null);
+    t.shard.settleRefused(Shard.nowMs());
+    try std.testing.expect(last.half_closed_at_ms != null);
+}
+
+test "Shard: what refused clients send on costs a pass so many reads, whoever sent it, and a shard that takes no steps sleeps again once it is dropped" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    const s1 = &f.t.two.shards[1];
+    // Takes no steps, so nothing clears `more_work`.
+    s1.offline = silent_loss.Damage.init(.applier_failed, "test", .{});
+    s1.more_work = false;
+    s1.reads_per_event = 1;
+    const over = 8;
+    const bad = RefusedTest.bad(&f);
+    var clients: [Shard.REFUSED_READS_PER_PASS + over]TestClient = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |c| {
+        _ = std.c.close(c.pair[1]);
+    };
+    for (&clients) |*c| {
+        c.* = try TestClient.open(s1);
+        opened += 1;
+        try CarriedTest.send(s1, c.*, testReq(.kv_put, 1, "", "k", "v", ""), &bad);
+        try std.testing.expect(c.conn.refused_at_ms != null);
+    }
+    // Only so many are walked a pass; the rest don't wait for a sleep.
+    var ended: usize = 0;
+    while (ended < clients.len) {
+        s1.settleConnections();
+        ended += PEER_CLOSED_SCANS_PER_PASS;
+        try std.testing.expectEqual(@min(ended, clients.len), s1.half_closed_fds.items.len);
+        try std.testing.expectEqual(ended < clients.len, s1.refused_fds.items.len > 0);
+        if (ended < clients.len) try std.testing.expectEqual(@as(u32, 0), s1.loopTimeoutMs(false));
+    }
+    for (0..clients.len) |_| if (s1.refused_due) s1.settleConnections();
+    try std.testing.expect(!s1.refused_due);
+    try std.testing.expect(s1.loopTimeoutMs(false) > 0);
+
+    for (&clients) |*c| {
+        c.conn.half_closed_at_ms = std.math.maxInt(u64); // its second never ends
+        try std.testing.expectEqual(@as(isize, 5), std.c.write(c.pair[1], "bytes", 5));
+        s1.readFromClient(c.conn.fd);
+        try std.testing.expectEqual(@as(c_int, 5), unreadBytes(c.conn.fd));
+    }
+    for ([_]usize{ over, 0 }) |want| {
+        s1.settleConnections();
+        var unread: usize = 0;
+        for (&clients) |*c| unread += @intFromBool(unreadBytes(c.conn.fd) > 0);
+        try std.testing.expectEqual(want, unread);
+        try std.testing.expectEqual(@as(u32, 0), s1.loopTimeoutMs(false));
+    }
+    for (0..clients.len) |_| if (s1.refused_due) s1.settleConnections();
+    try std.testing.expect(!s1.more_work);
+    try std.testing.expect(s1.loopTimeoutMs(false) > 0);
+}
+
+test "Shard: what a client sends on is dropped too when it was throttled before it was refused, and its close is seen" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    const s1 = &f.t.two.shards[1];
+    const c = try TestClient.open(s1);
+    var open = true;
+    defer if (open) {
+        _ = std.c.close(c.pair[1]);
+    };
+    const fd = c.conn.fd;
+    const now = Shard.nowMs();
+    c.conn.counts_refusals = true;
+    c.conn.refusals = .{ .milli = -500_000, .refilled_ms = std.math.maxInt(u64) };
+    s1.throttleIfSpent(fd, c.conn);
+    try std.testing.expect(c.conn.throttled);
+    c.conn.key_wait_since_ms = now -| 5_000;
+    try std.testing.expect(s1.closeIfKeyOverdue(fd, c.conn, now));
+    s1.settleRefused(now);
+    try std.testing.expect(c.conn.half_closed_at_ms != null and c.conn.throttled);
+    try std.testing.expect(!c.conn.drop_due);
+    for (0..2) |_| {
+        try std.testing.expectEqual(@as(isize, 5), std.c.write(c.pair[1], "bytes", 5));
+        s1.settleRefused(now);
+        try std.testing.expectEqual(@as(c_int, 0), unreadBytes(fd));
+        try std.testing.expect(!s1.refused_due);
+    }
+    _ = std.c.close(c.pair[1]);
+    open = false;
+    s1.settleRefused(now);
+    try std.testing.expect(c.conn.closing);
+    s1.closeConnection(fd);
+}
+
+test "Shard: refused clients that are all still owed something let the shard sleep between passes" {
+    var t: ReadTest = undefined;
+    try t.init();
+    defer t.deinit();
+    for (0..2 * PEER_CLOSED_SCANS_PER_PASS) |i| {
+        const fd: i32 = @intCast(1_000_000 + i);
+        const conn = try t.shard.addConnection(fd);
+        conn.refused_at_ms = Shard.nowMs();
+        t.shard.refused_fds.appendAssumeCapacity(.{ .fd = fd, .conn_id = conn.id });
+        try std.testing.expect(t.shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = i + 1, .op = 0, .ns = .default, .key = "parked", .timeout_ms = 30_000 }));
+    }
+    t.shard.settleRefused(Shard.nowMs());
+    try std.testing.expect(t.shard.refused_due);
+    for (0..4) |_| {
+        t.shard.settleRefused(Shard.nowMs());
+        try std.testing.expect(!t.shard.refused_due);
+    }
+}
+
+test "Shard: a message another shard gave a client before it was refused still reaches it, and then the end" {
+    var h: HeldTest = undefined;
+    try h.init();
+    defer h.d.deinit();
+    const t = &h.d.f.t;
+    const s0 = h.shard(0);
+    const s1 = h.shard(1);
+    const c = try TestClient.open(s1);
+    defer _ = std.c.close(c.pair[1]);
+    var kb: [16]u8 = undefined;
+    const queue = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 0, &kb);
+    try CarriedTest.send(s1, c, testReq(.queue_dequeue, 1, "", queue, try ClosedTakes.dequeueBody(60_000, true), ""), &h.d.f.text);
+    t.two.settle();
+    try std.testing.expectEqual(@as(u16, 1), s0.waiter_pool.countByKind(.queue_dequeue));
+    const maker = try TestClient.open(s0);
+    defer _ = std.c.close(maker.pair[1]);
+    s0.runRequest(maker.conn, testReq(.queue_enqueue, 1, "", queue, "message", ""), .admin);
+    shard0Answers(&t.two, s1);
+    try std.testing.expect(s1.mailbox.replies.pending() > 0);
+    // Another waits there still.
+    try CarriedTest.send(s1, c, testReq(.queue_dequeue, 3, "", queue, try ClosedTakes.dequeueBody(60_000, true), ""), null);
+    while (s0.drainInbox() > 0) {}
+    try std.testing.expectEqual(@as(u16, 1), s0.waiter_pool.countByKind(.queue_dequeue));
+
+    try h.revokeUnswept();
+    try CarriedTest.send(s1, c, testReq(.kv_put, 2, "", "k", "v", ""), null);
+    try std.testing.expect(c.conn.refused_at_ms != null);
+    try std.testing.expectEqual(@as(u16, 2), c.conn.blocking_in_flight);
+    try std.testing.expectEqual(@as(u16, 2), c.conn.forwards_in_flight);
+    s1.settleConnections();
+    try std.testing.expect(c.conn.half_closed_at_ms == null);
+    t.two.settle();
+    try std.testing.expectEqual(@as(usize, 0), RefusedTest.waiting(&h.d.f));
+    var out: [1024]u8 = undefined;
+    var got: [3]proto.Response = undefined;
+    try ParkTest.responses(s1, c.conn, c.pair[1], &out, &got);
+    try std.testing.expectEqual(proto.Reason.bad_key, (try got[0].refused()).reason);
+    try std.testing.expectEqual(@as(u64, 1), got[1].header.request_id);
+    try std.testing.expectEqual(@as(u32, 1), (try QueuesTest.gotOf(got[1].data)).count);
+    try std.testing.expectEqual(@as(u64, 3), got[2].header.request_id);
+    try std.testing.expectEqual(@as(usize, 0), s1.reply_pool.taken());
+    s1.settleConnections();
+    try std.testing.expect((try RefusedTest.read(c.pair[1])).ended);
+}
+
+test "Shard: a client with 64 requests out when someone else's key is taken away is read again within a second" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    const s1 = &f.t.two.shards[1];
+    const c = try TestClient.open(s1);
+    defer _ = std.c.close(c.pair[1]);
+    defer s1.closeConnection(c.conn.fd);
+    var kb: [16]u8 = undefined;
+    const key = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 0, &kb);
+    var buf: [512]u8 = undefined;
+    for (0..Connection.MAX_FORWARDS_IN_FLIGHT) |i| try KeyedTest.feed(s1, c, try KeyedTest.frame(&buf, i + 1, "", key, if (i == 0) &f.text else null));
+    try std.testing.expectEqual(@as(u16, 64), c.conn.forwards_in_flight);
+    // The other key's removal: no table shows it yet.
+    _ = f.t.hub.removed_through.fetchAdd(1, .release);
+    const at = Shard.nowMs();
+    c.conn.counts_refusals = true;
+    c.conn.refusals = .starting(at);
+    f.t.two.settle();
+    _ = f.t.hub.removed_through.fetchSub(1, .release);
+    // More than the socket may hold at once.
+    var answers: usize = 0;
+    while (true) {
+        const got = try RefusedTest.read(c.pair[1]);
+        if (got.answers == 0) break;
+        answers += got.answers;
+        try std.testing.expectEqual(proto.Reason.keys_behind, got.reason.?);
+        s1.flushToClient(c.conn.fd);
+    }
+    try std.testing.expectEqual(@as(usize, 64), answers);
+    try std.testing.expect(c.conn.refused_at_ms == null and c.conn.throttled);
+    // A new client's 8 tokens, less 64: 57 to earn back, at 64 a second.
+    for (0..10) |i| s1.liftThrottles(Shard.nowMs() + 90 * (i + 1));
+    try std.testing.expect(!c.conn.throttled);
+    s1.settleConnections();
+    try CarriedTest.send(s1, c, testReq(.ping, 65, "", "", "", ""), null);
+    try std.testing.expectEqual(@as(usize, 1), (try RefusedTest.read(c.pair[1])).answers);
+}
+
+test "Shard: a stop while a refused client is still being answered sends it nothing more and doesn't fail" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    const s1 = &f.t.two.shards[1];
+    const bad = RefusedTest.bad(&f);
+    for ([_]bool{ false, true }) |half_closed| {
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        defer s1.closeConnection(c.conn.fd);
+        try CarriedTest.send(s1, c, testReq(.kv_put, 1, "", "k", "v", ""), &bad);
+        if (half_closed) s1.settleConnections();
+        try std.testing.expectEqual(half_closed, c.conn.half_closed_at_ms != null);
+        var buf: [256]u8 = undefined;
+        const more = try KeyedTest.frame(&buf, 2, "", "k", &bad);
+        try std.testing.expectEqual(@as(isize, @intCast(more.len)), std.c.write(c.pair[1], more.ptr, more.len));
+        try std.testing.expect(!s1.noteStuckAtStop(c.conn.fd, c.conn, false));
+        s1.flushAtShutdown();
+        const got = try RefusedTest.read(c.pair[1]);
+        try std.testing.expectEqual(@as(usize, 1), got.answers);
+        try std.testing.expect(got.ended);
+    }
+}
+
+test "Shard: a client has 5 s to show a good key: silent, busy without one, or with a bad one, it is told and closed; one told that keys can't be checked has them anew, and a good key ends them" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    const s1 = &f.t.two.shards[1];
+    const hub = f.t.hub;
+    const bad = RefusedTest.bad(&f);
+    const ping: proto.Request = .{ .header = proto.RequestHeader.init(.ping, 7), .namespace = "", .key = "", .value = "" };
+    const get = testReq(.kv_get, 7, "", "k", "", "");
+    const Case = enum { silent, pings, pings_with_bad, no_key, good, good_then_behind, behind, behind_then_no_more };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        defer s1.closeConnection(c.conn.fd);
+        // As if it came four seconds ago.
+        const now = Shard.nowMs();
+        const since = now - 4_000;
+        c.conn.key_wait_since_ms = since;
+        const behind = case == .behind or case == .behind_then_no_more;
+        if (behind) _ = hub.removed_through.fetchAdd(1, .release);
+        defer if (behind) {
+            _ = hub.removed_through.fetchSub(1, .release);
+        };
+        switch (case) {
+            .silent => {},
+            .pings => try CarriedTest.send(s1, c, ping, null),
+            .pings_with_bad => try CarriedTest.send(s1, c, ping, &bad),
+            .no_key => try CarriedTest.send(s1, c, get, null),
+            .good, .good_then_behind, .behind, .behind_then_no_more => try CarriedTest.send(s1, c, get, &f.text),
+        }
+        f.t.two.settle();
+        _ = try RefusedTest.read(c.pair[1]);
+        if (c.conn.refused_at_ms != null) return error.TooSlow; // over a second for one request
+        s1.deadline_check_ms = 0;
+        s1.checkDeadlines(since + 5_000);
+        const kept = switch (case) {
+            .silent, .pings, .pings_with_bad, .no_key => false,
+            .good, .good_then_behind, .behind, .behind_then_no_more => true,
+        };
+        try std.testing.expectEqual(kept, c.conn.refused_at_ms == null);
+        if (!kept) {
+            const got = try RefusedTest.read(c.pair[1]);
+            try std.testing.expectEqual(@as(u64, 0), got.id);
+            try std.testing.expectEqual(if (case == .pings_with_bad) proto.Reason.bad_key else .no_key, got.reason.?);
+        }
+        switch (case) {
+            .good_then_behind => {
+                // Shown once is shown.
+                _ = hub.removed_through.fetchAdd(1, .release);
+                defer _ = hub.removed_through.fetchSub(1, .release);
+                s1.deadline_check_ms = 0;
+                s1.checkDeadlines(since + 60_000);
+                try std.testing.expect(c.conn.refused_at_ms == null);
+            },
+            .behind_then_no_more => {
+                const again = c.conn.key_wait_since_ms.?;
+                try std.testing.expect(again >= now);
+                s1.deadline_check_ms = 0;
+                s1.checkDeadlines(again + 4_999);
+                try std.testing.expect(c.conn.refused_at_ms == null);
+                s1.deadline_check_ms = 0;
+                s1.checkDeadlines(again + 5_000);
+                try std.testing.expect(c.conn.refused_at_ms != null);
+                try std.testing.expectEqual(proto.Reason.keys_behind, (try RefusedTest.read(c.pair[1])).reason.?);
+            },
+            else => {},
+        }
+    }
+
+    // One that is always busy is never seen by the walk: its next request is.
+    const c = try TestClient.open(s1);
+    defer _ = std.c.close(c.pair[1]);
+    defer s1.closeConnection(c.conn.fd);
+    c.conn.key_wait_since_ms = Shard.nowMs() - 5_000;
+    c.conn.resume_queued = true;
+    s1.deadline_check_ms = 0;
+    s1.checkDeadlines(Shard.nowMs());
+    try std.testing.expect(c.conn.refused_at_ms == null);
+    c.conn.resume_queued = false;
+    // But not one that comes after the shard itself was late: its key may be
+    // among what the shard hasn't read.
+    const due = s1.deadline_check_ms;
+    s1.deadline_check_ms = Shard.nowMs() - 1_000;
+    try CarriedTest.send(s1, c, ping, null);
+    try std.testing.expect(c.conn.refused_at_ms == null);
+    try std.testing.expectEqual(@as(usize, 1), (try RefusedTest.read(c.pair[1])).answers);
+    s1.deadline_check_ms = due;
+    try CarriedTest.send(s1, c, ping, null);
+    const got = try RefusedTest.read(c.pair[1]);
+    try std.testing.expectEqual(@as(usize, 2), got.answers); // the ping's, then why
+    try std.testing.expectEqual(proto.Reason.no_key, got.reason.?);
+    try std.testing.expect(c.conn.refused_at_ms != null);
+}
+
+test "Shard: a client's time to show a key runs from its accept, where one is asked for, and never on the admin socket" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s1 = &f.t.two.shards[1];
+    try @import("stdx").net.sysFcntlSetNonblocking(f.t.two.pipes[1][0]);
+    for ([_]access_hub_mod.ClientKeys{ .count, .check, .require }) |keys| for ([_]bool{ false, true }) |admin| {
+        errdefer std.debug.print("{t}, admin {}\n", .{ keys, admin });
+        f.t.hub.client_keys = keys;
+        var pair: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+        defer _ = std.c.close(pair[1]);
+        try handOver(f.t.two.pipes[1][1], if (admin) pair[0] | acceptor_mod.ADMIN_TAG else pair[0]);
+        const before = Shard.nowMs();
+        s1.acceptFromPipe();
+        const conn = s1.getConnection(pair[0]).?;
+        defer s1.closeConnection(pair[0]);
+        try std.testing.expectEqual(keys == .require and !admin, conn.key_wait_since_ms != null);
+        if (conn.key_wait_since_ms) |at| try std.testing.expect(at >= before);
+    };
+}
+
+/// Clients with reads waiting while their keys are taken away.
+const HeldTest = struct {
+    d: DenyTest,
+    /// Another principal's key, which nothing is taken from.
+    good: [key_text.LEN]u8,
+
+    const Way = enum { revoke, disable, ungrant, deny };
+
+    fn init(h: *HeldTest) !void {
+        try h.d.init();
+        errdefer h.d.deinit();
+        var gb: [64]u8 = undefined;
+        _ = try h.d.f.t.ok("auth.principal.create", "good", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .writer, .pattern = "*" }}) });
+        _ = try h.d.f.newKey("good", 0xef, &h.good);
+        h.d.f.t.hub.client_keys = .require;
+    }
+
+    fn shard(h: *HeldTest, i: usize) *Shard {
+        return &h.d.f.t.two.shards[i];
+    }
+
+    fn take(h: *HeldTest, way: Way) !void {
+        const t = &h.d.f.t;
+        switch (way) {
+            .revoke => _ = try t.ok("auth.key.revoke", "", .{ .id = h.d.f.key_id }),
+            .disable => _ = try t.ok("auth.principal.disable", "ci", .{}),
+            .ungrant => _ = try t.ok("auth.ungrant", "ci", .{ .pattern = "*" }),
+            .deny => _ = try h.d.deny(),
+        }
+    }
+
+    /// Shard 0 has applied and built a revoke, and shard 1 has its table
+    /// but hasn't looked at its waiters.
+    fn revokeUnswept(h: *HeldTest) !void {
+        const t = &h.d.f.t;
+        try t.ask("auth.key.revoke", "", .{ .id = h.d.f.key_id });
+        for (0..4) |_| try t.build();
+        const s1 = h.shard(1);
+        const before = s1.waiter_pool.count;
+        s1.takeAccessCopy();
+        try std.testing.expect(s1.installedRemoval() != s1.swept_removed_through);
+        try std.testing.expectEqual(before, s1.waiter_pool.count);
+    }
+
+    /// A write of the node's own on shard `i`, applied at once.
+    fn put(h: *HeldTest, i: usize, key: []const u8) !void {
+        const c = try TestClient.open(h.shard(i));
+        defer _ = std.c.close(c.pair[1]);
+        defer h.shard(i).closeConnection(c.conn.fd);
+        h.shard(i).runRequest(c.conn, testReq(.kv_put, 1, "", key, "secret", ""), .admin);
+        const got = try answers(h.shard(i), c);
+        try std.testing.expectEqual(@as(usize, 1), got.answers);
+        try std.testing.expect(got.reason == null);
+    }
+
+    fn answers(sh: *Shard, c: TestClient) !RefusedTest {
+        sh.flushToClient(c.conn.fd);
+        return RefusedTest.read(c.pair[1]);
+    }
+};
+
+test "Shard: a key revoked, disabled, denied or left without its grant ends its waiting reads of every kind, on its client's shard and on another, and nobody else's" {
+    const group_consumer = "\x01\x00" ++ "g" ++ "\x01\x00" ++ "c";
+    var await_buf: [64]u8 = undefined;
+    const Read = struct { op: proto.OpCode, key: []const u8, value: []const u8 };
+    const reads = [_]Read{
+        .{ .op = .kv_get, .key = "not-there", .value = "" },
+        .{ .op = .queue_dequeue, .key = "q", .value = "" },
+        .{ .op = .stream_read, .key = "s", .value = "" },
+        .{ .op = .stream_group_read, .key = "s", .value = group_consumer },
+        .{ .op = .action_await, .key = "w", .value = try ActionsHandler.for_tests.awaitBody(&await_buf, &.{"job"}, 60_000, null) },
+    };
+    var opts: [8]u8 = undefined;
+    var ob = proto.OptionsBuilder.init(&opts);
+    try ob.addU32(.block_ms, 60_000);
+    for (std.enums.values(HeldTest.Way)) |way| for (reads) |r| for (0..2) |i| {
+        errdefer std.debug.print("{t}, {t}, client on shard {d}\n", .{ way, r.op, i });
+        var h: HeldTest = undefined;
+        try h.init();
+        defer h.d.deinit();
+        const sh = h.shard(i);
+        const bad = try TestClient.open(sh);
+        defer _ = std.c.close(bad.pair[1]);
+        const good = try TestClient.open(sh);
+        defer _ = std.c.close(good.pair[1]);
+        for ([_]TestClient{ bad, good }, [_]*const [key_text.LEN]u8{ &h.d.f.text, &h.good }) |c, text| {
+            for (1..3) |id| try CarriedTest.send(sh, c, testReq(r.op, id, "", r.key, r.value, ob.getOptions()), text);
+        }
+        h.d.f.t.two.settle();
+        try std.testing.expectEqual(@as(usize, 4), RefusedTest.waiting(&h.d.f));
+        for (0..2) |k| for (h.shard(k).waiter_pool.waiters[0..h.shard(k).waiter_pool.count]) |*w| {
+            try std.testing.expectEqual(@backingInt(r.op), w.op);
+            try std.testing.expectEqualStrings("default", h.shard(k).nameOfNamespace(w.ns).?);
+        };
+
+        try h.take(way);
+        try h.d.f.run();
+        try std.testing.expectEqual(@as(usize, 2), RefusedTest.waiting(&h.d.f));
+        const told = try HeldTest.answers(sh, bad);
+        try std.testing.expectEqual(@as(usize, 2), told.answers);
+        try std.testing.expectEqual(if (way == .ungrant) proto.Reason.not_found else .bad_key, told.reason.?);
+        // Its connection stays, until its next request.
+        try std.testing.expect(!told.ended and bad.conn.refused_at_ms == null and !bad.conn.closing);
+        const kept = try HeldTest.answers(sh, good);
+        try std.testing.expectEqual(@as(usize, 0), kept.answers);
+        if (r.op != .kv_get) continue;
+        const at = sh.router.hashToShard(node_router.routeNsKey(sh.namespaceId(proto.DEFAULT_NAMESPACE), r.key));
+        try h.put(at, r.key);
+        h.d.f.t.two.settle();
+        const served = try HeldTest.answers(sh, good);
+        try std.testing.expectEqual(@as(usize, 2), served.answers);
+        try std.testing.expect(served.reason == null);
+        try std.testing.expectEqual(@as(usize, 0), (try HeldTest.answers(sh, bad)).answers);
+    };
+}
+
+test "Shard: an await for another shard's action waits on through someone else's removal; its own key's, while that shard is asked, gives the task back unharmed" {
+    for ([_]bool{ false, true }) |own| {
+        errdefer std.debug.print("own {}\n", .{own});
+        var h: HeldTest = undefined;
+        try h.init();
+        defer h.d.deinit();
+        const two = &h.d.f.t.two;
+        const s0 = h.shard(0);
+        const s1 = h.shard(1);
+        var bufs: [2][16]u8 = undefined;
+        const worker = try keyOn(s1, .default, 1, &bufs[0]);
+        const action = try keyOn(s1, .default, 0, &bufs[1]);
+        _ = try proposeAction(s0, .action_register, testRegister(action));
+        var rb: [run_id_mod.MAX_ID_LEN]u8 = undefined;
+        const rid = s0.run_id_gen.next(.action, node_router.nsKeySlot(.default, action), s0.raft_node.current_term, &rb);
+        if (own) _ = try proposeAction(s0, .action_invoke, testInvoke(action, rid));
+        two.settle();
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        var body: [64]u8 = undefined;
+        try CarriedTest.send(s1, c, testReq(.action_await, 7, "", worker, try ActionsHandler.for_tests.awaitBody(&body, &.{action}, 60_000, null), ""), &h.d.f.text);
+        try std.testing.expect(s1.gathers.inUse() > 0);
+        if (!own) {
+            two.settle();
+            try std.testing.expectEqual(@as(u16, 1), s1.waiter_pool.count);
+            try std.testing.expectEqualStrings("default", s1.nameOfNamespace(s1.waiter_pool.waiters[0].ns).?);
+            const before = s1.swept_removed_through;
+            try h.d.f.t.ask("auth.key.revoke", "", .{ .id = h.d.other.key });
+            for (0..4) |_| try h.d.f.t.build();
+            _ = s1.drainInbox();
+            // Swept as the table is taken, before a wake judges every wait.
+            try std.testing.expect(s1.installedRemoval() != before);
+            try std.testing.expectEqual(s1.installedRemoval(), s1.swept_removed_through);
+            two.settle();
+            try std.testing.expectEqual(@as(u16, 1), s1.waiter_pool.count);
+            try std.testing.expectEqual(@as(usize, 0), (try HeldTest.answers(s1, c)).answers);
+            continue;
+        }
+        shard0Answers(two, s1);
+        try std.testing.expect(s1.mailbox.replies.pending() > 0);
+        try std.testing.expectEqual(action_machine.Status.leased, ActionsHandler.for_tests.run(s0, .default, rid).?.status);
+        try h.revokeUnswept();
+        two.settle();
+        pumpChannels(two);
+        const told = try HeldTest.answers(s1, c);
+        try std.testing.expectEqual(@as(usize, 1), told.answers);
+        try std.testing.expectEqual(proto.Reason.bad_key, told.reason.?);
+        const back = ActionsHandler.for_tests.run(s0, .default, rid).?;
+        try std.testing.expectEqual(action_machine.Status.ready, back.status);
+        try std.testing.expectEqual(action_machine.Ended.abandoned, back.ended);
+        try std.testing.expectEqual(@as(u32, 0), back.failures);
+    }
+}
+
+test "Shard: once a key's removal has been answered, the next write or the end of its wait gives its waiting read nothing, though the shard hasn't ticked, and another key's removal not built yet takes nobody else's" {
+    const By = enum { write, end, stop };
+    for ([_]HeldTest.Way{ .revoke, .deny }) |way| for (std.enums.values(By)) |by| {
+        errdefer std.debug.print("{t}, {t}\n", .{ way, by });
+        var h: HeldTest = undefined;
+        try h.init();
+        defer h.d.deinit();
+        const s1 = h.shard(1);
+        var kb: [16]u8 = undefined;
+        const key = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 1, &kb);
+        const bad = try TestClient.open(s1);
+        defer _ = std.c.close(bad.pair[1]);
+        const good = try TestClient.open(s1);
+        defer _ = std.c.close(good.pair[1]);
+        for ([_]TestClient{ bad, good }, [_]*const [key_text.LEN]u8{ &h.d.f.text, &h.good }) |c, text| {
+            var obuf: [16]u8 = undefined;
+            var ob = proto.OptionsBuilder.init(&obuf);
+            try CarriedTest.send(s1, c, try CarriedTest.wait(&ob, 1, "", key), text);
+        }
+        const waiters = s1.waiter_pool.waiters[0..2];
+        try std.testing.expectEqual(@as(u16, 2), s1.waiter_pool.count);
+        if (by != .write) {
+            // It has a value, though not the one waited for.
+            for (waiters) |*w| w.min_version = std.math.maxInt(u64);
+            try h.put(1, key);
+            try std.testing.expectEqual(@as(u16, 2), s1.waiter_pool.count);
+        }
+        if (way == .deny) try std.testing.expect((try h.d.deny()).saved) else try h.revokeUnswept();
+        _ = h.d.f.t.hub.removed_through.fetchAdd(1, .release);
+        defer _ = h.d.f.t.hub.removed_through.fetchSub(1, .release);
+        switch (by) {
+            .write => try h.put(1, key),
+            .end => {
+                for (waiters) |*w| w.expires_at_ms = 0;
+                s1.expireWaiters();
+            },
+            .stop => s1.waiter_pool.expireAll(handleWaiterTimeout, @ptrCast(s1)),
+        }
+        try std.testing.expectEqual(@as(u16, 0), s1.waiter_pool.count);
+        const told = try HeldTest.answers(s1, bad);
+        try std.testing.expectEqual(@as(usize, 1), told.answers);
+        try std.testing.expectEqual(proto.Reason.bad_key, told.reason.?);
+        const served = try HeldTest.answers(s1, good);
+        try std.testing.expectEqual(@as(usize, 1), served.answers);
+        try std.testing.expect(served.reason == null);
+    };
+}
+
+test "Shard: a key denied while a loop hands its waiting reads their answers gets the one in hand and no more" {
+    var h: HeldTest = undefined;
+    try h.init();
+    defer h.d.deinit();
+    const s1 = h.shard(1);
+    var kb: [16]u8 = undefined;
+    const key = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 1, &kb);
+    const S = struct {
+        var served: u32 = 0;
+        var hub: *access_hub_mod.Hub = undefined;
+        var denied: key_text.Known = undefined;
+
+        fn resolve(_: *Waiter, _: *anyopaque) bool {
+            served += 1;
+            if (served == 1) _ = hub.denied.deny(denied) catch unreachable;
+            return true;
+        }
+
+        fn end(w: *const Waiter, ctx: *anyopaque) void {
+            _ = resolve(@constCast(w), ctx);
+        }
+    };
+    S.hub = h.d.f.t.hub;
+    S.denied = key_text.parse(&h.d.f.text).?;
+    for (0..4) |how| {
+        errdefer std.debug.print("loop {d}\n", .{how});
+        S.served = 0;
+        for (S.hub.denied.all()) |*s| s.on.store(false, .release);
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        defer s1.closeConnection(c.conn.fd);
+        for (1..5) |id| {
+            var obuf: [16]u8 = undefined;
+            var ob = proto.OptionsBuilder.init(&obuf);
+            try CarriedTest.send(s1, c, try CarriedTest.wait(&ob, id, "", key), &h.d.f.text);
+        }
+        try std.testing.expectEqual(@as(u16, 4), s1.waiter_pool.count);
+        const held = &s1.waiter_pool;
+        const stored = try std.testing.allocator.dupe(u8, held.waiters[0].key());
+        defer std.testing.allocator.free(stored);
+        for (held.waiters[0..4]) |*w| w.expires_at_ms = if (how == 2) 0 else w.expires_at_ms;
+        switch (how) {
+            0 => held.notify(.kv_get, stored, S.resolve, @ptrCast(s1)),
+            1 => held.notifyAny(.kv_get, S.resolve, @ptrCast(s1)),
+            2 => held.expireTimeouts(S.end, @ptrCast(s1)),
+            else => held.expireAll(S.end, @ptrCast(s1)),
+        }
+        try std.testing.expectEqual(@as(u32, 1), S.served);
+        try std.testing.expectEqual(@as(u16, 0), held.count);
+        try std.testing.expectEqual(@as(u8, 0), held.loops);
+        const told = try HeldTest.answers(s1, c);
+        try std.testing.expectEqual(@as(usize, 3), told.answers);
+        try std.testing.expectEqual(proto.Reason.bad_key, told.reason.?);
+    }
+}
+
+test "Shard: a denial wakes the other shards, and what a shard says of a request that waited is a yes or a final no" {
+    var h: HeldTest = undefined;
+    try h.init();
+    defer h.d.deinit();
+    const s1 = h.shard(1);
+    const hub = h.d.f.t.hub;
+    const known = h.d.f.known();
+    const seen = s1.access_local.copy.?.stamp.build_seq;
+    const Says = @typeInfo(run_mod.KeySays).@"union".tag_type.?;
+    const Case = struct {
+        fn says(sh: *Shard, by: Asker, op: proto.OpCode, ns: ?[]const u8) Says {
+            return sh.stillSays(sh.access_hub.?, by, @backingInt(op), ns);
+        }
+    };
+    const good: Asker = .{ .is = .{ .known = known }, .seen = seen, .home = .yes };
+    const unsettled: Asker = .{ .is = .{ .unsettled = 9 } };
+    // Another node's word on its client.
+    const apart: Asker = .{ .is = .{ .known = known }, .seen = seen + 100 };
+    for ([_]Asker{ good, apart, .admin, .system }) |by| try std.testing.expectEqual(Says.yes, Case.says(s1, by, .kv_get, "default"));
+    try std.testing.expectEqual(Says.behind, Case.says(s1, unsettled, .kv_get, "default"));
+    try std.testing.expectEqual(Says.behind, Case.says(s1, good, .kv_get, null));
+    try std.testing.expectEqual(Says.no_key, Case.says(s1, .nobody, .kv_get, "default"));
+    hub.client_keys = .check;
+    try std.testing.expectEqual(Says.yes, Case.says(s1, .nobody, .kv_get, "default"));
+
+    _ = s1.mailbox.wake.take();
+    _ = try h.d.deny();
+    const bit = mailbox_mod.Flag.access_published.bit();
+    try std.testing.expect(s1.mailbox.wake.take() & bit != 0);
+    try std.testing.expectEqual(Says.bad_key, Case.says(s1, good, .kv_get, "default"));
+    try std.testing.expectEqual(Says.behind, Case.says(s1, apart, .kv_get, "default"));
+    hub.client_keys = .count;
+    try std.testing.expectEqual(Says.yes, Case.says(s1, good, .kv_get, "default"));
+    _ = try h.d.undo();
+    try std.testing.expect(s1.mailbox.wake.take() & bit != 0);
+}
+
+test "Shard: what a key's client asked of several shards isn't merged once the key is taken away: it is refused, and what the parts took goes back once" {
+    const TookOp = struct {
+        merges: u32 = 0,
+        back: u32 = 0,
+        deinits: u32 = 0,
+
+        const op: gather_mod.Op = .{ .merge = merge, .deinit = deinit, .orphaned = orphaned };
+
+        fn merge(shard: *Shard, conn: *Connection, request_id: u64, state: *anyopaque, _: []const []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(state));
+            self.merges += 1;
+            shard.sendOkResponse(conn, request_id, "");
+        }
+
+        fn orphaned(_: *Shard, state: *anyopaque, bodies: []const []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(state));
+            std.debug.assert(bodies.len == 1 and std.mem.eql(u8, bodies[0], "took"));
+            self.back += 1;
+        }
+
+        fn deinit(state: *anyopaque, _: std.mem.Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(state));
+            self.deinits += 1;
+        }
+    };
+    for ([_]bool{ false, true }) |forwarded| for ([_]bool{ false, true }) |taken| {
+        errdefer std.debug.print("forwarded {}, taken {}\n", .{ forwarded, taken });
+        var h: HeldTest = undefined;
+        try h.init();
+        defer h.d.deinit();
+        // Good on the request's namespace alone.
+        _ = try h.d.f.t.ok("auth.grant", "ci", .{ .role = .writer, .pattern = "default" });
+        _ = try h.d.f.t.ok("auth.ungrant", "ci", .{ .pattern = "*" });
+        const s1 = h.shard(1);
+        const by: Asker = .{ .is = .{ .known = h.d.f.known() }, .seen = s1.access_local.copy.?.stamp.build_seq, .home = .yes };
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        if (taken) _ = try h.d.deny();
+        var op: TookOp = .{};
+        const req: proto.Request = .{ .header = proto.RequestHeader.init(.kv_mget, 3), .namespace = "default", .key = "", .value = "" };
+        c.conn.asking = by;
+        const conn = if (forwarded) s1.forward_proxy else c.conn;
+        const was = if (forwarded) Shard.loadProxy(s1.forward_proxy, c.conn.replyTo()) else null;
+        try s1.startGather(conn, req, &.{.{ .owner = 1, .body = try std.testing.allocator.dupe(u8, "took") }}, &TookOp.op, &op);
+        if (was) |w| Shard.unloadProxy(s1.forward_proxy, w);
+        c.conn.asking = .nobody;
+        try std.testing.expectEqual(@as(u32, @intFromBool(!taken)), op.merges);
+        try std.testing.expectEqual(@as(u32, @intFromBool(taken)), op.back);
+        try std.testing.expectEqual(@as(u32, 1), op.deinits);
+        try std.testing.expectEqual(@as(usize, 0), s1.gathers.inUse());
+        const got = try HeldTest.answers(s1, c);
+        try std.testing.expectEqual(@as(usize, 1), got.answers);
+        try std.testing.expectEqual(if (taken) proto.Reason.bad_key else null, got.reason);
+    };
+}
+
+test "Shard: a removal is built before the next request is judged: after the request that made it, and after a flush that applied it" {
+    var h: HeldTest = undefined;
+    try h.init();
+    defer h.d.deinit();
+    const s0 = h.shard(0);
+    const hub = h.d.f.t.hub;
+    // Sent together on the admin socket's own connection.
+    const admin = try TestClient.open(s0);
+    defer _ = std.c.close(admin.pair[1]);
+    admin.conn.admin = true;
+    var body: [64]u8 = undefined;
+    const revoke = AccessTest.auth_ops.op("auth.key.revoke");
+    try CarriedTest.send(s0, admin, .{ .header = proto.RequestHeader.init(@fromBackingInt(revoke.code), 1), .namespace = "", .key = "", .value = try revoke.request.encodeInto(&body, .{ .id = h.d.other.key }) }, null);
+    try std.testing.expect(hub.fence() > 0);
+    try std.testing.expect(!s0.access_builder.removalPending(hub));
+
+    const ae = @import("../protocol/access_entries.zig");
+    const built = s0.access_builder.built_removed_through;
+    const p = try s0.raft_node.propose(.access_key_revoke, entry_mod.Flags.NONE, try ae.KeyRevoke.encodeInto(&body, .{ .key_id = h.d.f.key_id, .principal_id = h.d.other.principal }));
+    s0.flushThrough(p.index);
+    try std.testing.expect(hub.fence() == p.index and p.index > built);
+    try std.testing.expect(!s0.access_builder.removalPending(hub));
+
+    // Applied by a request another shard sent on, run from this one's inbox.
+    const s1 = h.shard(1);
+    const there = try TestClient.open(s1);
+    defer _ = std.c.close(there.pair[1]);
+    var kb: [16]u8 = undefined;
+    const key = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 0, &kb);
+    try CarriedTest.send(s1, there, testReq(.kv_put, 1, "", key, "v", ""), &h.good);
+    try std.testing.expectEqual(@as(u16, 1), there.conn.forwards_in_flight);
+    const good = key_text.parse(&h.good).?.id;
+    const last = try s0.raft_node.propose(.access_key_revoke, entry_mod.Flags.NONE, try ae.KeyRevoke.encodeInto(&body, .{ .key_id = good, .principal_id = s0.access_local.copy.?.key(good).?.principal_id }));
+    try std.testing.expectEqual(p.index, hub.fence());
+    _ = s0.drainInbox();
+    try std.testing.expectEqual(last.index, hub.fence());
+    try std.testing.expect(!s0.access_builder.removalPending(hub));
+}
+
+test "Shard: keys and grants taken away and given back, tables installed, writes and ends of waits in any order: a read is never served once its key's removal was answered, and good ones are" {
+    const CLIENTS = 160;
+    for (0..12) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var h: HeldTest = undefined;
+        try h.init();
+        defer h.d.deinit();
+        const f = &h.d.f;
+        const s0 = h.shard(0);
+        const s1 = h.shard(1);
+        const Wait = struct { c: TestClient, bad: bool, done: bool = false };
+        var waits: [CLIENTS]Wait = undefined;
+        var n: usize = 0;
+        defer for (waits[0..n]) |*w| {
+            _ = std.c.close(w.c.pair[1]);
+        };
+        var denied = false;
+        var granted = true;
+        // The build with the grant as it is now.
+        var since: u64 = 0;
+        var epoch: usize = 0;
+        var served: usize = 0;
+        var refused: usize = 0;
+        while (n < CLIENTS) {
+            var kb: [32]u8 = undefined;
+            var key: []const u8 = undefined;
+            // Its reads wait on shard 1 for a key not written yet.
+            var salt: usize = 0;
+            while (true) : (salt += 1) {
+                key = try std.fmt.bufPrint(&kb, "e{d}-{d}", .{ epoch, salt });
+                if (s1.router.hashToShard(node_router.routeNsKey(s1.namespaceId(proto.DEFAULT_NAMESPACE), key)) == 1) break;
+            }
+            switch (r.uintLessThan(u8, 8)) {
+                0, 1, 2 => {
+                    const bad = r.boolean();
+                    const c = try TestClient.open(s1);
+                    waits[n] = .{ .c = c, .bad = bad };
+                    n += 1;
+                    var obuf: [16]u8 = undefined;
+                    var ob = proto.OptionsBuilder.init(&obuf);
+                    try CarriedTest.send(s1, c, try CarriedTest.wait(&ob, 1, "", key), if (bad) &f.text else &h.good);
+                },
+                3 => {
+                    const list = &f.t.hub.denied;
+                    const slot = try list.deny(key_text.parse(&f.text).?);
+                    if (denied) try list.undo(slot);
+                    denied = !denied;
+                },
+                4 => {
+                    if (granted) try f.t.ask("auth.ungrant", "ci", .{ .pattern = "*" }) else try f.t.ask("auth.grant", "ci", .{ .role = .writer, .pattern = "*" });
+                    for (0..4) |_| try f.t.build();
+                    const copy = s0.access_local.copy.?;
+                    const now = copy.roleOn(h.d.other.principal, "default") != null;
+                    if (now != granted) since = copy.stamp.build_seq;
+                    granted = now;
+                    // Its answer may wait for shard 1.
+                    if (r.boolean()) s1.takeAccessCopy();
+                    _ = try f.t.answer();
+                },
+                5 => s1.takeAccessCopy(),
+                6 => {
+                    try h.put(1, key);
+                    epoch += 1;
+                },
+                else => if (s1.waiter_pool.count > 0) {
+                    s1.waiter_pool.waiters[r.uintLessThan(u16, s1.waiter_pool.count)].expires_at_ms = 0;
+                    s1.expireWaiters();
+                },
+            }
+            const gone = denied or (!granted and s1.access_local.copy.?.stamp.build_seq >= since);
+            for (waits[0..n]) |*w| if (!w.done) {
+                const got = try RefusedTest.read(w.c.pair[1]);
+                if (got.answers == 0) continue;
+                w.done = true;
+                try std.testing.expectEqual(@as(usize, 1), got.answers);
+                if (got.reason) |why| {
+                    // `not_found` is also what a wait that ends with no value says.
+                    if (!w.bad) try std.testing.expect(why == .not_found or why == .keys_behind);
+                    refused += 1;
+                } else {
+                    try std.testing.expect(!w.bad or !gone);
+                    served += 1;
+                }
+            };
+        }
+        try std.testing.expect(served > 0 and refused > 0);
+    }
+}
+
+test "Shard: a client pays for a refusal of its key by the request's size, and never the shard's budget for its other clients; less for a wait once it has shown a good key" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    const s1 = &f.t.two.shards[1];
+    var gb: [64]u8 = undefined;
+    _ = try f.t.ok("auth.principal.create", "app", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "team-a" }}) });
+    var app: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("app", 0x5e, &app);
+    const wrong: [32]u8 = @splat(0xcd);
+    var bad: [key_text.LEN]u8 = undefined;
+    key_text.format(&bad, f.key_id, &wrong);
+    const small = testReq(.kv_put, 1, "team-a", "k", "v", "");
+    const none = testReq(.kv_put, 1, "team-b", "k", "v", "");
+    const auth: proto.Request = .{ .header = proto.RequestHeader.init(.system_auth, 1), .namespace = "", .key = "", .value = "" };
+    const ping: proto.Request = .{ .header = proto.RequestHeader.init(.ping, 1), .namespace = "", .key = "", .value = "" };
+    const Case = struct { req: proto.Request, text: ?*const [key_text.LEN]u8, charged: i64 };
+    for ([_]Case{
+        .{ .req = small, .text = null, .charged = 1 },
+        .{ .req = small, .text = &bad, .charged = 1 },
+        .{ .req = small, .text = &app, .charged = 1 },
+        .{ .req = none, .text = &app, .charged = 1 },
+        .{ .req = auth, .text = &bad, .charged = 1 },
+        .{ .req = ping, .text = &bad, .charged = 1 },
+        .{ .req = auth, .text = null, .charged = 0 },
+        .{ .req = auth, .text = &app, .charged = 0 },
+        .{ .req = ping, .text = null, .charged = 0 },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var a: AskedOnce = .{};
+        _ = try a.ask(&f.t.two, 1, case.req, case.text);
+        try std.testing.expectEqual(case.charged, a.charged);
+    }
+
+    const c = try TestClient.open(s1);
+    defer _ = std.c.close(c.pair[1]);
+    defer s1.closeConnection(c.conn.fd);
+    const value = @as([8192]u8, @splat('v'));
+    var large = testReq(.kv_put, 1, "team-a", "k", &value, "");
+    // As the header of one read off a socket says.
+    large.header.payload_length = value.len;
+    try std.testing.expectEqual(@as(u32, 3), s1.judgeKey(c.conn, large).charge);
+    c.conn.claimed = key_text.parse(&f.text).?;
+    _ = f.t.hub.removed_through.fetchAdd(1, .release);
+    try std.testing.expectEqual(@as(u32, 3), s1.judgeKey(c.conn, large).charge);
+    _ = f.t.hub.removed_through.fetchSub(1, .release);
+    try std.testing.expectEqual(@as(u32, 0), s1.judgeKey(c.conn, large).charge);
+    _ = f.t.hub.removed_through.fetchAdd(1, .release);
+    defer _ = f.t.hub.removed_through.fetchSub(1, .release);
+    const later = s1.judgeKey(c.conn, large);
+    try std.testing.expectEqual(proto.Reason.keys_behind, later.refused.?.refusal.reason);
+    try std.testing.expectEqual(@as(u32, 1), later.charge);
+}
+
+test "Shard: a request run later or elsewhere is judged again by who asked for it: no key, one taken away, a lost grant and no verdict are each a no" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s1 = &f.t.two.shards[1];
+    const hub = f.t.hub;
+    const known = f.known();
+    const req = testReq(.kv_put, 1, "orders", "k", "v", "");
+    const part: proto.Request = .{ .header = proto.RequestHeader.init(.system_holds_run, 1), .namespace = "orders", .key = "run", .value = "" };
+    const seen = s1.access_local.copy.?.stamp.build_seq;
+    const good: Asker = .{ .is = .{ .known = known }, .seen = seen, .home = .yes };
+    const unsettled: Asker = .{ .is = .{ .unsettled = known.key }, .seen = seen };
+    const bad: Asker = .{ .is = .nobody, .seen = seen, .home = .no };
+    const Says = std.meta.Tag(run_mod.KeySays);
+    const Ask = struct {
+        /// On a proxy, as every request does that comes from elsewhere.
+        fn says(sh: *Shard, by: Asker, origin: run_mod.Origin, r: proto.Request) Says {
+            const was = Shard.loadProxy(sh.forward_proxy, ReplyTo.socketOf(sh.id, 5, 1, by));
+            defer Shard.unloadProxy(sh.forward_proxy, was);
+            return sh.keySays(sh.forward_proxy, origin, r);
+        }
+    };
+    for ([_]run_mod.Origin{ .client, .shard, .held }) |o| {
+        errdefer std.debug.print("{t}\n", .{o});
+        hub.client_keys = .count;
+        for ([_]Asker{ .nobody, bad, unsettled, good }) |by| try std.testing.expectEqual(Says.yes, Ask.says(s1, by, o, req));
+        for ([_]access_hub_mod.ClientKeys{ .check, .require }) |keys| {
+            hub.client_keys = keys;
+            try std.testing.expectEqual(if (keys == .require) Says.no_key else .yes, Ask.says(s1, .nobody, o, req));
+            try std.testing.expectEqual(Says.bad_key, Ask.says(s1, bad, o, req));
+            try std.testing.expectEqual(Says.behind, Ask.says(s1, unsettled, o, req));
+            for ([_]Asker{ good, .admin, .system }) |by| {
+                try std.testing.expectEqual(Says.yes, Ask.says(s1, by, o, req));
+                try std.testing.expectEqual(Says.yes, Ask.says(s1, by, o, part));
+            }
+            // A part needs less than the request, so its own yes says nothing.
+            for ([_]Asker.Home{ .unjudged, .no }) |home| try std.testing.expectEqual(Says.behind, Ask.says(s1, .{ .is = .{ .known = known }, .seen = seen, .home = home }, o, part));
+            // Let in by a newer table than this shard's.
+            var ahead = good;
+            ahead.seen += 1;
+            ahead.is.known.key += 100;
+            try std.testing.expectEqual(Says.behind, Ask.says(s1, ahead, o, req));
+        }
+    }
+    for ([_]run_mod.Origin{ .admin, .held_admin, .peer_admin }) |o| try std.testing.expectEqual(Says.yes, Ask.says(s1, .nobody, o, req));
+
+    _ = try f.t.ok("auth.grant", "ci", .{ .role = .reader, .pattern = "*" });
+    try std.testing.expectEqual(Says.role_too_low, Ask.says(s1, good, .held, req));
+    _ = try f.t.ok("auth.ungrant", "ci", .{ .pattern = "*" });
+    try std.testing.expectEqual(Says.no_namespace, Ask.says(s1, good, .held, req));
+    try std.testing.expectEqual(Says.no_namespace, Ask.says(s1, good, .held, part));
+    _ = try f.t.ok("auth.key.revoke", "", .{ .id = f.key_id });
+    try std.testing.expectEqual(Says.bad_key, Ask.says(s1, good, .held, req));
+    // Another node's word on it can't be set against this node's table.
+    try std.testing.expectEqual(Says.behind, Ask.says(s1, .{ .is = .{ .known = known } }, .peer, req));
 }
 
 test "Shard: a request let in by a grant this shard hasn't installed yet takes the newest copy before it is judged" {
@@ -17198,7 +19097,7 @@ test "Shard: a request let in by a grant this shard hasn't installed yet takes t
     const seen = s0.access_local.copy.?.stamp.build_seq;
     try std.testing.expect(s1.access_local.copy.?.stamp.build_seq < seen);
     try std.testing.expectEqual(access_hub_mod.Verdict.forbidden, s1.access_local.checkCarried(f.t.hub, known, seen, "orders", .admin).verdict);
-    s1.judgeForwarded(.{ .is = .{ .known = known }, .seen = seen, .home = .yes }, 0, testReq(.kv_get, 1, "orders", "k", "", ""));
+    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = .{ .known = known }, .seen = seen, .home = .yes }, 0, testReq(.kv_get, 1, "orders", "k", "", ""));
     try std.testing.expectEqual(seen, s1.access_local.copy.?.stamp.build_seq);
     try std.testing.expectEqual(access_hub_mod.Verdict.ok, s1.access_local.checkCarried(f.t.hub, known, seen, "orders", .admin).verdict);
     try f.expectApart(0, 0, 0);
@@ -17374,7 +19273,7 @@ test "Shard: a request held for room keeps who asked for it through every hold, 
 
         s0.reentry = Shard.Reentry.of(c.conn, 7, Shard.nowMs(), .client, kind);
         c.conn.asking = by;
-        s0.holdReentry(c.conn, req, run_mod.authorize(by, .client, req).ok, 1, true, .inbox);
+        s0.holdReentry(c.conn, req, run_mod.authorize(by, .client, .yes, req).ok, 1, true, .inbox);
         s0.reentry = null;
         c.conn.asking = .nobody;
         c.conn.claimed = key_text.parse(&f.text).?;
@@ -17637,7 +19536,7 @@ const StartTest = struct {
             defer _ = std.c.close(c.pair[1]);
             defer sh.closeConnection(c.conn.fd);
             c.conn.claimed = key;
-            const by = sh.judgeKey(c.conn, testReq(.kv_get, 1, "default", "k", "", ""));
+            const by = sh.judgeKey(c.conn, testReq(.kv_get, 1, "default", "k", "", "")).asker;
             try std.testing.expectEqual(want, sh.keyState(c.conn));
             switch (want) {
                 .ok => try std.testing.expectEqual(key.id, by.is.known.key),
@@ -18486,11 +20385,10 @@ test "Shard: a denied key's client is told what a bad key's is, its principal na
         defer sh.closeConnection(c.conn.fd);
         c.conn.claimed = key_text.parse(&d.f.text).?;
         try std.testing.expect(sh.keyState(c.conn) == .bad);
-        const who = sh.judgeKey(c.conn, testReq(.kv_get, 1, "", "k", "", ""));
-        try std.testing.expect(who.is == .nobody);
-        // Before the role: its grant is a writer's, and that isn't said.
-        try std.testing.expectEqual(access_hub_mod.Verdict.denied, sh.access_local.check(t.hub, false, d.f.key_id, &d.shaOf(), "orders", .admin));
-        try std.testing.expectEqual(access_hub_mod.Verdict.denied, sh.access_local.checkCarried(t.hub, d.f.known(), by.seen, "orders", .admin).verdict);
+        // Before the role: no grant covers this, and that isn't said either.
+        const judged = sh.judgeKey(c.conn, testReq(.kv_get, 1, "", "k", "", ""));
+        try std.testing.expect(judged.asker.is == .nobody);
+        try std.testing.expectEqual(would_deny.Why.denied, judged.would_deny.?);
         for ([_]u64{ by.seen + 1, by.seen, by.seen - 1 }) |seen| {
             const got = sh.access_local.checkCarried(t.hub, d.f.known(), seen, "orders", .writer);
             try std.testing.expectEqual(access_hub_mod.Verdict.denied, got.verdict);
@@ -18501,13 +20399,12 @@ test "Shard: a denied key's client is told what a bad key's is, its principal na
         for ([_]u64{ by.seen + 1, by.seen, by.seen - 1 }) |seen| {
             var from = by;
             from.seen = seen;
-            sh.judgeForwarded(from, 1 - sh.id, testReq(.kv_get, 1, "", "k", "", ""));
+            _ = sh.judgeCarried(sh.access_hub.?, from, 1 - sh.id, testReq(.kv_get, 1, "", "k", "", ""));
         }
         var no = by;
         no.home = .no;
-        sh.judgeForwarded(no, 1 - sh.id, testReq(.kv_get, 1, "", "k", "", ""));
+        _ = sh.judgeCarried(sh.access_hub.?, no, 1 - sh.id, testReq(.kv_get, 1, "", "k", "", ""));
     }
-    try std.testing.expectEqual(@as(u64, 2), KeyedTest.counted(t, .denied));
     try d.f.expectApart(0, 0, 0);
     try std.testing.expectEqual(@as(u64, 6), d.f.apart(.denied));
     try std.testing.expectEqual(@as(u64, 0), t.hub.apart_line.last.load(.monotonic));
@@ -18554,10 +20451,7 @@ test "Shard: a denied key is called revoked or gone only once that is on disk, a
     const made = try d.f.t.ok("auth.key.create", "ci", .{ .sha256 = &@as([32]u8, @splat(3)) });
     try std.testing.expectEqual(next, made.id);
     try std.testing.expectEqual(access_hub_mod.Verdict.ok, d.f.t.check(1, next, &@splat(3), "orders", .writer));
-    const gone = try DenyTest.only(try d.ok(.{ .key_id = null, .sha256 = null, .denied = true }));
-    try std.testing.expectEqual(.gone, gone.state);
-    // Its holder isn't the one of the key denied.
-    try std.testing.expect(gone.principal == null);
+    try std.testing.expectEqual(.gone, try d.state());
 }
 
 test "Shard: a denial that can't be saved holds and says so, one that names no key this node knows is refused, and a revoke made just before is built first" {
@@ -18740,6 +20634,43 @@ test "Shard: a denied first admin's key is unsettled like any until a copy shows
     try StartTest.expect(&m.t, admin, .bad);
 }
 
+test "Shard: where keys are asked for, a first admin's key that isn't made yet is told to try again on the same connection, and works once it is" {
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    m.t.hub.client_keys = .require;
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    try m.put(&text);
+    try StartTest.again(&m.t);
+    var clients: [2]TestClient = undefined;
+    for (&clients, &m.t.two.shards) |*c, *sh| c.* = try TestClient.open(sh);
+    defer for (clients) |c| {
+        _ = std.c.close(c.pair[1]);
+    };
+    for ([_]bool{ false, true }) |made| {
+        if (made) {
+            m.tick(0);
+            try m.expectCommitted(key_text.parse(&text).?);
+            try StartTest.settle(&m.t);
+        }
+        for (clients, &m.t.two.shards) |c, *sh| {
+            errdefer std.debug.print("made {}, shard {d}\n", .{ made, sh.id });
+            var kb: [16]u8 = undefined;
+            var body: [16]u8 = undefined;
+            const key = try keyOn(sh, sh.namespaceId(proto.DEFAULT_NAMESPACE), @intCast(sh.id), &kb);
+            try CarriedTest.send(sh, c, testReq(.kv_get, 1, "", key, try kv_ops.plainGetBody(&body), ""), &text);
+            var out: [1024]u8 = undefined;
+            var one: [1]proto.Response = undefined;
+            try ParkTest.responses(sh, c.conn, c.pair[1], &out, &one);
+            if (made) {
+                try std.testing.expectEqual(proto.StatusCode.not_found, one[0].getStatus());
+            } else try std.testing.expectEqual(proto.Reason.keys_behind, (try one[0].refused()).reason);
+            try std.testing.expect(c.conn.refused_at_ms == null and !c.conn.closing);
+        }
+    }
+}
+
 test "Shard: another node's request to deny a key is refused: each node's list is its own operator's" {
     var d: DenyTest = undefined;
     try d.init();
@@ -18807,7 +20738,7 @@ test "Shard: auth.list refuses a key's or principal's row stored under a damaged
 }
 
 test "Shard: two key creates at once with one secret both answer the first's key; two principals created at once get two ids, forgotten when the node stops leading" {
-    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1);
+    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1, .count);
     defer hub.destroy();
     const pipe_fds = try @import("stdx").io.pipe();
     defer for (pipe_fds) |fd| {
@@ -19621,7 +21552,7 @@ test "Shard: a change refused as it applies waits for the disk as one refused be
     defer tmp.cleanup();
     const dir = try testDataDir(&tmp);
     defer std.testing.allocator.free(dir);
-    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1);
+    const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1, .count);
     defer hub.destroy();
     const pipe_fds = try @import("stdx").io.pipe();
     defer for (pipe_fds) |fd| {
@@ -21022,7 +22953,7 @@ test "Shard: a run-id request sent on to the shard found holding its run, its sh
     defer _ = std.c.close(c.pair[1]);
     const sig = [_]u8{ 2, 0 } ++ "go".*;
     const req = try ParkTest.request(.workflow_signal, 9, proto.DEFAULT_NAMESPACE, "myrun", &sig, "");
-    const auth = run_mod.authorize(.nobody, .client, req).ok;
+    const auth = run_mod.authorize(.nobody, .client, .yes, req).ok;
     const st = try std.testing.allocator.create(Shard.RunFind);
     st.* = .{ .bytes = try Shard.serializeRequest(std.testing.allocator, req), .auth = auth, .start_home = null };
     defer Shard.RunFind.free(st, std.testing.allocator);
@@ -21135,7 +23066,7 @@ test "Shard: a request held again for its connection's blocking reads, though sh
     const k = try keyOn(b, .default, 0, &kbuf);
     var body: [128]u8 = undefined;
     const req = try ParkTest.request(.queue_dequeue, 7, proto.DEFAULT_NAMESPACE, k, try table_run.op("queue.dequeue").request.encodeInto(&body, .{ .consumer = "c1", .count = 1, .lease_ms = null, .block_ms = 30_000, .ack = false }), "");
-    const auth = switch (run_mod.authorize(c.conn.askedBy(), .client, req)) {
+    const auth = switch (run_mod.authorize(c.conn.askedBy(), .client, .yes, req)) {
         .ok => |x| x,
         .refused => return error.Refused,
     };
@@ -21449,12 +23380,12 @@ test "Shard: a client request refused before it goes to another shard says wheth
     const k = try keyOn(b, .default, 0, &kbuf);
     // Its share spent: share_spent.
     spendShare(a, 1);
-    b.forwardToShard(0, c.conn, try ParkTest.request(.kv_put, 1, proto.DEFAULT_NAMESPACE, k, "v", ""), run_mod.authorize(.nobody, .client, try ParkTest.request(.kv_put, 1, proto.DEFAULT_NAMESPACE, k, "v", "")).ok);
+    b.forwardToShard(0, c.conn, try ParkTest.request(.kv_put, 1, proto.DEFAULT_NAMESPACE, k, "v", ""), run_mod.authorize(.nobody, .client, .yes, try ParkTest.request(.kv_put, 1, proto.DEFAULT_NAMESPACE, k, "v", "")).ok);
     try std.testing.expectEqual(@as(u64, 1), sm.forward_refused[@backingInt(ShardMetrics.ForwardRefused.share_spent)].load(.monotonic));
     while (a.drainInbox() > 0) {}
     // Its share free, the ring full of what is sent on none: ring_full.
     while (a.mailbox.inbox.send(.{ .tag = .worker_report })) {}
-    b.forwardToShard(0, c.conn, try ParkTest.request(.kv_put, 2, proto.DEFAULT_NAMESPACE, k, "v", ""), run_mod.authorize(.nobody, .client, try ParkTest.request(.kv_put, 2, proto.DEFAULT_NAMESPACE, k, "v", "")).ok);
+    b.forwardToShard(0, c.conn, try ParkTest.request(.kv_put, 2, proto.DEFAULT_NAMESPACE, k, "v", ""), run_mod.authorize(.nobody, .client, .yes, try ParkTest.request(.kv_put, 2, proto.DEFAULT_NAMESPACE, k, "v", "")).ok);
     try std.testing.expectEqual(@as(u64, 1), sm.forward_refused[@backingInt(ShardMetrics.ForwardRefused.ring_full)].load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), sm.forward_refused[@backingInt(ShardMetrics.ForwardRefused.share_spent)].load(.monotonic));
     while (a.drainInbox() > 0) {}
@@ -28050,7 +29981,7 @@ test "Shard: a blocking read with no room left to wait is refused overloaded, no
     const c = try TestClient.open(&shard);
     defer _ = std.c.close(c.pair[1]);
     for (0..waiter_pool_mod.MAX_WAITERS) |i| {
-        _ = shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 1000, @intCast(i), .nobody), .request_id = i, .key = "x", .timeout_ms = 60_000 });
+        _ = shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 1000, @intCast(i), .nobody), .request_id = i, .op = 0, .ns = .default, .key = "x", .timeout_ms = 60_000 });
     }
 
     var opts: [8]u8 = undefined;
@@ -29796,8 +31727,8 @@ test "Shard: a step-down answers parked dequeues unavailable and leaves parked w
     const conn = try shard.addConnection(pair[0]);
 
     const q_hash = node_router.nameHash(.default, "jobs");
-    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .queue_dequeue, .reply_to = conn.replyTo(), .request_id = 30, .key = "jobs", .min_version = q_hash, .timeout_ms = 60_000 }));
-    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = 31, .key = "k", .min_version = 0, .timeout_ms = 60_000 }));
+    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .queue_dequeue, .reply_to = conn.replyTo(), .request_id = 30, .op = 0, .ns = .default, .key = "jobs", .min_version = q_hash, .timeout_ms = 60_000 }));
+    try std.testing.expect(shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = 31, .op = 0, .ns = .default, .key = "k", .min_version = 0, .timeout_ms = 60_000 }));
 
     shard.replica.leadershipLost("test");
     try std.testing.expectEqual(@as(u16, 0), shard.waiter_pool.countByKind(.queue_dequeue));
@@ -33184,7 +35115,7 @@ fn halfClosedParked(t: *ReadTest, n: usize, parked: bool) !void {
     for (0..n) |i| {
         const fd: i32 = @intCast(1_000_000 + i);
         const conn = try t.shard.addConnection(fd);
-        if (parked) try std.testing.expect(t.shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = i + 1, .key = "parked", .timeout_ms = 30_000 }));
+        if (parked) try std.testing.expect(t.shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = conn.replyTo(), .request_id = i + 1, .op = 0, .ns = .default, .key = "parked", .timeout_ms = 30_000 }));
         t.shard.notePeerClosed(fd, conn);
     }
 }
@@ -34787,7 +36718,7 @@ test "Shard: a request placed by its run's id and refused behind its own write i
         const wire = try Shard.serializeRequest(std.testing.allocator, .{ .header = proto.RequestHeader.init(.kv_get, 2), .namespace = "", .key = "k", .value = &value });
         defer std.testing.allocator.free(wire);
         const req = try parsedOn(sh, wire);
-        const auth = run_mod.authorize(s.conn.askedBy(), .client, req).ok;
+        const auth = run_mod.authorize(s.conn.askedBy(), .client, .yes, req).ok;
         RestTest.grant(sh);
         if (how == .flushed) {
             // Its write is answered as lost to another leader's.
@@ -34844,7 +36775,7 @@ test "Shard: a flush for a request placed by its run's id answers its client's w
     defer std.testing.allocator.free(wire);
     const req = try parsedOn(sh, wire);
     RestTest.grant(sh);
-    _ = sh.runFound(s.conn, req, run_mod.authorize(s.conn.askedBy(), .client, req).ok);
+    _ = sh.runFound(s.conn, req, run_mod.authorize(s.conn.askedBy(), .client, .yes, req).ok);
     var buf: [2048]u8 = undefined;
     const all = try s.answers(&buf, 4);
     try std.testing.expectEqual(proto.StatusCode.unavailable, (try SyncAlone.answerOf(&all, 2)).getStatus());
@@ -35548,7 +37479,7 @@ test "Shard: only refusals a client can get again at will are counted, and only 
         t.conn.refusals = .{ .milli = RefusalTest.FULL, .refilled_ms = std.math.maxInt(u64) };
         t.shard.sendRefusal(t.conn, 1, status, r);
         const counted = switch (status) {
-            .limit, .rate_limited, .bad_request, .unauthorized => true,
+            .limit, .rate_limited, .bad_request, .unauthorized, .forbidden => true,
             else => false,
         };
         std.testing.expectEqual(@as(i64, if (counted) RefusalTest.FULL - 1000 else RefusalTest.FULL), t.conn.refusals.milli) catch |err| {
@@ -35851,9 +37782,11 @@ test "Shard: every answer that a namespace is unknown is counted, or is one that
     const production = source[0 .. std.mem.indexOf(u8, source, "\ntest \"") orelse source.len];
     // One for the refusal that counts, two for the namespace that may not
     // have reached this node yet.
-    // The other three are what a key may do, not answers.
-    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, production, ".no_namespace,"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, production, ".no_namespace => .no_namespace,"));
+    // The others are what a key may do, not answers: four pass a verdict on,
+    // to `run.keyRefusal`, whose answer `judgeKey` or `refuseLate` counts.
+    try std.testing.expectEqual(@as(usize, 10), std.mem.count(u8, production, ".no_namespace,"));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, production, ".no_namespace => .no_namespace,"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, production, ".yes, .no_namespace, .role_too_low => {"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, production, ".no_namespace, .forbidden => unreachable,"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, production, ".ok, .no_namespace, .forbidden => .{ .is ="));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, production, ".no_namespace, NO_NAMESPACE)"));
@@ -35965,7 +37898,7 @@ test "Shard: a silent connection, and one parked on a blocking read, are never c
     DeadlineTest.walkAt(&t, 10 * DeadlineTest.timeout(&t));
     try std.testing.expect(!t.conn.closing);
     // Parked on a read: its request taken whole, nothing unsent.
-    try std.testing.expect(t.shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = t.conn.replyTo(), .request_id = 5, .key = "not-there-yet", .timeout_ms = 300_000 }));
+    try std.testing.expect(t.shard.waiter_pool.register(.{ .kind = .kv_get, .reply_to = t.conn.replyTo(), .request_id = 5, .op = 0, .ns = .default, .key = "not-there-yet", .timeout_ms = 300_000 }));
     DeadlineTest.walkAt(&t, 2 * WRITE_STALL_MS);
     try std.testing.expect(!t.conn.closing);
     try std.testing.expectEqual(@as(u64, 0), t.shard.receive_timeouts + t.shard.write_stalls);
@@ -48558,7 +50491,7 @@ test "Shard: a blocking get waiting on a key wakes when a channel message writes
     // A client on shard 1 waits for the key, which doesn't exist yet.
     const c = try TestClient.open(b);
     defer _ = std.c.close(c.pair[1]);
-    try std.testing.expect(b.waiter_pool.register(.{ .kind = .kv_get, .reply_to = c.conn.replyTo(), .request_id = 9, .key = stored, .min_version = 0, .timeout_ms = 60_000 }));
+    try std.testing.expect(b.waiter_pool.register(.{ .kind = .kv_get, .reply_to = c.conn.replyTo(), .request_id = 9, .op = 0, .ns = .default, .key = stored, .min_version = 0, .timeout_ms = 60_000 }));
     var pbuf: [128]u8 = undefined;
     const put = try kv_entries.Put.encodeInto(&pbuf, .{ .key = stored, .value = "from-a", .ttl_ms = null, .condition = .always, .cas_version = null });
     try sendFromApply(a, slot, .kv_put, put);
@@ -57216,7 +59149,7 @@ test "Shard: started from a snapshot, the first access copy lets a live key in a
     }
     const admin = key_text.parseOffServer(key_text.trimmed((try fs.readOwner(key_path, &kb)).bytes)).?;
     for ([_]@import("../config/server.zig").Snapshots{ .on, .off }) |how| {
-        const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1);
+        const hub = try access_hub_mod.Hub.create(std.testing.allocator, 1, .count);
         // After the shard's deinit, which releases into it.
         defer hub.destroy();
         t.access = hub;

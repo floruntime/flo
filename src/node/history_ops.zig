@@ -87,6 +87,8 @@ fn asked(shard: *Shard, conn: *Connection, req: Request, family: he.Family, q: h
                 .kind = .history_read,
                 .reply_to = conn.replyTo(),
                 .request_id = req.header.request_id,
+                .op = req.header.op_code,
+                .ns = req.ns_id,
                 .key = key,
                 .min_version = q.cursor orelse 0,
                 .stream = .{ .limit = q.limit, .partition = q.flags() },
