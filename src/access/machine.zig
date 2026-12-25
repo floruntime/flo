@@ -147,7 +147,7 @@ pub const INITIAL: Meta.Value = .{ .next_principal_id = FIRST_ID, .next_key_id =
 
 const META_KEY = "ids";
 /// An id's key bytes: big-endian, so a family iterates in id order.
-const ID_KEY_LEN = 1 + 8;
+pub const ID_KEY_LEN = 1 + 8;
 /// A grant's key: the principal id, then the pattern, so a principal's
 /// grants sort together.
 const GRANT_KEY_LEN = 1 + 8 + access_entries.Pattern.bound;

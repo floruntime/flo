@@ -153,6 +153,7 @@ const capabilities = [_]struct { proto.OpCode, Capability }{
     .{ .auth_ungrant, .access },
     .{ .auth_list, .access },
     .{ .auth_would_deny, .access },
+    .{ .auth_deny_key, .access },
 };
 
 const infos = blk: {
@@ -216,6 +217,7 @@ test "op class: the capabilities are exactly these, and every other op is a tena
         .{ .auth_ungrant, .access },
         .{ .auth_list, .access },
         .{ .auth_would_deny, .access },
+        .{ .auth_deny_key, .access },
         .{ .kv_get, null },
         .{ .workflow_start, null },
         .{ .stream_append, null },
@@ -227,7 +229,7 @@ test "op class: the capabilities are exactly these, and every other op is a tena
             with += 1;
         };
     }
-    try std.testing.expectEqual(@as(usize, 25), with);
+    try std.testing.expectEqual(@as(usize, 26), with);
 }
 
 test "op class: every named op code has a class, and no unnamed code has one" {

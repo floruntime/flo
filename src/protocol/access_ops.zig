@@ -57,7 +57,34 @@ pub const WouldDeny = enum(u8) {
     not_visible,
     not_ready,
     fenced,
+    /// Its key is denied on this node.
+    denied,
 };
+
+/// What this node knows of a key denied on it. Only `revoked` and `gone` say
+/// that nothing is lost by taking the denial back.
+pub const DeniedState = enum(u8) {
+    /// Not revoked: only the denial refuses it.
+    live = 1,
+    /// Revoked or deleted, but not on this node's disk yet: a crash can still
+    /// undo that.
+    unsaved,
+    revoked,
+    /// Deleted, or its id is another key's.
+    gone,
+    /// The node can't read its keys, or hasn't come as far as this one.
+    unknown,
+};
+
+/// The most keys denied on a node.
+pub const MAX_DENIED: u32 = @import("../access/denied.zig").MAX;
+
+pub const DeniedInfo = Record(&.{
+    .{ .name = "key_id", .T = Int(u64), .doc = "The key's id" },
+    .{ .name = "principal", .T = Optional(Name), .doc = "The principal it authenticates as, where this node has the key" },
+    .{ .name = "saved", .T = schema.Bool, .doc = "Whether a restart keeps the denial for certain" },
+    .{ .name = "state", .T = schema.Enum(DeniedState), .doc = "The key itself on this node: live, unsaved (its revoke or delete isn't on disk yet), revoked, gone or unknown" },
+});
 
 /// The most clients `auth.would_deny` lists.
 pub const MAX_WOULD_DENY: u32 = 1024;
@@ -233,6 +260,24 @@ pub const table = [_]ops.Op{
         }),
         .cli = .{ .expose = .hand, .key = null, .render = .table, .examples = &.{"flo auth would-deny"} },
         .doc = "List the clients whose requests a node that asks for keys would refuse, and why. Nothing is refused for it yet. Counted since the node started. On the admin socket only.",
+    },
+    .{
+        .name = "auth.deny_key",
+        .code = 0x05B,
+        .class = .node,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{
+            .{ .name = "key_id", .T = Optional(Int(u64)), .doc = "The key's id; none only lists the keys denied" },
+            .{ .name = "sha256", .T = Optional(access_entries.Sha256), .doc = "The SHA-256 of the key's secret, for a key this node doesn't know" },
+            .{ .name = "denied", .T = schema.Bool, .doc = "True to deny the key, false to take that back" },
+        }),
+        .response = Record(&.{
+            .{ .name = "keys", .T = schema.List(DeniedInfo, MAX_DENIED), .doc = "Every key denied on this node now" },
+            .{ .name = "undone", .T = Optional(schema.Enum(DeniedState)), .doc = "What this node knows of the key whose denial was taken back" },
+        }),
+        .cli = .{ .expose = .hand, .key = null, .render = .table },
+        .doc = "Refuse a key on this node alone, at once and after a restart too, whatever state its shards are in; or list the keys refused so. On the admin socket only.",
     },
 };
 

@@ -661,6 +661,23 @@ pub fn createOwnerNoReplace(sub_path: []const u8, bytes: []const u8) !void {
     try syncDir(path.dirname(sub_path) orelse ".");
 }
 
+/// Put `bytes` in `sub_path`, owner-only and on disk, in place of any file
+/// there: a crash leaves the old one or the new, whole. After an error it may
+/// be either. One caller at a time, as for `createOwnerNoReplace`.
+pub fn replaceOwner(sub_path: []const u8, bytes: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp = std.fmt.bufPrint(&buf, "{s}" ++ TMP_SUFFIX, .{sub_path}) catch return error.NameTooLong;
+    deleteFile(tmp) catch |err| if (err != error.FileNotFound) return err;
+    const file = try createFile(tmp, .{ .exclusive = true });
+    errdefer deleteFile(tmp) catch {};
+    {
+        defer file.close(io());
+        try file.writePositionalAll(io(), bytes, 0);
+        try file.sync(io());
+    }
+    try renameDurable(tmp, sub_path);
+}
+
 test "createOwnerNoReplace makes an owner-only file once, and leaves one already there and nothing beside it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

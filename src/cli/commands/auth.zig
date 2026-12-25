@@ -32,6 +32,7 @@ const List = access_ops.op("auth.list");
 const WouldDeny = access_ops.op("auth.would_deny");
 const KeyCreate = access_ops.op("auth.key.create");
 const PrincipalCreate = access_ops.op("auth.principal.create");
+const DenyKey = access_ops.op("auth.deny_key");
 
 fn wrapHandler(comptime handler: fn (*commander.Context) commander.Error!void) commander.RunFn {
     return struct {
@@ -622,6 +623,135 @@ fn renderWouldDeny(a: Allocator, got: WouldDeny.response.Value, format: output.F
     return out.items;
 }
 
+// ── server deny-key ─────────────────────────────────────────────────────
+
+/// Under `flo server`, as it is about one node: `flo auth` changes what every
+/// node goes by.
+pub fn denyKeyCommand(allocator: Allocator) *commander.Builder {
+    return admin.flags(commander.newBuilder(allocator)
+        .name("deny-key")
+        .about("Refuse a key on one node, at once")
+        .longAbout("For a node that can't revoke a key: its shard 0 is halted, offline or has no\n" ++
+            "leader. Every shard of the node refuses the key at once, and after a restart\n" ++
+            "too. It changes nothing on other nodes: run it on each. Where\n" ++
+            "`flo auth key revoke` works, use that, and use it too once it works again.\n\n" ++
+            "With no key it lists the keys denied on the node, and what the node knows of\n" ++
+            "each: live, unsaved (its revoke or delete isn't on disk yet, so a crash can\n" ++
+            "undo it), revoked, gone or unknown. Take a denial back only once its key is\n" ++
+            "revoked or gone, unless you want the key to work again.\n\n" ++
+            "The node must know the key. For one it doesn't, name a file holding the key\n" ++
+            "with --key-file: only its id and a hash are sent.\n\n" ++
+            "The key in FLO_ADMIN_KEY stays denied after a restart too: that leaves only the\n" ++
+            "admin socket to manage keys with.\n\n" ++
+            "The denials are in the file denied_keys in the node's data directory. Keep it\n" ++
+            "when you restore the directory from a copy." ++ admin.WHERE_HELP)
+        .examples(&.{ "flo server deny-key 7", "flo server deny-key 7 --undo", "flo server deny-key" })
+        .optionalArg("key", "The key's id"))
+        .stringFlag("key-file", 'k', "", "A file holding the key, for one the node doesn't know")
+        .boolFlag("undo", 0, "Take the denial back")
+        .action(wrapHandler(runDenyKey));
+}
+
+fn runDenyKey(ctx: *commander.Context) commander.Error!void {
+    var id: ?u64 = if (ctx.getPositional("key")) |text| std.fmt.parseInt(u64, text, 10) catch
+        return outcome.usage(ctx, "a key's id is a number, as `flo auth list` shows it; for the key itself use --key-file", .{}) else null;
+    const file = ctx.getString("key-file") orelse "";
+    const undo = ctx.getBool("undo");
+    var known: ?key_text.Known = null;
+    if (file.len > 0) {
+        var held: key_text.Held = .{};
+        defer held.wipe();
+        try readKey(ctx, file, &held);
+        known = key_text.parse(&held.text).?;
+        if (id != null and id.? != known.?.id) return outcome.usage(ctx, "{s} holds key {d}, not {d}", .{ file, known.?.id, id.? });
+        id = known.?.id;
+    }
+    if (undo and id == null) return outcome.usage(ctx, "--undo needs the key: its id, or --key-file", .{});
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var client = try admin.openSocket(ctx, &path_buf);
+    defer client.deinit();
+    var resp = client.call(DenyKey, "", "", .{ .key_id = id, .sha256 = if (known) |*k| &k.sha256 else null, .denied = !undo }) catch |err| {
+        const e = outcome.requestFailed(ctx, err);
+        if (id != null) ctx.printErr(MAY_HAVE_RUN, .{});
+        return e;
+    };
+    defer resp.deinit();
+    admin.check(ctx, resp) catch |err| {
+        if (id != null and resp.status == .unavailable) ctx.printErr(MAY_HAVE_RUN, .{});
+        return err;
+    };
+    var diag: schema.Diagnostic = .{};
+    const got = DenyKey.response.decodeAll(resp.data, &diag) catch return outcome.malformed(ctx, "auth.deny_key answer");
+    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena_state.deinit();
+    const shown = renderDenied(ctx, arena_state.allocator(), got, if (undo) null else id) catch |err|
+        return if (err == error.Corrupt) outcome.malformed(ctx, "auth.deny_key answer") else error.OutOfMemory;
+    if (got.undone) |state| switch (state) {
+        .live, .revoked, .gone => ctx.printErr("Note: {s}\n", .{undoneNote(state)}),
+        .unsaved, .unknown => ctx.printErr("Warning: {s}\n", .{undoneNote(state)}),
+    };
+    if (!shown.saved) {
+        ctx.printErr("Error: every shard of this node refuses the key now, but the list couldn't be written, as the server's log says: a restart may accept the key. Run this again once the disk can be written\n", .{});
+        return error.Refused;
+    }
+}
+
+const MAY_HAVE_RUN = "It may have been done, or be done yet: `flo server deny-key` lists the keys this node denies.\n";
+
+fn undoneNote(state: access_ops.DeniedState) []const u8 {
+    return switch (state) {
+        .live => "this key isn't revoked as far as this node has applied its log, so this node accepts it again.",
+        .unsaved => "this key's revoke or delete isn't on this node's disk yet. A crash now could undo it, and the key would work again.",
+        .revoked => "this key is revoked, so it stays refused.",
+        .gone => "this key is deleted, so it stays refused.",
+        .unknown => "this node can't tell whether the key is revoked, so it may accept it again.",
+    };
+}
+
+/// Prints the keys denied, `first` before the others. `saved` is whether a
+/// restart keeps the one just asked for.
+fn renderDenied(ctx: *commander.Context, a: Allocator, got: DenyKey.response.Value, first: ?u64) !struct { saved: bool } {
+    var rows: std.ArrayList(access_ops.DeniedInfo.Value) = .empty;
+    var saved = true;
+    var it = got.keys.iterator();
+    while (try it.next()) |r| {
+        if (first != null and r.key_id == first.?) {
+            saved = saved and r.saved;
+            try rows.insert(a, 0, r);
+        } else try rows.append(a, r);
+    }
+    switch (output.getFormat(ctx)) {
+        .table => {
+            if (rows.items.len == 0) {
+                output.printEmptyList(ctx, "(no key is denied on this node)");
+                return .{ .saved = saved };
+            }
+            var t = output.Table.init(a);
+            for ([_][]const u8{ "KEY", "PRINCIPAL", "THE KEY ITSELF", "AFTER A RESTART" }) |h| try t.addColumn(h, .left);
+            for (rows.items) |r| try t.addRow(&.{
+                try std.fmt.allocPrint(a, "{d}", .{r.key_id}),
+                r.principal orelse "-",
+                @tagName(r.state),
+                if (r.saved) "denied" else "may be accepted",
+            });
+            t.print(ctx);
+        },
+        .raw => for (rows.items) |r| ctx.print("{d}\t{s}\t{t}\t{s}\n", .{ r.key_id, r.principal orelse "-", r.state, if (r.saved) "saved" else "unsaved" }),
+        .json => {
+            ctx.print("{{\"keys\":[", .{});
+            for (rows.items, 0..) |r, i| {
+                ctx.print("{s}{{\"key_id\":{f},\"principal\":", .{ if (i == 0) "" else ",", jsonId(r.key_id) });
+                if (r.principal) |p| ctx.print("{f}", .{output.jsonString(p)}) else ctx.print("null", .{});
+                ctx.print(",\"state\":\"{t}\",\"saved\":{}}}", .{ r.state, r.saved });
+            }
+            ctx.print("],\"undone\":", .{});
+            if (got.undone) |s| ctx.print("\"{t}\"}}\n", .{s}) else ctx.print("null}}\n", .{});
+        },
+    }
+    return .{ .saved = saved };
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -724,9 +854,12 @@ test "auth list: each list is followed to its own end, a key made off the server
 test "auth: every op of the family is a command, and only those that reach a server take a node" {
     const auth = try createAuthCommand(testing.allocator);
     defer auth.deinit();
+    const server = try @import("server.zig").createServerCommand(testing.allocator);
+    defer server.deinit();
     inline for (access_ops.table) |op| {
         errdefer std.debug.print("{s}\n", .{op.name});
-        const at = if (comptime ops.groupOf(op.name)) |g| auth.getSubCommand(g["auth.".len..]).? else auth;
+        // About one node, so it is under `flo server`.
+        const at = if (comptime std.mem.eql(u8, op.name, "auth.deny_key")) server else if (comptime ops.groupOf(op.name)) |g| auth.getSubCommand(g["auth.".len..]).? else auth;
         const cmd = at.getSubCommand(comptime ops.verbOf(op.name)) orelse return error.TestNoCommand;
         try testing.expect(cmd.getFlag("data-dir") != null and cmd.getFlag("config") != null);
     }

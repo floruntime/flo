@@ -289,7 +289,7 @@ const every_principal = blk: {
 };
 
 test "run: who may use the node is managed only by a request that came in on an admin socket, whatever the principal and wherever it went since" {
-    const access_ops = [_]proto.OpCode{ .auth_principal_create, .auth_principal_disable, .auth_principal_enable, .auth_principal_delete, .auth_key_create, .auth_key_revoke, .auth_key_delete, .auth_grant, .auth_ungrant, .auth_list, .auth_would_deny };
+    const access_ops = [_]proto.OpCode{ .auth_principal_create, .auth_principal_disable, .auth_principal_enable, .auth_principal_delete, .auth_key_create, .auth_key_revoke, .auth_key_delete, .auth_grant, .auth_ungrant, .auth_list, .auth_would_deny, .auth_deny_key };
     var n: usize = 0;
     for (0..proto.MAX_OPCODES) |c| if (op_class.of(@intCast(c))) |info| if (info.capability == .access) {
         n += 1;
