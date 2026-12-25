@@ -47,6 +47,7 @@ test "e2e/health: a healthy node is live and ready on both ports, and /status na
     defer parsed.deinit();
     const root = parsed.value.object;
     try testing.expect(root.get("ready").?.bool);
+    try testing.expectEqualStrings("unencrypted", root.get("clients").?.string);
     const shards = root.get("shards").?.array.items;
     try testing.expectEqual(@as(usize, 2), shards.len);
     for (shards) |s| {

@@ -5,12 +5,12 @@
 [server]
 data_dir = "/var/lib/flo"
 port = 9000
-# Clients aren't authenticated yet, so the client port listens on this host
-# only. To serve other hosts, set the address of a private interface (or
-# "0.0.0.0") and keep the port behind a firewall.
+# Clients aren't authenticated yet and nothing is encrypted, so the client port
+# listens on this host only. To serve other hosts, set the address of a private
+# interface (or "0.0.0.0"), and plaintext_clients below.
 bind = "127.0.0.1"
-# "trusted-network" says only trusted hosts can reach this node. It lets the
-# dashboard bind off loopback; it doesn't gate the client port yet.
+# "trusted-network" says only trusted hosts can reach this node. Without it no
+# listener (clients, metrics, dashboard) binds beyond this host.
 # plaintext_clients = "trusted-network"
 
 [storage]

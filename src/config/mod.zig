@@ -11,6 +11,7 @@
 pub const metrics = @import("metrics.zig");
 pub const dashboard = @import("dashboard.zig");
 pub const server = @import("server.zig");
+pub const listen = @import("listen.zig");
 pub const cluster = @import("cluster.zig");
 pub const tiered_log = @import("tiered_log.zig");
 

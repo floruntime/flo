@@ -79,6 +79,7 @@ const operator_mod = @import("operator.zig");
 const Operator = operator_mod.Operator;
 const record_memory = @import("record_memory.zig");
 const RecordMemory = record_memory.RecordMemory;
+const turns_mod = @import("../budget/turns.zig");
 const collector_mod = @import("collector.zig");
 const OutputCollector = collector_mod.OutputCollector;
 const context_mod = @import("context.zig");
@@ -140,6 +141,25 @@ pub const ProcessingHandler = struct {
     chain_backing: ?Allocator = null,
     /// What one source record may use. A field so a test can lower it.
     record_limits: record_memory.Limits = .{},
+    /// The work one tick's pipelines may do together before the rest wait for
+    /// the next, in the bytes a record's work is counted in. A field so a
+    /// test can lower it.
+    tick_limit: u64 = TICK_WORK,
+    tick_work: u64 = 0,
+    /// Whose turn is next among the pipelines here.
+    turns: Turns = .{},
+    /// The namespaces whose last turn to run went to a page kept (`runLine`).
+    ran_kept: std.AutoHashMapUnmanaged(NamespaceId, void) = .empty,
+    /// The pipelines that could use a turn this tick, and the buffer they
+    /// are put in order in: kept, so a tick allocates nothing.
+    due: std.ArrayListUnmanaged(Due) = .empty,
+    order: std.ArrayListUnmanaged(turns_mod.Item) = .empty,
+    /// Pages of other shards' sources asked for or kept at once, by the
+    /// node's memory (`memory_budget.pagePlaces`). Wired by the shard.
+    page_places: u8 = 2,
+    /// Shards that let a read time out, and haven't answered one in time
+    /// since.
+    late_shards: std.StaticBitSet(@import("../config/server.zig").MAX_SHARDS) = .empty,
     chain_errors: u64 = 0,
     chain_warn_ms: i64 = NEVER_MS,
     /// The job whose pipeline is ticking, so a drop or chain error names it.
@@ -307,10 +327,23 @@ pub const ProcessingHandler = struct {
         /// The leader term its operators' state is from (0: none yet).
         ops_term: u64 = 0,
         /// A read of a source another shard owns, in flight: its number
-        /// (0 for none), the term it was asked in, and when.
+        /// (0 for none), the term it was asked in, and when (before the
+        /// first, when the pipeline was made).
         read_seq: u64 = 0,
         read_term: u64 = 0,
         read_sent_ms: i64 = 0,
+        /// That read, or the page it brought, is a probe of a late shard.
+        read_probe: bool = false,
+        /// The page that read brought, until the pipeline's turn. Owned.
+        kept: []u8 = &.{},
+        /// When its source's shard first let a read time out; NEVER_MS once
+        /// it answers one.
+        silent_since_ms: i64 = NEVER_MS,
+        /// Its job's namespace, which its turns are its share of, and its
+        /// numbers in line (`turns`): to run, and to ask for a page.
+        ns: NamespaceId = .invalid,
+        run_num: u64 = 0,
+        page_num: u64 = 0,
         /// When a batch last stopped short of memory (`nowMs`). For
         /// `stall_wait_ms` after, the pipeline waits: its retry is the shard's
         /// own wake, not its poll interval's.
@@ -327,6 +360,15 @@ pub const ProcessingHandler = struct {
         tick_ns_max: u64 = 0,
         tick_ns_sum: u64 = 0,
         tick_count: u64 = 0,
+
+        /// Whether it has one of the shard's places for pages.
+        pub fn hasPlace(self: *const PipelineState) bool {
+            return self.read_seq != 0 or self.kept.len > 0;
+        }
+
+        fn readExpired(self: *const PipelineState, now_ms: i64) bool {
+            return self.read_seq != 0 and now_ms - self.read_sent_ms >= if (self.read_probe) PROBE_DEADLINE_MS else READ_DEADLINE_MS;
+        }
 
         /// The record that stopped it, if one did, stops it no more.
         fn passStall(self: *PipelineState) void {
@@ -466,6 +508,10 @@ pub const ProcessingHandler = struct {
         self.dropRuns();
         self.runs.deinit();
         self.pipelines.deinit();
+        self.turns.deinit(self.allocator);
+        self.ran_kept.deinit(self.allocator);
+        self.due.deinit(self.allocator);
+        self.order.deinit(self.allocator);
         for ([_][]u8{ self.batch_buf, self.rec_buf, self.entry_buf, self.msg_buf, self.stored_buf }) |b| if (b.len > 0) self.allocator.free(b);
     }
 
@@ -501,6 +547,9 @@ pub const ProcessingHandler = struct {
             self.allocator.free(e.key_ptr.*);
         }
         self.pipelines.clearRetainingCapacity();
+        self.turns.clear();
+        self.ran_kept.clearRetainingCapacity();
+        self.late_shards = .empty;
         self.failed_jobs = 0;
         self.held_jobs = 0;
         self.runs_commits = std.math.maxInt(u64);
@@ -597,6 +646,7 @@ pub const ProcessingHandler = struct {
 
     fn freePipelineState(self: *ProcessingHandler, pipe: *PipelineState) void {
         pipe.carry.deinit(self.allocator);
+        if (pipe.kept.len > 0) self.allocator.free(pipe.kept);
         // Free operator chain
         for (pipe.operator_backings) |*backing| {
             backing.deinit(self.allocator);
@@ -1215,6 +1265,10 @@ pub const ProcessingHandler = struct {
                 w.print("waiting for memory, for {d} s", .{@divTrunc(self.nowMs() - pipe.stall_since_ms, 1000)}) catch {};
                 break;
             }
+            if (pipe.wait == .none and pipe.silent_since_ms != NEVER_MS) {
+                w.print("no answer from the shard that holds its source, for {d} s", .{@divTrunc(self.nowMs() - pipe.silent_since_ms, 1000)}) catch {};
+                break;
+            }
             if (pipe.wait == .none) continue;
             var wb: [160]u8 = undefined;
             w.writeAll(waitText(pipe.wait, &wb)) catch {};
@@ -1387,6 +1441,8 @@ pub const ProcessingHandler = struct {
             while (it.next()) |e| {
                 if (pipelineSource(e.key_ptr.*, job_id) == null) continue;
                 const key = e.key_ptr.*;
+                self.turns.left(e.value_ptr.ns);
+                if (!self.turns.records.contains(e.value_ptr.ns)) _ = self.ran_kept.remove(e.value_ptr.ns);
                 self.freePipelineState(e.value_ptr);
                 self.pipelines.removeByPtr(e.key_ptr);
                 self.allocator.free(key);
@@ -1479,7 +1535,18 @@ pub const ProcessingHandler = struct {
             self.allocator.free(ops);
             self.allocator.free(backings);
         }
+        // The run is made before its pipelines.
+        pipe_state.ns = if (self.runs.getPtr(jobOfKey(job_id))) |run| run.ns_id else .default;
+        pipe_state.run_num = self.turns.joined(self.allocator, pipe_state.ns) catch {
+            self.freePipelineState(&pipe_state);
+            self.allocator.free(job_id);
+            return false;
+        };
+        pipe_state.page_num = pipe_state.run_num;
+        // Behind those already waiting to probe a late shard.
+        pipe_state.read_sent_ms = self.nowMs();
         self.pipelines.put(job_id, pipe_state) catch {
+            self.turns.left(pipe_state.ns);
             self.freePipelineState(&pipe_state);
             self.allocator.free(job_id);
             return false;
@@ -1825,7 +1892,7 @@ pub const ProcessingHandler = struct {
         // A poll reads up to `batch_size` records, a page at a time:
         // while a page fills its batch, the next is read as soon as
         // that batch applies, not at the next poll.
-        const due = now_ms - pipe.last_poll_ms >= @as(i64, @intCast(pipe.src_poll_ms));
+        const due = pipe.kept.len > 0 or now_ms - pipe.last_poll_ms >= @as(i64, @intCast(pipe.src_poll_ms));
         // A waiting one looks again each tick, so its wait ends as soon
         // as it can.
         // Operators not rebuilt, and a source stream found older than the
@@ -1836,10 +1903,10 @@ pub const ProcessingHandler = struct {
         // Its batch in the log: nothing more until it applies.
         if (pipe.batch_term == raft.current_term and pipe.batch_index > raft.last_applied) return .skip;
         // A page asked of the shard owning its source: nothing until it
-        // comes, and its coming wakes the shard. One lost is asked again
-        // once READ_DEADLINE_MS passes, at the shard's next own wake: with
+        // comes, and its coming wakes the shard. One lost is given up once
+        // its deadline passes, at the shard's next own wake: with
         // the deadline at 5 s, at most 100 ms late, so it adds no deadline.
-        if (pipe.read_seq != 0 and now_ms - pipe.read_sent_ms < READ_DEADLINE_MS) return .skip;
+        if (pipe.read_seq != 0 and !pipe.readExpired(now_ms)) return .skip;
         return .ready;
     }
 
@@ -1855,15 +1922,15 @@ pub const ProcessingHandler = struct {
     /// It walks every pipeline, asking the waiting checks of each ready or
     /// not-due one, on every tick of a leading shard: O(pipelines) a tick,
     /// fine at today's job counts; many jobs would want it cached.
-    pub fn nextWork(self: *const ProcessingHandler, shard: *Shard, now_ms: i64) Next {
+    pub fn nextWork(self: *ProcessingHandler, shard: *Shard, now_ms: i64) Next {
         var next: Next = .{};
         const raft = shard.raft_node;
+        self.clearDue() catch return next;
         var it = self.pipelines.iterator();
         while (it.next()) |entry| {
             const key = entry.key_ptr.*;
             const pipe = entry.value_ptr;
-            const base = if (std.mem.indexOfScalar(u8, key, 0)) |nul| key[0..nul] else key;
-            const run = self.runs.getPtr(base) orelse continue;
+            const run = self.runs.getPtr(jobOfKey(key)) orelse continue;
             switch (gateOf(run, pipe, raft, now_ms)) {
                 .skip => {},
                 .not_due => {
@@ -1873,13 +1940,70 @@ pub const ProcessingHandler = struct {
                     next.deadline_ms = if (next.deadline_ms) |d| @min(d, at) else at;
                 },
                 .ready => if (self.waitOf(shard, run.ns_id, pipe) == .none) {
-                    next.due = true;
+                    const d: Due = .{ .key = key, .pipe = pipe, .owner = self.sourceOwner(shard, pipe) };
+                    // One that needs a page has work only if it can have a
+                    // place: due without one, it would keep the loop awake
+                    // until a place comes free.
+                    if (pipe.read_seq != 0 or !d.asks(shard.id)) next.due = true else self.due.appendAssumeCapacity(d);
                 },
             }
         }
+        if (!next.due and self.nextAsk() != null) next.due = true;
         return next;
     }
 
+    /// A kind of turn. Two, as a namespace whose pipelines here are always
+    /// busy would otherwise look just served whenever a place comes free.
+    const TurnKind = enum { run, page };
+    const Turns = turns_mod.Turns(TurnKind);
+
+    /// How much one tick's pipelines do together: about a tenth of what one
+    /// record may, so a tick is that record at most and a little more.
+    const TICK_WORK: u64 = record_memory.MAX_WORK / 10;
+
+    /// A pipeline that could use a turn. Good for the tick that found it:
+    /// it points at the pipeline, and one comes or goes in `reconcileAt`,
+    /// which a job's entry calls as it applies. So nothing may apply inside
+    /// a turn; a turn only proposes.
+    const Due = struct {
+        key: []const u8,
+        pipe: *PipelineState,
+        /// The shard that holds its source.
+        owner: u16,
+        /// It is done with places this tick: it had its try at one, or its
+        /// turn is to run.
+        asked: bool = false,
+
+        /// Whether its turn is to ask another shard for a page, not to run.
+        fn asks(d: *const Due, here: u16) bool {
+            return d.owner != here and d.pipe.kept.len == 0;
+        }
+    };
+
+    fn clearDue(self: *ProcessingHandler) Allocator.Error!void {
+        self.due.clearRetainingCapacity();
+        try self.due.ensureTotalCapacity(self.allocator, self.pipelines.count());
+        try self.order.ensureTotalCapacity(self.allocator, self.pipelines.count());
+        // One for each namespace here, at most (`ranTurn`).
+        try self.ran_kept.ensureTotalCapacity(self.allocator, @intCast(self.pipelines.count()));
+    }
+
+    /// The job a pipeline's key names (`pipelineSource`).
+    fn jobOfKey(key: []const u8) []const u8 {
+        return if (std.mem.indexOfScalar(u8, key, 0)) |nul| key[0..nul] else key;
+    }
+
+    fn sourceOwner(self: *const ProcessingHandler, shard: *const Shard, pipe: *const PipelineState) u16 {
+        return self.sinkOwner(shard, pipe.src_namespace, switch (pipe.source_kind) {
+            .stream => pipe.src_stream,
+            .ts => pipe.src_measurement,
+        });
+    }
+
+    /// One tick: every pipeline looked at, then the turns, the namespace that
+    /// has waited longest first (`turns`), until the tick's work is done; the
+    /// rest keep their places in line. Pages are asked for last, once those
+    /// kept have run and given their places back.
     pub fn tickPipelines(self: *ProcessingHandler, shard: *Shard) bool {
         var held = false;
         const now_ms = self.nowMs();
@@ -1888,17 +2012,15 @@ pub const ProcessingHandler = struct {
         var waiting_ns: usize = 0;
         defer self.noteWaitingNamespace(shard, waiting_ns);
         if (leads) self.reconcileAt(shard.raft_node.current_term);
+        self.tick_work = 0;
+        // Short of memory for a few dozen bytes a pipeline: the next tick.
+        self.clearDue() catch return false;
 
         var it = self.pipelines.iterator();
         while (it.next()) |entry| {
             const pipeline_key = entry.key_ptr.*;
             const pipe = entry.value_ptr;
-
-            // Resolve base job ID (strip multi-source suffix "\0idx" if present)
-            const base_job_id = if (std.mem.indexOfScalar(u8, pipeline_key, 0)) |nul_pos|
-                pipeline_key[0..nul_pos]
-            else
-                pipeline_key;
+            const base_job_id = jobOfKey(pipeline_key);
 
             // Only a running job's: a run exists only for one (`reconcileAt`).
             const run = self.runs.getPtr(base_job_id) orelse continue;
@@ -1910,6 +2032,7 @@ pub const ProcessingHandler = struct {
                 pipe.held_since_ms = NEVER_MS;
                 pipe.older_since_ms = NEVER_MS;
                 pipe.more = false;
+                self.endRead(pipe);
                 continue;
             }
             defer switch (pipe.wait) {
@@ -1917,6 +2040,9 @@ pub const ProcessingHandler = struct {
                 .halted => held = true,
                 else => {},
             };
+            // Asked in another term: its cursor may not be this one's.
+            if (pipe.hasPlace() and pipe.read_term != raft.current_term) self.dropRead(pipe);
+            if (pipe.readExpired(now_ms)) self.readTimedOut(pipe, self.sourceOwner(shard, pipe), now_ms);
 
             const poll_ms: i64 = @intCast(pipe.src_poll_ms);
             switch (gateOf(run, pipe, raft, now_ms)) {
@@ -1932,55 +2058,282 @@ pub const ProcessingHandler = struct {
                     pipe.last_poll_ms = now_ms;
                     self.reported = true;
                     self.noteWait(shard.metrics_registry, pipe, true);
+                    self.endRead(pipe);
                     continue;
                 };
                 pipe.ops_term = raft.current_term;
             }
             self.loadCursor(shard, run.ns_id, pipeline_key, pipe);
-            pipe.wait = self.waitOf(shard, run.ns_id, pipe);
-            if (pipe.wait != .none) {
-                self.reported = true;
-                // Counted once a poll; a poll it was partway through goes
-                // on once the wait ends.
-                self.noteWait(shard.metrics_registry, pipe, now_ms - pipe.wait_counted_ms >= poll_ms);
-                continue;
-            }
-            pipe.held_since_ms = NEVER_MS;
-            if (!pipe.more) {
-                pipe.last_poll_ms = now_ms;
-                pipe.poll_left = pipe.batch_size;
-            }
-            pipe.more = false;
+            if (!self.mayWrite(shard, run.ns_id, pipe, now_ms - pipe.wait_counted_ms >= poll_ms)) continue;
+            self.due.appendAssumeCapacity(.{ .key = pipeline_key, .pipe = pipe, .owner = self.sourceOwner(shard, pipe) });
+        }
 
-            // Time the tick, but only record latency/throughput for *productive*
-            // ticks (those that actually read records) so idle polls don't skew
-            // the averages toward zero.
-            const before = pipe.records_in;
-            const t0 = @import("stdx").time.nanoTimestamp();
-            self.ticking_job = base_job_id;
-            defer self.ticking_job = "";
-            // The one page of `PAGES_PER_TICK`: its batch, once proposed,
-            // gates the next until it applies. This assert is only a
-            // tripwire for whoever changes the constant; the behaviour is
-            // checked by the Shard test "two jobs reading long sources on
-            // one shard each read a page every tick".
-            comptime std.debug.assert(PAGES_PER_TICK == 1);
-            switch (pipe.source_kind) {
-                .ts => self.tickTsSource(pipeline_key, pipe, shard, run.ns_id),
-                .stream => self.tickStreamSource(pipeline_key, pipe, shard, run.ns_id),
-            }
-            const processed = pipe.records_in - before;
-            if (processed > 0) {
-                if (shard.metrics_registry) |m| m.processing.recordProcessed(processed);
-                const dur: u64 = @intCast(@max(@as(i128, 0), @import("stdx").time.nanoTimestamp() - t0));
-                pipe.last_read_count = @intCast(@min(processed, std.math.maxInt(u32)));
-                pipe.tick_ns_last = dur;
-                pipe.tick_ns_max = @max(pipe.tick_ns_max, dur);
-                pipe.tick_ns_sum += dur;
-                pipe.tick_count += 1;
-            }
+        var line = self.runLine(shard.id);
+        const logged = raft.log.lastIndex();
+        // Looked at before each, so a pipeline kept out is as it was: its
+        // poll's clock and count untouched.
+        while (self.tick_work < self.tick_limit) {
+            const d = &self.due.items[line.next() orelse break];
+            // The batches of those before it may have filled what it needs;
+            // while there are none, it is as it was found above.
+            if (raft.log.lastIndex() != logged and !self.mayWrite(shard, d.pipe.ns, d.pipe, false)) continue;
+            const kept = d.pipe.kept.len > 0;
+            self.runTurn(shard, d, now_ms);
+            // Had, whatever it found: one with an empty source goes to the
+            // back too.
+            self.ranTurn(d.pipe, kept);
+            line.took();
+        }
+
+        while (self.nextAsk()) |d| {
+            d.asked = true;
+            self.askTurn(shard, d, now_ms);
         }
         return held;
+    }
+
+    /// The turns to run, of those in `due`. A namespace's own go in turn to
+    /// its pages kept and to its other pipelines, each oldest first. In one
+    /// line, a page would hold its place until every busy pipeline of its
+    /// namespace had run, and with it another namespace's page; with pages
+    /// always first, those pipelines might never run.
+    fn runLine(self: *ProcessingHandler, here: u16) turns_mod.Rounds {
+        const due = self.due.items;
+        const all = self.order.allocatedSlice();
+        var n: usize = 0;
+        for (due, 0..) |*d, i| if (!d.asks(here)) {
+            // One whose page runs now isn't in line for the next as well.
+            d.asked = true;
+            all[n] = .{ .ns = d.pipe.ns, .num = d.pipe.run_num, .at = @intCast(i) };
+            n += 1;
+        };
+        const items = all[0..n];
+        std.mem.sortUnstable(turns_mod.Item, items, due, struct {
+            fn lessThan(in: []const Due, a: turns_mod.Item, b: turns_mod.Item) bool {
+                if (a.ns != b.ns) return a.ns.int() < b.ns.int();
+                const a_kept = in[a.at].pipe.kept.len > 0;
+                if (a_kept != (in[b.at].pipe.kept.len > 0)) return a_kept;
+                return a.num < b.num;
+            }
+        }.lessThan);
+        // Numbered for this tick by the place each has in its namespace's
+        // line: pages at the even ones and the rest at the odd, or the other
+        // way about if a page had the last turn.
+        var kept: u64 = 0;
+        var rest: u64 = 0;
+        for (items, 0..) |*item, i| {
+            if (i == 0 or item.ns != items[i - 1].ns) {
+                kept = 0;
+                rest = 0;
+            }
+            const after_page = self.ran_kept.contains(item.ns);
+            if (due[item.at].pipe.kept.len > 0) {
+                item.num = 2 * kept + @intFromBool(after_page);
+                kept += 1;
+            } else {
+                item.num = 2 * rest + @intFromBool(!after_page);
+                rest += 1;
+            }
+        }
+        return self.turns.rounds(.run, items);
+    }
+
+    /// `pipe` had its turn to run: `kept`, on the page it kept.
+    fn ranTurn(self: *ProcessingHandler, pipe: *PipelineState, kept: bool) void {
+        pipe.run_num = self.turns.turnTook(pipe.ns, .run);
+        if (kept) self.ran_kept.putAssumeCapacity(pipe.ns, {}) else _ = self.ran_kept.remove(pipe.ns);
+    }
+
+    /// Whether `pipe` can write now, what it waits for noted if not. The page
+    /// kept for one that waits goes, so its place isn't held by a pipeline
+    /// that can't use it: two full sinks could otherwise hold every place.
+    /// Asked for again, from the same cursor, once the wait ends.
+    fn mayWrite(self: *ProcessingHandler, shard: *Shard, ns: NamespaceId, pipe: *PipelineState, count: bool) bool {
+        pipe.wait = self.waitOf(shard, ns, pipe);
+        if (pipe.wait == .none) {
+            pipe.held_since_ms = NEVER_MS;
+            return true;
+        }
+        self.reported = true;
+        // Counted once a poll; a poll it was partway through goes
+        // on once the wait ends.
+        self.noteWait(shard.metrics_registry, pipe, count);
+        if (pipe.kept.len > 0) self.dropRead(pipe);
+        return false;
+    }
+
+    /// The next of `due` to have a place for a page, or null: none is free,
+    /// or none that waits may have one.
+    ///
+    /// Late shards are probed one read at a time for them all: with one each,
+    /// two that never answer would hold a small node's two places for good.
+    /// The probe is its shard's, not its namespace's, whose other pipelines
+    /// have done nothing to lose a place by it.
+    fn nextAsk(self: *ProcessingHandler) ?*Due {
+        const line = self.due.items;
+        // Before the walk below: where every source is read here, as with
+        // one shard, none ever asks, and it would be made each tick.
+        for (line) |*d| {
+            if (!d.asked and !d.pipe.hasPlace()) break;
+        } else return null;
+        const places = self.page_places;
+        var used: usize = 0;
+        var probing = false;
+        var holders: [HOLDERS]NamespaceId = undefined;
+        var n_holders: usize = 0;
+        var it = self.pipelines.valueIterator();
+        // Counted, not kept: a pipeline can end in many ways, and none can
+        // forget to give its place back.
+        while (it.next()) |p| if (p.hasPlace()) {
+            used += 1;
+            if (p.read_probe) {
+                probing = true;
+            } else if (n_holders < holders.len) {
+                holders[n_holders] = p.ns;
+                n_holders += 1;
+            }
+        };
+        if (used >= places) return null;
+
+        var probe: ?*Due = null;
+        var first: ?NamespaceId = null;
+        var several = false;
+        for (line) |*d| {
+            if (d.asked or d.pipe.hasPlace()) continue;
+            if (self.late_shards.isSet(d.owner)) {
+                if (probe == null or d.pipe.read_sent_ms < probe.?.pipe.read_sent_ms) probe = d;
+            } else if (first == null) {
+                first = d.pipe.ns;
+            } else if (first.? != d.pipe.ns) several = true;
+        }
+        if (!probing) if (probe) |d| return d;
+
+        const items = self.order.allocatedSlice();
+        // While another namespace waits, one has half of them at most; but
+        // where all that wait have half, the odd place is no use empty.
+        for ([_]usize{ if (several) @max(places / 2, 1) else places, places }) |most| {
+            var n: usize = 0;
+            for (line, 0..) |*d, i| {
+                if (d.asked or d.pipe.hasPlace() or self.late_shards.isSet(d.owner)) continue;
+                if (std.mem.countScalar(NamespaceId, holders[0..n_holders], d.pipe.ns) >= most) continue;
+                items[n] = .{ .ns = d.pipe.ns, .num = d.pipe.page_num, .at = @intCast(i) };
+                n += 1;
+            }
+            if (self.turns.lowest(.page, items[0..n])) |i| return &line[i];
+        }
+        return null;
+    }
+
+    /// More than the places any node has.
+    const HOLDERS = 16;
+
+    /// `d`'s turn at the shard's thread: the page kept for it, or one read
+    /// here.
+    fn runTurn(self: *ProcessingHandler, shard: *Shard, d: *const Due, now_ms: i64) void {
+        const pipe = d.pipe;
+        // Time the turn, but only record latency/throughput for *productive*
+        // ones (those that actually read records) so idle polls don't skew
+        // the averages toward zero.
+        const before = pipe.records_in;
+        const t0 = @import("stdx").time.nanoTimestamp();
+        self.ticking_job = jobOfKey(d.key);
+        defer self.ticking_job = "";
+        // An empty read is a step too.
+        self.tick_work +|= record_memory.STEP;
+        // The one page of `PAGES_PER_TICK`: its batch, once proposed,
+        // gates the next until it applies. This assert is only a
+        // tripwire for whoever changes the constant; the behaviour is
+        // checked by the Shard test "two jobs reading long sources on
+        // one shard each read a page every tick".
+        comptime std.debug.assert(PAGES_PER_TICK == 1);
+        if (pipe.kept.len > 0) self.runKeptPage(shard, d) else {
+            startPoll(pipe, now_ms);
+            switch (pipe.source_kind) {
+                .ts => self.tickTsSource(d.key, pipe, shard, pipe.ns),
+                .stream => self.tickStreamSource(d.key, pipe, shard, pipe.ns),
+            }
+        }
+        const processed = pipe.records_in - before;
+        if (processed > 0) {
+            if (shard.metrics_registry) |m| m.processing.recordProcessed(processed);
+            const dur: u64 = @intCast(@max(@as(i128, 0), @import("stdx").time.nanoTimestamp() - t0));
+            pipe.last_read_count = @intCast(@min(processed, std.math.maxInt(u32)));
+            pipe.tick_ns_last = dur;
+            pipe.tick_ns_max = @max(pipe.tick_ns_max, dur);
+            pipe.tick_ns_sum += dur;
+            pipe.tick_count += 1;
+        }
+    }
+
+    /// A page is about to be read: the next of its poll, or a new poll's
+    /// first.
+    fn startPoll(pipe: *PipelineState, now_ms: i64) void {
+        if (!pipe.more) {
+            pipe.last_poll_ms = now_ms;
+            pipe.poll_left = pipe.batch_size;
+        }
+        pipe.more = false;
+        pipe.page_limit = @min(pipe.poll_left, switch (pipe.source_kind) {
+            .ts => source_page.TS_PAGE_POINTS,
+            .stream => channels_mod.MAX_SENDS,
+        });
+    }
+
+    /// `d` has a place: its page asked for.
+    fn askTurn(self: *ProcessingHandler, shard: *Shard, d: *const Due, now_ms: i64) void {
+        const pipe = d.pipe;
+        startPoll(pipe, now_ms);
+        if (!self.askSource(d.key, pipe, shard, d.owner, pipe.page_limit)) {
+            // That shard's inbox is full, or no memory: soon again, whatever
+            // the poll interval, but not every tick. So for all that would
+            // ask it, or a thousand would each try and look through them all.
+            pipe.more = true;
+            for (self.due.items) |*o| if (o.owner == d.owner and o.asks(shard.id) and !o.pipe.hasPlace()) {
+                o.asked = true;
+                o.pipe.stalled_ms = now_ms;
+                o.pipe.stall_wait_ms = @max(o.pipe.stall_wait_ms, MEMORY_STALL_MS);
+            };
+            return;
+        }
+        self.tookPlace(pipe, d.owner);
+    }
+
+    fn tookPlace(self: *ProcessingHandler, pipe: *PipelineState, owner: u16) void {
+        pipe.read_probe = self.late_shards.isSet(owner);
+        if (!pipe.read_probe) pipe.page_num = self.turns.turnTook(pipe.ns, .page);
+    }
+
+    /// The pipeline's read, or the page it brought, is over: its place is
+    /// free, and a page still to come finds no read to answer.
+    fn endRead(self: *ProcessingHandler, pipe: *PipelineState) void {
+        if (pipe.kept.len > 0) self.allocator.free(pipe.kept);
+        pipe.kept = &.{};
+        pipe.read_seq = 0;
+        pipe.read_probe = false;
+    }
+
+    /// The read given up before its page was run: asked for again as soon as
+    /// the pipeline may, from the same cursor, not at its next poll.
+    fn dropRead(self: *ProcessingHandler, pipe: *PipelineState) void {
+        self.endRead(pipe);
+        pipe.more = true;
+    }
+
+    /// No page by its deadline: the shard is late, and the poll goes on with
+    /// its next read.
+    fn readTimedOut(self: *ProcessingHandler, pipe: *PipelineState, owner: u16, now_ms: i64) void {
+        self.late_shards.set(owner);
+        self.dropRead(pipe);
+        if (pipe.silent_since_ms == NEVER_MS) pipe.silent_since_ms = now_ms;
+    }
+
+    /// The pipeline's read is answered. Any answer says the shard isn't
+    /// silent; only one in time says it isn't late, or one that always takes
+    /// a little too long would slow everybody again.
+    fn answered(self: *ProcessingHandler, pipe: *PipelineState, owner: u16, now_ms: i64) void {
+        pipe.silent_since_ms = NEVER_MS;
+        if (now_ms - pipe.read_sent_ms < READ_DEADLINE_MS) self.late_shards.unset(owner);
+        pipe.read_seq = 0;
     }
 
     /// This node no longer runs its pipelines (it stopped leading, or its
@@ -2163,17 +2516,13 @@ pub const ProcessingHandler = struct {
     /// It reads in time order, so a point written with a time behind its
     /// cursor (late, or from a writer whose clock lags) is never read.
     fn tickTsSource(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, job_ns: NamespaceId) void {
-        const limit = @min(pipe.poll_left, source_page.TS_PAGE_POINTS);
-        pipe.page_limit = limit;
-        const owner = self.sinkOwner(shard, pipe.src_namespace, pipe.src_measurement);
-        if (owner != shard.id) return self.askSource(pipeline_key, pipe, shard, owner, limit);
         var points: [source_page.TS_PAGE_POINTS]TsPoint = undefined;
         const ns = shard.namespaceId(pipe.src_namespace);
         const now = self.mono_ms();
         const f = shard.ts_handler.ts.fieldRecord(ns, pipe.src_measurement, pipe.src_field);
         pipe.noteWrites(if (f) |v| v.writes else null, now);
         if (pipe.lateEdge()) |e| pipe.late_points = if (f) |v| v.late[e] else 0;
-        const n = source_page.readTsPage(shard.ts_handler.ts, ns, pipe.src_measurement, pipe.src_field, pipe.src_tag_hash, pipe.ts_cursor, throughFor(f, pipe.holdBackNs(now)), limit, &points) catch return self.noteMemoryStall(pipe, "its next points");
+        const n = source_page.readTsPage(shard.ts_handler.ts, ns, pipe.src_measurement, pipe.src_field, pipe.src_tag_hash, pipe.ts_cursor, throughFor(f, pipe.holdBackNs(now)), pipe.page_limit, &points) catch return self.noteMemoryStall(pipe, "its next points");
         self.processTsPage(pipeline_key, pipe, shard, job_ns, points[0..n]);
     }
 
@@ -2192,7 +2541,14 @@ pub const ProcessingHandler = struct {
         mem.init(self.chain_backing orelse shard.allocator, self.record_limits);
         defer mem.deinit();
         if (points.len == 0) pipe.passStall();
-        for (points) |pt| {
+        self.tick_work +|= record_memory.STEP * points.len;
+        var stopped = false;
+        for (points, 0..) |pt, i| {
+            // The tick's work is done: the rest is read again next tick.
+            if (i > 0 and self.tick_work >= self.tick_limit) {
+                stopped = true;
+                break;
+            }
             mem.begin();
             // Format TS point as JSON record. Short of memory, the batch
             // stops here, the point still ahead of the cursor.
@@ -2220,20 +2576,16 @@ pub const ProcessingHandler = struct {
             taken += 1;
             if (ended == .carried) break;
         }
-        self.notePage(pipe, batch, taken, points.len > 0 and points.len >= pipe.page_limit);
+        self.notePage(pipe, batch, taken, stopped or (points.len > 0 and points.len >= pipe.page_limit));
         self.proposeBatch(shard, job_ns, pipeline_key, pipe, batch, to orelse readAt(pipe));
     }
 
     /// Tick a stream source pipeline: read payloads from stream, apply operators, write to sink.
     fn tickStreamSource(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, job_ns: NamespaceId) void {
-        const limit = @min(pipe.poll_left, channels_mod.MAX_SENDS);
-        pipe.page_limit = limit;
-        const owner = self.sinkOwner(shard, pipe.src_namespace, pipe.src_stream);
-        if (owner != shard.id) return self.askSource(pipeline_key, pipe, shard, owner, limit);
         if (shard.stream_handler.madeAt(shard.namespaceId(pipe.src_namespace), pipe.src_stream)) |made|
             if (self.meetStream(shard, pipe, made) == .older) return self.olderStream(shard, pipe, shard.id);
         const cursor = StreamID{ .timestamp_ms = pipe.stream_cursor_ts, .sequence = pipe.stream_cursor_seq };
-        const result = shard.stream_handler.readPayloadsForStream(pipe.src_stream, pipe.src_namespace, cursor, limit);
+        const result = shard.stream_handler.readPayloadsForStream(pipe.src_stream, pipe.src_namespace, cursor, pipe.page_limit);
         defer result.deinit(shard.stream_handler.allocator);
         if (result.short == .memory) return self.noteMemoryStall(pipe, "its next records");
         self.processStreamPage(pipeline_key, pipe, shard, job_ns, result.payloads, result.ids, result.last_id, result.more, result.short == .disk);
@@ -2255,7 +2607,16 @@ pub const ProcessingHandler = struct {
         var all = true;
         // Nothing left to be short of memory for.
         if (payloads.len == 0 and !on_disk) pipe.passStall();
-        for (payloads, ids) |payload, id| {
+        for (payloads) |p| self.tick_work +|= record_memory.STEP + p.len;
+        var stopped = false;
+        for (payloads, ids, 0..) |payload, id, i| {
+            // The tick's work is done: the rest is read again next tick, so
+            // the cursor stays at the last record taken.
+            if (i > 0 and self.tick_work >= self.tick_limit) {
+                all = false;
+                stopped = true;
+                break;
+            }
             mem.begin();
             var ab: [48]u8 = undefined;
             const at = std.fmt.bufPrint(&ab, "record {d}-{d}", .{ id.timestamp_ms, id.sequence }) catch "a record";
@@ -2284,7 +2645,7 @@ pub const ProcessingHandler = struct {
             pipe.stream_cursor_ts = last_id.timestamp_ms;
             pipe.stream_cursor_seq = last_id.sequence;
         }
-        self.notePage(pipe, batch, taken, source_more);
+        self.notePage(pipe, batch, taken, stopped or source_more);
         self.proposeBatch(shard, job_ns, pipeline_key, pipe, batch, to orelse readAt(pipe));
     }
 
@@ -2312,17 +2673,19 @@ pub const ProcessingHandler = struct {
     }
 
     /// Most a read of another shard's source waits for its page before it
-    /// is asked again: the answer may have found an inbox full.
+    /// is asked again: the answer may have found an inbox full. A probe of a
+    /// shard that is late waits longer: one that always takes a little over
+    /// the deadline would otherwise never give its pipelines a page.
     const READ_DEADLINE_MS: i64 = 5_000;
+    const PROBE_DEADLINE_MS: i64 = 10_000;
 
     /// A source another shard owns: ask that shard for a page from the
-    /// cursor, at most one at a time. The page is processed when it comes
-    /// (`takeSourcePage`); until then the pipeline reads nothing more.
-    fn askSource(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, owner: u16, limit: usize) void {
+    /// cursor, at most one at a time. The page is kept when it comes
+    /// (`takeSourcePage`) and run at the pipeline's turn; until then it reads
+    /// nothing more. False when it couldn't be asked.
+    fn askSource(self: *ProcessingHandler, pipeline_key: []const u8, pipe: *PipelineState, shard: *Shard, owner: u16, limit: usize) bool {
         const raft = shard.raft_node;
-        if (raft.role != .leader) return;
-        const now = self.nowMs();
-        if (pipe.read_seq != 0 and now - pipe.read_sent_ms < READ_DEADLINE_MS) return;
+        std.debug.assert(!pipe.hasPlace());
         const kind: source_page.Kind = switch (pipe.source_kind) {
             .stream => .stream,
             .ts => .ts,
@@ -2347,16 +2710,16 @@ pub const ProcessingHandler = struct {
             .limit = @intCast(limit),
             .behind_ns = if (kind == .ts) @as(u64, pipe.lateness_ms) * std.time.ns_per_ms else 0,
             .idle_at = if (kind == .ts) pipe.idleAt(self.mono_ms()) else 0,
-        }).encode(shard.allocator) orelse return;
+        }).encode(shard.allocator) orelse return false;
         if (!shard.peer_mailboxes.?[owner].inbox.send(.{ .tag = .source_read, .src_shard = @intCast(shard.id), .payload_len = @intCast(bytes.len), .payload_ptr = bytes.ptr })) {
-            // A full inbox: asked again next tick.
             shard.allocator.free(bytes);
-            return;
+            return false;
         }
         pipe.next_read_seq = seq;
         pipe.read_seq = seq;
         pipe.read_term = raft.current_term;
-        pipe.read_sent_ms = now;
+        pipe.read_sent_ms = self.nowMs();
+        return true;
     }
 
     /// Another shard's pipeline or stream trigger asks for a page of a
@@ -2434,61 +2797,70 @@ pub const ProcessingHandler = struct {
         }
     }
 
-    /// A page another shard sent for a pipeline here. Processed only if it
-    /// answers that pipeline's read in flight, this node still leads in the
-    /// term it asked in, the job runs, the pipeline may write, and its
-    /// cursor is still where the read began; dropped otherwise. The caller
-    /// frees the bytes.
+    /// A page another shard sent for a pipeline here: kept for that
+    /// pipeline's turn if it answers its read in flight, dropped otherwise.
+    /// Run as it came, pages would take the thread ahead of every pipeline
+    /// that reads here. The caller frees the bytes.
     pub fn takeSourcePage(self: *ProcessingHandler, shard: *Shard, bytes: []const u8) void {
         const page = source_page.Page.decode(bytes) orelse return;
         const entry = self.pipelines.getEntry(page.key) orelse return;
-        const pipeline_key = entry.key_ptr.*;
         const pipe = entry.value_ptr;
         if (pipe.read_seq != page.seq or pipe.read_term != page.term) return;
-        pipe.read_seq = 0;
-        // The owner read nothing: the cursor stays, and the next tick asks
+        const now = self.nowMs();
+        const owner = self.sourceOwner(shard, pipe);
+        // Too late, though no tick has said so yet.
+        if (pipe.readExpired(now)) return self.readTimedOut(pipe, owner, now);
+        self.answered(pipe, owner, now);
+        // The owner read nothing: the cursor stays, and the next poll asks
         // again from it.
-        const base_job_id = if (std.mem.indexOfScalar(u8, pipeline_key, 0)) |nul| pipeline_key[0..nul] else pipeline_key;
-        self.ticking_job = base_job_id;
+        if (page.status != .ok and page.status != .no_memory) return self.endRead(pipe);
+        if (page.status == .ok) {
+            pipe.kept = self.allocator.dupe(u8, bytes) catch &.{};
+            if (pipe.kept.len > 0) return;
+        }
+        // No memory for it, there or here.
+        self.endRead(pipe);
+        self.ticking_job = jobOfKey(entry.key_ptr.*);
         defer self.ticking_job = "";
-        if (page.status == .no_memory) return self.noteMemoryStall(pipe, "its next page");
-        if (page.status != .ok) return;
-        const raft = shard.raft_node;
-        if (raft.role != .leader or raft.current_term != page.term) return;
-        const run = self.runs.getPtr(base_job_id) orelse return;
-        if (run.held or run.failure_owned.len > 0) return;
-        const ns = run.ns_id;
-        if (pipe.batch_term == raft.current_term and pipe.batch_index > raft.last_applied) return;
+        self.shortForPage(pipe);
+    }
+
+    /// The page kept for `d`, at its turn, and its place free after, whatever
+    /// became of it. This node leads in the term it was asked in and the
+    /// pipeline may write, as the tick found; the page is dropped if the
+    /// cursor isn't where its read began any more.
+    fn runKeptPage(self: *ProcessingHandler, shard: *Shard, d: *const Due) void {
+        const pipeline_key = d.key;
+        const pipe = d.pipe;
+        const ns = pipe.ns;
+        defer self.endRead(pipe);
+        const page = source_page.Page.decode(pipe.kept) orelse return;
         // A batch applied since the read was asked moved the cursor: read
         // again from there.
-        self.loadCursor(shard, ns, pipeline_key, pipe);
         const read = readAt(pipe);
-        if (read.a != page.from_a or read.b != page.from_b) return;
-        // As a tick checks before it reads. Asked again next tick, from
-        // the same cursor.
-        pipe.wait = self.waitOf(shard, ns, pipe);
-        if (pipe.wait != .none) {
-            self.reported = true;
+        if (read.a != page.from_a or read.b != page.from_b) {
+            pipe.more = true;
             return;
         }
-
-        const before = pipe.records_in;
         switch (pipe.source_kind) {
             .stream => {
                 if (page.kind != .stream) return;
                 switch (self.meetStream(shard, pipe, page.made_ns)) {
                     .same => {},
                     // Read in a stream made since: asked again, from its start.
-                    .rewound => return,
+                    .rewound => {
+                        pipe.more = true;
+                        return;
+                    },
                     // From a copy that hasn't applied the remake: asked again.
-                    .older => return self.olderStream(shard, pipe, self.sinkOwner(shard, pipe.src_namespace, pipe.src_stream)),
+                    .older => return self.olderStream(shard, pipe, d.owner),
                 }
-                const recs = shard.allocator.alloc(source_page.Page.Record, page.count) catch return;
+                const recs = shard.allocator.alloc(source_page.Page.Record, page.count) catch return self.shortForPage(pipe);
                 defer shard.allocator.free(recs);
                 const got = page.records(recs) orelse return;
-                const payloads = shard.allocator.alloc([]const u8, got.len) catch return;
+                const payloads = shard.allocator.alloc([]const u8, got.len) catch return self.shortForPage(pipe);
                 defer shard.allocator.free(payloads);
-                const ids = shard.allocator.alloc(StreamID, got.len) catch return;
+                const ids = shard.allocator.alloc(StreamID, got.len) catch return self.shortForPage(pipe);
                 defer shard.allocator.free(ids);
                 for (got, payloads, ids) |rec, *p, *id| {
                     p.* = rec.payload;
@@ -2505,8 +2877,12 @@ pub const ProcessingHandler = struct {
                 self.processTsPage(pipeline_key, pipe, shard, ns, got);
             },
         }
-        const processed = pipe.records_in - before;
-        if (processed > 0) if (shard.metrics_registry) |m| m.processing.recordProcessed(processed);
+    }
+
+    /// No memory to read the page kept: asked for again after a wait.
+    fn shortForPage(self: *ProcessingHandler, pipe: *PipelineState) void {
+        pipe.more = true;
+        self.noteMemoryStall(pipe, "its next page");
     }
 
     /// At most this often a pipeline logs a cursor move with no writes: records
@@ -2654,6 +3030,8 @@ pub const ProcessingHandler = struct {
     /// it is kept or skipped, not each time it is tried.
     fn runRecord(self: *ProcessingHandler, batch: *Batch, pipe: *PipelineState, shard: *Shard, mem: *RecordMemory, at: []const u8, in: Input) Ended {
         const metrics = shard.metrics_registry;
+        // Whatever becomes of it.
+        defer self.tick_work +|= mem.meter.work;
         batch.beginRecord();
         var skips: Skips = .{};
         const ended: Ended = self.takeRecord(batch, pipe, shard, mem, in, &skips) catch |err| switch (err) {
@@ -2844,7 +3222,7 @@ pub const ProcessingHandler = struct {
     /// an operator skips is counted in `skips`. One that needs more than
     /// `mem` gives a record is `RecordTooLarge`; `OutOfMemory` is the node's
     /// own shortage.
-    fn applyOperatorChain(operators: []Operator, value: []const u8, event_time_ms: i64, mem: *RecordMemory, skips: *Skips) !?[]const ProcessingRecord {
+    pub fn applyOperatorChain(operators: []Operator, value: []const u8, event_time_ms: i64, mem: *RecordMemory, skips: *Skips) !?[]const ProcessingRecord {
         if (operators.len == 0) return null;
         var metrics = OperatorMetrics{};
         var ctx = OperatorContext{
@@ -4849,6 +5227,192 @@ test "ProcessingHandler: waits, stalls and warnings are timed on the pipelines' 
     run.drop_warn_ms = ProcessingHandler.NEVER_MS;
     t.h.noteSinkDrops(null, 1, "stream sink 'out': refused");
     try std.testing.expectEqual(@as(i64, 500), run.drop_warn_ms);
+}
+
+/// Pipelines that all read from other shards and always want another page,
+/// and those shards' answers, on a clock of the test's.
+const PageLine = struct {
+    h: ProcessingHandler,
+    at: std.ArrayListUnmanaged(One) = .empty,
+    now: i64 = 1_000,
+
+    const One = struct {
+        pipe: *ProcessingHandler.PipelineState,
+        owner: u16,
+        /// How long its shard takes to answer; null: never.
+        takes_ms: ?i64,
+        pages: u32 = 0,
+        last_ms: i64 = 1_000,
+        longest_ms: i64 = 0,
+        /// Its last batch is in the log, not applied: it wants no turn.
+        logged: bool = false,
+    };
+
+    fn init(places: u8) !PageLine {
+        var l: PageLine = .{ .h = ProcessingHandler.init(std.testing.allocator) };
+        l.h.page_places = places;
+        // Pointers into it are kept: it must not grow.
+        try l.h.pipelines.ensureTotalCapacity(1_100);
+        return l;
+    }
+
+    fn deinit(l: *PageLine) void {
+        l.at.deinit(std.testing.allocator);
+        l.h.deinit();
+    }
+
+    fn add(l: *PageLine, ns: u32, owner: u16, takes_ms: ?i64) !usize {
+        const gpa = std.testing.allocator;
+        const src = definition.SourceSpec{ .name = "src", .stream = "in", .namespace = "default", .batch_size = 100 };
+        var pipe = try ProcessingHandler.makePipeState(gpa, &src, &.{}, 0);
+        pipe.ns = .of(ns);
+        pipe.page_num = try l.h.turns.joined(gpa, pipe.ns);
+        pipe.run_num = pipe.page_num;
+        const key = try std.fmt.allocPrint(gpa, "p{d}", .{l.at.items.len});
+        l.h.pipelines.putAssumeCapacity(key, pipe);
+        try l.at.append(gpa, .{ .pipe = l.h.pipelines.getPtr(key).?, .owner = owner, .takes_ms = takes_ms });
+        return l.at.items.len - 1;
+    }
+
+    /// 100 ms: what came is run at once, what timed out is given up, and the
+    /// free places are given out.
+    fn step(l: *PageLine) !void {
+        const h = &l.h;
+        l.now += 100;
+        try h.clearDue();
+        for (l.at.items) |*o| {
+            if (o.pipe.read_seq != 0) {
+                if (o.takes_ms != null and l.now - o.pipe.read_sent_ms >= o.takes_ms.? and !o.pipe.readExpired(l.now)) {
+                    h.answered(o.pipe, o.owner, l.now);
+                    h.endRead(o.pipe);
+                    o.pages += 1;
+                    o.longest_ms = @max(o.longest_ms, l.now - o.last_ms);
+                    o.last_ms = l.now;
+                } else if (o.pipe.readExpired(l.now)) h.readTimedOut(o.pipe, o.owner, l.now);
+            }
+            if (o.pipe.read_seq == 0) h.due.appendAssumeCapacity(.{ .key = "", .pipe = o.pipe, .owner = o.owner });
+        }
+        while (h.nextAsk()) |d| {
+            d.asked = true;
+            d.pipe.read_seq = 1;
+            d.pipe.read_sent_ms = l.now;
+            h.tookPlace(d.pipe, d.owner);
+        }
+        try l.placesHold();
+    }
+
+    /// 10 ms, in which one pipeline runs: a page kept waits for its turn, and
+    /// a pipeline that ran sits the next tick out. One owned by shard 0 reads
+    /// here.
+    fn turn(l: *PageLine) !void {
+        const h = &l.h;
+        l.now += 10;
+        try h.clearDue();
+        for (l.at.items) |*o| {
+            if (o.pipe.read_seq != 0 and l.now - o.pipe.read_sent_ms >= o.takes_ms.?) {
+                h.answered(o.pipe, o.owner, l.now);
+                o.pipe.kept = try h.allocator.dupe(u8, "page");
+            }
+            const logged = o.logged;
+            o.logged = false;
+            if (o.pipe.read_seq == 0 and !logged) h.due.appendAssumeCapacity(.{ .key = "", .pipe = o.pipe, .owner = o.owner });
+        }
+        var line = h.runLine(0);
+        if (line.next()) |i| {
+            const pipe = h.due.items[i].pipe;
+            for (l.at.items) |*o| if (o.pipe == pipe) {
+                h.ranTurn(pipe, pipe.kept.len > 0);
+                h.endRead(pipe);
+                o.logged = true;
+                o.pages += 1;
+                o.longest_ms = @max(o.longest_ms, l.now - o.last_ms);
+                o.last_ms = l.now;
+            };
+        }
+        while (h.nextAsk()) |d| {
+            d.asked = true;
+            d.pipe.read_seq = 1;
+            d.pipe.read_sent_ms = l.now;
+            h.tookPlace(d.pipe, d.owner);
+        }
+        try l.placesHold();
+    }
+
+    fn placesHold(l: *PageLine) !void {
+        const h = &l.h;
+        var used: usize = 0;
+        for (l.at.items) |o| used += @intFromBool(o.pipe.hasPlace());
+        try std.testing.expect(used <= h.page_places);
+    }
+};
+
+test "ProcessingHandler: a shard that never answers and one that is always late hold up neither each other nor their namespace's other pipelines" {
+    var l = try PageLine.init(2);
+    defer l.deinit();
+    for (0..3) |_| _ = try l.add(1, 1, null);
+    const slow = try l.add(1, 2, 6_000);
+    const well = try l.add(1, 3, 100);
+    for (0..6_000) |_| try l.step();
+    // One probe at a time: ten seconds for each silent pipeline, six for the
+    // slow one, so a page for it every 36 s.
+    try std.testing.expect(l.at.items[slow].pages >= 14);
+    try std.testing.expect(l.h.late_shards.isSet(2));
+    // The first reads take both places until they time out; after that one
+    // place is never a probe's.
+    try std.testing.expect(l.at.items[well].longest_ms <= 16_000);
+    try std.testing.expect(l.at.items[well].pages > 2_000);
+    // Answering in time ends it.
+    l.at.items[slow].takes_ms = 100;
+    for (0..500) |_| try l.step();
+    try std.testing.expect(!l.h.late_shards.isSet(2));
+}
+
+test "ProcessingHandler: how many pipelines a namespace has doesn't lengthen another's wait for a page, and alone it may have every place" {
+    var l = try PageLine.init(4);
+    defer l.deinit();
+    for (0..1_000) |_| _ = try l.add(1, 1, 200);
+    for (0..10) |_| try l.step();
+    var used: usize = 0;
+    for (l.at.items) |o| used += @intFromBool(o.pipe.hasPlace());
+    try std.testing.expectEqual(@as(usize, 4), used);
+    // Its first read waits for one of the four to come free, no more.
+    const other = try l.add(2, 1, 200);
+    l.at.items[other].last_ms = l.now;
+    for (0..600) |_| try l.step();
+    try std.testing.expect(l.at.items[other].longest_ms <= 500);
+    // And the thousand have had theirs in order: none two before another's one.
+    var least: u32 = std.math.maxInt(u32);
+    var most: u32 = 0;
+    for (l.at.items[0..other]) |o| {
+        least = @min(least, o.pages);
+        most = @max(most, o.pages);
+    }
+    try std.testing.expect(most > 0 and most - least <= 1);
+}
+
+test "ProcessingHandler: a namespace's busy local pipelines don't lengthen another's wait for a page, nor do its own pages starve them" {
+    var l = try PageLine.init(2);
+    defer l.deinit();
+    for (0..100) |_| _ = try l.add(1, 0, null);
+    for (0..4) |_| _ = try l.add(1, 1, 10);
+    const other = try l.add(2, 1, 10);
+    for (0..2_000) |_| try l.turn();
+    // A tick or two for each step of its read, not one for each of the hundred.
+    try std.testing.expect(l.at.items[other].longest_ms <= 60);
+    // A third of the turns each, at the least: theirs come round in 300.
+    for (l.at.items[0..100]) |o| try std.testing.expect(o.pages > 0 and o.longest_ms <= 3_200);
+}
+
+test "ProcessingHandler: an odd place for a page isn't left empty when every namespace that waits has half" {
+    var l = try PageLine.init(3);
+    defer l.deinit();
+    for (0..3) |_| for ([_]u32{ 1, 2 }) |ns| {
+        _ = try l.add(ns, 1, 200);
+    };
+    try l.step();
+    var used: usize = 0;
+    for (l.at.items) |o| used += @intFromBool(o.pipe.hasPlace());
+    try std.testing.expectEqual(@as(usize, 3), used);
 }
 
 test "ProcessingHandler: a run held for want of memory is built again a second later, though no job changed" {

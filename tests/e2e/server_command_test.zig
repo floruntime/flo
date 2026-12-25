@@ -66,7 +66,7 @@ test "e2e/server: --port 0 binds a free port, reports it when ready and in statu
     defer out.deinit();
     var want_buf: [96]u8 = undefined;
     try testing.expect(out.stdoutContains(try std.fmt.bufPrint(&want_buf, "Flo server ports: client {d}, metrics none, dashboard none\n", .{port})));
-    try testing.expect(out.stdoutContains(try std.fmt.bufPrint(&want_buf, "Flo server ready on 0.0.0.0:{d} (peer none, metrics none, dashboard none)\n", .{port})));
+    try testing.expect(out.stdoutContains(try std.fmt.bufPrint(&want_buf, "Flo server ready on 127.0.0.1:{d} (peer none, metrics none, dashboard none)\n", .{port})));
 }
 
 test "e2e/server: stop and status find a server started from a config file" {

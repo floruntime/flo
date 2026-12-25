@@ -62,6 +62,23 @@ jobs:
             echo "VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
+      # Built for this machine and run before anything is pushed. The build
+      # below takes its layers from the cache.
+      - name: Build the image to test
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: flo:smoke
+          cache-from: type=gha
+          build-args: |
+            ZIG_VERSION=0.17.0
+            FLO_VERSION=${{ steps.version.outputs.VERSION }}
+
+      - name: Test the image
+        run: packaging/image-smoke.sh flo:smoke
+
       - name: Build and push Docker image
         id: build
         uses: docker/build-push-action@v5

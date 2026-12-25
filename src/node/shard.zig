@@ -1235,7 +1235,7 @@ pub const Shard = struct {
         var self_reserve: u64 = 0;
         if (shard_id == 0) {
             const mem = host_memory.detect();
-            self_reserve = memory_budget.reserve(shard_count, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES);
+            self_reserve = memory_budget.reserve(mem.bytes, shard_count, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES);
             if (startupRefusal(mem.bytes, mem.source == .fallback, self_reserve)) |why| {
                 var mb: [96]u8 = undefined;
                 log.err("shard 0: {s}; host memory {s}, reserve {d} MiB over {d} shard(s) including a {d} MiB margin — run at most {d} shard(s), or a smaller hot buffer", .{ why, mem.describe(&mb), self_reserve >> 20, shard_count, memory_budget.DEFAULT_MARGIN_BYTES >> 20, memory_budget.shardsThatFit(mem.bytes, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES) });
@@ -1348,6 +1348,7 @@ pub const Shard = struct {
         processing_handler.peer_shard_count = shard_count;
         processing_handler.layout = layout;
         processing_handler.own_shard = shard_id;
+        processing_handler.page_places = memory_budget.pagePlaces(host_memory.detect().bytes / @max(shard_count, 1));
         processing_handler.local_kv = kv_handler;
         processing_handler.ns_table = namespace_handler.table;
         processing_handler.store = &partition.store;
@@ -9136,6 +9137,8 @@ pub const Shard = struct {
     /// The leader's stepping duty: first steps of runs whose start has
     /// applied, and runs whose action or child finished.
     pub fn runStepping(self: *Shard) void {
+        // However it returns: a tick that steps nothing ends too.
+        defer self.workflow_handler.endTick();
         if (self.heldIfHalted(.workflow_steps, self.workflow_handler.hasDutyWork())) {
             // Nothing will step while halted: the loop needn't poll again
             // at once for it.
@@ -9170,6 +9173,8 @@ pub const Shard = struct {
                 break;
             }
         }
+        // Runs wait only for the next tick to read their definitions.
+        if (self.workflow_handler.moreToRead()) self.more_work = true;
         // Its timers are armed as the walk reaches each run.
         if (self.workflow_handler.walking()) self.more_work = true;
         // What the tick proposed goes to the followers now, not at the
@@ -13820,18 +13825,14 @@ test "memory budget: small nodes start with some budget left, and one shard more
     const rings = memory_budget.ringBytesPerShard((@import("../config/tiered_log.zig").TieredLogConfig{}).hot_buffer_capacity);
     const MiB = 1 << 20;
     for ([_]struct { ram: u64, shards: u32 }{ .{ .ram = 512 * MiB, .shards = 1 }, .{ .ram = 2048 * MiB, .shards = 12 } }) |n| {
-        const held = memory_budget.reserve(n.shards, rings, margin);
+        const held = memory_budget.reserve(n.ram, n.shards, rings, margin);
         try std.testing.expect(Shard.startupRefusal(n.ram, false, held) == null);
         try std.testing.expect(n.ram - held >= 64 * MiB);
         const fit: u32 = @intCast(memory_budget.shardsThatFit(n.ram, rings, margin));
         try std.testing.expect(fit >= n.shards);
-        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(fit, rings, margin)) == null);
-        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(fit + 1, rings, margin)) != null);
+        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(n.ram, fit, rings, margin)) == null);
+        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(n.ram, fit + 1, rings, margin)) != null);
     }
-    // At the edge: the reserve alone leaves nothing, a byte more starts.
-    const three = memory_budget.reserve(3, rings, margin);
-    try std.testing.expectEqual(@as(u64, 2), memory_budget.shardsThatFit(three, rings, margin));
-    try std.testing.expectEqual(@as(u64, 3), memory_budget.shardsThatFit(three + 1, rings, margin));
     try std.testing.expectEqual(@as(u64, 0), memory_budget.shardsThatFit(margin, rings, margin));
 }
 
@@ -22049,6 +22050,48 @@ test "Shard: what an output costs a sink that writes nothing counts: each field 
     }
 }
 
+test "Shard: outputs that match no sink's tags count toward their record's work" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    const cl = try TestClient.open(a);
+    defer _ = std.c.close(cl.pair[1]);
+    const pipe = try sinkJob(&two, cl, source,
+        \\  - name: s
+        \\    match: never
+        \\    stream: {name: out}
+        \\operators:
+        \\  - name: split
+        \\    type: flatmap
+        \\    array_field: "$.items"
+    );
+    const h = a.processing_handler;
+    const record = "{\"items\":[{}" ++ comptime @import("stdx").repeat(",{}", 999) ++ "]}";
+    // What its operators cost alone, and room for half its outputs.
+    const record_memory = @import("../processing/record_memory.zig");
+    const alone = blk: {
+        var mem: record_memory.RecordMemory = undefined;
+        mem.init(std.testing.allocator, .{});
+        defer mem.deinit();
+        var skips: ProcessingHandler.Skips = .{};
+        const made = (try ProcessingHandler.applyOperatorChain(pipe.operators, record, 0, &mem, &skips)).?;
+        try std.testing.expectEqual(@as(usize, 1_000), made.len);
+        break :blk mem.meter.work;
+    };
+    h.record_limits.work = alone + 500 * record_memory.STEP;
+    _ = try a.stream_handler.appendPayloadToStream(source, "default", record);
+    two.settle();
+    tickNow(a, pipe);
+    two.settle();
+    const job = h.firstJob().?;
+    try std.testing.expectEqual(@as(u64, 1), job.drops);
+    try std.testing.expect(std.mem.indexOf(u8, job.last_drop, "its operators and sinks read more than") != null);
+}
+
 test "Shard: a batch short of memory for a record's sinks, or to carry it over, reads it again: nothing lost, and each drop counted once" {
     var two: TwoShards = undefined;
     try two.init();
@@ -22459,8 +22502,12 @@ test "Shard: a pipeline whose source stream is on another shard reads it only th
     try std.testing.expectEqual(asked, pipe.read_seq);
     try std.testing.expectEqual(@as(usize, 1), b.mailbox.inbox.pending());
     two.settle();
+    // It came, and waits for the pipeline's turn.
     try std.testing.expectEqual(@as(u64, 0), pipe.read_seq);
+    try std.testing.expectEqual(@as(u64, 0), pipe.records_in);
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
+    try std.testing.expectEqual(@as(usize, 0), pipe.kept.len);
     pumpChannels(&two);
     try std.testing.expectEqual(@as(usize, 3), streamRecords(a, out, "default"));
 
@@ -22469,6 +22516,7 @@ test "Shard: a pipeline whose source stream is on another shard reads it only th
     two.settle();
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 4), pipe.records_in);
     pumpChannels(&two);
     try std.testing.expectEqual(@as(usize, 4), streamRecords(a, out, "default"));
@@ -22491,6 +22539,7 @@ test "Shard: a pipeline whose TS source is on another shard reads its points thr
     const pipe = try remoteSourceJob(&two, c, measurement, true, out);
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 4), pipe.records_in);
     pumpChannels(&two);
     try std.testing.expectEqual(@as(usize, 4), streamRecords(a, out, "default"));
@@ -22526,6 +22575,7 @@ test "Shard: a TS source on another shard holds back its window from that shard'
     // up to shard 1's newest less the window: the point at 10 s.
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 1), pipe.records_in);
     try std.testing.expectEqual(10 * s, pipe.ts_cursor.ns);
     // The page said how many writes the field has had.
@@ -22535,12 +22585,14 @@ test "Shard: a TS source on another shard holds back its window from that shard'
     try tsPut(b, measurement, 3, 18 * s, "host=b");
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 1), pipe.records_in);
     try std.testing.expectEqual(@as(?u64, 3), pipe.seen_writes);
     // Once the field has had no write for the window: the rest, in order.
     Clock.now += 5000;
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
     try std.testing.expectEqual(20 * s, pipe.ts_cursor.ns);
 
@@ -22552,6 +22604,7 @@ test "Shard: a TS source on another shard holds back its window from that shard'
     try tsPut(b, measurement, 4, 40 * s, "host=a");
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
     try std.testing.expectEqual(20 * s, pipe.ts_cursor.ns);
     try tsPut(b, measurement, 5, 38 * s, "host=b");
@@ -22560,12 +22613,14 @@ test "Shard: a TS source on another shard holds back its window from that shard'
     Clock.now += 5000;
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
     try std.testing.expectEqual(@as(?u64, 5), pipe.seen_writes);
     // No write since, for the window: both read, in time order.
     Clock.now += 5000;
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 5), pipe.records_in);
     try std.testing.expectEqual(40 * s, pipe.ts_cursor.ns);
 }
@@ -22658,6 +22713,7 @@ test "Shard: a TS page held partway, among points sharing a time, goes on from t
     tickNow(a, pipe);
     _ = b.drainInbox();
     _ = a.drainInbox();
+    _ = a.processing_handler.tickPipelines(a);
     try std.testing.expect(pipe.records_in > 0 and pipe.records_in < hosts);
     for (0..40) |_| {
         two.settle();
@@ -22694,6 +22750,7 @@ test "Shard: a source page that answers no read in flight, comes in another term
     tickNow(a, pipe);
     try std.testing.expectEqual(@as(usize, 2), b.mailbox.inbox.pending());
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 2), pipe.records_in);
 
     // A page from an earlier term: dropped, and asked again.
@@ -22701,16 +22758,21 @@ test "Shard: a source page that answers no read in flight, comes in another term
     two.settle();
     tickNow(a, pipe);
     _ = b.drainInbox();
-    a.raft_node.current_term += 1;
     _ = a.drainInbox();
+    try std.testing.expect(pipe.kept.len > 0);
+    a.raft_node.current_term += 1;
+    _ = a.processing_handler.tickPipelines(a);
+    try std.testing.expectEqual(@as(usize, 0), pipe.kept.len);
     try std.testing.expectEqual(@as(u64, 2), pipe.records_in);
 
     // A lost read: once its deadline passes, it is asked again, and the
     // record comes once.
     a.raft_node.current_term -= 1;
+    tickNow(a, pipe);
     pipe.read_sent_ms -= 10_000;
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
 
     // A batch moved the cursor while a read was out: its page is dropped.
@@ -22727,8 +22789,9 @@ test "Shard: a source page that answers no read in flight, comes in another term
     const at = sm_.cursorOf(.{ .store = &a.defaultPartition().store }, ns, pkey);
     try moveCursor(&two, ns, pkey, at, .{ .made = at.made, .a = at.a, .b = at.b + 1 });
     _ = a.drainInbox();
+    _ = a.processing_handler.tickPipelines(a);
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
-    try std.testing.expectEqual(@as(u64, 0), pipe.read_seq);
+    try std.testing.expect(!a.processing_handler.pipelines.getPtr(pkey).?.hasPlace());
     try moveCursor(&two, ns, pkey, .{ .made = at.made, .a = at.a, .b = at.b + 1 }, at);
 
     // Its sinks out of room when the page comes: dropped, the cursor where
@@ -22741,12 +22804,389 @@ test "Shard: a source page that answers no read in flight, comes in another term
     while (a.raft_node.log.lastIndex() - a.raft_node.last_applied < raft_node_mod.MAX_OUTSTANDING) : (i += 1)
         _ = try KVHandler.testProposePut(a, try std.fmt.bufPrint(&kbuf, "fill{d}", .{i}), "v");
     _ = a.drainInbox();
+    _ = a.processing_handler.tickPipelines(a);
+    // Its place goes with it: one that waits holds none.
+    try std.testing.expectEqual(@as(usize, 0), pipe.kept.len);
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
     try std.testing.expectEqual(cursor_seq, pipe.stream_cursor_seq);
     two.settle();
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 4), pipe.records_in);
+}
+
+test "Shard: a page past its read's deadline is dropped, one a probe brings late is run, and only an answer in time ends the shard's being late" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const h = a.processing_handler;
+    h.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(b, .default, 1, &sbuf);
+    var obuf: [16]u8 = undefined;
+    const out = try keyOn(a, .default, 0, &obuf);
+    _ = try b.stream_handler.appendPayloadToStream(source, "default", "r0");
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try remoteSourceJob(&two, c, source, false, out);
+    // The page comes `ms` after the read was sent.
+    const comes = struct {
+        fn after(on: *Shard, from: *Shard, p: *ProcessingHandler.PipelineState, ms: i64) void {
+            _ = from.drainInbox();
+            p.read_sent_ms -= ms;
+            _ = on.drainInbox();
+        }
+    }.after;
+
+    _ = h.tickPipelines(a);
+    try std.testing.expect(!pipe.read_probe);
+    comes(a, b, pipe, 6_000);
+    try std.testing.expect(!pipe.hasPlace());
+    try std.testing.expect(h.late_shards.isSet(1));
+    var nb: [512]u8 = undefined;
+    const job = h.firstJob().?;
+    try std.testing.expect(std.mem.indexOf(u8, h.liveNote(&job, &nb).?, "no answer from the shard that holds its source") != null);
+
+    // The poll goes on at once, not at the next interval, with a probe.
+    _ = h.tickPipelines(a);
+    try std.testing.expect(pipe.read_probe);
+    comes(a, b, pipe, 6_000);
+    try std.testing.expect(pipe.kept.len > 0);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1), pipe.records_in);
+    try std.testing.expect(h.late_shards.isSet(1));
+    try std.testing.expectEqual(@as(?[]const u8, null), h.liveNote(&job, &nb));
+
+    // A probe is given up in its turn.
+    tickNow(a, pipe);
+    comes(a, b, pipe, 10_000);
+    try std.testing.expect(!pipe.hasPlace());
+    _ = h.tickPipelines(a);
+    comes(a, b, pipe, 100);
+    try std.testing.expect(!h.late_shards.isSet(1));
+}
+
+test "Shard: a pipeline with no place for a page isn't due, its poll untouched, and asks as soon as one is free; a page kept is due" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const h = a.processing_handler;
+    h.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(b, .default, 1, &sbuf);
+    var obuf: [16]u8 = undefined;
+    const out = try keyOn(a, .default, 0, &obuf);
+    _ = try b.stream_handler.appendPayloadToStream(source, "default", "r0");
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try remoteSourceJob(&two, c, source, false, out);
+    const places = h.page_places;
+    h.page_places = 0;
+    for (0..3) |_| _ = h.tickPipelines(a);
+    try std.testing.expect(!h.nextWork(a, h.nowMs()).due);
+    try std.testing.expectEqual(ProcessingHandler.NEVER_MS, pipe.last_poll_ms);
+    h.page_places = places;
+    try std.testing.expect(h.nextWork(a, h.nowMs()).due);
+    _ = h.tickPipelines(a);
+    try std.testing.expect(pipe.read_seq != 0);
+    try std.testing.expect(!h.nextWork(a, h.nowMs()).due);
+    two.settle();
+    try std.testing.expect(pipe.kept.len > 0);
+    try std.testing.expect(h.nextWork(a, h.nowMs()).due);
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1), pipe.records_in);
+}
+
+test "Shard: a page dropped for a full log is asked for again as soon as a place is free, not at the next poll" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const h = a.processing_handler;
+    // The clock stands still: no poll comes due.
+    h.mono_ms = PagingClock.read;
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(b, .default, 1, &sbuf);
+    var obuf: [16]u8 = undefined;
+    const out = try keyOn(a, .default, 0, &obuf);
+    _ = try b.stream_handler.appendPayloadToStream(source, "default", "r0");
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const pipe = try remoteSourceJob(&two, c, source, false, out);
+    _ = h.tickPipelines(a);
+    _ = b.drainInbox();
+    _ = a.drainInbox();
+    try std.testing.expect(pipe.kept.len > 0);
+    var kbuf: [16]u8 = undefined;
+    var i: usize = 0;
+    while (a.raft_node.log.lastIndex() - a.raft_node.last_applied < raft_node_mod.MAX_OUTSTANDING) : (i += 1)
+        _ = try KVHandler.testProposePut(a, try std.fmt.bufPrint(&kbuf, "fill{d}", .{i}), "v");
+    _ = h.tickPipelines(a);
+    try std.testing.expect(!pipe.hasPlace());
+    // Room in the log, but every place is another's.
+    const places = h.page_places;
+    h.page_places = 0;
+    two.settle();
+    for (0..2) |_| _ = h.tickPipelines(a);
+    try std.testing.expect(pipe.wait == .none);
+    h.page_places = places;
+    _ = h.tickPipelines(a);
+    try std.testing.expect(pipe.read_seq != 0);
+    two.settle();
+    pageTick(&two, a);
+    try std.testing.expectEqual(@as(u64, 1), pipe.records_in);
+}
+
+test "Shard: once a shard's inbox is full, no other pipeline asks it in that tick, and all ask again 100 ms on" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    const b = &two.shards[1];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const h = a.processing_handler;
+    h.mono_ms = PagingClock.read;
+    var hbuf: [16]u8 = undefined;
+    const home = try keyOn(a, .default, 0, &hbuf);
+    // Two streams of that shard's: a job reads a stream once.
+    var sbuf: [16]u8 = undefined;
+    const one = try keyOn(b, .default, 1, &sbuf);
+    var s2buf: [24]u8 = undefined;
+    var i: usize = 0;
+    const other = while (true) : (i += 1) {
+        const k = try std.fmt.bufPrint(&s2buf, "second-{d}", .{i});
+        if (h.sinkOwner(a, "default", k) == 1) break k;
+    };
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var ybuf: [512]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: far
+        \\sources:
+        \\  - name: home
+        \\    stream: {{ name: {s} }}
+        \\  - name: one
+        \\    stream: {{ name: {s} }}
+        \\  - name: two
+        \\    stream: {{ name: {s} }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: out }}
+    , .{ home, one, other });
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    try std.testing.expectEqual(@as(usize, 3), h.pipelines.count());
+    while (b.mailbox.inbox.send(.{ .tag = .forward_request, .src_shard = 0 })) {}
+    _ = h.tickPipelines(a);
+    var tried: usize = 0;
+    var pit = h.pipelines.valueIterator();
+    while (pit.next()) |p| if (!std.mem.eql(u8, p.src_stream, home)) {
+        try std.testing.expectEqual(h.nowMs(), p.stalled_ms);
+        // Only the one that tried began a poll.
+        tried += @intFromBool(p.last_poll_ms != ProcessingHandler.NEVER_MS);
+    };
+    try std.testing.expectEqual(@as(usize, 1), tried);
+    try std.testing.expect(!h.nextWork(a, h.nowMs()).due);
+    two.settle();
+    PagingClock.now += 100;
+    _ = h.tickPipelines(a);
+    pit = h.pipelines.valueIterator();
+    while (pit.next()) |p| if (!std.mem.eql(u8, p.src_stream, home)) try std.testing.expect(p.read_seq != 0);
+}
+
+test "Shard: a tick's work is shared: a page it stops goes on next tick, every record once, and two jobs take turns" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const h = a.processing_handler;
+    h.mono_ms = PagingClock.read;
+    // One record's worth: each turn takes one, and ends the tick.
+    h.tick_limit = 1;
+    var b1: [16]u8 = undefined;
+    const s1 = try keyOn(a, .default, 0, &b1);
+    var b2: [24]u8 = undefined;
+    var i: usize = 0;
+    const s2 = while (true) : (i += 1) {
+        const k = try std.fmt.bufPrint(&b2, "second-{d}", .{i});
+        if (h.sinkOwner(a, "default", k) == 0) break k;
+    };
+    try appendRecords(a, s1, 10);
+    try appendRecords(a, s2, 10);
+    two.settle();
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    _ = try pagingJob(&two, c, a, "one", s1, "one-out", 100);
+    _ = try pagingJob(&two, c, a, "two", s2, "two-out", 100);
+    var p1: *ProcessingHandler.PipelineState = undefined;
+    var p2: *ProcessingHandler.PipelineState = undefined;
+    var pit = h.pipelines.valueIterator();
+    while (pit.next()) |p| if (std.mem.eql(u8, p.src_stream, s1)) {
+        p1 = p;
+    } else {
+        p2 = p;
+    };
+    for (1..21) |t| {
+        pageTick(&two, a);
+        try std.testing.expectEqual(@as(u64, t), p1.records_in + p2.records_in);
+        // Neither gets ahead of the other by more than the turn it just had.
+        try std.testing.expect(@max(p1.records_in, p2.records_in) - @min(p1.records_in, p2.records_in) <= 1);
+    }
+    for (0..4) |_| {
+        pageTick(&two, a);
+        pumpChannels(&two);
+    }
+    const b = &two.shards[1];
+    for ([_][]const u8{ "one-out", "two-out" }) |o|
+        try std.testing.expectEqual(@as(usize, 10), streamRecords(a, o, "default") + streamRecords(b, o, "default"));
+}
+
+test "Shard: a tick's work stops a TS source's page too, among points sharing a time, each point read once" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const h = a.processing_handler;
+    h.tick_limit = 1;
+    var mbuf: [16]u8 = undefined;
+    const measurement = try keyOn(a, .default, 0, &mbuf);
+    var tbuf: [16]u8 = undefined;
+    for (0..6) |i| try tsPut(a, measurement, 1, 5_000_000, try std.fmt.bufPrint(&tbuf, "host={d}", .{i}));
+    var obuf: [16]u8 = undefined;
+    const out = try keyOn(a, .default, 0, &obuf);
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var ybuf: [512]u8 = undefined;
+    const yaml = try std.fmt.bufPrint(&ybuf,
+        \\kind: Processing
+        \\name: points
+        \\sources:
+        \\  - name: src
+        \\    ts: {{ measurement: {s}, field: value, lateness_ms: 0 }}
+        \\sinks:
+        \\  - name: out
+        \\    stream: {{ name: {s} }}
+    , .{ measurement, out });
+    a.runRequest(c.conn, try ParkTest.request(.processing_submit, 5, "", "", yaml, ""), .client);
+    two.settle();
+    var pit = h.pipelines.valueIterator();
+    const pipe = pit.next().?;
+    for (1..7) |t| {
+        tickNow(a, pipe);
+        two.settle();
+        try std.testing.expectEqual(@as(u64, t), pipe.records_in);
+    }
+    for (0..3) |_| {
+        tickNow(a, pipe);
+        two.settle();
+        pumpChannels(&two);
+    }
+    try std.testing.expectEqual(@as(u64, 6), pipe.records_in);
+    try std.testing.expectEqual(@as(usize, 6), streamRecords(a, out, "default"));
+}
+
+test "Shard: twenty jobs share a tick's work, and each has its turn before any has two" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const h = a.processing_handler;
+    h.mono_ms = PagingClock.read;
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const JOBS = 20;
+    var made: usize = 0;
+    var i: usize = 0;
+    while (made < JOBS) : (i += 1) {
+        var kb: [24]u8 = undefined;
+        const source = try std.fmt.bufPrint(&kb, "shared-{d}", .{i});
+        if (h.sinkOwner(a, "default", source) != 0) continue;
+        try appendRecords(a, source, 5);
+        two.settle();
+        var nb: [16]u8 = undefined;
+        var ob: [16]u8 = undefined;
+        _ = try pagingJob(&two, c, a, try std.fmt.bufPrint(&nb, "job-{d}", .{made}), source, try std.fmt.bufPrint(&ob, "out-{d}", .{made}), 100);
+        made += 1;
+    }
+    // A record a turn, and a turn a tick.
+    h.tick_limit = 1;
+    for (1..4) |lap| {
+        for (0..JOBS) |_| pageTick(&two, a);
+        var pit = h.pipelines.valueIterator();
+        while (pit.next()) |p| try std.testing.expectEqual(@as(u64, lap), p.records_in);
+    }
+}
+
+test "Shard: of two due jobs of a namespace, the one whose turn is second waits once the first's batch filled the namespace's share of the log, its poll as it was" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    const h = a.processing_handler;
+    h.mono_ms = PagingClock.read;
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    var pipes: [2]*ProcessingHandler.PipelineState = undefined;
+    var made: usize = 0;
+    var i: usize = 0;
+    while (made < pipes.len) : (i += 1) {
+        var kb: [24]u8 = undefined;
+        const source = try std.fmt.bufPrint(&kb, "filled-{d}", .{i});
+        if (h.sinkOwner(a, "default", source) != 0) continue;
+        try appendRecords(a, source, 1);
+        two.settle();
+        var nb: [16]u8 = undefined;
+        var ob: [16]u8 = undefined;
+        pipes[made] = try pagingJob(&two, c, a, try std.fmt.bufPrint(&nb, "job-{d}", .{made}), source, try std.fmt.bufPrint(&ob, "out-{d}", .{made}), 1);
+        made += 1;
+    }
+    // Nothing applies from here on, so what is proposed stays held.
+    a.raft_node.addPeer(99);
+    const room = raft_node_mod.PROPOSAL_BYTES - raft_node_mod.PROPOSAL_RESERVE;
+    // One byte below where the namespace's next batch would have to wait.
+    const below = room / 4 * 3 - limits.MAX_LOG_ENTRY_PAYLOAD - 1;
+    const filler = try std.testing.allocator.alloc(u8, 128 << 10);
+    defer std.testing.allocator.free(filler);
+    @memset(filler, 'x');
+    const ns = ns_table.DEFAULT.int();
+    while (a.raft_node.pendingBytesIn(ns) < below) {
+        a.raft_node.charge_ns = ns;
+        defer a.raft_node.charge_ns = 0;
+        const left = below - a.raft_node.pendingBytesIn(ns);
+        _ = try a.raft_node.propose(.kv_put, entry_mod.Flags.NONE, filler[0..@min(left, filler.len)]);
+    }
+    try std.testing.expectEqual(below, a.raft_node.pendingBytesIn(ns));
+
+    var before: [2]u64 = undefined;
+    for (pipes, &before) |p, *n| {
+        n.* = p.records_in;
+        p.last_poll_ms = ProcessingHandler.NEVER_MS;
+        p.more = false;
+    }
+    _ = h.tickPipelines(a);
+    const second: usize = if (pipes[0].records_in > before[0]) 1 else 0;
+    try std.testing.expectEqual(before[1 - second] + 1, pipes[1 - second].records_in);
+    try std.testing.expect(pipes[1 - second].wait == .none);
+    try std.testing.expectEqual(before[second], pipes[second].records_in);
+    try std.testing.expect(pipes[second].wait == .log);
+    try std.testing.expectEqual(ProcessingHandler.NEVER_MS, pipes[second].last_poll_ms);
 }
 
 test "Shard: source reads and pages are freed when dropped: a page for a pipeline not here, and either still in the inbox at stop" {
@@ -25637,8 +26077,39 @@ test "Shard: a run whose leader stepped down before its first step takes it when
     try std.testing.expect(!shard.workflow_handler.to_step.contains(key));
     shard.workflow_handler.leadCaches(r.current_term);
     shard.runStepping();
+    // What the tick parsed for its runs went with it.
+    try std.testing.expectEqual(@as(usize, 0), shard.workflow_handler.parsed.items.len);
+    try std.testing.expect(shard.workflow_handler.def_parses > 0);
     try std.testing.expectEqual(WorkflowHandler.RunStatus.waiting, shard.workflow_handler.inspect(key).?.status);
     try std.testing.expect(!shard.workflow_handler.to_step.contains(key));
+
+    // Runs passed over for what the tick had read: the next one follows at
+    // once, though no pass had more to apply. Its count starts again, on a
+    // tick that steps nothing too.
+    const reading = &shard.workflow_handler.reading;
+    reading.passed.insert(.call);
+    reading.moved = true;
+    shard.runStepping();
+    try std.testing.expect(shard.more_work);
+    try std.testing.expect(!shard.workflow_handler.moreToRead());
+    shard.runStepping();
+    try std.testing.expect(!shard.more_work);
+    shard.workflow_handler.caches_built = false;
+    reading.read.set(.started, 1);
+    shard.runStepping();
+    try std.testing.expectEqual(@as(usize, 0), reading.read.get(.started));
+
+    // The step a tick logs can't be applied here, and the shard stops
+    // leading within it: the runs that tick passed over keep no loop awake,
+    // as no later tick would clear them.
+    shard.workflow_handler.caches_built = true;
+    try ParkTest.send(&shard, conn, .workflow_start, 3, "wf", "");
+    reading.passed.insert(.call);
+    test_no_memory_at = r.log.lastIndex() + 1;
+    defer test_no_memory_at = 0;
+    shard.runStepping();
+    try std.testing.expect(shard.offline != null);
+    try std.testing.expect(!shard.more_work);
 }
 
 test "Shard: a new leader asks no held call again before it has applied an earlier leader's cancel of its run" {
@@ -39869,9 +40340,9 @@ test "Shard: a pipeline whose source stream is deleted and made again reads the 
         const pipeline_key = found.key_ptr.*;
         const Round = struct {
             fn run(t: *TwoShards, p: *ProcessingHandler.PipelineState) void {
-                // A read from another shard is asked one tick and taken
-                // the next; one in a stream made since is asked again.
-                for (0..3) |_| {
+                // A read from another shard is asked one tick and its page
+                // run the next; one in a stream made since is asked again.
+                for (0..6) |_| {
                     p.last_batch_ms = 0;
                     tickNow(&t.shards[0], p);
                     t.settle();
@@ -39952,11 +40423,12 @@ test "Shard: a new pipeline's first page from another shard is read, not dropped
     } else return error.TestUnexpectedResult;
     const pipe = found.value_ptr;
     try std.testing.expectEqual(@as(u64, 0), pipe.stream_made);
-    // Asked one tick and taken when it comes back. A page dropped as from
-    // a stream made since would be asked again next tick, from its start.
+    // Asked one tick and run the next. A page dropped as from a stream made
+    // since would be asked again after, from its start.
     pipe.last_batch_ms = 0;
     tickNow(a, pipe);
     two.settle();
+    pageTick(&two, a);
     try std.testing.expectEqual(@as(u64, 3), pipe.records_in);
     try std.testing.expect(!pipe.ahead);
     // Its batch applied the tick after.
@@ -40018,7 +40490,8 @@ test "Shard: a pipeline answered with a stream made before the one it read neith
         const pipeline_key = found.key_ptr.*;
         const Round = struct {
             fn run(t: *TwoShards, p: *ProcessingHandler.PipelineState) void {
-                for (0..3) |_| {
+                // Asked one tick, its page run the next.
+                for (0..6) |_| {
                     p.last_batch_ms = 0;
                     tickNow(&t.shards[0], p);
                     t.settle();
@@ -40069,6 +40542,8 @@ test "Shard: a pipeline answered with a stream made before the one it read neith
         pipe.held_warn_ms = ProcessingHandler.NEVER_MS;
         tickNow(a, pipe);
         two.settle();
+        // The page, if it came from the other shard.
+        pageTick(&two, a);
         try std.testing.expect(pipe.wait == .older);
         try std.testing.expectEqual(t0, pipe.last_poll_ms);
         try std.testing.expectEqual(t0, pipe.held_since_ms);
@@ -40085,16 +40560,14 @@ test "Shard: a pipeline answered with a stream made before the one it read neith
         }
         // Its next poll asks again: still held, held since the first.
         Clock.ms = @intCast(t0 + poll);
-        _ = h.tickPipelines(a);
-        two.settle();
+        for (0..2) |_| pageTick(&two, a);
         try std.testing.expectEqual(t0 + poll, pipe.last_poll_ms);
         try std.testing.expect(pipe.wait == .older);
         try std.testing.expectEqual(t0, pipe.held_since_ms);
         try std.testing.expectEqual(t0, pipe.held_warn_ms);
         // Said again once it has held 30 s.
         Clock.ms = @intCast(t0 + 30_000);
-        _ = h.tickPipelines(a);
-        two.settle();
+        for (0..2) |_| pageTick(&two, a);
         try std.testing.expect(pipe.wait == .older);
         try std.testing.expectEqual(t0, pipe.held_since_ms);
         try std.testing.expectEqual(t0 + 30_000, pipe.held_warn_ms);

@@ -7,7 +7,7 @@
 //!
 //! Usage:
 //! ```zig
-//! var server = HttpMetricsServer.init(allocator, 9001, "0.0.0.0", registry);
+//! var server = HttpMetricsServer.init(allocator, 9001, "127.0.0.1", registry);
 //! try server.start();
 //! // ... later ...
 //! server.stop();
@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 const MetricsRegistry = @import("registry.zig").MetricsRegistry;
 const http = @import("../util/http/mod.zig");
 const NodeHealth = @import("../node/health.zig").NodeHealth;
+const listen = @import("../config/listen.zig");
 
 pub const HttpMetricsServer = struct {
     const Self = @This();
@@ -28,6 +29,9 @@ pub const HttpMetricsServer = struct {
     port: u16,
     bind: []const u8,
     registry: *MetricsRegistry,
+    /// `[server] plaintext_clients = "trusted-network"`: without it the
+    /// listener stays on loopback, as it asks no one who they are.
+    trusted_network: bool = false,
     /// Each shard's published state; null in a test with no shards.
     health: ?*const NodeHealth = null,
     listener: ?std.posix.socket_t = null,
@@ -60,9 +64,10 @@ pub const HttpMetricsServer = struct {
         const one: u32 = 1;
         try std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one));
 
-        const bind_ip = stdx.net.parseIp4Bind(self.bind) catch {
-            std.log.err("Invalid metrics bind address '{s}'", .{self.bind});
-            return error.InvalidBindAddress;
+        const bind_ip = switch (listen.bindRule(self.bind, self.trusted_network)) {
+            .ok => |ip| ip,
+            .invalid => return error.InvalidBindAddress,
+            .untrusted => return error.UntrustedBind,
         };
         const addr = stdx.net.SocketAddrV4.initIp4(bind_ip, self.port);
         try stdx.net.sysBind(sock, addr.anyPtr(), addr.anyLen());
@@ -178,6 +183,21 @@ pub const HttpMetricsServer = struct {
 // =============================================================================
 // Tests
 // =============================================================================
+
+test "HttpMetricsServer: start refuses a bind off loopback without the declaration, and one that doesn't parse" {
+    var registry = MetricsRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    for ([_]struct { bind: []const u8, trusted: bool, want: anyerror }{
+        .{ .bind = "0.0.0.0", .trusted = false, .want = error.UntrustedBind },
+        .{ .bind = "10.0.0.1", .trusted = false, .want = error.UntrustedBind },
+        .{ .bind = "::1", .trusted = true, .want = error.InvalidBindAddress },
+    }) |c| {
+        var srv = HttpMetricsServer.init(std.testing.allocator, 0, c.bind, &registry);
+        defer srv.deinit();
+        srv.trusted_network = c.trusted;
+        try std.testing.expectError(c.want, srv.start());
+    }
+}
 
 test "HttpMetricsServer basic functionality" {
     const allocator = std.testing.allocator;
