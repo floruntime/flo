@@ -14,6 +14,9 @@ const stdx = @import("stdx");
 const Allocator = std.mem.Allocator;
 const commander = @import("../commander/mod.zig");
 const outcome = @import("../outcome.zig");
+const base = @import("../client/base.zig");
+const client_key = @import("../client_key.zig");
+const key_text = @import("../../access/key_text.zig");
 const limits = @import("../../protocol/limits.zig");
 const output = @import("../output.zig");
 const build_info = @import("../../build_info.zig");
@@ -330,9 +333,11 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                 .examples(&.{
                     "flo server metrics",
                     "flo server metrics --metrics-endpoint localhost:9001",
+                    "flo server metrics --metrics-endpoint 10.0.0.7:9001 -e 10.0.0.7:9000",
                     "flo server metrics --format json",
                 })
-                // Not -e/--endpoint: that names the server's client port everywhere.
+                // Not -e/--endpoint: that names the server's client port, here
+                // for the key saved under it.
                 .stringFlag("metrics-endpoint", 0, "localhost:9001", "Metrics HTTP endpoint (host:port)")
                 .stringFlag("format", 'f', "text", "Output format: text (the Prometheus exposition) or json")
                 .action(wrapHandler(runMetrics)),
@@ -1589,8 +1594,7 @@ const MAX_METRICS_ANSWER: usize = 4 * 1024 * 1024;
 
 fn runMetrics(ctx: *commander.Context) commander.Error!void {
     const allocator = ctx.allocator;
-    // The global -e and -p name the client port; metrics are served elsewhere.
-    if (ctx.flagChanged("endpoint") or ctx.flagChanged("port")) return outcome.usage(ctx, "-e/--endpoint and -p/--port name the client port; server metrics reads --metrics-endpoint", .{});
+    if (ctx.flagChanged("port")) return outcome.usage(ctx, "-p/--port names a client port; server metrics reads --metrics-endpoint", .{});
     const endpoint = ctx.getString("metrics-endpoint") orelse "localhost:9001";
     const format = ctx.getString("format") orelse "text";
     const json = if (std.mem.eql(u8, format, "json")) true else if (std.mem.eql(u8, format, "text")) false else return outcome.usage(ctx, "--format is text or json, not '{s}'", .{format});
@@ -1606,29 +1610,63 @@ fn runMetrics(ctx: *commander.Context) commander.Error!void {
     const resolved_host = if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host;
 
     // Make HTTP request to /metrics endpoint
-    const address = @import("stdx").net.Address.parseIp4(resolved_host, port) catch {
+    const address = stdx.net.Address.parseIp4(resolved_host, port) catch {
         return outcome.usage(ctx, "invalid address: {s}", .{resolved_host});
     };
 
-    const stream = @import("stdx").net.tcpConnectToAddress(address) catch |err| {
-        ctx.printErr("Error: can't reach the metrics server at {s}:{d}: {}\n", .{ resolved_host, port, err });
+    // Keys are saved under a server's client address, and another port of the
+    // same host may be another server's: a tunnel, a container. So only -e
+    // says whose metrics these are; FLO_ENDPOINT is set for other commands.
+    const client: ?[]const u8 = if (ctx.flagChanged("endpoint")) ctx.getString("endpoint") orelse "" else null;
+    const client_address: ?stdx.net.Address = if (client) |ep| base.resolveEndpoint(ep) catch |err|
+        return outcome.usage(ctx, "-e {s} is not the client address of a server (host:port): {s}", .{ ep, @errorName(err) }) else null;
+    if (client_address) |a| if (!client_key.sameIp(a, address))
+        return outcome.usage(ctx, "-e {s} is on another host than --metrics-endpoint {s}; it names the server whose metrics these are", .{ client.?, endpoint });
+
+    var key: key_text.Held = .{};
+    defer key.wipe();
+    var answer: std.ArrayList(u8) = .empty;
+    defer answer.deinit(allocator);
+    var status = try getMetrics(ctx, address, resolved_host, port, null, &answer);
+    // A key goes only to a server that asks for one: most don't, and the
+    // connection isn't encrypted.
+    if (status == 401) {
+        (if (client_address) |a| client_key.forAddress(a, &key) else client_key.unsaved(address, &key)) catch |err| return metricsKeyFailed(ctx, err, endpoint);
+        if (key.set) status = try getMetrics(ctx, address, resolved_host, port, &key, &answer);
+    }
+    if (status != 200) return metricsRefused(ctx, status, key.set, endpoint, client);
+    const head_end = std.mem.indexOf(u8, answer.items, "\r\n\r\n").?;
+    const body = answer.items[head_end + 4 ..];
+    if (json) {
+        ctx.print("{{\"metrics\":{f}}}\n", .{output.jsonString(body)});
+    } else {
+        ctx.print("{s}", .{body});
+    }
+}
+
+/// Asks for the metrics, with `key` if there is one, and reads the whole
+/// answer into `answer`: its status.
+fn getMetrics(ctx: *commander.Context, address: stdx.net.Address, host: []const u8, port: u16, key: ?*const key_text.Held, answer: *std.ArrayList(u8)) commander.Error!u16 {
+    answer.clearRetainingCapacity();
+    const stream = stdx.net.tcpConnectToAddress(address) catch |err| {
+        ctx.printErr("Error: can't reach the metrics server at {s}:{d}: {}\n", .{ host, port, err });
         return error.Transport;
     };
     defer stream.close();
 
-    // Send HTTP GET request
-    var request_buf: [256]u8 = undefined;
-    const request = std.fmt.bufPrint(&request_buf, "GET /metrics HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{resolved_host}) catch {
-        return outcome.usage(ctx, "host name too long for the request: {s}", .{resolved_host});
-    };
-    stream.writeAll(request) catch |err| {
+    var request_buf: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &request_buf);
+    var w: std.Io.Writer = .fixed(&request_buf);
+    // The host is an IPv4 address by now, so all of this fits.
+    w.print("GET /metrics HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n", .{host}) catch unreachable;
+    if (key) |k| w.print("Authorization: Bearer {s}\r\n", .{&k.text}) catch unreachable;
+    w.writeAll("\r\n") catch unreachable;
+    stream.writeAll(w.buffered()) catch |err| {
         ctx.printErr("Error: sending the request failed: {}\n", .{err});
         return error.Transport;
     };
 
-    // Read the whole answer: the server closes the connection after it.
-    var answer: std.ArrayList(u8) = .empty;
-    defer answer.deinit(allocator);
+    // The server closes the connection after its answer.
     var chunk: [16 * 1024]u8 = undefined;
     while (true) {
         const n = stream.read(&chunk) catch |err| {
@@ -1640,22 +1678,52 @@ fn runMetrics(ctx: *commander.Context) commander.Error!void {
             ctx.printErr("Error: the metrics answer is over {d} MiB; not printing part of it\n", .{MAX_METRICS_ANSWER / (1024 * 1024)});
             return error.Transport;
         }
-        try answer.appendSlice(allocator, chunk[0..n]);
+        try answer.appendSlice(ctx.allocator, chunk[0..n]);
     }
+    if (std.mem.indexOf(u8, answer.items, "\r\n\r\n") == null) return outcome.malformed(ctx, "metrics answer");
+    return httpStatus(answer.items) orelse outcome.malformed(ctx, "metrics answer");
+}
 
-    const head_end = std.mem.indexOf(u8, answer.items, "\r\n\r\n") orelse
-        return outcome.malformed(ctx, "metrics answer");
-    const status_line = answer.items[0 .. std.mem.indexOf(u8, answer.items, "\r\n") orelse head_end];
-    if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 200") and !std.mem.startsWith(u8, status_line, "HTTP/1.0 200")) {
-        ctx.printErr("Error: the metrics server answered '{s}'\n", .{status_line});
-        return error.Refused;
+/// The status of an HTTP/1 answer, as "HTTP/1.1 200 OK".
+fn httpStatus(answer: []const u8) ?u16 {
+    if (answer.len < 13 or !std.mem.startsWith(u8, answer, "HTTP/1.") or answer[8] != ' ') return null;
+    for (answer[9..12]) |c| if (!std.ascii.isDigit(c)) return null;
+    if (std.ascii.isDigit(answer[12])) return null;
+    return std.fmt.parseInt(u16, answer[9..12], 10) catch null;
+}
+
+/// The server asks for a key, and there is none that may be sent.
+fn metricsKeyFailed(ctx: *commander.Context, err: client_key.Error, endpoint: []const u8) commander.Error {
+    return switch (err) {
+        error.KeyOffLoopback => outcome.localRefusal(ctx, "the metrics server at {s} asks for a key, and yours wasn't sent: the connection isn't encrypted, so it would cross the network in clear. If only trusted hosts can reach that network, set " ++ client_key.TRUST_VAR ++ "=trusted-network", .{endpoint}),
+        error.KeyMalformed => outcome.usage(ctx, "the metrics server at {s} asks for a key, and " ++ client_key.KEY_VAR ++ " is not a Flo key; it wasn't sent", .{endpoint}),
+        error.CredentialsUnusable => outcome.localRefusal(ctx, "the metrics server at {s} asks for a key, and the file of saved keys, " ++ client_key.PATH ++ ", {s}. Fix it (chmod 600, owned by you), or delete it and log in again", .{ endpoint, client_key.unusable }),
+    };
+}
+
+/// Says what to do about an answer other than 200. The server's own words
+/// aren't shown: what isn't a Flo server could send the key back in them.
+fn metricsRefused(ctx: *commander.Context, status: u16, sent_key: bool, endpoint: []const u8, client: ?[]const u8) commander.Error {
+    switch (status) {
+        401 => if (sent_key) {
+            ctx.printErr("Error: the metrics server at {s} doesn't accept the key it was sent. Set " ++ client_key.KEY_VAR ++ " to one it accepts, or log in again with flo auth login\n", .{endpoint});
+        } else if (client) |ep| {
+            ctx.printErr("Error: the metrics server at {s} asks for a key, and none is saved for {s}. Log in there with flo auth login, or set " ++ client_key.KEY_VAR ++ "\n", .{ endpoint, ep });
+        } else {
+            ctx.printErr("Error: the metrics server at {s} asks for a key. Add -e with the client address you logged in to on that server, or set " ++ client_key.KEY_VAR ++ "\n", .{endpoint});
+        },
+        403 => {
+            ctx.printErr("Error: the key may not read the metrics at {s}, which name every namespace: it needs a grant on *, at any role\n", .{endpoint});
+            return error.Forbidden;
+        },
+        421 => return outcome.localRefusal(ctx, "the metrics server at {s} answers only requests made on its own machine to localhost or 127.0.0.1, not through a proxy. Run this there, or bind [metrics] to an address you can reach", .{endpoint}),
+        503 => return outcome.localRetryable(ctx, "the metrics server at {s} can't check keys right now: it is starting, or a change to keys isn't in effect yet. Try again", .{endpoint}),
+        else => {
+            ctx.printErr("Error: the metrics server at {s} answered HTTP {d}\n", .{ endpoint, status });
+            return error.Refused;
+        },
     }
-    const body = answer.items[head_end + 4 ..];
-    if (json) {
-        ctx.print("{{\"metrics\":{f}}}\n", .{output.jsonString(body)});
-    } else {
-        ctx.print("{s}", .{body});
-    }
+    return error.KeyRefused;
 }
 
 // ==================== Testing ====================
@@ -1676,4 +1744,185 @@ test "salvage: the command it names carries its data directory, quoted where a s
         .{ .{ .data_dir = "/var/lib/flo", .shard = 3, .after = 18233 }, "`flo server salvage --data-dir /var/lib/flo --shard 3 --truncate-after 18233`" },
         .{ .{ .data_dir = "/a b/it's", .shard = 65535, .after = 0, .undo = true }, "`flo server salvage --data-dir '/a b/it'\\''s' --shard 65535 --truncate-after 0 --undo-repairs`" },
     }) |x| try std.testing.expectEqualStrings(x[1], try std.fmt.bufPrint(&buf, "{f}", .{x[0]}));
+}
+
+test "server metrics: an answer that isn't the metrics says what to do and exits as other commands do" {
+    var q = try outcome.QuietContext.init(std.testing.allocator);
+    defer q.deinit();
+    for ([_]struct { u16, bool, u8 }{
+        .{ 401, false, 7 }, .{ 401, true, 7 }, .{ 403, true, 8 }, .{ 421, false, 3 }, .{ 503, true, 4 }, .{ 404, false, 3 },
+    }) |x| try std.testing.expectEqual(x[2], outcome.exitCode(metricsRefused(&q.ctx, x[0], x[1], "h:1", null)));
+    for ([_]struct { client_key.Error, u8 }{
+        .{ error.KeyOffLoopback, 3 }, .{ error.KeyMalformed, 2 }, .{ error.CredentialsUnusable, 3 },
+    }) |x| try std.testing.expectEqual(x[1], outcome.exitCode(metricsKeyFailed(&q.ctx, x[0], "h:1")));
+    try std.testing.expectEqual(@as(?u16, 200), httpStatus("HTTP/1.1 200 OK\r\n\r\n"));
+    for ([_][]const u8{ "", "HTTP/1.1 200", "HTTP/1.1 2000 OK\r\n", "HTTP/1.1 +20 OK\r\n", "SSH-2.0-OpenSSH_9.9\r\n" }) |no|
+        try std.testing.expectEqual(@as(?u16, null), httpStatus(no));
+}
+
+/// Answers every connection with `answer` and keeps what it was sent.
+const Listener = struct {
+    answer: []const u8,
+    fd: std.posix.socket_t = undefined,
+    port: u16 = 0,
+    thread: std.Thread = undefined,
+    stopping: std.atomic.Value(bool) = .init(false),
+    asked: std.atomic.Value(u32) = .init(0),
+    last: [1024]u8 = undefined,
+    last_len: usize = 0,
+
+    fn start(l: *Listener) !void {
+        l.fd = try stdx.net.sysSocket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        errdefer stdx.net.sysClose(l.fd);
+        const any = stdx.net.SocketAddrV4.initIp4(.{ 127, 0, 0, 1 }, 0);
+        try stdx.net.sysBind(l.fd, any.anyPtr(), any.anyLen());
+        try stdx.net.sysListen(l.fd, 4);
+        l.port = (try stdx.net.sysLocalIp4(l.fd)).port;
+        l.thread = try std.Thread.spawn(.{}, run, .{l});
+    }
+
+    fn run(l: *Listener) void {
+        while (true) {
+            const c = stdx.net.sysAccept(l.fd, null, null, 0) catch return;
+            defer stdx.net.sysClose(c);
+            if (l.stopping.load(.acquire)) return;
+            l.last_len = stdx.net.sysRead(c, &l.last) catch 0;
+            _ = l.asked.fetchAdd(1, .release);
+            _ = stdx.net.sysWrite(c, l.answer) catch {};
+        }
+    }
+
+    fn stop(l: *Listener) void {
+        l.stopping.store(true, .release);
+        // Wakes the accept.
+        if (stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, l.port, 1000)) |fd| stdx.net.sysClose(fd) else |_| {}
+        l.thread.join();
+        stdx.net.sysClose(l.fd);
+    }
+
+    /// Requests since the last call, none of them with a key.
+    fn askedWithoutKey(l: *Listener) !u32 {
+        const n = l.asked.swap(0, .acq_rel);
+        if (n > 0) try std.testing.expect(std.mem.startsWith(u8, l.last[0..l.last_len], "GET /metrics "));
+        if (n > 0) try std.testing.expect(std.mem.indexOf(u8, l.last[0..l.last_len], "Authorization") == null);
+        return n;
+    }
+};
+
+test "server metrics: a key goes only to a server that asks for one, a saved one only to the server -e names, and none is printed" {
+    const gpa = std.testing.allocator;
+    const libc = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    if (stdx.io.getenv(client_key.KEY_VAR) != null or stdx.io.getenv("FLO_ENDPOINT") != null) return error.SkipZigTest;
+    const hub_mod = @import("../../access/hub.zig");
+    const HttpMetricsServer = @import("../../metrics/http_server.zig").HttpMetricsServer;
+
+    // The saved keys are under HOME: one of the test's own, set before any
+    // thread here runs and given back after the last.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hb: [std.fs.max_path_bytes]u8 = undefined;
+    const home = try std.fmt.bufPrintSentinel(&hb, ".zig-cache/tmp/{s}/home", .{tmp.sub_path}, 0);
+    const before: ?[:0]u8 = if (stdx.io.getenv("HOME")) |h| try gpa.dupeSentinel(u8, h, 0) else null;
+    defer if (before) |h| gpa.free(h);
+    defer _ = if (before) |h| libc.setenv("HOME", h.ptr, 1) else libc.unsetenv("HOME");
+    _ = libc.setenv("HOME", home.ptr, 1);
+
+    var f = @import("../../access/machine.zig").Fixture.init(0);
+    defer f.deinit();
+    const hub = try hub_mod.Hub.createWith(gpa, 1, .require, true);
+    defer hub.destroy();
+    var l0: hub_mod.Local = .{};
+    defer l0.deinit(hub);
+    // What reads every namespace, what reads one, and one never made.
+    const KeyCreate = @import("../../protocol/access_entries.zig").KeyCreate;
+    _ = try f.principalCreate(1, 1, "all", &.{.{ .role = .reader, .pattern = "*" }});
+    _ = try f.principalCreate(2, 2, "one", &.{.{ .role = .reader, .pattern = "default" }});
+    var keys: [3]key_text.Held = undefined;
+    for (&keys, 1..) |*k, n| {
+        k.set = true;
+        key_text.format(&k.text, 9 + n, &@as([32]u8, @splat(@intCast(n))));
+        if (n < 3) _ = try f.run(KeyCreate, .access_key_create, 2 + n, .{ .key_id = 9 + n, .principal_id = n, .sha256 = &key_text.parse(&k.text).?.sha256 });
+    }
+    var b: hub_mod.Builder = .{ .dirty = true };
+    try b.buildAll(hub, &l0, f.read(), 4, 4, 0);
+    var registry = @import("../../metrics/registry.zig").MetricsRegistry.init(gpa);
+    defer registry.deinit();
+    var server = HttpMetricsServer.init(gpa, 0, "127.0.0.1", &registry);
+    defer server.deinit();
+    try server.start();
+    server.gate.on_loopback = false;
+    server.gate.asks_keys = true;
+    server.gate.open(hub);
+
+    const old = admin_seed.held;
+    defer admin_seed.held = old;
+    for (&keys, [_]u8{ 0, 8, 7 }) |*k, want| {
+        // The first admin's key set in this environment: sent to loopback.
+        admin_seed.held = k.*;
+        try metricsRun(&tmp, server.port, &.{}, want, "");
+    }
+
+    // One that asks for none is sent none.
+    var open: Listener = .{ .answer = "HTTP/1.1 200 OK\r\n\r\n# HELP\n" };
+    try open.start();
+    defer open.stop();
+    try metricsRun(&tmp, open.port, &.{}, 0, "# HELP");
+    try std.testing.expectEqual(@as(u32, 1), try open.askedWithoutKey());
+
+    // One key saved, for 127.0.0.1:9. That says nothing of who is on another
+    // port there, nor does an endpoint set for other commands.
+    admin_seed.held = .{};
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    try client_key.save(client_key.credentialsPath(&pb).?, .initIp4(.{ 127, 0, 0, 1 }, 9), &keys[0]);
+    var asks: Listener = .{ .answer = "HTTP/1.1 401 Unauthorized\r\n\r\n" };
+    try asks.start();
+    defer asks.stop();
+    try metricsRun(&tmp, asks.port, &.{}, 7, "Add -e with the client address");
+    try std.testing.expectEqual(@as(u32, 1), try asks.askedWithoutKey());
+    {
+        _ = libc.setenv("FLO_ENDPOINT", "127.0.0.1:9", 1);
+        defer _ = libc.unsetenv("FLO_ENDPOINT");
+        try metricsRun(&tmp, asks.port, &.{}, 7, "Add -e with the client address");
+        try std.testing.expectEqual(@as(u32, 1), try asks.askedWithoutKey());
+    }
+    // Named, but of a port no key is saved for.
+    try metricsRun(&tmp, asks.port, &.{ "-e", "127.0.0.1:10" }, 7, "none is saved for 127.0.0.1:10");
+    try std.testing.expectEqual(@as(u32, 1), try asks.askedWithoutKey());
+    // On another IP address, or no address: refused before any connection.
+    for ([_][]const u8{ "10.0.0.7:9", "127.0.0.2:9", "[::1]:9" }) |ep| try metricsRun(&tmp, asks.port, &.{ "-e", ep }, 2, "is on another host");
+    try metricsRun(&tmp, asks.port, &.{ "-e", "127.0.0.1" }, 2, "is not the client address of a server");
+    try std.testing.expectEqual(@as(u32, 0), try asks.askedWithoutKey());
+    // Named: the second request carries it.
+    try metricsRun(&tmp, asks.port, &.{ "-e", "127.0.0.1:9" }, 7, "doesn't accept the key");
+    try std.testing.expectEqual(@as(u32, 2), asks.asked.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, asks.last[0..asks.last_len], &keys[0].text) != null);
+    try metricsRun(&tmp, server.port, &.{ "-e", "localhost:9" }, 0, "");
+}
+
+/// Runs `flo server metrics` against `port`, with `more`, and checks its
+/// exit code, that it printed `says`, and that it printed no key.
+fn metricsRun(tmp: *std.testing.TmpDir, port: u16, more: []const []const u8, want: u8, says: []const u8) !void {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&pb, ".zig-cache/tmp/{s}/out", .{tmp.sub_path}, 0);
+    const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const root = try outcome.testRootTo(std.testing.allocator, try createServerCommand(std.testing.allocator), fd);
+    defer root.deinit();
+    var eb: [32]u8 = undefined;
+    var args: [8][]const u8 = undefined;
+    const fixed = [_][]const u8{ "flo", "server", "metrics", "--metrics-endpoint", try std.fmt.bufPrint(&eb, "127.0.0.1:{d}", .{port}) };
+    @memcpy(args[0..fixed.len], &fixed);
+    @memcpy(args[fixed.len..][0..more.len], more);
+    const code = outcome.exitCode(root.executeSlice(args[0 .. fixed.len + more.len]));
+    var out: [16 * 1024]u8 = undefined;
+    const n = std.c.pread(fd, &out, out.len, 0);
+    const text = out[0..@intCast(@max(n, 0))];
+    errdefer std.debug.print("{s}\n", .{text[0..@min(text.len, 400)]});
+    try std.testing.expectEqual(want, code);
+    try std.testing.expect(std.mem.indexOf(u8, text, says) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, key_text.PREFIX) == null);
 }

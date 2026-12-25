@@ -182,24 +182,7 @@ pub const Client = struct {
 
     /// Connect to the Flo server
     pub fn connect(self: *Self) !void {
-        // Parse endpoint. Support both "host:port" and IPv6 bracketed form "[::1]:port".
-        var host: []const u8 = undefined;
-        var port_str: []const u8 = undefined;
-
-        if (self.endpoint.len > 0 and self.endpoint[0] == '[') {
-            const close_idx = std.mem.indexOf(u8, self.endpoint, "]") orelse return error.InvalidEndpoint;
-            host = self.endpoint[1..close_idx];
-            if (close_idx + 1 >= self.endpoint.len or self.endpoint[close_idx + 1] != ':') return error.InvalidEndpoint;
-            port_str = self.endpoint[close_idx + 2 ..];
-        } else {
-            const colon_idx = std.mem.indexOf(u8, self.endpoint, ":") orelse return error.InvalidEndpoint;
-            host = self.endpoint[0..colon_idx];
-            port_str = self.endpoint[colon_idx + 1 ..];
-        }
-        const port = try std.fmt.parseInt(u16, port_str, 10);
-
-        // Connect
-        const address = try resolveEndpointAddress(host, port);
+        const address = try resolveEndpoint(self.endpoint);
         self.address = address;
         self.key.wipe();
         if (self.presents_key) if (key_source) |find| try find(address, &self.key);
@@ -437,6 +420,23 @@ pub fn walkValue(buf: *[WALK_VALUE_MAX]u8, limit: ?u32, cursor: ?[]const u8) ![]
     std.mem.writeInt(u32, buf[0..4], limit orelse 0, .little);
     @memcpy(buf[4..][0..c.len], c);
     return buf[0 .. 4 + c.len];
+}
+
+/// The address `endpoint` names: "host:port", or "[::1]:port".
+pub fn resolveEndpoint(endpoint: []const u8) !@import("stdx").net.Address {
+    var host: []const u8 = undefined;
+    var port_str: []const u8 = undefined;
+    if (endpoint.len > 0 and endpoint[0] == '[') {
+        const close_idx = std.mem.indexOf(u8, endpoint, "]") orelse return error.InvalidEndpoint;
+        host = endpoint[1..close_idx];
+        if (close_idx + 1 >= endpoint.len or endpoint[close_idx + 1] != ':') return error.InvalidEndpoint;
+        port_str = endpoint[close_idx + 2 ..];
+    } else {
+        const colon_idx = std.mem.indexOf(u8, endpoint, ":") orelse return error.InvalidEndpoint;
+        host = endpoint[0..colon_idx];
+        port_str = endpoint[colon_idx + 1 ..];
+    }
+    return resolveEndpointAddress(host, try std.fmt.parseInt(u16, port_str, 10));
 }
 
 pub fn resolveEndpointAddress(host: []const u8, port: u16) !@import("stdx").net.Address {

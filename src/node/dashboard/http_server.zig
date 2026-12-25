@@ -95,15 +95,20 @@ pub const DashboardServer = struct {
         // Bind to configured address and port
         const addr = @import("stdx").net.SocketAddrV4.initIp4(bind_ip, self.config.port);
         try @import("stdx").net.sysBind(sock, addr.anyPtr(), addr.anyLen());
-        try @import("stdx").net.sysListen(sock, 64);
+        try @import("stdx").net.sysListen(sock, http.serve.BACKLOG);
         // Port 0 asks the OS for one; from here on `config.port` is the one bound.
         self.config.port = (try @import("stdx").net.sysLocalIp4(sock)).port;
 
         self.listener = sock;
         self.running.store(true, .release);
 
-        // Start server thread
-        self.thread = try std.Thread.spawn(.{}, serverLoop, .{self});
+        // The errdefer above closes `sock` if this fails: `deinit` must not
+        // close that number again.
+        self.thread = std.Thread.spawn(.{}, serverLoop, .{self}) catch |err| {
+            self.listener = null;
+            self.running.store(false, .release);
+            return err;
+        };
 
         std.log.info("Dashboard server listening on {s}:{d}", .{ self.config.bind, self.config.port });
     }
@@ -113,18 +118,16 @@ pub const DashboardServer = struct {
 
         self.running.store(false, .release);
 
-        // Close listener to unblock accept
-        if (self.listener) |sock| {
-            // Shutdown first to interrupt any blocked accept()
-            _ = std.c.shutdown(sock, 2);
-            _ = std.c.close(sock);
-            self.listener = null;
-        }
-
-        // Wait for thread (should exit quickly now)
+        // The loop looks at `running` at least every 100 ms.
         if (self.thread) |t| {
             t.join();
             self.thread = null;
+        }
+        // Not before: the loop would poll and accept on whatever got the
+        // number next.
+        if (self.listener) |sock| {
+            _ = std.c.close(sock);
+            self.listener = null;
         }
 
         std.log.info("Dashboard server stopped", .{});

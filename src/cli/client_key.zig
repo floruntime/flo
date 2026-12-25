@@ -39,6 +39,17 @@ pub var trying: ?*const Held = null;
 
 /// The key for `address` into `out`, which stays unset when there is none.
 pub fn forAddress(address: Address, out: *Held) Error!void {
+    return find(address, true, out);
+}
+
+/// `forAddress` without the saved keys, for an address nobody said is the
+/// server a key was saved for: another port of one IP address may be another
+/// server's.
+pub fn unsaved(address: Address, out: *Held) Error!void {
+    return find(address, false, out);
+}
+
+fn find(address: Address, saved_too: bool, out: *Held) Error!void {
     var env: Held = .{};
     defer env.wipe();
     var from: Sources = .{ .trying = trying, .admin = &seed.held, .trusted = trusted() };
@@ -51,7 +62,7 @@ pub fn forAddress(address: Address, out: *Held) Error!void {
         }
     }
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    from.path = credentialsPath(&path_buf);
+    if (saved_too) from.path = credentialsPath(&path_buf);
     return choose(address, from, out);
 }
 
@@ -90,6 +101,18 @@ pub fn isLoopback(address: Address) bool {
 /// The IPv4 address an IPv6 one stands for (`::ffff:a.b.c.d`), if any.
 fn mapped(ip6: [16]u8) ?[4]u8 {
     return if (std.mem.readInt(u96, ip6[0..12], .big) == 0xffff) ip6[12..16].* else null;
+}
+
+/// Whether two addresses are of one IP address, whatever their ports.
+pub fn sameIp(a: Address, b: Address) bool {
+    return std.mem.eql(u8, &ip16(a), &ip16(b));
+}
+
+fn ip16(address: Address) [16]u8 {
+    return switch (address.inner) {
+        .ip4 => |a| (@as([10]u8, @splat(0)) ++ [_]u8{ 0xff, 0xff } ++ a.bytes),
+        .ip6 => |a| a.bytes,
+    };
 }
 
 const ADDRESS_MAX = 40;
@@ -340,4 +363,11 @@ test "client key: a key saved under one name of an address is found by another, 
     try testing.expect(out.set);
     try testing.expectError(error.KeyOffLoopback, choose(REMOTE, from, &out));
     try testing.expect(!out.set);
+}
+
+test "client key: two addresses are of one IP address whatever their ports and spelling" {
+    const a = try Address.parseIp("127.0.0.1", 9000);
+    try testing.expect(sameIp(a, try Address.parseIp("127.0.0.1", 9001)));
+    try testing.expect(sameIp(a, try Address.parseIp("::ffff:127.0.0.1", 9001)));
+    for ([_][]const u8{ "127.0.0.2", "::1", "10.0.0.1", "::7f00:1" }) |t| try testing.expect(!sameIp(a, try Address.parseIp(t, 9000)));
 }

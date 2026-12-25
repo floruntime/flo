@@ -171,13 +171,31 @@ test "e2e/dashboard: a request with no headers is answered, on both listeners, a
     try testing.expect(std.mem.startsWith(u8, dash, "HTTP/1.1 400"));
     const metrics = try rawRequest(ctx.getMetricsPort(), "GET /metrics HTTP/1.0\r\n\r\n");
     defer testing.allocator.free(metrics);
-    try testing.expect(std.mem.startsWith(u8, metrics, "HTTP/1.1 200"));
+    try testing.expect(std.mem.startsWith(u8, metrics, "HTTP/1.1 421"));
     for ([_]u16{ ctx.getDashboardPort(), ctx.getMetricsPort() }) |port| {
         const health = try rawRequest(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
         defer testing.allocator.free(health);
         try testing.expect(std.mem.startsWith(u8, health, "HTTP/1.1 200"));
     }
     try ctx.exec(&.{ "kv", "set", "alive", "yes" });
+}
+
+test "e2e/dashboard: on loopback the metrics listener shows /metrics and /status only to a request that names this machine and came through no proxy" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .metrics_enabled = true } });
+    defer ctx.deinit();
+    const port = ctx.getMetricsPort();
+    inline for (.{ "/metrics", "/status" }) |path| inline for (.{
+        .{ "Host: localhost\r\n", "200" },
+        .{ "Host: evil.example\r\n", "421" },
+        .{ "Host: localhost\r\nX-Forwarded-For: 10.0.0.1\r\n", "421" },
+    }) |case| {
+        const answer = try rawRequest(port, "GET " ++ path ++ " HTTP/1.1\r\n" ++ case[0] ++ "\r\n");
+        defer testing.allocator.free(answer);
+        try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 " ++ case[1]));
+    };
+    const health = try rawRequest(port, "GET /health HTTP/1.1\r\nHost: 10.1.2.3:9001\r\n\r\n");
+    defer testing.allocator.free(health);
+    try testing.expect(std.mem.startsWith(u8, health, "HTTP/1.1 200"));
 }
 
 test "e2e/dashboard: a body past the limit is refused whole, never stored cut short" {

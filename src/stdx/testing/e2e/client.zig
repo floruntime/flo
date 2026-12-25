@@ -635,8 +635,9 @@ fn namesItsNode(args: []const []const u8) bool {
     return false;
 }
 
-/// Whether `args` run a command that refuses -e/--endpoint: `server start`,
-/// which listens, `server metrics`, which reads the metrics endpoint, and the
+/// Whether `args` run a command that isn't given -e/--endpoint: `server
+/// start`, which listens, `server metrics`, which reads the metrics endpoint
+/// and refuses an -e on another host, and the
 /// commands that administer a node over its admin socket (cluster promote,
 /// remove and repair, namespace alter) rather than the client port.
 fn takesNoEndpoint(args: []const []const u8) bool {

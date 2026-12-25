@@ -932,7 +932,7 @@ pub const Runtime = struct {
         self.namespaces = try ns_table.Table.create(self.allocator);
         if (self.access) |h| h.destroy();
         self.access = null;
-        self.access = try access_hub.Hub.create(self.allocator, self.shard_count, .count);
+        self.access = try access_hub.Hub.createWith(self.allocator, self.shard_count, .count, self.metrics_server != null);
         // Before the shards replay, which can take long.
         try self.access.?.denied.load(self.allocator, data_dir);
         var boot: ShardBoot = .{
@@ -984,6 +984,9 @@ pub const Runtime = struct {
         // thread has started: shard 0 reads the others' maps safely.
         try shard_mod.raiseNamespaceIdFloor(shards);
         try shard_mod.installAccessAtBoot(shards);
+        // Not before: its thread runs already, and the copy is offered
+        // before the fence is raised for the log's tail.
+        if (self.metrics_server) |ms| ms.gate.open(self.access.?);
         try mint_mod.startRefusal(&shards[0]);
         mint_mod.unusedSeed(&shards[0].access_handler.mint, .{ .store = &shards[0].defaultPartition().store });
 
@@ -1330,6 +1333,8 @@ pub const Runtime = struct {
             ms.* = HttpMetricsServer.init(self.allocator, self.config.effectiveMetricsPort(), self.config.metrics_bind, metrics);
             ms.trusted_network = self.config.trusted_network;
             ms.health = node_health;
+            // As the client port, which asks for no key yet.
+            ms.gate.asks_keys = false;
             // A node asked for metrics that cannot serve them does not
             // start without them: /metrics and /status would be missing
             // with nothing but a log line to say so.
@@ -1895,6 +1900,79 @@ test "Runtime: a first start leaves the first admin's key in the data directory,
     } else return error.NoKeyMade;
     const key_text = @import("../access/key_text.zig");
     try std.testing.expect(key_text.parseOffServer(key_text.trimmed(text)) != null);
+}
+
+test "Runtime: the first admin's key, sent to /metrics from the listener's first moment, is told to try again and then let in, at a first start and the next" {
+    const key_text = @import("../access/key_text.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(data_dir);
+    var key: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&key);
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    try writeFormatFile(data_dir);
+    try stdx.fs.createOwnerNoReplace(try std.fmt.bufPrint(&pb, "{s}/{s}", .{ data_dir, mint_mod.FILENAME }), &key);
+
+    const Scraper = struct {
+        runtime: *Runtime,
+        req: [256]u8 = undefined,
+        len: usize = 0,
+        thread: ?std.Thread = null,
+        let_in: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        /// Answers that are neither 200 nor 503, and a 503 after a 200.
+        other: std.atomic.Value(u32) = .init(0),
+
+        /// The listener is up, no shard is: as if bound off loopback on a
+        /// node that asks for keys, before any request comes.
+        fn listening(ctx: *anyopaque, ports_: Runtime.Ports) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const ms = s.runtime.metrics_server.?;
+            ms.gate.on_loopback = false;
+            ms.gate.asks_keys = true;
+            s.thread = std.Thread.spawn(.{}, scrape, .{ s, ports_.metrics.? }) catch null;
+        }
+
+        fn scrape(s: *@This(), port: u16) void {
+            while (!s.stop.load(.acquire)) {
+                const fd = stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, port, 1000) catch continue;
+                defer _ = std.c.close(fd);
+                _ = std.c.write(fd, &s.req, s.len);
+                var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((std.posix.poll(&pfd, 5_000) catch 0) == 0) continue;
+                var out: [64]u8 = undefined;
+                const n = std.c.read(fd, &out, out.len);
+                if (n < 12) continue;
+                const was_in = s.let_in.load(.acquire);
+                if (std.mem.eql(u8, out[9..12], "200")) {
+                    s.let_in.store(true, .release);
+                } else if (was_in or !std.mem.eql(u8, out[9..12], "503")) _ = s.other.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    for (0..2) |_| {
+        var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .dashboard_enabled = false });
+        defer runtime.deinit();
+        var s: Scraper = .{ .runtime = &runtime };
+        s.len = (try std.fmt.bufPrint(&s.req, "GET /metrics HTTP/1.1\r\nHost: flo.example\r\nAuthorization: Bearer {s}\r\n\r\n", .{&key})).len;
+        runtime.on_listening = .{ .ctx = &s, .f = Scraper.listening };
+        defer if (s.thread) |t| {
+            s.stop.store(true, .release);
+            t.join();
+        };
+        try runtime.start();
+        const begun = stdx.time.monotonicMs();
+        while (!s.let_in.load(.acquire) and stdx.time.monotonicMs() - begun < 10_000) stdx.time.sleep(5 * std.time.ns_per_ms);
+        try std.testing.expect(s.let_in.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), s.other.load(.monotonic));
+        // Before the node stops, so that no scrape meets a closed listener.
+        s.stop.store(true, .release);
+        s.thread.?.join();
+        s.thread = null;
+        runtime.stop();
+    }
 }
 
 /// A FORMAT in `data_dir`, as a server that ran there wrote it: what a
