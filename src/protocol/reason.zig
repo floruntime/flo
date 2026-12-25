@@ -111,10 +111,9 @@ pub const Reason = enum(u16) {
     /// reserve is past the part is told so: only a smaller run (fewer
     /// attempts) or a larger quota admits it.
     history_quota = 40,
-    /// The namespace is starting runs on this shard faster than its start
-    /// rate allows, or the shard's namespaces together are: back off and
-    /// start again. The message names the namespace's id and the shard, and
-    /// says which: the namespace's own rate, or the shard busy.
+    /// The namespace is starting runs on this shard faster than its own
+    /// start rate allows: back off and start again. The message names the
+    /// namespace's id, the shard and the rate.
     start_rate = 41,
     /// The namespace's runs on this shard, live and completed, are at its
     /// limit here, or the shard's memory for runs is full: delete runs to
@@ -139,6 +138,10 @@ pub const Reason = enum(u16) {
     /// to see, and the write hasn't applied yet, so this request was not
     /// run. Back off and retry. The write itself is answered on its own.
     earlier_write = 45,
+    /// This shard is starting runs as fast as it may, for all its namespaces
+    /// together: back off and start again. The message names the namespace's
+    /// id and the shard.
+    starts_busy = 46,
 };
 
 /// Whether a refused request took effect.

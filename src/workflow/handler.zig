@@ -1786,7 +1786,7 @@ pub const WorkflowHandler = struct {
                 if (shard.metrics_registry) |m| m.workflow.recordRateRefused(self.rate_wait_by);
                 var mb: [160]u8 = undefined;
                 const msg = rateRefusal(&mb, self.rate_wait_by, req.ns_id, shard.id, self.start_limits.nsRate());
-                shard.sendRefusal(conn, req.header.request_id, .limit, .{ .reason = .start_rate, .ran = .no, .message = msg });
+                shard.sendRefusal(conn, req.header.request_id, .limit, .{ .reason = rateReason(self.rate_wait_by), .ran = .no, .message = msg });
                 return null;
             }
             shard.sendRefusal(conn, req.header.request_id, persistence_mod.failureStatus(err), persistence_mod.failureRefusal(err, "run not persisted"));
@@ -1803,6 +1803,15 @@ pub const WorkflowHandler = struct {
         return switch (by) {
             .namespace => std.fmt.bufPrint(buf, "limit: ns {d} starts on shard {d} at its rate of {d} a second", .{ ns.int(), shard_id, ns_rate }) catch "limit: the namespace's start rate on this shard",
             .shard, .share => std.fmt.bufPrint(buf, "limit: shard {d} is busy starting runs: ns {d} may start again shortly", .{ shard_id, ns.int() }) catch "limit: the shard is busy starting runs",
+        };
+    }
+
+    /// Told apart for the connection too: its own rate is the client's doing
+    /// and counts toward pacing it, a busy shard isn't (`noteAnswer`).
+    fn rateReason(by: start_rate.By) proto.Reason {
+        return switch (by) {
+            .namespace => .start_rate,
+            .shard, .share => .starts_busy,
         };
     }
 
@@ -17770,6 +17779,25 @@ test "workflow start rate: a client is told its own rate or a busy shard, never 
     const busy = WorkflowHandler.rateRefusal(&buf, .shard, NamespaceId.of(7), 3, 256);
     try testing.expectEqualStrings("limit: shard 3 is busy starting runs: ns 7 may start again shortly", busy);
     try testing.expectEqualStrings(busy, WorkflowHandler.rateRefusal(&other, .share, NamespaceId.of(7), 3, 256));
+}
+
+test "workflow start rate: a namespace over its own rate on a busy shard is told its rate; one within it, that the shard is busy" {
+    const allocator = testing.allocator;
+    var handler = WorkflowHandler.init(allocator);
+    defer handler.deinit();
+    var actions = ActionsHandler.init(allocator);
+    defer actions.deinit();
+    var shard = try rateTestShard(&handler, &actions);
+    defer destroyTestShard(&shard);
+    shard.workflow_handler = &handler;
+    // The shard's bucket is empty as its leader begins, whatever the
+    // namespace holds.
+    const l: start_rate.Limits = .{ .rate = 10, .burst = 10, .shard_rate = 10, .shard_burst = 10 };
+    for ([_]u32{ 0, 10 }, [_]proto.Reason{ .start_rate, .starts_busy }) |tokens, why| {
+        try testing.expectEqual(@as(usize, 0), try rateAdmits(&handler, &shard, l, tokens, 1_000));
+        try testing.expectEqual(why, WorkflowHandler.rateReason(handler.rate_wait_by));
+    }
+    try testing.expectEqual(proto.Reason.starts_busy, WorkflowHandler.rateReason(.share));
 }
 
 test "workflow start rate: sources past their share ask again no more than each ten milliseconds, and each still starts" {

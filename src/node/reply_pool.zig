@@ -89,6 +89,9 @@ pub const ReplyPool = struct {
         /// The request's op: an answer that took something (a task) and
         /// found no one to take it is handed back by op.
         op: u16 = 0,
+        /// The request's bytes on the wire: what its refusal is charged by
+        /// (`Connection.noteShortage`).
+        size: u32 = 0,
     };
 
     pub const Ticket = struct { slot: u16, gen: u32 };
@@ -98,10 +101,11 @@ pub const ReplyPool = struct {
     pub const GatherPart = struct { index: u16, gen: u32, part: u16 };
 
     /// Mark a slot just taken as a gather's part.
-    pub fn tagOp(self: *ReplyPool, ticket: Ticket, op: u16) void {
+    pub fn tagOp(self: *ReplyPool, ticket: Ticket, op: u16, size: u32) void {
         const slot = &self.slots[ticket.slot];
         std.debug.assert(slot.active and slot.gen == ticket.gen);
         slot.op = op;
+        slot.size = size;
     }
 
     pub fn tagGather(self: *ReplyPool, ticket: Ticket, part: GatherPart) void {

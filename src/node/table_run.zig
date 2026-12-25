@@ -82,13 +82,17 @@ pub fn handler(comptime name: []const u8, comptime Family: type, comptime functi
             inline for (fields, 0..) |f, i| args[3 + i] = @field(body, f.name);
             const outcome = @call(.auto, function, args) catch |err| {
                 const r = Family.refusal(err);
+                if (r.status == .no_namespace) conn.noteRefusal();
                 return shard.sendRefusal(conn, req.header.request_id, r.status, r.refusal);
             };
             switch (outcome) {
                 .answer => |v| answer(the_op.response, shard, conn, req.header.request_id, v),
                 .park => |p| shard.parkHolding(conn, req, p),
                 .wait => conn.response_deferred = true,
-                .refused => |r| shard.sendRefusal(conn, req.header.request_id, r.status, r.refusal),
+                .refused => |r| {
+                    if (r.status == .no_namespace) conn.noteRefusal();
+                    shard.sendRefusal(conn, req.header.request_id, r.status, r.refusal);
+                },
             }
         }
     }.run;
