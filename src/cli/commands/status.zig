@@ -63,6 +63,7 @@ fn runStatus(ctx: *commander.Context) commander.Error!void {
 
     var client = Client.init(ctx.allocator, endpoint);
     defer client.deinit();
+    client.presents_key = false;
 
     client.connect() catch |err| {
         if (json_output) {

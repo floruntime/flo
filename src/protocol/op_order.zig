@@ -57,8 +57,10 @@ const Group = struct { Order, []const proto.OpCode };
 const groups = [_]Group{
     // The node's own, and what shards ask shard 0 about namespaces, which
     // tracks the creates in flight itself. A removed op is only refused.
+    // `system_auth` says how the connection's key is judged now, which is by
+    // the node's published table, whatever the log still holds.
     .{ .{ .on = .none, .waits = .nothing }, &.{
-        .ping,             .cluster_status,      .cluster_members,   .cluster_promote,    .cluster_remove,     .cluster_repair_skip,
+        .ping,             .system_auth,         .cluster_status,    .cluster_members,    .cluster_promote,    .cluster_remove,                 .cluster_repair_skip,
         .namespace_ensure, .namespace_published, .stream_group_join, .stream_group_leave, .stream_group_claim, .stream_group_configure_sweeper,
     } },
     // A worker's registration is kept in memory: these log nothing and read
@@ -66,11 +68,10 @@ const groups = [_]Group{
     .{ .{ .on = .none, .waits = .nothing }, &.{ .worker_register, .worker_heartbeat, .worker_deregister, .worker_drain } },
     // Reads of more than one thing, and takes from a list of them.
     .{ .{ .on = .none }, &.{
-        .system_walk_page,  .system_runs_page, .system_history_quota, .namespace_list,  .namespace_info,     .auth_list,
-        .kv_mget,           .kv_scan,          .kv_begin_txn,         .kv_rollback_txn, .stream_list,        .queue_list,
-        .ts_query,          .ts_floql,         .ts_list,              .action_list,     .action_list_runs,   .action_info,
-        .action_await,      .action_deliver,   .worker_list,          .worker_info,     .workflow_list_runs, .workflow_list_definitions,
-        .processing_status, .processing_list,
+        .system_walk_page, .system_runs_page, .system_history_quota, .namespace_list,            .namespace_info,    .auth_list,       .auth_would_deny,
+        .kv_mget,          .kv_scan,          .kv_begin_txn,         .kv_rollback_txn,           .stream_list,       .queue_list,      .ts_query,
+        .ts_floql,         .ts_list,          .action_list,          .action_list_runs,          .action_info,       .action_await,    .action_deliver,
+        .worker_list,      .worker_info,      .workflow_list_runs,   .workflow_list_definitions, .processing_status, .processing_list,
     } },
     // Writes that show under more than one name, or under one the request
     // doesn't carry: a commit's keys, a run in its workflow's list.

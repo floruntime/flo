@@ -101,7 +101,7 @@ test "e2e/namespace: info non-existent fails" {
 
     var result = try ctx.cli.run(&.{ "ns", "info", "nonexistent_ns_67890" });
     defer result.deinit();
-    try testing.expectEqual(@as(u8, 1), result.exit_code);
+    try testing.expectEqual(@as(u8, 9), result.exit_code);
     try stdx.testing.assertStderrContains(result, "Error: namespace not found [no_namespace/not_found]");
 }
 

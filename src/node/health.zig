@@ -237,6 +237,9 @@ pub const ShardSlot = struct {
     /// Shard 0's last committed clean budget, in bytes (0 before one is):
     /// every shard's leader binds its share from it. Written on shard 0's slot.
     clean_budget_bytes: Atomic(u64) = .init(0),
+    /// Whether the stored keys, principals or grants can't be read, so no
+    /// shard has the newest of them. Written on shard 0's slot.
+    keys_damaged: Atomic(bool) = .init(false),
     state: Atomic(u8) = .init(@backingInt(ShardState.loading)),
     role: Atomic(u8) = .init(@backingInt(Role.follower)),
     last_applied: Atomic(u64) = .init(0),
@@ -440,6 +443,7 @@ pub const NodeHealth = struct {
         if (tightened > 0) try w.print(",\"data_dir_tightened\":{d}", .{tightened});
         const left_open = self.data_dir_left_open.load(.monotonic);
         if (left_open > 0) try w.print(",\"data_dir_left_open\":{d}", .{left_open});
+        if (self.shards.len > 0 and self.shards[0].keys_damaged.load(.monotonic)) try w.writeAll(",\"keys\":\"damaged\"");
         // The client port has no TLS, on any address.
         try w.writeAll(",\"clients\":\"unencrypted\",\"shards\":[");
         for (self.shards, 0..) |*s, i| {
@@ -947,4 +951,21 @@ test "health: /status shows a shard's snapshots when it writes them, the last ba
     const again = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
     defer again.deinit();
     try testing.expect(again.value.object.get("shards").?.array.items[1].object.get("snapshots") == null);
+}
+
+test "health: /status says the stored keys are damaged only while they are, and the node stays ready" {
+    var h = try NodeHealth.init(testing.allocator, 1, 2);
+    defer h.deinit(testing.allocator);
+    h.accepting.store(true, .release);
+    for (h.shards) |*s| s.publish(.ok, .leader, 1, 1);
+    for ([_]bool{ false, true, false }) |damaged| {
+        h.shards[0].keys_damaged.store(damaged, .monotonic);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.writeStatus(&out.writer, null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+        defer parsed.deinit();
+        try testing.expectEqual(damaged, parsed.value.object.get("keys") != null);
+        try testing.expect(h.readiness().ready);
+    }
 }

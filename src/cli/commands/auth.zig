@@ -21,7 +21,15 @@ const schema = @import("../../protocol/schema.zig");
 const access_ops = @import("../../protocol/access_ops.zig");
 const key_text = @import("../../access/key_text.zig");
 
+const names = @import("../../protocol/names.zig");
+const system_ops = @import("../../protocol/system_ops.zig");
+const cli_config = @import("../config.zig");
+const client_key = @import("../client_key.zig");
+const proto = @import("../../protocol/proto.zig");
+const would_deny = @import("../../access/would_deny.zig");
+
 const List = access_ops.op("auth.list");
+const WouldDeny = access_ops.op("auth.would_deny");
 const KeyCreate = access_ops.op("auth.key.create");
 const PrincipalCreate = access_ops.op("auth.principal.create");
 
@@ -65,6 +73,19 @@ pub fn createAuthCommand(allocator: Allocator) !*commander.Command {
         _ = at.subcommand(gen.command(allocator, op));
     };
     return auth
+        .subcommand(commander.newBuilder(allocator)
+            .name("login")
+            .about("Check a key with a server and save it, for later commands to that server's address")
+            .longAbout("Reads the key from --key-file, or else from the terminal or a pipe: there is\n" ++
+                "no flag for the key itself, which other users could see in the process list.\n" ++
+                "It is saved in " ++ client_key.PATH ++ ", which only you can open.\n\n" ++
+                "A command presents " ++ client_key.KEY_VAR ++ " when it is set, else the saved key.\n" ++
+                "The connection isn't encrypted, so a key goes only to a loopback address, or\n" ++
+                "anywhere with " ++ client_key.TRUST_VAR ++ "=trusted-network, which says only trusted\n" ++
+                "hosts can reach that network.")
+            .examples(&.{ "flo auth login", "flo auth login --key-file ./data/admin.key", "flo auth login --endpoint localhost:9000" })
+            .stringFlag("key-file", 'k', "", "A file holding the key")
+            .action(wrapHandler(runLogin)))
         .subcommand(principal)
         .subcommand(key)
         .subcommand(admin.flags(commander.newBuilder(allocator)
@@ -72,6 +93,11 @@ pub fn createAuthCommand(allocator: Allocator) !*commander.Command {
             .about(List.doc)
             .examples(List.cli.examples))
             .action(wrapHandler(runList)))
+        .subcommand(admin.flags(commander.newBuilder(allocator)
+            .name("would-deny")
+            .about(WouldDeny.doc)
+            .examples(WouldDeny.cli.examples))
+            .action(wrapHandler(runWouldDeny)))
         .build();
 }
 
@@ -409,6 +435,193 @@ const Listed = struct {
     }
 };
 
+// ── auth login ──────────────────────────────────────────────────────────
+
+const Check = system_ops.op("system.auth");
+
+/// How long to ask again while the server can't judge the key yet: it just
+/// started, or the key was just made.
+const LOGIN_WAIT_MS: u64 = 2_000;
+
+fn runLogin(ctx: *commander.Context) commander.Error!void {
+    var held: key_text.Held = .{};
+    defer held.wipe();
+    const file = ctx.getString("key-file") orelse "";
+    try readKey(ctx, file, &held);
+    const id = key_text.parse(&held.text).?.id;
+
+    const endpoint = cli_config.getEndpoint(ctx);
+    client_key.trying = &held;
+    defer client_key.trying = null;
+    var client = Client.init(ctx.allocator, endpoint);
+    defer client.deinit();
+    client.connect() catch |err| return outcome.connectFailed(ctx, err, endpoint);
+    var name_buf: [access_ops.Name.bound]u8 = undefined;
+    var name: []const u8 = "";
+    const until = stdx.time.monotonicMs() + LOGIN_WAIT_MS;
+    while (true) {
+        var resp = client.call(Check, "", "", .{}) catch |err| return outcome.requestFailed(ctx, err);
+        defer resp.deinit();
+        try outcome.check(ctx, resp);
+        var diag: schema.Diagnostic = .{};
+        const got = Check.response.decodeAll(resp.data, &diag) catch return outcome.malformed(ctx, "system.auth answer");
+        switch (got.key) {
+            .ok => {
+                const who = got.principal orelse return outcome.malformed(ctx, "system.auth answer");
+                @memcpy(name_buf[0..who.len], who);
+                name = name_buf[0..who.len];
+                break;
+            },
+            .bad => {
+                ctx.printErr("Error: key {d} isn't accepted by this server: ask an admin for a new key\n", .{id});
+                return error.KeyRefused;
+            },
+            // One was sent.
+            .none => return outcome.malformed(ctx, "system.auth answer"),
+            .unsettled => {
+                if (stdx.time.monotonicMs() >= until) return outcome.localRetryable(ctx, "the server can't check keys yet; try again", .{});
+                stdx.time.sleep(50 * std.time.ns_per_ms);
+            },
+        }
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = client_key.credentialsPath(&path_buf) orelse return outcome.localRefusal(ctx, "the key works, but there is no home directory to save it in; set " ++ client_key.KEY_VAR ++ " instead", .{});
+    client_key.save(path, client.address.?, &held) catch |err| switch (err) {
+        error.CredentialsUnusable => return outcome.connectFailed(ctx, err, endpoint),
+        else => return outcome.localRefusal(ctx, "the key works, but {s} can't be written: {s}", .{ path, @errorName(err) }),
+    };
+    ctx.print("Logged in to {s} as {f} with key {d}, saved in {s}\n", .{ endpoint, names.escaped(name), id, path });
+    if (file.len > 0) ctx.printErr("Note: {s} still holds the key; delete it if nothing else reads it.\n", .{file});
+    if (stdx.io.getenv(client_key.KEY_VAR)) |v| if (v.len > 0) ctx.printErr("Note: " ++ client_key.KEY_VAR ++ " is set, and commands present it before the saved key.\n", .{});
+}
+
+/// The key from the file named, the terminal or a pipe.
+fn readKey(ctx: *commander.Context, file: []const u8, out: *key_text.Held) commander.Error!void {
+    // Room for a key and its line end, and a byte more: a longer text is none.
+    var buf: [key_text.LEN + 3]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    var fd: std.posix.fd_t = std.posix.STDIN_FILENO;
+    if (file.len > 0) {
+        const path_z = std.posix.toPosixPath(file) catch return outcome.usage(ctx, "the key file's path is too long", .{});
+        fd = std.c.open(&path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return outcome.usage(ctx, "can't read the key file {s}: {s}", .{ file, @tagName(std.posix.errno(fd)) });
+    }
+    defer if (file.len > 0) {
+        _ = std.c.close(fd);
+    };
+    const typed = file.len == 0 and std.c.isatty(fd) != 0;
+    const before: ?std.posix.termios = if (typed) std.posix.tcgetattr(fd) catch null else null;
+    if (typed) {
+        // Never typed where the terminal would show it.
+        var quiet = before orelse return outcome.usage(ctx, "can't hide what is typed on this terminal; use --key-file", .{});
+        quiet.lflag.ECHO = false;
+        quiet.lflag.ICANON = false;
+        // An interrupt is read as a byte, so the terminal is always put back.
+        quiet.lflag.ISIG = false;
+        std.posix.tcsetattr(fd, .FLUSH, quiet) catch return outcome.usage(ctx, "can't hide what is typed on this terminal; use --key-file", .{});
+        ctx.printErr("Key: ", .{});
+    }
+    defer if (before) |b| {
+        std.posix.tcsetattr(fd, .FLUSH, b) catch {};
+        ctx.printErr("\n", .{});
+    };
+    const text = readText(fd, typed, &buf) catch |err| return outcome.usage(ctx, "no key was read: {s}", .{@errorName(err)});
+    const key = key_text.trimmed(text);
+    if (key_text.parse(key) == null) return outcome.usage(ctx, "that is not a Flo key", .{});
+    out.* = .{ .text = key[0..key_text.LEN].*, .set = true };
+}
+
+/// What `fd` holds, to its end or, when `typed`, to the line's.
+fn readText(fd: std.posix.fd_t, typed: bool, buf: []u8) error{ Cancelled, ReadFailed }![]const u8 {
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = std.c.read(fd, buf[n..].ptr, if (typed) 1 else buf.len - n);
+        if (got < 0) {
+            if (std.posix.errno(got) == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (got == 0) break;
+        if (typed) switch (buf[n]) {
+            '\r', '\n', 0x04 => break,
+            0x03, 0x1a, 0x1c => return error.Cancelled,
+            0x08, 0x7f => {
+                n -|= 1;
+                continue;
+            },
+            else => {},
+        };
+        n += @intCast(got);
+    }
+    return buf[0..n];
+}
+
+// ── auth would-deny ─────────────────────────────────────────────────────
+
+fn runWouldDeny(ctx: *commander.Context) commander.Error!void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var client = try admin.openSocket(ctx, &path_buf);
+    defer client.deinit();
+    var resp = client.call(WouldDeny, "", "", .{}) catch |err| return outcome.requestFailed(ctx, err);
+    defer resp.deinit();
+    try admin.check(ctx, resp);
+    var diag: schema.Diagnostic = .{};
+    const got = WouldDeny.response.decodeAll(resp.data, &diag) catch return outcome.malformed(ctx, "auth.would_deny answer");
+    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const format = output.getFormat(ctx);
+    if (format != .table) {
+        const text = renderWouldDeny(a, got, format) catch |err| return if (err == error.Corrupt) outcome.malformed(ctx, "auth.would_deny answer") else error.OutOfMemory;
+        return ctx.print("{s}", .{text});
+    }
+    if (got.clients.count == 0 and got.other == 0) return output.printEmptyList(ctx, "(no such clients since the node started)");
+    wouldDenyTable(ctx, a, got) catch |err| return if (err == error.Corrupt) outcome.malformed(ctx, "auth.would_deny answer") else error.OutOfMemory;
+}
+
+fn addressOf(row: access_ops.WouldDenyInfo.Value) would_deny.Address {
+    return .{ .address = std.mem.nativeToBig(u32, row.address) };
+}
+
+/// An op's name, or its code where this build knows none.
+fn opName(a: Allocator, code: u16) ![]const u8 {
+    return std.enums.tagName(proto.OpCode, @fromBackingInt(code)) orelse std.fmt.allocPrint(a, "0x{x:0>3}", .{code});
+}
+
+/// The namespace is the client's bytes, so it is escaped wherever it prints.
+fn wouldDenyTable(ctx: *commander.Context, a: Allocator, got: WouldDeny.response.Value) !void {
+    var t = output.Table.init(a);
+    for ([_][]const u8{ "CLIENT", "WHY", "KEY", "REQUESTS", "LAST", "LAST OP", "NAMESPACE" }) |h| try t.addColumn(h, .left);
+    var it = got.clients.iterator();
+    while (try it.next()) |r| try t.addRow(&.{
+        try std.fmt.allocPrint(a, "{f}", .{addressOf(r)}),
+        @tagName(r.why),
+        if (r.key_id == 0) "-" else try std.fmt.allocPrint(a, "{d}", .{r.key_id}),
+        try std.fmt.allocPrint(a, "{d}", .{r.count}),
+        try std.fmt.allocPrint(a, "{d} s ago", .{r.ago_ms / 1000}),
+        try opName(a, r.op),
+        if (r.namespace.len == 0) "-" else try std.fmt.allocPrint(a, "{f}", .{names.escaped(r.namespace)}),
+    });
+    t.print(ctx);
+    if (got.other > 0) ctx.print("\n{d} more requests, from clients no longer listed\n", .{got.other});
+}
+
+fn renderWouldDeny(a: Allocator, got: WouldDeny.response.Value, format: output.Format) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (format == .json) try out.appendSlice(a, "{\"clients\":[");
+    var it = got.clients.iterator();
+    var n: usize = 0;
+    while (try it.next()) |r| : (n += 1) {
+        const op = try opName(a, r.op);
+        if (format == .json)
+            try out.print(a, "{s}{{\"address\":\"{f}\",\"why\":\"{s}\",\"key_id\":{f},\"requests\":{d},\"last_ms_ago\":{d},\"last_op\":\"{s}\",\"last_namespace\":{f}}}", .{ if (n == 0) "" else ",", addressOf(r), @tagName(r.why), jsonId(r.key_id), r.count, r.ago_ms, op, output.jsonString(r.namespace) })
+        else
+            try out.print(a, "{f}\t{s}\t{d}\t{d}\t{d}\t{s}\t{f}\n", .{ addressOf(r), @tagName(r.why), r.key_id, r.count, r.ago_ms, op, names.escaped(r.namespace) });
+    }
+    if (format == .json) try out.print(a, "],\"other_requests\":{d}}}\n", .{got.other}) else if (got.other > 0) try out.print(a, "other\t{d}\n", .{got.other});
+    return out.items;
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -519,4 +732,35 @@ test "auth: every op of the family is a command, and only those that reach a ser
     }
     const generate = auth.getSubCommand("key").?.getSubCommand("generate").?;
     try testing.expect(generate.getFlag("data-dir") == null);
+}
+
+test "auth would-deny: a namespace with control bytes prints escaped, an op this build doesn't know prints its code, and a large key id keeps its digits" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [512]u8 = undefined;
+    var b = WouldDeny.response.field_list[0].T.Builder.init(&buf);
+    try testing.expect(try b.add(.{ .address = 0x0A010203, .why = .revoked, .key_id = 1 << 60, .count = 4, .ago_ms = 1500, .op = @backingInt(proto.OpCode.kv_put), .namespace = "a\n\x1b[2J" }));
+    try testing.expect(try b.add(.{ .address = 0, .why = .no_key, .key_id = 0, .count = 1, .ago_ms = 0, .op = 0xFFF, .namespace = "" }));
+    const got: WouldDeny.response.Value = .{ .clients = b.value(), .other = 2 };
+    try testing.expectEqualStrings("10.1.2.3\trevoked\t1152921504606846976\t4\t1500\tkv_put\ta\\x0a\\x1b[2J\n" ++
+        "unknown\tno_key\t0\t1\t0\t0xfff\t\n" ++ "other\t2\n", try renderWouldDeny(a, got, .raw));
+    const json = try renderWouldDeny(a, got, .json);
+    try testing.expect(try std.json.validate(a, json));
+    try testing.expect(std.mem.indexOf(u8, json, "\"key_id\":\"1152921504606846976\"") != null);
+    try testing.expect(std.mem.indexOfScalar(u8, json, 0x1b) == null);
+}
+
+test "auth login: a typed key ends at its line, takes back what is erased, and an interrupt gives none" {
+    var p: [2]std.posix.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&p));
+    defer _ = std.c.close(p[0]);
+    const typed = "abx\x7fc\rre";
+    try testing.expectEqual(@as(isize, typed.len), std.c.write(p[1], typed, typed.len));
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("abc", try readText(p[0], true, &buf));
+    try testing.expectEqualStrings("re", try readText(p[0], false, buf[0..2]));
+    try testing.expectEqual(@as(isize, 1), std.c.write(p[1], "\x03", 1));
+    _ = std.c.close(p[1]);
+    try testing.expectError(error.Cancelled, readText(p[0], true, &buf));
 }

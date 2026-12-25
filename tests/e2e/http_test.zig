@@ -104,7 +104,7 @@ test "e2e/http: the console lists namespaces from the node's own table, and crea
     try testing.expectEqual(@as(u16, 405), create.status);
     var info = try ctx.cli.run(&.{ "namespace", "info", "made-by-console" });
     defer info.deinit();
-    try testing.expectEqual(@as(u8, 1), info.exit_code);
+    try testing.expectEqual(@as(u8, 9), info.exit_code);
 }
 
 test "e2e/http: streams list endpoint" {

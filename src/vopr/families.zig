@@ -1711,17 +1711,17 @@ pub const Access = struct {
     /// Apply `e` as shard 0 does, with `mutant` planted. An error is one a
     /// workload entry must never meet: every bad one is a named no-op.
     pub fn apply(self: *Access, e: *const entry_mod.Entry, mutant: Mutant) persistence.ApplyError!Effect {
-        const before = access_machine.meta(self.read());
+        const before = access_machine.meta(self.read()) catch unreachable;
         var out: persistence.Result = .{};
         out.reset(e);
         const init_entry = e.header.entry_type == @backingInt(entry_mod.EntryType.access_auth_init);
         var diag0: schema.Diagnostic = .{};
         const first = if (init_entry) access_entries.AuthInit.decodeAll(e.payload, &diag0) catch return error.Halt else null;
-        const had_key = if (first) |c| access_machine.key(self.read(), c.key_id) != null else false;
+        const had_key = if (first) |c| (access_machine.key(self.read(), c.key_id) catch unreachable) != null else false;
         try machine_mod.applyEntry(&access_machine.machine, &self.store, &self.scratch, e, &out);
         const refused = out.refused() != null;
         if (mutant == .access_init_twice and init_entry and refused) {
-            var m = access_machine.meta(self.read());
+            var m = access_machine.meta(self.read()) catch unreachable;
             m.admin_key_id = first.?.key_id;
             try self.putMeta(m);
         }
@@ -1730,7 +1730,7 @@ pub const Access = struct {
         if (mutant == .access_revoke_kept and e.header.entry_type == @backingInt(entry_mod.EntryType.access_key_revoke)) {
             var diag: schema.Diagnostic = .{};
             const c = access_entries.KeyRevoke.decodeAll(e.payload, &diag) catch return error.Halt;
-            var row = access_machine.key(self.read(), c.key_id).?;
+            var row = (access_machine.key(self.read(), c.key_id) catch unreachable).?;
             row.revoked = false;
             var kb: [9]u8 = undefined;
             var bytes: [access_machine.KeyRow.max_size]u8 = undefined;
@@ -1751,20 +1751,20 @@ pub const Access = struct {
     /// key was its first never changes: `first` is the entry, if it makes one.
     fn initRule(self: *const Access, before: access_machine.Meta.Value, first: ?access_entries.AuthInit.Value, had_key: bool, refused: bool) ?[]const u8 {
         const rd = self.read();
-        const after = access_machine.meta(rd);
+        const after = access_machine.meta(rd) catch unreachable;
         const c = first orelse return if (after.admin_key_id == before.admin_key_id) null else "an entry that makes no first admin changed which key was its first";
         if (refused) {
             if (after.admin_key_id != before.admin_key_id) return "a refused first admin changed which key was its first";
             if (!std.meta.eql(after, before)) return "a refused first admin moved a count or an id";
-            if (!had_key and access_machine.key(rd, c.key_id) != null) return "a refused first admin left its key";
+            if (!had_key and (access_machine.key(rd, c.key_id) catch unreachable) != null) return "a refused first admin left its key";
             return null;
         }
         if (before.admin_key_id != 0) return "a second first admin applied";
         if (after.admin_key_id != c.key_id) return "the first admin's key isn't the one recorded as its first";
-        if (access_machine.principalByName(rd, access_machine.ADMIN_NAME) != c.principal_id) return "the first admin's name doesn't lead to it";
-        const g = access_machine.grant(rd, c.principal_id, "*") orelse return "the first admin holds no grant on every namespace";
+        if ((access_machine.principalByName(rd, access_machine.ADMIN_NAME) catch unreachable) != c.principal_id) return "the first admin's name doesn't lead to it";
+        const g = (access_machine.grant(rd, c.principal_id, "*") catch unreachable) orelse return "the first admin holds no grant on every namespace";
         if (g.role != .admin) return "the first admin's grant isn't admin";
-        const k = access_machine.key(rd, c.key_id) orelse return "the first admin has no key";
+        const k = (access_machine.key(rd, c.key_id) catch unreachable) orelse return "the first admin has no key";
         if (k.revoked or k.principal_id != c.principal_id or !std.mem.eql(u8, k.sha256, c.sha256)) return "the first admin's key isn't the entry's";
         return null;
     }
@@ -1774,14 +1774,14 @@ pub const Access = struct {
     pub fn rule(self: *const Access) ?[]const u8 {
         if (self.init_broke) |why| return why;
         const rd = self.read();
-        const m = access_machine.meta(rd);
+        const m = access_machine.meta(rd) catch unreachable;
         var principals: u32 = 0;
         var pit = rd.range(access_machine.PrincipalFam, "");
         while (pit.next() catch return "a principal row doesn't decode") |rec| {
             const id = std.mem.readInt(u64, rec.key[1..9], .big);
             if (id < access_machine.FIRST_ID or id >= m.next_principal_id) return "a principal holds an id it was never given";
             const p = rec.value.v;
-            if (access_machine.principalByName(rd, p.name) != id) return "a principal's name doesn't lead back to it";
+            if ((access_machine.principalByName(rd, p.name) catch unreachable) != id) return "a principal's name doesn't lead back to it";
             var grants: u32 = 0;
             var git = rd.range(access_machine.GrantFam, rec.key[0..9]);
             while (git.next() catch return "a grant row doesn't decode") |_| grants += 1;
@@ -1797,9 +1797,9 @@ pub const Access = struct {
             const id = std.mem.readInt(u64, rec.key[1..9], .big);
             if (!access_machine.offServer(id) and (id < access_machine.FIRST_ID or id >= m.next_key_id)) return "a key holds an id it was never given";
             const k = rec.value.v;
-            if (access_machine.keyByHash(rd, k.sha256) != id) return "a key's hash doesn't lead back to it";
+            if ((access_machine.keyByHash(rd, k.sha256) catch unreachable) != id) return "a key's hash doesn't lead back to it";
             if (!k.revoked) {
-                if (access_machine.principal(rd, k.principal_id) == null) return "a live key's principal is gone";
+                if ((access_machine.principal(rd, k.principal_id) catch unreachable) == null) return "a live key's principal is gone";
                 const g = live.getOrPut(self.allocator, k.principal_id) catch @panic("sim OOM");
                 g.value_ptr.* = if (g.found_existing) g.value_ptr.* + 1 else 1;
             }
@@ -1830,21 +1830,21 @@ pub const Access = struct {
         while (kit.next() catch unreachable) |rec| {
             const id = std.mem.readInt(u64, rec.key[1..9], .big);
             const k = rec.value.v;
-            const want: std.meta.Tag(access_table.Authentication) = if (k.revoked) .revoked else if (access_machine.principal(rd, k.principal_id)) |p| (if (p.enabled) .ok else .disabled) else .unknown_key;
+            const want: std.meta.Tag(access_table.Authentication) = if (k.revoked) .revoked else if (access_machine.principal(rd, k.principal_id) catch unreachable) |p| (if (p.enabled) .ok else .disabled) else .unknown_key;
             const s = sha(id);
             if (std.meta.activeTag(c.authenticate(id, &s)) != want) return "the copy authenticates a key otherwise than its rows say";
             var wrong = s;
             wrong[0] ^= 1;
             if (c.authenticate(id, &wrong) == .ok) return "the copy authenticates a key with the wrong secret";
         }
-        const m = access_machine.meta(rd);
+        const m = access_machine.meta(rd) catch unreachable;
         if (c.authenticate(m.next_key_id, &sha(m.next_key_id)) != .not_visible) return "the copy answers a key past its horizon as anything but not visible";
         var pit = rd.range(access_machine.PrincipalFam, "");
         while (pit.next() catch unreachable) |rec| {
             const id = std.mem.readInt(u64, rec.key[1..9], .big);
             for (NAMESPACES) |ns| {
                 var best: ?access_entries.Role = null;
-                for (PATTERNS) |pat| if (access_machine.matches(pat, ns)) if (access_machine.grant(rd, id, pat)) |g| {
+                for (PATTERNS) |pat| if (access_machine.matches(pat, ns)) if (access_machine.grant(rd, id, pat) catch unreachable) |g| {
                     if (best == null or g.role.level() > best.?.level()) best = g.role;
                 };
                 if (c.roleOn(id, ns) != best) return "the copy's role on a namespace isn't the highest grant matching it";

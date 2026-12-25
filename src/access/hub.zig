@@ -32,6 +32,7 @@ pub const table = @import("table.zig");
 const entry_mod = @import("../storage/ual/entry.zig");
 const view_mod = @import("../contract/view.zig");
 const machine = @import("machine.zig");
+const would_deny = @import("would_deny.zig");
 
 const Atomic = std.atomic.Value;
 const Allocator = std.mem.Allocator;
@@ -49,6 +50,10 @@ pub const Hub = struct {
     install_waiters: Atomic(u32) = .init(0),
     /// Copies built and not yet freed: none once every holder has let go.
     live_copies: Atomic(i64) = .init(0),
+    /// Each shard's count of the requests a node asking for keys would
+    /// refuse. Here and not in the shard, as shard 0 reads them all.
+    would_deny: []would_deny.Shared,
+    would_deny_line: would_deny.Line = .{},
     /// Offers that released a copy never taken: tests read it.
     replaced: Atomic(u64) = .init(0),
 
@@ -58,9 +63,12 @@ pub const Hub = struct {
         const slots = try gpa.alloc(Atomic(?*Copy), shards);
         errdefer gpa.free(slots);
         const seqs = try gpa.alloc(Atomic(u64), shards);
+        errdefer gpa.free(seqs);
+        const denied = try gpa.alloc(would_deny.Shared, shards);
+        for (denied) |*d| d.* = .{};
         for (slots) |*s| s.* = .init(null);
         for (seqs) |*s| s.* = .init(0);
-        h.* = .{ .gpa = gpa, .slots = slots, .installed_seq = seqs };
+        h.* = .{ .gpa = gpa, .slots = slots, .installed_seq = seqs, .would_deny = denied };
         return h;
     }
 
@@ -72,6 +80,7 @@ pub const Hub = struct {
         std.debug.assert(h.live_copies.load(.acquire) == 0);
         h.gpa.free(h.slots);
         h.gpa.free(h.installed_seq);
+        h.gpa.free(h.would_deny);
         h.gpa.destroy(h);
     }
 
@@ -154,8 +163,9 @@ pub const Local = struct {
 
     /// Whether the key `key_id` with secret hash `sha256` may act on
     /// namespace `ns` with role `need`, judged against this shard's copy.
-    /// `admin_origin` (the admin socket) is exempt from the fence.
-    pub fn check(l: *Local, hub: *const Hub, admin_origin: bool, key_id: u64, sha256: *const [32]u8, ns: []const u8, need: table.Role) Verdict {
+    /// `admin_origin` (the admin socket) is exempt from the fence. With no
+    /// `need`, the key alone is judged: the op acts on no namespace.
+    pub fn check(l: *Local, hub: *const Hub, admin_origin: bool, key_id: u64, sha256: *const [32]u8, ns: []const u8, need: ?table.Role) Verdict {
         l.borrows += 1;
         defer l.borrows -= 1;
         const c: *const Copy = l.copy orelse return .not_ready;
@@ -167,8 +177,9 @@ pub const Local = struct {
             .revoked => return .revoked,
             .disabled => return .disabled,
         };
+        const least = need orelse return .ok;
         const role = c.roleOn(who, ns) orelse return .no_namespace;
-        return if (role.level() >= need.level()) .ok else .forbidden;
+        return if (role.level() >= least.level()) .ok else .forbidden;
     }
 };
 

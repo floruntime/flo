@@ -779,6 +779,8 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
         std.log.info("raised the open-file soft limit from {d} to {d}", .{ fds.was, fds.now });
     }
 
+    // From here this process is the server, whose own clients present no key.
+    @import("../client/base.zig").key_source = null;
     if (admin_seed.held.set) runtime_config.admin_seed = &admin_seed.held;
     var runtime = Runtime.init(allocator, runtime_config) catch |err| {
         return outcome.localRefusal(ctx, "cannot initialize runtime: {}", .{err});
@@ -796,6 +798,8 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
             stdx.time.sleep(std.time.ns_per_s);
             return outcome.localRetryable(ctx, "cannot start: a shard could not read its log at boot (a resource failure; the log names the file). Nothing says the log is damaged; a restart may succeed", .{});
         }
+        // Starting it again reads the same rows.
+        if (err == error.KeysDamaged) return outcome.unusable(ctx, "cannot start: the stored keys in the data directory are damaged. Restore it from another node or a backup", .{});
         return outcome.localRefusal(ctx, "cannot start runtime: {}", .{err});
     };
 

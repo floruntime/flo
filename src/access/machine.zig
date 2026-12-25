@@ -173,6 +173,12 @@ pub fn grantPrefix(buf: *[ID_KEY_LEN]u8, principal_id: u64) []const u8 {
     return buf[0..9];
 }
 
+/// The id a key's or principal's row is stored under, back from its key.
+pub fn rowId(row_key: []const u8) error{Malformed}!u64 {
+    if (row_key.len != 9) return error.Malformed;
+    return std.mem.readInt(u64, row_key[1..9], .big);
+}
+
 fn nameKey(buf: *[1 + access_entries.Name.bound]u8, name: []const u8) []const u8 {
     return view_mod.key(buf, "", name) catch unreachable; // a checked name fits
 }
@@ -217,44 +223,46 @@ pub fn matches(pattern: []const u8, ns: []const u8) bool {
 }
 
 // ─── Reads ─────────────────────────────────────────────────────────────────
+// A row that doesn't decode is damage on disk, not a bug here: the reader says
+// so, since a panic would take down the admin socket that could show it.
 
-pub fn meta(read: ReadView) Meta.Value {
+pub fn meta(read: ReadView) error{Malformed}!Meta.Value {
     var kb: [1 + META_KEY.len]u8 = undefined;
-    const got = read.get(MetaFam, metaKey(&kb)) catch unreachable; // written by this machine alone
+    const got = try read.get(MetaFam, metaKey(&kb));
     return if (got) |s| s.v else INITIAL;
 }
 
-pub fn principal(read: ReadView, id: u64) ?PrincipalRow.Value {
+pub fn principal(read: ReadView, id: u64) error{Malformed}!?PrincipalRow.Value {
     var kb: [ID_KEY_LEN]u8 = undefined;
-    const got = read.get(PrincipalFam, idKey(&kb, id)) catch unreachable;
+    const got = try read.get(PrincipalFam, idKey(&kb, id));
     return if (got) |s| s.v else null;
 }
 
-pub fn principalByName(read: ReadView, name: []const u8) ?u64 {
+pub fn principalByName(read: ReadView, name: []const u8) error{Malformed}!?u64 {
     if (name.len == 0 or name.len > access_entries.Name.bound) return null;
     var kb: [1 + access_entries.Name.bound]u8 = undefined;
-    const got = read.get(NameFam, nameKey(&kb, name)) catch unreachable;
+    const got = try read.get(NameFam, nameKey(&kb, name));
     return if (got) |s| s.v.principal_id else null;
 }
 
-pub fn key(read: ReadView, id: u64) ?KeyRow.Value {
+pub fn key(read: ReadView, id: u64) error{Malformed}!?KeyRow.Value {
     var kb: [ID_KEY_LEN]u8 = undefined;
-    const got = read.get(KeyFam, idKey(&kb, id)) catch unreachable;
+    const got = try read.get(KeyFam, idKey(&kb, id));
     return if (got) |s| s.v else null;
 }
 
 /// The key whose secret hashes to `sha256`, or null.
-pub fn keyByHash(read: ReadView, sha256: []const u8) ?u64 {
+pub fn keyByHash(read: ReadView, sha256: []const u8) error{Malformed}!?u64 {
     if (sha256.len != 32) return null;
     var kb: [HASH_KEY_LEN]u8 = undefined;
-    const got = read.get(HashFam, hashKey(&kb, sha256)) catch unreachable;
+    const got = try read.get(HashFam, hashKey(&kb, sha256));
     return if (got) |s| s.v.key_id else null;
 }
 
-pub fn grant(read: ReadView, principal_id: u64, pattern: []const u8) ?GrantRow.Value {
+pub fn grant(read: ReadView, principal_id: u64, pattern: []const u8) error{Malformed}!?GrantRow.Value {
     if (pattern.len > access_entries.Pattern.bound) return null;
     var kb: [GRANT_KEY_LEN]u8 = undefined;
-    const got = read.get(GrantFam, grantKey(&kb, principal_id, pattern)) catch unreachable;
+    const got = try read.get(GrantFam, grantKey(&kb, principal_id, pattern));
     return if (got) |s| s.v else null;
 }
 
@@ -641,6 +649,22 @@ pub const Fixture = struct {
         return if (out.refused()) |r| r.refusal.reason else null;
     }
 
+    /// Makes the first row of family `fam` in `store` unreadable.
+    pub fn damage(store: *Store, fam: u16) !void {
+        var it = store.range(fam, "\x00");
+        const node = store.find(fam, it.next().?.key()).?;
+        const junk = try store.allocator.alloc(u8, 1);
+        junk[0] = 0xff;
+        store.replace(fam, node, junk);
+    }
+
+    /// Adds to family `fam` its first row again, under a key cut short.
+    pub fn shortKey(store: *Store, fam: u16) !void {
+        var it = store.range(fam, "\x00");
+        const value = try store.allocator.dupe(u8, it.next().?.value);
+        store.link(fam, try store.allocRecord("\x00\x01\x02"), value);
+    }
+
     pub fn principalCreate(f: *Fixture, index: u64, id: u64, name: []const u8, grants: []const access_entries.Grant.Value) !?@import("../protocol/proto.zig").Reason {
         var lb: [access_entries.PrincipalCreate.max_size]u8 = undefined;
         var w: schema.Writer = .{ .buf = &lb };
@@ -674,19 +698,19 @@ test "access machine: a principal is created with its grants; a key is given to 
     var f = Fixture.init(0);
     defer f.deinit();
     try testing.expectEqual(null, try f.principalCreate(3, 1, "ci", &.{ .{ .role = .writer, .pattern = "team-a-*" }, .{ .role = .reader, .pattern = "*" } }));
-    const p = principal(f.read(), 1).?;
+    const p = (try principal(f.read(), 1)).?;
     try testing.expectEqualStrings("ci", p.name);
     try testing.expect(p.enabled);
     try testing.expectEqual(@as(u64, 3), p.created_index);
     try testing.expectEqual(@as(u32, 2), p.grants);
-    try testing.expectEqual(@as(?u64, 1), principalByName(f.read(), "ci"));
-    try testing.expectEqual(Role.writer, grant(f.read(), 1, "team-a-*").?.role);
-    try testing.expectEqual(@as(u64, 3), grant(f.read(), 1, "*").?.set_index);
+    try testing.expectEqual(@as(?u64, 1), try principalByName(f.read(), "ci"));
+    try testing.expectEqual(Role.writer, (try grant(f.read(), 1, "team-a-*")).?.role);
+    try testing.expectEqual(@as(u64, 3), (try grant(f.read(), 1, "*")).?.set_index);
     try testing.expectEqual(null, try f.keyCreate(4, 10, 1));
-    const k = key(f.read(), 10).?;
+    const k = (try key(f.read(), 10)).?;
     try testing.expectEqual(@as(u64, 1), k.principal_id);
     try testing.expect(!k.revoked);
-    try testing.expectEqual(Meta.Value{ .next_principal_id = 2, .next_key_id = 11, .principals = 1, .keys = 1, .admin_key_id = 0 }, meta(f.read()));
+    try testing.expectEqual(Meta.Value{ .next_principal_id = 2, .next_key_id = 11, .principals = 1, .keys = 1, .admin_key_id = 0 }, try meta(f.read()));
 }
 
 test "access machine: every refusal is a named no-op that writes nothing; only a non-shard-0 entry halts" {
@@ -694,7 +718,7 @@ test "access machine: every refusal is a named no-op that writes nothing; only a
     defer f.deinit();
     try testing.expectEqual(null, try f.principalCreate(1, 5, "ci", &.{}));
     try testing.expectEqual(null, try f.keyCreate(2, 7, 5));
-    const before = meta(f.read());
+    const before = try meta(f.read());
     // A name taken, an id given, the reserved id, a bad pattern, a bad name.
     try testing.expect(try f.principalCreate(3, 6, "ci", &.{}) != null);
     try testing.expect(try f.principalCreate(4, 5, "other", &.{}) != null);
@@ -710,9 +734,9 @@ test "access machine: every refusal is a named no-op that writes nothing; only a
     try testing.expect(try f.keyDelete(12, 7) != null);
     try testing.expect(try f.run(access_entries.Ungrant, .access_ungrant, 13, .{ .principal_id = 5, .pattern = "x" }) != null);
     try testing.expect(try f.run(access_entries.Enable, .access_principal_enable, 14, .{ .principal_id = 5, .enabled = true }) != null);
-    try testing.expectEqual(before, meta(f.read()));
-    try testing.expect(principalByName(f.read(), "other") == null);
-    try testing.expect(key(f.read(), 8) == null);
+    try testing.expectEqual(before, try meta(f.read()));
+    try testing.expect(try principalByName(f.read(), "other") == null);
+    try testing.expect(try key(f.read(), 8) == null);
     var other = Fixture.init(1);
     defer other.deinit();
     try testing.expectError(error.Halt, other.principalCreate(1, 1, "ci", &.{}));
@@ -724,21 +748,21 @@ test "access machine: a grant sets one role per pattern and counts toward 64; un
     try testing.expectEqual(null, try f.principalCreate(1, 1, "ci", &.{}));
     try testing.expectEqual(null, try f.run(access_entries.GrantSet, .access_grant, 2, .{ .principal_id = 1, .role = .writer, .pattern = "orders" }));
     try testing.expectEqual(null, try f.run(access_entries.GrantSet, .access_grant, 3, .{ .principal_id = 1, .role = .reader, .pattern = "orders" }));
-    try testing.expectEqual(Role.reader, grant(f.read(), 1, "orders").?.role);
-    try testing.expectEqual(@as(u64, 3), grant(f.read(), 1, "orders").?.set_index);
-    try testing.expectEqual(@as(u32, 1), principal(f.read(), 1).?.grants);
+    try testing.expectEqual(Role.reader, (try grant(f.read(), 1, "orders")).?.role);
+    try testing.expectEqual(@as(u64, 3), (try grant(f.read(), 1, "orders")).?.set_index);
+    try testing.expectEqual(@as(u32, 1), (try principal(f.read(), 1)).?.grants);
     var nb: [16]u8 = undefined;
     for (1..MAX_GRANTS) |i| try testing.expectEqual(null, try f.run(access_entries.GrantSet, .access_grant, 10 + i, .{ .principal_id = 1, .role = .reader, .pattern = try std.fmt.bufPrint(&nb, "ns{d}", .{i}) }));
     try testing.expect(try f.run(access_entries.GrantSet, .access_grant, 200, .{ .principal_id = 1, .role = .reader, .pattern = "one-more" }) != null);
     try testing.expectEqual(null, try f.run(access_entries.Ungrant, .access_ungrant, 201, .{ .principal_id = 1, .pattern = "orders" }));
-    try testing.expect(grant(f.read(), 1, "orders") == null);
-    try testing.expectEqual(MAX_GRANTS - 1, principal(f.read(), 1).?.grants);
+    try testing.expect(try grant(f.read(), 1, "orders") == null);
+    try testing.expectEqual(MAX_GRANTS - 1, (try principal(f.read(), 1)).?.grants);
     try testing.expectEqual(null, try f.keyCreate(202, 1, 1));
     try testing.expectEqual(null, try f.run(access_entries.KeyRevoke, .access_key_revoke, 203, .{ .key_id = 1, .principal_id = 1 }));
-    try testing.expect(key(f.read(), 1).?.revoked);
+    try testing.expect((try key(f.read(), 1)).?.revoked);
     try testing.expectEqual(null, try f.keyDelete(204, 1));
-    try testing.expect(key(f.read(), 1) == null);
-    try testing.expectEqual(@as(u32, 0), meta(f.read()).keys);
+    try testing.expect(try key(f.read(), 1) == null);
+    try testing.expectEqual(@as(u32, 0), (try meta(f.read())).keys);
     // A deleted key's id is never given again.
     try testing.expect(try f.keyCreate(205, 1, 1) != null);
 }
@@ -768,14 +792,14 @@ test "access machine: both reserved ids are refused as principals, and a princip
     // A live key, then a grant, block it; a wrong name is refused.
     try testing.expect(try f.run(del, .access_principal_delete, 5, .{ .principal_id = 1, .name = "ci" }) != null);
     try testing.expectEqual(null, try f.run(access_entries.KeyRevoke, .access_key_revoke, 6, .{ .key_id = 1, .principal_id = 1 }));
-    try testing.expectEqual(@as(u32, 0), principal(f.read(), 1).?.live_keys);
+    try testing.expectEqual(@as(u32, 0), (try principal(f.read(), 1)).?.live_keys);
     try testing.expect(try f.run(del, .access_principal_delete, 7, .{ .principal_id = 1, .name = "ci" }) != null);
     try testing.expectEqual(null, try f.run(access_entries.Ungrant, .access_ungrant, 8, .{ .principal_id = 1, .pattern = "orders" }));
     try testing.expect(try f.run(del, .access_principal_delete, 9, .{ .principal_id = 1, .name = "other" }) != null);
     try testing.expectEqual(null, try f.run(del, .access_principal_delete, 10, .{ .principal_id = 1, .name = "ci" }));
-    try testing.expect(principal(f.read(), 1) == null);
-    try testing.expect(principalByName(f.read(), "ci") == null);
-    try testing.expectEqual(@as(u32, 0), meta(f.read()).principals);
+    try testing.expect(try principal(f.read(), 1) == null);
+    try testing.expect(try principalByName(f.read(), "ci") == null);
+    try testing.expectEqual(@as(u32, 0), (try meta(f.read())).principals);
     // The name is free again; the id isn't.
     try testing.expect(try f.principalCreate(11, 1, "ci", &.{}) != null);
     try testing.expectEqual(null, try f.principalCreate(12, 2, "ci", &.{}));
@@ -788,11 +812,11 @@ test "access machine: key ids reserved for the node are refused; a pattern named
     var f = Fixture.init(0);
     defer f.deinit();
     try testing.expectEqual(null, try f.principalCreate(1, 1, "ci", &.{ .{ .role = .reader, .pattern = "orders" }, .{ .role = .admin, .pattern = "orders" }, .{ .role = .writer, .pattern = "orders" } }));
-    try testing.expectEqual(@as(u32, 1), principal(f.read(), 1).?.grants);
-    try testing.expectEqual(Role.admin, grant(f.read(), 1, "orders").?.role);
+    try testing.expectEqual(@as(u32, 1), (try principal(f.read(), 1)).?.grants);
+    try testing.expectEqual(Role.admin, (try grant(f.read(), 1, "orders")).?.role);
     try testing.expect(try f.keyCreate(2, LOCAL_ADMIN, 1) != null);
     try testing.expect(try f.keyCreate(3, SYSTEM, 1) != null);
-    try testing.expectEqual(@as(u32, 0), meta(f.read()).keys);
+    try testing.expectEqual(@as(u32, 0), (try meta(f.read())).keys);
     try testing.expectEqual(null, try f.keyCreate(4, 1, 1));
 }
 
@@ -802,16 +826,16 @@ test "access machine: auth_init writes the first admin whole, keeps the counter,
     const kid = OFF_SERVER_FIRST + 7;
     const h = Fixture.hashOf(kid);
     try testing.expectEqual(null, try f.authInit(1, 1, kid, &h));
-    const p = principal(f.read(), 1).?;
+    const p = (try principal(f.read(), 1)).?;
     try testing.expectEqualStrings(ADMIN_NAME, p.name);
     try testing.expectEqual(@as(u32, 1), p.grants);
     try testing.expectEqual(@as(u32, 1), p.live_keys);
-    try testing.expectEqual(Role.admin, grant(f.read(), 1, "*").?.role);
-    try testing.expectEqual(@as(?u64, 1), principalByName(f.read(), ADMIN_NAME));
-    try testing.expectEqual(@as(u64, 1), key(f.read(), kid).?.principal_id);
-    try testing.expectEqual(@as(?u64, kid), keyByHash(f.read(), &h));
+    try testing.expectEqual(Role.admin, (try grant(f.read(), 1, "*")).?.role);
+    try testing.expectEqual(@as(?u64, 1), try principalByName(f.read(), ADMIN_NAME));
+    try testing.expectEqual(@as(u64, 1), (try key(f.read(), kid)).?.principal_id);
+    try testing.expectEqual(@as(?u64, kid), try keyByHash(f.read(), &h));
     // The off-server id leaves the socket's counter where it was.
-    try testing.expectEqual(Meta.Value{ .next_principal_id = 2, .next_key_id = FIRST_ID, .principals = 1, .keys = 1, .admin_key_id = kid }, meta(f.read()));
+    try testing.expectEqual(Meta.Value{ .next_principal_id = 2, .next_key_id = FIRST_ID, .principals = 1, .keys = 1, .admin_key_id = kid }, try meta(f.read()));
     try testing.expectEqual(null, try f.keyCreate(2, 1, 1));
 
     // Once set, never again: not after its key is revoked and deleted.
@@ -820,7 +844,7 @@ test "access machine: auth_init writes the first admin whole, keeps the counter,
     try testing.expectEqual(null, try f.run(access_entries.KeyRevoke, .access_key_revoke, 4, .{ .key_id = kid, .principal_id = 1 }));
     try testing.expectEqual(null, try f.keyDelete(5, kid));
     try testing.expect(try f.authInit(6, 2, kid + 1, &h2) != null);
-    try testing.expectEqual(kid, meta(f.read()).admin_key_id);
+    try testing.expectEqual(kid, (try meta(f.read())).admin_key_id);
 }
 
 test "access machine: auth_init refuses a counter-range key id, a secret another key has, and a bad hash, writing nothing" {
@@ -828,7 +852,7 @@ test "access machine: auth_init refuses a counter-range key id, a secret another
     defer f.deinit();
     try testing.expectEqual(null, try f.principalCreate(1, 1, "ci", &.{}));
     try testing.expectEqual(null, try f.keyCreate(2, 1, 1));
-    const before = meta(f.read());
+    const before = try meta(f.read());
     const taken = Fixture.hashOf(1);
     const fresh = Fixture.hashOf(OFF_SERVER_FIRST);
     // A counter id; the node's own ids; a secret key 1 holds; a short hash.
@@ -839,10 +863,10 @@ test "access machine: auth_init refuses a counter-range key id, a secret another
     try testing.expect(try f.authInit(7, 2, OFF_SERVER_FIRST, fresh[0..31]) != null);
     // A principal id already given.
     try testing.expect(try f.authInit(8, 1, OFF_SERVER_FIRST, &fresh) != null);
-    try testing.expectEqual(before, meta(f.read()));
-    try testing.expect(principalByName(f.read(), ADMIN_NAME) == null);
-    try testing.expect(key(f.read(), OFF_SERVER_FIRST) == null);
-    try testing.expect(keyByHash(f.read(), &fresh) == null);
+    try testing.expectEqual(before, try meta(f.read()));
+    try testing.expect(try principalByName(f.read(), ADMIN_NAME) == null);
+    try testing.expect(try key(f.read(), OFF_SERVER_FIRST) == null);
+    try testing.expect(try keyByHash(f.read(), &fresh) == null);
     try testing.expectEqual(null, try f.authInit(9, 2, OFF_SERVER_LAST, &fresh));
 }
 
@@ -855,20 +879,20 @@ test "access machine: the name admin is kept for auth_init; a key created takes 
     const h = Fixture.hashOf(1);
     try testing.expect(try f.run(access_entries.KeyCreate, .access_key_create, 4, .{ .key_id = OFF_SERVER_FIRST, .principal_id = 1, .sha256 = &h }) != null);
     try testing.expectEqual(null, try f.keyCreate(5, 1, 1));
-    try testing.expectEqual(@as(?u64, 1), keyByHash(f.read(), &h));
+    try testing.expectEqual(@as(?u64, 1), try keyByHash(f.read(), &h));
     // The same secret again, for either principal.
     try testing.expect(try f.run(access_entries.KeyCreate, .access_key_create, 6, .{ .key_id = 2, .principal_id = 1, .sha256 = &h }) != null);
     try testing.expect(try f.run(access_entries.KeyCreate, .access_key_create, 7, .{ .key_id = 2, .principal_id = 2, .sha256 = &h }) != null);
-    try testing.expectEqual(@as(u32, 1), meta(f.read()).keys);
+    try testing.expectEqual(@as(u32, 1), (try meta(f.read())).keys);
     // A delete naming another hash is refused; the right one frees it.
     try testing.expectEqual(null, try f.run(access_entries.KeyRevoke, .access_key_revoke, 8, .{ .key_id = 1, .principal_id = 1 }));
     const other = Fixture.hashOf(2);
     try testing.expect(try f.run(access_entries.KeyDelete, .access_key_delete, 9, .{ .key_id = 1, .sha256 = &other }) != null);
-    try testing.expect(key(f.read(), 1) != null);
+    try testing.expect(try key(f.read(), 1) != null);
     try testing.expectEqual(null, try f.keyDelete(10, 1));
-    try testing.expect(keyByHash(f.read(), &h) == null);
+    try testing.expect(try keyByHash(f.read(), &h) == null);
     try testing.expectEqual(null, try f.run(access_entries.KeyCreate, .access_key_create, 11, .{ .key_id = 2, .principal_id = 2, .sha256 = &h }));
-    try testing.expectEqual(@as(?u64, 2), keyByHash(f.read(), &h));
+    try testing.expectEqual(@as(?u64, 2), try keyByHash(f.read(), &h));
 }
 
 test "access machine: a key naming the node's own principal ids is refused as reserved, not as unknown" {
@@ -879,5 +903,5 @@ test "access machine: a key naming the node's own principal ids is refused as re
         const why = try f.run(access_entries.KeyCreate, .access_key_create, i, .{ .key_id = i, .principal_id = pid, .sha256 = &h });
         try testing.expectEqual(@as(?@import("../protocol/proto.zig").Reason, .reserved_key), why);
     }
-    try testing.expectEqual(@as(u32, 0), meta(f.read()).keys);
+    try testing.expectEqual(@as(u32, 0), (try meta(f.read())).keys);
 }

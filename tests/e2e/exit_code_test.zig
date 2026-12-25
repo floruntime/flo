@@ -21,6 +21,8 @@ test "e2e/exit: ok is 0, a missing key is 1, a bad flag is 2, a refusal is 3" {
     try expectExit(ctx, 0, &.{ "kv", "set", "present", "v" });
     try expectExit(ctx, 0, &.{ "kv", "get", "present" });
     try expectExit(ctx, 1, &.{ "kv", "get", "absent" });
+    // No such key, and no such namespace: a script can tell them apart.
+    try expectExit(ctx, 9, &.{ "kv", "get", "absent", "-n", "never-made" });
     // Deleting a key that doesn't exist succeeds.
     try expectExit(ctx, 0, &.{ "kv", "delete", "absent" });
     try expectExit(ctx, 2, &.{ "kv", "get", "present", "--no-such-flag" });

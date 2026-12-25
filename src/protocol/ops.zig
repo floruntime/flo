@@ -239,7 +239,8 @@ fn opRule(comptime op: Op, comptime before: []const Op) ?[]const u8 {
     if (op.fanout == .walk and op.route != .key) return "a walk runs on every shard, so it has no route";
     // The server's metadata (its namespaces among it) lives on shard 0; a
     // server-scoped op routed by key would reach a shard that doesn't hold it.
-    if (op.scope == .server and op.route != .shard0) return "is server-scoped, so it must route to shard 0";
+    // What every shard holds alike is answered where the connection is.
+    if (op.scope == .server and op.route != .shard0 and !(op.class == .node and op.route == .local)) return "is server-scoped, so it must route to shard 0";
     if (op.txn) |name| {
         const f = fieldOf(op.request, name) orelse return "names transaction field '" ++ name ++ "', which its request doesn't have";
         const T = if (f.T.kind == .optional) f.T.Inner else f.T;
@@ -644,6 +645,7 @@ test "ops: the table rules refuse what check would, naming why" {
         .{ .op = .{ .name = "kv.a", .code = 0x100, .class = .read, .request = R, .response = R, .doc = "" }, .why = "has no doc line" },
         .{ .op = .{ .name = "zz.a", .code = 0x100, .class = .read, .request = R, .response = R, .doc = "x" }, .why = "names no family" },
         .{ .op = .{ .name = "kv.a", .code = 0x100, .class = .read, .scope = .server, .request = R, .response = R, .doc = "x" }, .why = "must route to shard 0" },
+        .{ .op = .{ .name = "kv.a", .code = 0x100, .class = .read, .scope = .server, .route = .local, .request = R, .response = R, .doc = "x" }, .why = "must route to shard 0" },
     };
     inline for (cases) |c| {
         const message = comptime tableRule(&.{c.op}) orelse return error.TestExpectedRefusal;
@@ -664,7 +666,7 @@ test "ops: the table hash of a fixed table is pinned" {
     // Changing anything the hash covers, the refusal reasons included,
     // changes this value; so does an accidental change to how it's computed.
     // Update it only together with a deliberate change to the hash.
-    try testing.expectEqual(@as(u64, 0x2299c9501e051fe2), comptime tableHash(&test_table, NoEntries));
+    try testing.expectEqual(@as(u64, 0xd1cffa10c1b05df6), comptime tableHash(&test_table, NoEntries));
 }
 
 test "ops: the hash covers a wait's default" {

@@ -11,6 +11,7 @@ const stdx_net = @import("stdx").net;
 const proto = @import("../../protocol/proto.zig");
 const ops = @import("../../protocol/ops.zig");
 const RequestBuilder = @import("../../protocol/request_builder.zig").RequestBuilder;
+const key_text = @import("../../access/key_text.zig");
 
 /// Default connection timeout in seconds
 const CONNECTION_TIMEOUT_SEC: u32 = 5;
@@ -75,6 +76,7 @@ pub const Response = struct {
             .no_active_transaction => "No active transaction",
             .group_locked => "Consumer group is locked (exclusive mode)",
             .unauthorized => "Unauthorized",
+            .forbidden => "The key may not do this in this namespace",
             .conflict => "Conflict",
             .internal_error => "Internal server error",
             .overloaded => "Server overloaded",
@@ -105,6 +107,12 @@ var stale_warned = false;
 
 pub const STALE_WARNING = "Warning: this answer may be out of date: the shard that served it is halted, diverged or can't read its log, so writes since may be missing from it. The node's /status says why.\n";
 
+/// Finds the key to present to an address, set by the CLI for its commands.
+/// Null sends none: the server's own loopback clients must not act with a key
+/// found in the environment it was started from.
+pub var key_source: ?*const fn (address: stdx_net.Address, out: *key_text.Held) KeyError!void = null;
+pub const KeyError = error{ KeyOffLoopback, KeyMalformed, CredentialsUnusable };
+
 /// Warn again at the next stale answer: the REPL warns once per line.
 pub fn rearmStaleWarning() void {
     stale_warned = false;
@@ -133,6 +141,14 @@ pub const Client = struct {
     /// isn't found: for a reader that shows a namespace never created as
     /// holding nothing (the dashboard), not for the CLI, which says which.
     no_namespace_as_not_found: bool = false,
+    /// Look for a key when connecting. Off for a ping, which needs none and
+    /// shouldn't fail for one that can't be sent.
+    presents_key: bool = true,
+    /// The address `connect` last went to.
+    address: ?stdx_net.Address = null,
+    /// Goes with the connection's first request, which the server judges the
+    /// rest by, and is wiped then.
+    key: key_text.Held = .{},
 
     const Self = @This();
 
@@ -157,6 +173,7 @@ pub const Client = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        self.key.wipe();
         if (self.stream) |s| {
             s.close();
         }
@@ -182,6 +199,9 @@ pub const Client = struct {
 
         // Connect
         const address = try resolveEndpointAddress(host, port);
+        self.address = address;
+        self.key.wipe();
+        if (self.presents_key) if (key_source) |find| try find(address, &self.key);
         self.stream = @import("stdx").net.tcpConnectToAddress(address) catch |err| {
             return switch (err) {
                 error.ConnectionRefused => error.ConnectionRefused,
@@ -201,6 +221,8 @@ pub const Client = struct {
 
     /// Connect to a node's admin socket at `path`.
     pub fn connectUnix(self: *Self, path: []const u8) !void {
+        // Reaching the socket is the authority there: no key goes on it.
+        self.key.wipe();
         self.stream = try @import("stdx").net.unixConnectOwned(path);
         const timeout = posix.timeval{ .sec = @intCast(IO_TIMEOUT_SEC), .usec = 0 };
         stdx_net.setConnectionOption(self.stream.?.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
@@ -250,6 +272,14 @@ pub const Client = struct {
         return self.sendRequest(@fromBackingInt(@intCast(op.code)), namespace, key, encoded);
     }
 
+    /// Writes `request`, with the key if it hasn't gone yet.
+    fn write(self: *Self, stream: stdx_net.Stream, request: proto.Request, buf: []u8) !void {
+        if (!self.key.set) return stream.writeAll(try request.serialize(buf));
+        defer std.crypto.secureZero(u8, buf);
+        try stream.writeAll(try request.serializeWithKey(&self.key.text, buf));
+        self.key.wipe();
+    }
+
     /// Send a request with options and receive response
     pub fn sendRequestWithOptions(
         self: *Self,
@@ -264,18 +294,16 @@ pub const Client = struct {
         // Build request using RequestBuilder
         const request = self.builder.build(op_code, namespace, key, value, options);
 
-        const total_size = request.wireSize();
+        const total_size = request.wireSize() + if (self.key.set) key_text.LEN else 0;
 
         // Use stack buffer for small requests, heap for large (e.g., WASM uploads)
         if (total_size <= 8192) {
             var send_buf: [8192]u8 = undefined;
-            const serialized = try request.serialize(&send_buf);
-            try stream.writeAll(serialized);
+            try self.write(stream, request, &send_buf);
         } else {
             const send_buf = try self.allocator.alloc(u8, total_size);
             defer self.allocator.free(send_buf);
-            const serialized = try request.serialize(send_buf);
-            try stream.writeAll(serialized);
+            try self.write(stream, request, send_buf);
         }
 
         // Read response header
@@ -482,4 +510,32 @@ test "an answer marked stale says so, once per process, where the CLI warns" {
         got += @intCast(n);
     }
     try std.testing.expectEqualStrings(STALE_WARNING, buf[0..got]);
+}
+
+test "Client: each connect asks for the key of the address it dials, and dials nothing when that is refused" {
+    const Source = struct {
+        var asked: [2]stdx_net.Address = undefined;
+        var n: usize = 0;
+        fn find(address: stdx_net.Address, out: *key_text.Held) KeyError!void {
+            asked[n] = address;
+            n += 1;
+            if (n == 2) return error.KeyOffLoopback;
+            key_text.format(&out.text, 1, &(@as([32]u8, @splat(7))));
+            out.set = true;
+        }
+    };
+    const server = try @import("../outcome.zig").FakeServer.start(.ok, "");
+    defer server.stop();
+    var buf: [32]u8 = undefined;
+    var c = Client.init(std.testing.allocator, try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{server.port}));
+    defer c.deinit();
+    key_source = Source.find;
+    defer key_source = null;
+    try c.connect();
+    try std.testing.expect(c.key.set);
+    try std.testing.expectEqual(server.port, Source.asked[0].inner.ip4.port);
+    c.stream.?.close();
+    c.stream = null;
+    try std.testing.expectError(error.KeyOffLoopback, c.connect());
+    try std.testing.expect(c.stream == null and !c.key.set);
 }

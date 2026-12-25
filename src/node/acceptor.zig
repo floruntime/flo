@@ -634,6 +634,8 @@ pub const Acceptor = struct {
     /// `forwardToShard` inbox path forwards it to the data shard.
     fn peekAndRoute(self: *Acceptor, fd: i32) u16 {
         var peek_buf: [128]u8 = undefined;
+        // The front of a request, which a short one's key is in.
+        defer std.crypto.secureZero(u8, &peek_buf);
 
         // Wait up to 10 ms for data to arrive. Typically resolves in < 1 ms.
         var fds = [_]std.posix.pollfd{.{
@@ -690,7 +692,10 @@ pub const Acceptor = struct {
         // it lands on refuses it.
         if (header.magic != proto.MAGIC or header.foreign()) return null;
 
-        // For system commands (ping, auth, etc.), route to shard 0
+        // It names nothing, so no shard suits the connection better.
+        if (header.op_code == @backingInt(proto.OpCode.system_auth)) return null;
+
+        // For system commands (ping, etc.), route to shard 0
         if (header.op_code <= 0x0F) {
             self.routed_by_key += 1;
             return 0;

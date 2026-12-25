@@ -142,6 +142,19 @@ pub const Reason = enum(u16) {
     /// together: back off and start again. The message names the namespace's
     /// id and the shard.
     starts_busy = 46,
+    /// The server asks for a key and this connection sent none.
+    no_key = 47,
+    /// The key isn't one that works here: not known, revoked, or its
+    /// principal disabled. Which of them is told only to the operator.
+    bad_key = 48,
+    /// The key is newer than what this shard has of the keys: send the
+    /// request again.
+    key_not_visible = 49,
+    /// The shard can't judge keys until it has the newest table of them: it
+    /// just started, or one was just revoked. Send the request again.
+    keys_behind = 50,
+    /// The key may act on the namespace, but not with the role the op needs.
+    role_too_low = 51,
 };
 
 /// Whether a refused request took effect.

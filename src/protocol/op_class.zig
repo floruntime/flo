@@ -128,6 +128,8 @@ const hand = [_]struct { proto.OpCode, Info }{
 /// Every server-scoped op's capability, table and hand-coded ops alike.
 const capabilities = [_]struct { proto.OpCode, Capability }{
     .{ .ping, .open },
+    // Answers about the caller's own key alone.
+    .{ .system_auth, .open },
     .{ .namespace_ensure, .internal },
     .{ .namespace_published, .internal },
     .{ .namespace_create, .operator },
@@ -150,6 +152,7 @@ const capabilities = [_]struct { proto.OpCode, Capability }{
     .{ .auth_grant, .access },
     .{ .auth_ungrant, .access },
     .{ .auth_list, .access },
+    .{ .auth_would_deny, .access },
 };
 
 const infos = blk: {
@@ -189,6 +192,7 @@ const infos = blk: {
 test "op class: the capabilities are exactly these, and every other op is a tenant's" {
     const expect = [_]struct { proto.OpCode, ?Capability }{
         .{ .ping, .open },
+        .{ .system_auth, .open },
         .{ .namespace_ensure, .internal },
         .{ .namespace_published, .internal },
         .{ .namespace_create, .operator },
@@ -211,6 +215,7 @@ test "op class: the capabilities are exactly these, and every other op is a tena
         .{ .auth_grant, .access },
         .{ .auth_ungrant, .access },
         .{ .auth_list, .access },
+        .{ .auth_would_deny, .access },
         .{ .kv_get, null },
         .{ .workflow_start, null },
         .{ .stream_append, null },
@@ -222,7 +227,7 @@ test "op class: the capabilities are exactly these, and every other op is a tena
             with += 1;
         };
     }
-    try std.testing.expectEqual(@as(usize, 23), with);
+    try std.testing.expectEqual(@as(usize, 25), with);
 }
 
 test "op class: every named op code has a class, and no unnamed code has one" {
