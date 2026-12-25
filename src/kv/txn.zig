@@ -46,6 +46,7 @@
 //! TxnTable is owned by the shard's KVHandler. All access is from the
 //! shard's reactor thread. No locks needed.
 
+const Asker = @import("../access/asker.zig").Asker;
 const std = @import("std");
 const NamespaceId = @import("../namespace/table.zig").Id;
 const router = @import("../node/router.zig");
@@ -104,6 +105,8 @@ pub const TxnState = struct {
     pinned_hash: u64,
     /// The namespace the txn was begun in; it is found only from there.
     ns_id: NamespaceId,
+    /// Who began it.
+    by: Asker,
     /// When a request last used it, on the monotonic clock (ms).
     last_active_ms: u64,
     /// Buffered ops in submission order.
@@ -203,7 +206,7 @@ pub const TxnTable = struct {
 
     /// Begin a new transaction pinned to `pinned_hash`. Returns the new id.
     /// Returns `error.TooManyOpenTxns` when the cap is reached.
-    pub fn begin(self: *TxnTable, pinned_hash: u64, ns_id: NamespaceId) !u64 {
+    pub fn begin(self: *TxnTable, pinned_hash: u64, ns_id: NamespaceId, by: Asker) !u64 {
         if (self.map.count() >= MAX_OPEN_TXNS) return error.TooManyOpenTxns;
 
         const id = makeId(router.slot(pinned_hash), self.next_id);
@@ -213,6 +216,7 @@ pub const TxnTable = struct {
             .txn_id = id,
             .pinned_hash = pinned_hash,
             .ns_id = ns_id,
+            .by = by,
             .last_active_ms = stdx_time.monotonicMs(),
             .ops = .empty,
             .payload_bytes = 0,
@@ -357,10 +361,10 @@ test "TxnTable: two tables start their ids at different counters" {
     defer a.deinit();
     var b = TxnTable.init(std.testing.allocator);
     defer b.deinit();
-    const first = try a.begin(0, .default);
+    const first = try a.begin(0, .default, .nobody);
     // A restart's table: the id a client held from before isn't open in it.
     try std.testing.expect(b.get(first) == null);
-    try std.testing.expect(try b.begin(0, .default) != first);
+    try std.testing.expect(try b.begin(0, .default, .nobody) != first);
     try std.testing.expect(first & ID_COUNTER_MASK != 0);
 }
 
@@ -369,7 +373,7 @@ test "TxnTable: begin / appendOp / drop lifecycle" {
     var tt = TxnTable.init(t.allocator);
     defer tt.deinit();
 
-    const id = try tt.begin(0xDEADBEEF, .of(0xABCD));
+    const id = try tt.begin(0xDEADBEEF, .of(0xABCD), .nobody);
     try t.expectEqual(@as(usize, 1), tt.count());
 
     try tt.appendOp(id, .put, "k1", "v1", 0, .always, null);
@@ -387,7 +391,7 @@ test "TxnTable: lastOpForKey returns most recent buffered op" {
     var tt = TxnTable.init(t.allocator);
     defer tt.deinit();
 
-    const id = try tt.begin(1, .default);
+    const id = try tt.begin(1, .default, .nobody);
     try tt.appendOp(id, .put, "k", "v1", 0, .always, null);
     try tt.appendOp(id, .put, "other", "x", 0, .always, null);
     try tt.appendOp(id, .put, "k", "v2", 0, .always, null);
@@ -403,7 +407,7 @@ test "TxnTable: by default a transaction holds the largest value a plain set tak
     comptime std.debug.assert(limits.MAX_QUALIFIED_KEY + @import("../protocol/kv_ops.zig").MAX_VALUE <= limits.DEFAULT_MAX_BYTES_PER_TXN);
     var tt = TxnTable.init(t.allocator);
     defer tt.deinit();
-    const id = try tt.begin(1, .default);
+    const id = try tt.begin(1, .default, .nobody);
     const key = try t.allocator.alloc(u8, limits.MAX_QUALIFIED_KEY);
     defer t.allocator.free(key);
     @memset(key, 'k');
@@ -418,13 +422,13 @@ test "TxnTable: max_bytes and max_ops move their refusal points" {
     var tt = TxnTable.init(t.allocator);
     defer tt.deinit();
     tt.max_bytes = 10;
-    const a = try tt.begin(1, .default);
+    const a = try tt.begin(1, .default, .nobody);
     try tt.appendOp(a, .put, "k", "123456789", 0, .always, null);
     // One byte over.
     try t.expectError(error.TxnTooLarge, tt.appendOp(a, .put, "k", "", 0, .always, null));
     tt.max_bytes = limits.MAX_PAYLOAD_PER_TXN;
     tt.max_ops = 2;
-    const b = try tt.begin(2, .default);
+    const b = try tt.begin(2, .default, .nobody);
     try tt.appendOp(b, .put, "a", "", 0, .always, null);
     try tt.appendOp(b, .put, "b", "", 0, .always, null);
     try t.expectError(error.TxnTooLarge, tt.appendOp(b, .put, "c", "", 0, .always, null));
@@ -436,7 +440,7 @@ test "TxnTable: enforces MAX_PAYLOAD_PER_TXN" {
     defer tt.deinit();
     tt.max_bytes = MAX_PAYLOAD_PER_TXN;
 
-    const id = try tt.begin(1, .default);
+    const id = try tt.begin(1, .default, .nobody);
     const big = try t.allocator.alloc(u8, MAX_PAYLOAD_PER_TXN);
     defer t.allocator.free(big);
     @memset(big, 'a');
@@ -456,14 +460,14 @@ test "TxnTable: reapIdle drops idle transactions, but not a used or committing o
     // More idle ones than one gathering pass holds.
     var idle: [150]u64 = undefined;
     for (&idle) |*id| {
-        id.* = try tt.begin(1, .default);
+        id.* = try tt.begin(1, .default, .nobody);
         tt.get(id.*).?.last_active_ms = 1_000;
     }
     try tt.appendOp(idle[0], .put, "k", "v", 0, .always, null);
-    const committing = try tt.begin(1, .default);
+    const committing = try tt.begin(1, .default, .nobody);
     tt.get(committing).?.last_active_ms = 1_000;
     tt.get(committing).?.committing = true;
-    const used = try tt.begin(1, .default);
+    const used = try tt.begin(1, .default, .nobody);
     tt.get(used).?.last_active_ms = 1_000 + IDLE_TIMEOUT_MS;
 
     const now = 1_000 + IDLE_TIMEOUT_MS;
@@ -519,6 +523,6 @@ test "txn: an id names the slot of the hash it is pinned to, not a group" {
     var t = TxnTable.init(std.testing.allocator);
     defer t.deinit();
     const pinned = router.routeNsKey(.default, "{user:1}:balance");
-    try std.testing.expectEqual(router.slot(pinned), idSlot(try t.begin(pinned, .default)));
-    try std.testing.expectEqual(router.nsKeySlot(.default, "{user:1}:name"), idSlot(try t.begin(pinned, .default)));
+    try std.testing.expectEqual(router.slot(pinned), idSlot(try t.begin(pinned, .default, .nobody)));
+    try std.testing.expectEqual(router.nsKeySlot(.default, "{user:1}:name"), idSlot(try t.begin(pinned, .default, .nobody)));
 }

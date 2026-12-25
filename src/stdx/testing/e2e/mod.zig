@@ -185,7 +185,8 @@ pub const TestContext = struct {
     /// would refuse if it asked for keys, one `<test>\t<row>` a line. A run
     /// with `FLO_ADMIN_KEY` set, which each server makes its first admin's
     /// and the CLI then presents, should leave only the rows of tests that
-    /// write their own requests.
+    /// write their own requests. Shards that judged one request differently
+    /// and transactions used by another client are noted from its log.
     fn noteWouldDeny(self: *Self) void {
         const path = std.c.getenv("FLO_E2E_WOULD_DENY") orelse return;
         const test_name = std.c.getenv("FLO_E2E_TEST") orelse "?";
@@ -193,6 +194,10 @@ pub const TestContext = struct {
         if (fd < 0) return;
         defer _ = std.c.close(fd);
         var buf: [2048]u8 = undefined;
+        for ([_][]const u8{ "by the same key table", "a transaction begun by another client" }) |said| {
+            const n = self.server.logsCount(said) catch return noteLine(fd, &buf, test_name, "its log can't be read");
+            if (n > 0) noteLine(fd, &buf, test_name, said);
+        }
         var r = self.cli.run(&.{ "auth", "would-deny", "-o", "raw" }) catch return noteLine(fd, &buf, test_name, "not asked: the server is gone");
         defer r.deinit();
         if (r.exit_code != 0) return noteLine(fd, &buf, test_name, r.stderr);

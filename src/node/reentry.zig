@@ -38,6 +38,8 @@ pub const Entry = struct {
     bytes: []u8 = &.{},
     /// Where it came from: it is authorized again as from there when it runs.
     origin: run_mod.Origin = .client,
+    /// Who asked for it, whatever its connection has sent since.
+    asker: run_mod.Principal = .nobody,
     kind: Kind = .rerun,
     /// Where it waits for room, and in which class of reply slot. This
     /// shard, for one that waits for a write here to apply.

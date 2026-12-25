@@ -27,7 +27,7 @@ test "integration: kv_txn — table appends ops and drops cleanly" {
     var table = txn_mod.TxnTable.init(testing.allocator);
     defer table.deinit();
 
-    const tid = try table.begin(0xDEAD_BEEF, .of(42));
+    const tid = try table.begin(0xDEAD_BEEF, .of(42), .nobody);
     try testing.expect(tid != 0);
 
     // Stage put + delete + incr.
@@ -57,7 +57,7 @@ test "integration: kv_txn — batch payload round-trips through codec" {
     var table = txn_mod.TxnTable.init(testing.allocator);
     defer table.deinit();
 
-    const tid = try table.begin(0, .of(99));
+    const tid = try table.begin(0, .of(99), .nobody);
     try table.appendOp(tid, .put, "k1", "v1", 1_000, .always, null);
     try table.appendOp(tid, .put, "k2", "v2", 0, .always, null);
     try table.appendOp(tid, .delete, "k3", "", 0, .always, null);
