@@ -270,6 +270,7 @@ pub const ServerConfig = struct {
             .cluster_secret = self.cluster.secret,
             .cluster_failover_timeout_ms = self.cluster.failover_timeout_ms,
             .admin_socket = self.admin_socket,
+            .dev = self.dev,
             .worker_heartbeat_timeout_ms = self.workers.heartbeat_timeout_ms,
             .worker_remove_after_ms = self.workers.remove_after_ms,
             .missing_action_wait_ms = self.workflows.missing_action_wait_ms,
