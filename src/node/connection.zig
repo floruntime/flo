@@ -25,6 +25,8 @@ const std = @import("std");
 const monotonicMs = @import("stdx").time.monotonicMs;
 const ReplyTo = @import("reply_to.zig").ReplyTo;
 const Ticket = @import("reply_pool.zig").ReplyPool.Ticket;
+const proto = @import("../protocol/proto.zig");
+const Bucket = @import("refusal_bucket.zig").Bucket;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Ring Buffer
@@ -321,6 +323,32 @@ pub const Connection = struct {
     /// reading while paused may be sending its whole pipeline before it
     /// reads, and pausing it again would leave both sides waiting.
     pacing_off: bool = false,
+    /// A client's connection, whose refusals are paced (`noteRefusal`). Never
+    /// the node's admin socket, nor what answers another shard's or node's
+    /// requests: no client is behind its reads.
+    counts_refusals: bool = false,
+    refusals: Bucket,
+    /// Its refusals used up the bucket: nothing more of this connection's is
+    /// read or run until `Shard.liftThrottles` clears it. Answers still go
+    /// out.
+    throttled: bool = false,
+    /// When it was first throttled since its last request was taken to run,
+    /// on the monotonic clock: what bounds its wait (`Shard.MAX_THROTTLE_MS`)
+    /// however often it is throttled again meanwhile.
+    throttle_began_ms: ?u64 = null,
+    /// The least its next throttle lasts: doubled by each, and back to the
+    /// first once the bucket has filled.
+    throttle_step_ms: u64 = THROTTLE_MIN_MS,
+    /// Answers for want of room queued since the shard last charged them to
+    /// its budget (`Shard.chargeShortages`).
+    shortages: u32 = 0,
+    /// The bytes of the request whose answer is being queued, while it is;
+    /// 0 when that isn't known.
+    answering_size: u32 = 0,
+    /// Refused for want of room while the shard's budget for that was spent:
+    /// it waits its turn in `Shard.resting_line`, neither read nor run.
+    /// Answers still go out.
+    resting: bool = false,
     /// Queued on the shard's resume list; keeps it to one entry.
     resume_queued: bool = false,
     /// Queued as its head's wait is over: that request runs alone, ahead of
@@ -535,6 +563,7 @@ pub const Connection = struct {
             .id = conn_id,
             .owner_shard = owner_shard,
             .response_deferred = false,
+            .refusals = .starting(@import("stdx").time.monotonicMs()),
         };
     }
 
@@ -547,6 +576,66 @@ pub const Connection = struct {
     pub fn detectAndSetProtocol(self: *Connection) void {
         const data = self.read_buf.peek();
         self.protocol = detectProtocol(data);
+    }
+
+    pub const THROTTLE_MIN_MS = 10;
+
+    /// A refusal was answered to this client.
+    pub fn noteRefusal(self: *Connection) void {
+        if (!self.counts_refusals) return;
+        const now = monotonicMs();
+        self.refusals.refill(now);
+        if (self.refusals.full()) self.throttle_step_ms = THROTTLE_MIN_MS;
+        self.refusals.take(now);
+    }
+
+    /// Count `frame`, an answer just queued, if it is a refusal a client can
+    /// get again at will. Not an unknown namespace: its status is also that
+    /// of one this node hasn't heard of yet, so the sites that know which it
+    /// is count it. One for want of room isn't the client's doing: it is
+    /// charged to the shard's budget instead.
+    ///
+    /// The bytes may be another shard's, or a peer's: what isn't one whole
+    /// frame is sent as it is and not counted.
+    fn noteAnswer(self: *Connection, frame: []const u8) void {
+        if (!self.counts_refusals) return;
+        switch (statusOf(frame) orelse return) {
+            // A shard starting all the runs it may isn't the client's doing.
+            .limit => if (reasonOf(frame) == .starts_busy) self.noteShortage() else self.noteRefusal(),
+            .rate_limited, .bad_request, .unauthorized => self.noteRefusal(),
+            .overloaded, .unavailable, .internal_error => self.noteShortage(),
+            else => {},
+        }
+    }
+
+    /// Charged more the larger its request: it was read, and often parsed,
+    /// before the shard found no room for it.
+    fn noteShortage(self: *Connection) void {
+        self.shortages +|= 1 + self.answering_size / CHARGE_BYTES;
+    }
+
+    pub const CHARGE_BYTES = 4096;
+
+    /// The reason in the refusal `frame`, a whole one; null when it is too
+    /// short to hold one, or it isn't known here.
+    fn reasonOf(frame: []const u8) ?proto.Reason {
+        const r = proto.Refusal.decode(frame[@sizeOf(proto.ResponseHeader)..]) catch return null;
+        return r.reason;
+    }
+
+    /// An answer from another shard, queued here for this client. There the
+    /// status says enough: only a node in a cluster answers that a namespace
+    /// may not have reached it yet, and it runs one shard.
+    pub fn noteShardAnswer(self: *Connection, frame: []const u8) void {
+        if (statusOf(frame) == .no_namespace) self.noteRefusal();
+    }
+
+    fn statusOf(frame: []const u8) ?proto.StatusCode {
+        const size = @sizeOf(proto.ResponseHeader);
+        if (frame.len < size) return null;
+        const h = std.mem.bytesToValue(proto.ResponseHeader, frame[0..size]);
+        if (@as(u64, h.data_len) + size != frame.len) return null;
+        return std.enums.fromInt(proto.StatusCode, h.status);
     }
 
     /// The most a connection holds unsent; a client that lets more pile up
@@ -574,6 +663,7 @@ pub const Connection = struct {
         if (self.write_buf.readable() == 0) self.write_progress_ms = monotonicMs();
         const n = self.write_buf.write(data);
         self.bytes_queued += n;
+        self.noteAnswer(data);
         return n;
     }
 

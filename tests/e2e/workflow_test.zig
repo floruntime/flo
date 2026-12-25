@@ -3595,6 +3595,68 @@ test "e2e/workflow: a stream trigger survives restart and resumes at its cursor"
     try testing.expectEqual(@as(usize, 4), list_result.stdoutCount("st-restart-trig"));
 }
 
+test "e2e/workflow: on 4 shards an event of nearly 64 KiB starts its run whole, one too large for a batch leaves a failed run that says so, and a restart repeats neither" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .shards = 4, .durability = .sync },
+    });
+    defer ctx.deinit();
+    const a = testing.allocator;
+
+    try ctx.exec(&.{ "action", "register", "large-event-act" });
+    // Several workflows, so some have their stream on another shard.
+    const large = try std.fmt.allocPrint(a, "{{\"x\":\"{s}\",\"id\":\"whole-to-the-end\"}}", .{&@as([65_400]u8, @splat('x'))});
+    defer a.free(large);
+    // Each byte takes six in a JSON string.
+    const unfit: [12_000]u8 = @splat(1);
+    inline for (.{ "1", "2", "3" }) |n| {
+        const whole = "kind: Workflow\nname: large-event-" ++ n ++ "\nversion: \"1.0.0\"\ntrigger:\n  stream: large-events-" ++ n ++
+            "\nstart:\n  run: \"@actions/large-event-act\"\n  input_mapping: '{\"got\": \"$.input.id\"}'\n  transitions:\n    success: flo.Completed\n    failure: flo.Failed\n";
+        const batch = "kind: Workflow\nname: unfit-event-" ++ n ++ "\nversion: \"1.0.0\"\ntrigger:\n  stream: unfit-events-" ++ n ++
+            "\n  batch_size: 5\nstart:\n  wait_for_signal:\n    type: never\n  transitions:\n    success: flo.Completed\n";
+        inline for (.{ whole, batch }, .{ "large-event-" ++ n ++ ".yaml", "unfit-event-" ++ n ++ ".yaml" }) |def, file| {
+            const path = try writeTempYaml(a, def, file);
+            defer cleanupTempFile(a, path);
+            try ctx.exec(&.{ "workflow", "create", "-f", path });
+        }
+        try ctx.exec(&.{ "stream", "append", "large-events-" ++ n, large });
+        try ctx.exec(&.{ "stream", "append", "unfit-events-" ++ n, &unfit });
+        try waitForRuns(ctx, "large-event-" ++ n, 1);
+        try waitForRuns(ctx, "unfit-event-" ++ n, 1);
+        // The step's mapping reads the event's last field.
+        var task = try ctx.cli.run(&.{ "worker", "await", "large-event-act", "--worker-id", "w", "--block", "5000" });
+        defer task.deinit();
+        try stdx.testing.assertContains(task, "whole-to-the-end");
+        const id = extractTaskId(task.stdoutTrimmed()) orelse return error.AssertionFailed;
+        try ctx.exec(&.{ "worker", "complete", id, "--worker-id", "w", "--result", "{}" });
+        try expectUnfitRun(ctx, "unfit-event-" ++ n, "unfit-events-" ++ n);
+    }
+
+    try ctx.restartServer();
+    inline for (.{ "1", "2", "3" }) |n| {
+        try ctx.exec(&.{ "stream", "append", "large-events-" ++ n, "{}" });
+        try ctx.exec(&.{ "stream", "append", "unfit-events-" ++ n, "{}" });
+        try waitForRuns(ctx, "large-event-" ++ n, 2);
+        try waitForRuns(ctx, "unfit-event-" ++ n, 2);
+        try expectUnfitRun(ctx, "unfit-event-" ++ n, "unfit-events-" ++ n);
+    }
+}
+
+/// `workflow` has exactly one failed run, whose history says one event of
+/// `stream` was too large.
+fn expectUnfitRun(ctx: *stdx.testing.TestContext, workflow: []const u8, stream: []const u8) !void {
+    var failed = try ctx.cli.run(&.{ "workflow", "list-runs", "--workflow", workflow, "--status", "failed" });
+    defer failed.deinit();
+    try testing.expectEqual(@as(usize, 1), failed.stdoutCount("wfr-"));
+    const text = failed.stdoutTrimmed();
+    const from = std.mem.indexOf(u8, text, "wfr-").?;
+    const end = std.mem.indexOfAnyPos(u8, text, from, " \t\n|") orelse text.len;
+    var history = try ctx.cli.run(&.{ "workflow", "history", text[from..end], "-o", "json" });
+    defer history.deinit();
+    try stdx.testing.assertContains(history, "events too large for a run's input: 1 from ");
+    try stdx.testing.assertContains(history, stream);
+    try stdx.testing.assertContains(history, "the largest 72004 bytes, at most 65515 fit");
+}
+
 /// Sends a hand-built request; the CLI client can't encode a malformed value.
 fn rawCall(ctx: *stdx.testing.TestContext, op: @import("src").protocol.proto.OpCode, namespace: []const u8, key: []const u8, value: []const u8, out: []u8) !struct { status: u8, data: []const u8 } {
     const proto = @import("src").protocol.proto;

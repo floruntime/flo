@@ -956,7 +956,8 @@ pub fn generateDefaultConfig() []const u8 {
     \\# burst left unset is its rate.
     \\# start_rate = 256
     \\# start_burst = 256
-    \\# How fast every namespace together may start runs on a shard. A quarter
+    \\# How fast every namespace together may start runs on a shard. A client
+    \\# start over it is refused (starts_busy). A quarter
     \\# of it (or of the burst, if lower) is kept for namespaces that started
     \\# little in the last second; a rate or burst under 4 keeps none. A burst
     \\# left unset is the rate and a quarter; set lower, starts that come all

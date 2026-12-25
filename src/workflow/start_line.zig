@@ -41,6 +41,8 @@ pub const Source = struct {
     key: []const u8,
     /// Not tried again in this pass.
     passed: u64 = 0,
+    /// The last pass its turn came in with no page to start from.
+    pageless: u64 = 0,
 
     fn of(node: ?*std.DoublyLinkedList.Node) ?*Source {
         return @fieldParentPtr("link", node orelse return null);
@@ -94,6 +96,12 @@ pub const Line = struct {
     flying: [2]Flight = .{ .{}, .{} },
 
     // A pass's own.
+    /// The next source to ask a page for.
+    ask_next: ?*Source = null,
+    /// The pages its triggers keep or have asked for, once counted.
+    pages: ?usize = null,
+    /// Those of them that came, counted with them.
+    kept: usize = 0,
     /// Parent records this pass may still look at for it.
     looks: usize = 0,
     /// Nothing more of it starts in this pass.
@@ -104,6 +112,8 @@ pub const Line = struct {
     /// admit: every source is held to room for that one, so short names
     /// don't take each space that frees.
     longest: usize = 0,
+    /// The most of its namespace's run limit one of those starts needs.
+    largest: u64 = 0,
 
     pub fn deinit(l: *Line, a: Allocator) void {
         while (Source.of(l.sources.first)) |s| l.leave(a, s);

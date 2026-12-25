@@ -32,6 +32,7 @@ const definition = @import("definition.zig");
 const plan_types = @import("plan_types.zig");
 const cron = @import("cron.zig");
 const json_depth = @import("../util/json_depth.zig");
+const jsonpath = @import("jsonpath.zig");
 
 // Type imports
 pub const WorkflowDefinition = definition.WorkflowDefinition;
@@ -94,6 +95,7 @@ pub const ErrorCode = enum {
     invalid_cron_expression,
     child_workflow_unverifiable,
     json_too_deep,
+    invalid_mapping,
 
     pub fn code(self: ErrorCode) []const u8 {
         return switch (self) {
@@ -124,6 +126,7 @@ pub const ErrorCode = enum {
             .invalid_cron_expression => "E506",
             .child_workflow_unverifiable => "E507",
             .json_too_deep => "E508",
+            .invalid_mapping => "E509",
         };
     }
 };
@@ -248,7 +251,37 @@ pub fn validateWorkflow(allocator: Allocator, def: *const WorkflowDefinition) !V
     // 13. JSON the definition carries nests at most json_depth.MAX_DEPTH levels
     try validateJsonDepth(&result, def);
 
+    // 14. Mappings are JSON, and their paths name what a run may have
+    try validateMappings(&result, def);
+
     return result;
+}
+
+fn validateMappings(result: *ValidationResult, def: *const WorkflowDefinition) !void {
+    try checkStepMapping(result, def.start, "start");
+    for (def.steps) |step| try checkStepMapping(result, step.step, step.name);
+    if (def.output) |o| try checkMapping(result, o, "output", null);
+}
+
+fn checkStepMapping(result: *ValidationResult, step: Step, step_name: []const u8) !void {
+    if (step == .run) if (step.run.input_mapping) |m| try checkMapping(result, m, "input_mapping", step_name);
+}
+
+fn checkMapping(result: *ValidationResult, text: []const u8, field: []const u8, step_name: ?[]const u8) !void {
+    // Said by `validateJsonDepth`.
+    if (!json_depth.within(text)) return;
+    var arena = std.heap.ArenaAllocator.init(result.allocator);
+    defer arena.deinit();
+    const bad = try jsonpath.check(arena.allocator(), text, step_name == null) orelse return;
+    var w: std.Io.Writer.Allocating = .init(arena.allocator());
+    write: {
+        w.writer.writeAll(field) catch break :write;
+        if (step_name) |s| w.writer.print(" of step '{s}'", .{s}) catch break :write;
+        w.writer.writeAll(": ") catch break :write;
+        bad.say(&w.writer, 0) catch break :write;
+        return result.addError(.invalid_mapping, w.written(), step_name orelse field);
+    }
+    return error.OutOfMemory;
 }
 
 fn validateJsonDepth(result: *ValidationResult, def: *const WorkflowDefinition) !void {
@@ -1511,6 +1544,55 @@ test "validateWorkflow: an input_mapping or output nested past 128 levels is ref
             defer result.deinit();
             try testing.expectEqual(n > json_depth.MAX_DEPTH, result.hasErrors());
             if (result.hasErrors()) try testing.expectEqual(ErrorCode.json_too_deep, result.items()[0].code);
+        }
+    }
+}
+
+test "validateWorkflow: a mapping that isn't JSON, or whose path no run has, is refused, naming where" {
+    const testing = std.testing;
+    for ([_]struct { input: ?[]const u8 = null, output: ?[]const u8 = null, says: ?[]const u8 = null }{
+        .{ .input = "{\"a\":\"$.input.v\",\"b\":\"$.steps.start.outcome\"}" },
+        // With no path in it, it goes as it stands.
+        .{ .input = "not json" },
+        .{ .input = "\"$.\"" },
+        .{ .output = " $.steps.start.output " },
+        .{ .output = "[\"$.flo.run_id\"]" },
+        .{ .input = "{\"a\":$.input}", .says = "input_mapping of step 'start': the mapping isn't JSON" },
+        // A lone path is an output, never a step's mapping.
+        .{ .input = "$.input", .says = "input_mapping of step 'start': the mapping isn't JSON" },
+        .{ .input = "{\"a\":1,\"a\":\"$.input\"}", .says = "input_mapping of step 'start': the mapping repeats a key" },
+        .{ .input = "[\"$.50 off\"]", .says = "input_mapping of step 'start': a string that starts with \"$.\" is read as a path, and no run has this one: $.50 off" },
+        .{ .input = "[\"$.steps.start.output.\"]", .says = "input_mapping of step 'start': a string that starts with \"$.\" is read as a path, and no run has this one: $.steps.start.output." },
+        .{ .output = "$.steps.start.foo", .says = "output: a string that starts with \"$.\" is read as a path, and no run has this one: $.steps.start.foo" },
+        .{ .output = "[\"$.foo\"]", .says = "output: a string that starts with \"$.\" is read as a path, and no run has this one: $.foo" },
+    }) |c| {
+        const def = WorkflowDefinition{
+            .name = "m",
+            .description = "",
+            .version = "1.0.0",
+            .idempotency = .none,
+            .search_attributes = &.{},
+            .plans = &.{},
+            .start = .{ .run = .{
+                .target = "@actions/validate",
+                .input_mapping = c.input,
+                .retry = null,
+                .poll = null,
+                .transitions = &.{
+                    .{ .outcome = "success", .target = "flo.Completed" },
+                    .{ .outcome = "failure", .target = "flo.Failed" },
+                },
+            } },
+            .steps = &.{},
+            .terminals = &.{},
+            .output = c.output,
+        };
+        var result = try validateWorkflow(testing.allocator, &def);
+        defer result.deinit();
+        try testing.expectEqual(c.says != null, result.hasErrors());
+        if (c.says) |s| {
+            try testing.expectEqual(ErrorCode.invalid_mapping, result.items()[0].code);
+            try testing.expectEqualStrings(s, result.items()[0].message);
         }
     }
 }

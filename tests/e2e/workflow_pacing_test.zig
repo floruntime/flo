@@ -948,7 +948,7 @@ test "e2e/workflow_pacing: a child ended by an output too large for its step, un
     }
     for (seen[0..n]) |k| {
         const out = try ctx.execCapture(&.{ "workflow", "history", k, "--limit", "1000", "-n", NS });
-        try testing.expect(std.mem.indexOf(u8, out, "; this step has room for ") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "the run's output: it is over ") != null);
     }
     // The parent goes on: waiting on its next kid, never past its pace.
     const laps = try eventsOf(ctx, "bp1", "step_started");

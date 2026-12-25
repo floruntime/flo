@@ -62,22 +62,25 @@ pub fn queue(buf: []u8, caps: queue_handler.Caps, ns: NamespaceId, name: []const
 }
 
 /// An append of `value` to stream `name`, as one record of partition 0.
-/// Its stored value is built in `scratch`, which the caller frees. Its entry
+/// Its stored value is built in `stored_buf`, of `MAX_PAYLOAD`. Its entry
 /// takes what a client's append may and no more, though a message has room
 /// for more: a read gives whole appends, so no reader could get past one too
 /// large to answer with.
-pub fn stream(buf: []u8, scratch: std.mem.Allocator, ns: NamespaceId, name: []const u8, value: []const u8) Result {
+pub fn stream(buf: []u8, stored_buf: []u8, ns: NamespaceId, name: []const u8, value: []const u8) Result {
+    const too_large: Result = .{ .refused = .{ .why = "record too large: a stream append holds at most 64 KiB" } };
     if (name.len == 0) return .{ .refused = .{ .why = "stream name is required" } };
     if (name.len > persistence.MAX_ENTRY_KEY) return .{ .refused = .{ .why = "stream name too long" } };
     // [partition u32] then the batch: [count u32][len u32][payload][header_count u16].
-    const stored = scratch.alloc(u8, 4 + 4 + 4 + value.len + 2) catch return .{ .refused = .{ .why = "out of memory" } };
+    const n = 4 + 4 + 4 + value.len + 2;
+    if (n > stored_buf.len) return too_large;
+    const stored = stored_buf[0..n];
     std.mem.writeInt(u32, stored[0..4], 0, .little);
     std.mem.writeInt(u32, stored[4..8], 1, .little);
     std.mem.writeInt(u32, stored[8..12], @intCast(value.len), .little);
     @memcpy(stored[12..][0..value.len], value);
     std.mem.writeInt(u16, stored[12 + value.len ..][0..2], 0, .little);
     const e = entry_mod.buildCommandEntry(.stream_append, entry_mod.Flags.SINK, 0, 0, 0, ns, name, stored, buf[0..@min(buf.len, persistence.MAX_PERSIST_PAYLOAD)]) orelse
-        return .{ .refused = .{ .why = "record too large: a stream append holds at most 64 KiB" } };
+        return too_large;
     if (stream_mod.appendRefusal(e.payload)) |why| return .{ .refused = .{ .why = why } };
     return .{ .built = .{ .ns = ns, .slot = slotOf(ns, name), .entry_type = .stream_append, .payload = e.payload } };
 }
@@ -122,14 +125,13 @@ test "sink payloads: each kind is the entry its target applies, routed by namesp
     try testing.expectEqual(@as(u32, 3), enq.priority);
     try testing.expectEqual(caps.max_messages, enq.max_messages);
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const s = stream(&buf, arena.allocator(), ns, "events", "payload").built;
+    var stored: [512]u8 = undefined;
+    const s = stream(&buf, &stored, ns, "events", "payload").built;
     try testing.expect(stream_mod.appendRefusal(s.payload) == null);
     // A stream name holding a control character is refused as its append's
     // apply would refuse it.
     var bad_buf: [512]u8 = undefined;
-    try testing.expectEqualStrings("bad request: a stream name must not contain control characters (bytes 0x00-0x1f or 0x7f)", stream(&bad_buf, arena.allocator(), ns, "ev\nents", "payload").refused.why);
+    try testing.expectEqualStrings("bad request: a stream name must not contain control characters (bytes 0x00-0x1f or 0x7f)", stream(&bad_buf, &stored, ns, "ev\nents", "payload").refused.why);
     const cmd = entry_mod.CommandPayload.deserialize(s.payload).?;
     try testing.expectEqual(ns, cmd.namespace_id);
     try testing.expectEqualStrings("events", cmd.key);
@@ -144,12 +146,11 @@ test "sink payloads: each kind is the entry its target applies, routed by namesp
 
 test "sink payloads: a write its client path would refuse is refused before it is sent" {
     var buf: [4096]u8 = undefined;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
+    var stored: [512]u8 = undefined;
     try testing.expect(kv(&buf, .default, "", "v", null) == .refused);
     try testing.expect(kv(&buf, .default, "a\x00b", "v", null) == .refused);
     try testing.expect(queue(&buf, .{}, .default, "", 0, "m") == .refused);
-    try testing.expect(stream(&buf, arena.allocator(), .default, "", "x") == .refused);
+    try testing.expect(stream(&buf, &stored, .default, "", "x") == .refused);
     try testing.expect(ts(&buf, .default, "", "value", 1, 0, "") == .refused);
 }
 
@@ -160,12 +161,13 @@ test "sink payloads: a stream sink's record is as large as a client's append may
     defer arena.deinit();
     // The entry's own fields, the name, the partition, and the batch of one.
     const most = persistence.MAX_PERSIST_PAYLOAD - limits.COMMAND_PREFIX_SIZE - "out".len - 4 - 4 - 4 - 2;
-    const value = try arena.allocator().alloc(u8, 300_000);
+    const value = try arena.allocator().alloc(u8, MAX_PAYLOAD);
+    const stored = try arena.allocator().alloc(u8, MAX_PAYLOAD);
     @memset(value, 'x');
-    const s = stream(buf, arena.allocator(), .default, "out", value[0..most]).built;
+    const s = stream(buf, stored, .default, "out", value[0..most]).built;
     try testing.expectEqual(persistence.MAX_PERSIST_PAYLOAD, s.payload.len);
     for ([_]usize{ most + 1, value.len }) |n|
-        try testing.expectEqualStrings("record too large: a stream append holds at most 64 KiB", stream(buf, arena.allocator(), .default, "out", value[0..n]).refused.why);
+        try testing.expectEqualStrings("record too large: a stream append holds at most 64 KiB", stream(buf, stored, .default, "out", value[0..n]).refused.why);
 }
 
 test "sink payloads: a TS sink's point whose tags repeat a key or aren't UTF-8 is refused, as a client's write is" {

@@ -7,12 +7,47 @@ const Atomic = std.atomic.Value;
 const Reason = @import("../protocol/reason.zig").Reason;
 const StreamMetrics = @import("../stream/metrics.zig").Metrics;
 const StartHeldBy = @import("../workflow/start_rate.zig").By;
+/// Why a trigger waits to read its events again.
+pub const TriggerHeldBy = enum { memory, other };
 const MAX_SHARDS = @import("../config/server.zig").MAX_SHARDS;
 /// The lateness edges `flo_ts_late_points_total` labels, fixed: a shard's
 /// late points are summed over its fields, never one series per field.
 const TS_LATE_EDGES = @import("../ts/machine.zig").LATE_EDGE_NAMES;
 const SenderBug = @import("../contract/store.zig").SenderBug;
 const SENDER_BUGS = @import("../contract/store.zig").SENDER_BUGS;
+
+/// `bytes` as a label's value between its quotes, escaped as Prometheus's
+/// text format asks. Print it with `{f}`. Every name goes through it, also one
+/// whose own rules leave nothing to escape.
+pub fn labelValue(bytes: []const u8) LabelValue {
+    return .{ .bytes = bytes };
+}
+
+pub const LabelValue = struct {
+    bytes: []const u8,
+
+    /// A label's value is UTF-8: a byte that isn't reads as `\xNN`, as it does
+    /// in the log, so that names differing in such bytes stay two series.
+    pub fn format(self: LabelValue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var i: usize = 0;
+        while (i < self.bytes.len) {
+            const c = self.bytes[i];
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n == 0 or i + n > self.bytes.len or !std.unicode.utf8ValidateSlice(self.bytes[i..][0..n])) {
+                try w.print("\\\\x{x:0>2}", .{c});
+                i += 1;
+                continue;
+            }
+            switch (c) {
+                '\\' => try w.writeAll("\\\\"),
+                '"' => try w.writeAll("\\\""),
+                '\n' => try w.writeAll("\\n"),
+                else => try w.writeAll(self.bytes[i..][0..n]),
+            }
+            i += n;
+        }
+    }
+};
 
 // =============================================================================
 // Queue Metrics — imported from src/queue/metrics.zig
@@ -223,6 +258,9 @@ pub const WorkflowMetrics = struct {
     /// A schedule's slots that came due while an earlier one waited to
     /// start: the schedule fires once, for the latest.
     schedule_slots_lost_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Times a trigger held its reads after a start that failed, by cause
+    /// only: every namespace's metrics are read together.
+    trigger_reads_held: [std.enums.values(TriggerHeldBy).len]Atomic(u64) = @splat(.init(0)),
     /// Client starts the start rate refused, by what held each.
     starts_rate_refused: [std.enums.values(StartHeldBy).len]Atomic(u64) = @splat(.init(0)),
 
@@ -232,6 +270,10 @@ pub const WorkflowMetrics = struct {
 
     pub fn recordSlotsLost(self: *WorkflowMetrics, n: u64) void {
         _ = self.schedule_slots_lost_total.fetchAdd(n, .monotonic);
+    }
+
+    pub fn recordTriggerHeld(self: *WorkflowMetrics, by: TriggerHeldBy) void {
+        _ = self.trigger_reads_held[@backingInt(by)].fetchAdd(1, .monotonic);
     }
 
     pub fn recordRateRefused(self: *WorkflowMetrics, by: StartHeldBy) void {
@@ -327,6 +369,7 @@ pub const WorkflowMetrics = struct {
         duties_share_held: u64,
         starts_rate_held: u64,
         schedule_slots_lost_total: u64,
+        trigger_reads_held: [std.enums.values(TriggerHeldBy).len]u64,
         starts_rate_refused: [std.enums.values(StartHeldBy).len]u64,
     };
 
@@ -353,6 +396,11 @@ pub const WorkflowMetrics = struct {
             .duties_share_held = self.duties_share_held.load(.monotonic),
             .starts_rate_held = self.starts_rate_held.load(.monotonic),
             .schedule_slots_lost_total = self.schedule_slots_lost_total.load(.monotonic),
+            .trigger_reads_held = held: {
+                var n: [std.enums.values(TriggerHeldBy).len]u64 = undefined;
+                for (&n, &self.trigger_reads_held) |*to, *from| to.* = from.load(.monotonic);
+                break :held n;
+            },
             .starts_rate_refused = refused: {
                 var n: [std.enums.values(StartHeldBy).len]u64 = undefined;
                 for (&n, &self.starts_rate_refused) |*to, *from| to.* = from.load(.monotonic);
@@ -801,9 +849,7 @@ pub const LogTop = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (!self.published) return;
-        // Names print unescaped: a namespace name is `[a-z0-9_-]`, which
-        // needs none in a label. A wider charset must add escaping here.
-        for (self.rows[0..self.len]) |r| try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"{s}\"}} {d}\n", .{ shard_id, r.name[0..r.name_len], r.bytes });
+        for (self.rows[0..self.len]) |r| try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"{f}\"}} {d}\n", .{ shard_id, labelValue(r.name[0..r.name_len]), r.bytes });
         try writer.print("flo_namespace_log_bytes{{shard_id=\"{d}\",namespace=\"" ++ REST ++ "\"}} {d}\n", .{ shard_id, self.other });
     }
 };
@@ -964,8 +1010,8 @@ pub const ShardMetrics = struct {
     /// in seconds, blocking reads aside, as of the last sweep.
     oldest_cross_shard_wait_s: Atomic(u64) = Atomic(u64).init(0),
     /// Connections not being read, by why (`PAUSE_REASONS`): their next
-    /// request waits for room to go to another shard, or their answers are
-    /// unsent.
+    /// request waits for room to go to another shard, their answers are
+    /// unsent, they were refused too often, or the shard is short of room.
     connections_paused: [PAUSE_REASONS.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
     /// On a leader, how far its clock was from the last stamp it gave, in
     /// ms: positive when the voters' clock held the stamp back, negative
@@ -998,6 +1044,9 @@ pub const ShardMetrics = struct {
     /// arm failures and the reactor's deferred re-arms. Watch it for reactor
     /// back-pressure under load.
     arm_failures: Atomic(u64) = Atomic(u64).init(0),
+    /// Times a client's connection stopped being read for the refusals it
+    /// had been answered (`Shard.throttleIfSpent`).
+    connection_throttles: Atomic(u64) = Atomic(u64).init(0),
     /// Reactor completions dropped because their generation no longer matched the
     /// live source — a poll event for an fd that was closed and reused since. A
     /// nonzero value means fd-reuse races are happening and being caught before
@@ -1124,8 +1173,9 @@ pub const ShardMetrics = struct {
     read_blocked_ms_total: Atomic(u64) = Atomic(u64).init(0),
 
     /// Labels for `connections_paused`: the shard's wait reasons, in order,
-    /// then paused for unsent answers.
-    pub const PAUSE_REASONS = [_][]const u8{ "in_flight", "blocking_reads", "reply_capacity", "inbox", "namespace_ask", "earlier_write", "unsent_answers" };
+    /// then paused for unsent answers, throttled for their refusals, and
+    /// resting after one for want of room.
+    pub const PAUSE_REASONS = [_][]const u8{ "in_flight", "blocking_reads", "reply_capacity", "inbox", "namespace_ask", "earlier_write", "unsent_answers", "refusals", "shortage" };
 
     pub const CrossShardClass = enum(u2) { client_forward, engine, gather };
     pub const ReadMissOp = enum(u1) { stream_read, ts_read };
@@ -1156,6 +1206,10 @@ pub const ShardMetrics = struct {
     }
 
     // --- Convenience update methods (called by shard threads) ---
+
+    pub fn connectionThrottled(self: *ShardMetrics) void {
+        _ = self.connection_throttles.fetchAdd(1, .monotonic);
+    }
 
     pub fn connectionOpened(self: *ShardMetrics) void {
         _ = self.connections.fetchAdd(1, .monotonic);
@@ -1322,6 +1376,7 @@ pub const ShardMetrics = struct {
         duty_oldest_held_ms: u64,
         persist_failures: u64,
         arm_failures: u64,
+        connection_throttles: u64,
         stale_events_dropped: u64,
         reactor_internal_op_failures: u64,
         reactor_poll_changes_pending: u64,
@@ -1418,6 +1473,7 @@ pub const ShardMetrics = struct {
             .duty_oldest_held_ms = self.duty_oldest_held_ms.load(.monotonic),
             .persist_failures = self.persist_failures.load(.monotonic),
             .arm_failures = self.arm_failures.load(.monotonic),
+            .connection_throttles = self.connection_throttles.load(.monotonic),
             .stale_events_dropped = self.stale_events_dropped.load(.monotonic),
             .reactor_internal_op_failures = self.reactor_internal_op_failures.load(.monotonic),
             .reactor_poll_changes_pending = self.reactor_poll_changes_pending.load(.monotonic),
@@ -1939,8 +1995,8 @@ pub const MetricsRegistry = struct {
             // Format labels
             const labels = try std.fmt.allocPrint(
                 allocator,
-                "namespace=\"{s}\",topic=\"{s}\",partition=\"{d}\"",
-                .{ entry.namespace, entry.topic, entry.partition },
+                "namespace=\"{f}\",topic=\"{f}\",partition=\"{d}\"",
+                .{ labelValue(entry.namespace), labelValue(entry.topic), entry.partition },
             );
             defer allocator.free(labels);
 
@@ -1954,8 +2010,8 @@ pub const MetricsRegistry = struct {
             const kv_snapshot = entry.*.metrics.snapshot();
             const kv_labels = try std.fmt.allocPrint(
                 allocator,
-                "namespace=\"{s}\"",
-                .{entry.*.namespace},
+                "namespace=\"{f}\"",
+                .{labelValue(entry.*.namespace)},
             );
             defer allocator.free(kv_labels);
             try writeKVMetrics(writer, kv_snapshot, kv_labels);
@@ -1977,8 +2033,8 @@ pub const MetricsRegistry = struct {
 
             const q_labels = try std.fmt.allocPrint(
                 allocator,
-                "namespace=\"{s}\",queue=\"{s}\"",
-                .{ entry.namespace, entry.queue },
+                "namespace=\"{f}\",queue=\"{f}\"",
+                .{ labelValue(entry.namespace), labelValue(entry.queue) },
             );
             defer allocator.free(q_labels);
 
@@ -2266,6 +2322,9 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_schedule_slots_lost_total Schedule slots that came due while an earlier one waited to start: the schedule fires once, for the latest\n", .{});
     try writer.print("# TYPE flo_workflow_schedule_slots_lost_total counter\n", .{});
     try writer.print("flo_workflow_schedule_slots_lost_total {d}\n", .{snapshot.schedule_slots_lost_total});
+    try writer.print("# HELP flo_workflow_trigger_reads_held_total Times a trigger waited to read its events again after a start that failed: no memory, or a fault of the server's\n", .{});
+    try writer.print("# TYPE flo_workflow_trigger_reads_held_total counter\n", .{});
+    for (std.enums.values(TriggerHeldBy), snapshot.trigger_reads_held) |by, n| try writer.print("flo_workflow_trigger_reads_held_total{{cause=\"{t}\"}} {d}\n", .{ by, n });
     try writer.print("# HELP flo_workflow_starts_rate_refused_total Client starts the start rate refused, by what held each: its namespace's rate, the shard's, or the namespace's share of the shard's\n", .{});
     try writer.print("# TYPE flo_workflow_starts_rate_refused_total counter\n", .{});
     for (std.enums.values(StartHeldBy), snapshot.starts_rate_refused) |by, n| try writer.print("flo_workflow_starts_rate_refused_total{{by=\"{t}\"}} {d}\n", .{ by, n });
@@ -2307,7 +2366,7 @@ fn writeProcessingMetrics(writer: anytype, snapshot: ProcessingMetrics.Snapshot)
     try writer.print("# HELP flo_processing_sink_batches_total Sink batches proposed: a pipeline's writes with the cursor they move it to\n", .{});
     try writer.print("# TYPE flo_processing_sink_batches_total counter\n", .{});
     try writer.print("flo_processing_sink_batches_total {d}\n", .{snapshot.sink_batches_total});
-    try writer.print("# HELP flo_processing_records_too_large_total Records skipped because their sink writes don't fit one entry\n", .{});
+    try writer.print("# HELP flo_processing_records_too_large_total Records skipped because their sink writes don't fit one entry, or their operators needed more than one record may use\n", .{});
     try writer.print("# TYPE flo_processing_records_too_large_total counter\n", .{});
     try writer.print("flo_processing_records_too_large_total {d}\n", .{snapshot.records_too_large_total});
 
@@ -2438,6 +2497,7 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_shard_duplicate_index_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.duplicate_index });
     try writer.print("flo_shard_persist_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.persist_failures });
     try writer.print("flo_shard_arm_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.arm_failures });
+    try writer.print("flo_shard_connection_throttles_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.connection_throttles });
     try writer.print("flo_shard_stale_events_dropped_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.stale_events_dropped });
     try writer.print("flo_shard_reactor_internal_op_failures_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.reactor_internal_op_failures });
     try writer.print("flo_shard_reactor_poll_changes_pending{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.reactor_poll_changes_pending });
@@ -2551,7 +2611,7 @@ test "registry: register and export stream metrics" {
 
 test "registry: paused connections are exported by what they wait for" {
     var sm = ShardMetrics.init(3);
-    sm.setConnectionsPaused(.{ 1, 2, 3, 4, 5, 6, 7 });
+    sm.setConnectionsPaused(.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 });
     // Every shard metric, with room for more.
     var buf: [16384]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
@@ -2930,4 +2990,75 @@ test "metrics: a namespace named other and the remainder are two series, never o
         if (std.mem.startsWith(u8, line, "flo_namespace_log_bytes{shard_id=\"0\",namespace=\"other\"}")) seen += 1;
     }
     try testing.expectEqual(@as(usize, 1), seen);
+}
+
+/// The value of label `name` in a series `line`, its escapes undone, as a
+/// Prometheus parser reads it.
+fn labelForTest(buf: []u8, line: []const u8, comptime name: []const u8) ![]const u8 {
+    var i = (std.mem.indexOf(u8, line, name ++ "=\"") orelse return error.NoLabel) + name.len + 2;
+    var n: usize = 0;
+    while (i < line.len) : (i += 1) {
+        var c = line[i];
+        if (c == '"') {
+            if (i + 1 >= line.len or (line[i + 1] != ',' and line[i + 1] != '}')) return error.EndsEarly;
+            return if (std.unicode.utf8ValidateSlice(buf[0..n])) buf[0..n] else error.NotUtf8;
+        }
+        if (c == '\\') {
+            i += 1;
+            c = switch (if (i < line.len) line[i] else 0) {
+                '\\' => '\\',
+                '"' => '"',
+                'n' => '\n',
+                else => return error.UnknownEscape,
+            };
+        }
+        buf[n] = c;
+        n += 1;
+    }
+    return error.Unclosed;
+}
+
+test "metrics: a name reads back as it was given from every series it labels" {
+    const allocator = testing.allocator;
+    for ([_][2][]const u8{
+        .{ "a\"b", "a\"b" },
+        .{ "a\\", "a\\" },
+        .{ "a\\\"} 1", "a\\\"} 1" },
+        .{ "a\nb", "a\nb" },
+        .{ "a\\nb", "a\\nb" },
+        .{ "caf\u{e9} \u{1f600}", "caf\u{e9} \u{1f600}" },
+        // Not UTF-8, in the middle and cut short at the end.
+        .{ "a\xffb\xc3", "a\\xffb\\xc3" },
+    }) |c| {
+        const given, const read = c;
+        var registry = MetricsRegistry.init(allocator);
+        defer registry.deinit();
+        try registry.initShards(1);
+        (try registry.registerStream(given, given, 7)).recordAppend(1, 2);
+        _ = try registry.registerQueue(given, given);
+        _ = try registry.registerKVNamespace(given);
+        var row: LogTop.Row = .{ .bytes = 600, .name_len = @intCast(given.len) };
+        @memcpy(row.name[0..given.len], given);
+        registry.shardMetrics(0).?.log_top.publish(&.{row}, 300);
+        const text = try registry.exportPrometheus(allocator);
+        defer allocator.free(text);
+
+        var seen: [4]usize = @splat(0);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            var buf: [64]u8 = undefined;
+            const family: usize = for ([_][]const u8{ "flo_stream_append_ops_total{", "flo_queue_enqueue_ops_total{", "flo_kv_keys{", "flo_namespace_log_bytes{" }, 0..) |f, i| {
+                if (std.mem.startsWith(u8, line, f)) break i;
+            } else continue;
+            const ns = try labelForTest(&buf, line, "namespace");
+            if (family == 3 and std.mem.eql(u8, ns, LogTop.REST)) continue;
+            try testing.expectEqualStrings(read, ns);
+            if (family == 0) try testing.expectEqualStrings(read, try labelForTest(&buf, line, "topic"));
+            if (family == 0) try testing.expectEqualStrings("7", try labelForTest(&buf, line, "partition"));
+            if (family == 1) try testing.expectEqualStrings(read, try labelForTest(&buf, line, "queue"));
+            seen[family] += 1;
+        }
+        // Each on one line of its own, whatever it holds.
+        try testing.expectEqual([4]usize{ 1, 1, 1, 1 }, seen);
+    }
 }

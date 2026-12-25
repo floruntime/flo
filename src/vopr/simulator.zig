@@ -708,7 +708,9 @@ const StateCanon = struct { history: u64, checksum: u64, rebuilt: bool, sums: ?S
 const SAMPLE_EVERY = 16;
 /// Entries a node reads to apply are copied into a buffer this large at
 /// least: a channel's inbound entry outgrows a workload payload.
-const APPLY_BUF_FLOOR = 64 * 1024;
+const APPLY_BUF_FLOOR = workflow_runs_family.LARGE_ENTRY;
+/// A ring that takes a workflow's largest starts among the rest.
+const LARGE_RING = 4 * std.math.ceilPowerOfTwoAssert(usize, workflow_runs_family.LARGE_ENTRY);
 
 const FAMILY_NAMES = blk: {
     const names = [_][]const u8{ "kv.value", "kv.history", "kv.ns_counts" } ++ families.Actions.NAMES ++ families.Queues.NAMES ++ group_family.NAMES ++ families.Jobs.NAMES ++ workflow_defs_family.WorkflowDefs.FAMILY_NAMES ++ workflow_runs_family.WorkflowRuns.FAMILY_NAMES ++ families.Access.NAMES ++ [_][]const u8{"namespaces"};
@@ -1258,7 +1260,7 @@ pub const Simulator = struct {
             .outsider_prng = PRNG.init(scenario.seed ^ 0x0075_1DE7),
             .action_prng = PRNG.init(scenario.seed ^ 0x00AC_7105),
             .action_buf = try allocator.alloc(u8, @as(usize, scenario.payload_max)),
-            .runs_buf = try allocator.alloc(u8, 16 * 1024),
+            .runs_buf = try allocator.alloc(u8, 2 * workflow_runs_family.LARGE_ENTRY),
             .lag_prng = PRNG.init(scenario.seed ^ 0x1A6_1A6),
             .snapshot_prng = PRNG.init(scenario.seed ^ 0x5_4A95_4077),
             .nodes = try allocator.alloc(SimNode, scenario.node_count),
@@ -1388,7 +1390,7 @@ pub const Simulator = struct {
     /// MAX_BATCH entries of the largest payload, and the frame that holds
     /// them.
     fn newReplica(allocator: Allocator, scenario: *const Scenario) !Replica {
-        const arena_len = @as(usize, scenario.payload_max) * MAX_BATCH + 64;
+        const arena_len = @max(@as(usize, scenario.payload_max) * MAX_BATCH, workflow_runs_family.LARGE_ENTRY) + 64;
         const rpc_entries = try allocator.alloc(entry_mod.Entry, MAX_BATCH);
         errdefer allocator.free(rpc_entries);
         const rpc_arena = try allocator.alloc(u8, arena_len);
@@ -2600,7 +2602,7 @@ pub const Simulator = struct {
         // Runs more than definitions: a run's entries depend on how its
         // workflow stands.
         const made: workflow_defs_family.Made = if (self.action_prng.random().uintLessThan(u8, 100) < 65) blk: {
-            const m = workflow_runs_family.make(self.action_prng.random(), self.runs_buf, &target.wf_runs, &target.wf_defs.store) orelse return;
+            const m = workflow_runs_family.make(self.action_prng.random(), self.runs_buf, &target.wf_runs, &target.wf_defs.store, self.scenario.log_capacity >= LARGE_RING) orelse return;
             break :blk .{ .entry_type = m.entry_type, .payload = m.payload };
         } else workflow_defs_family.make(self.action_prng.random(), self.action_buf) orelse return;
         const id = try self.workload.nextActionOp(made.entry_type, made.payload);

@@ -63,6 +63,7 @@ const calls_mod = @import("../actions/calls_machine.zig");
 const hm = @import("../stream/history_machine.zig");
 const he = @import("../protocol/history_entries.zig");
 const history_lane = @import("history_lane.zig");
+const limits = @import("../protocol/limits.zig");
 const ce = @import("../protocol/channel_entries.zig");
 const defs_family = @import("workflow_defs_family.zig");
 const pool = @import("../budget/pool.zig");
@@ -109,15 +110,29 @@ const INPUT = "{}";
 /// attributes have room for, or no JSON at all. Under half a chunk, so a
 /// start's event waits with the next.
 const LONG_FIELD = "\"" ++ @as([1400]u8, @splat('x')) ++ "\"";
-const INPUTS = [_][]const u8{ INPUT, "{\"k\":" ++ LONG_FIELD ++ "}", "[1" };
+/// The last is a trigger's alone, its event the longest a stream takes: its
+/// start is longer than any other's may be.
+const INPUTS = [_][]const u8{ INPUT, "{\"k\":" ++ LONG_FIELD ++ "}", "[1", &LARGE_INPUT };
+const LARGE = 3;
+const LARGE_INPUT = blk: {
+    var out: [limits.MAX_PERSIST_PAYLOAD - 40]u8 = @splat('x');
+    out[0] = '"';
+    out[out.len - 1] = '"';
+    break :blk out;
+};
+/// The largest entry `make` makes, with room for a start's own fields.
+pub const LARGE_ENTRY: usize = LARGE_INPUT.len + 1024;
+/// What a failed run says of the events that couldn't start it.
+const REASON = "events too large for a run's input: 2 from 1-0 to 1-1 of stream \"ev\", the largest 70000 bytes, at most 65515 fit";
 /// What a run of the version with search attributes keeps of each input,
 /// past its start's time, and what its history says was left out.
 const KEPT_OF = [_][]const u8{
     "\"k\":null,\"whole\":{},\"again\":{}",
     "\"k\":" ++ LONG_FIELD ++ ",\"whole\":{\"k\":" ++ LONG_FIELD ++ "},\"again\":null",
     "\"k\":null,\"whole\":null,\"again\":null",
+    "\"k\":null,\"whole\":null,\"again\":null",
 };
-const LEFT_OUT_OF = [_]?[]const u8{ null, "no room in 4096 bytes for: again", "the input isn't JSON, so nothing was read for: k, whole, again" };
+const LEFT_OUT_OF = [_]?[]const u8{ null, "no room in 4096 bytes for: again", "the input isn't JSON, so nothing was read for: k, whole, again", "no room in 4096 bytes for: whole, again" };
 /// The input run `r` is started with: by its index, not a draw, which would
 /// move every recorded seed.
 fn inputOf(r: usize) usize {
@@ -330,6 +345,11 @@ pub const WorkflowRuns = struct {
         attributes_no_room,
         /// The same, for an input that isn't JSON.
         attributes_unread,
+        /// A trigger's start of a failed run, saying why.
+        started_failed,
+        /// A trigger's start longer than any other's may be, on a
+        /// ring with room for it.
+        large_start,
     };
 
     /// Classes reached only in the bulk-deletes slice.
@@ -344,10 +364,12 @@ pub const WorkflowRuns = struct {
 
     /// Reached only without a share, which the plain swarm requires: held
     /// at one, most signals are refused, so a run seldom holds as many as
-    /// it may; and most starts are, so a deleted run's id seldom starts
-    /// again, and a step for its earlier incarnation seldom meets one.
+    /// it may; and most starts are, large ones first, so a deleted run's id
+    /// seldom starts again, and a step for its earlier incarnation seldom meets one.
+    /// With few runs started, few make a call, and one held is seldom asked
+    /// for again.
     pub fn withoutShareOnly(c: Class) bool {
-        return c == .signal_full or c == .deleted_id_reused or c == .workflow_mismatch or c == .stale_incarnation;
+        return c == .held_call_retried or c == .large_start or c == .signal_full or c == .deleted_id_reused or c == .workflow_mismatch or c == .stale_incarnation;
     }
     const PerDefL = struct { active: u32, fired_ms: i64, place: ?PlaceL = null };
     /// A trigger's place: the stream (namespace, making, name) and how far in.
@@ -541,6 +563,18 @@ pub const WorkflowRuns = struct {
         const event = rm.HistRec.encodedSize(.{ .seq = g.hist_next, .event = "signal_received", .detail = SIG_TYPES[ty], .extra = "", .at_ms = 0 }) catch return null;
         if (g.hist_pending.len == 0 or g.hist_pending.len + event <= rm.HIST_CHUNK) return 0;
         return he.Chunk.encodedSize(.{ .ns = NS.int(), .family = @backingInt(he.Family.workflow), .owner = g.workflow, .run = RUNS[r], .created_ns = g.created_ns, .first_seq = g.hist_flushed, .last_seq = g.hist_next - 1, .final = false, .completed_ms = 0, .records = g.hist_pending }) catch null;
+    }
+
+    /// The bytes of the chunk a start sends as it applies: a run that starts
+    /// ended sends its one event, and an event of over half a chunk goes at
+    /// once.
+    fn startChunk(s: *const rm.Start, r: usize, stamp_ns: u64) ?u64 {
+        const ended = s.status.isTerminal();
+        const detail = if (s.reason.len > 0) s.reason else s.input;
+        const event = rm.HistRec.encodedSize(.{ .seq = 0, .event = s.event, .detail = detail, .extra = "", .at_ms = 0 }) catch return null;
+        if (!ended and event <= rm.HIST_CHUNK / 2) return 0;
+        const empty = he.Chunk.encodedSize(.{ .ns = NS.int(), .family = @backingInt(he.Family.workflow), .owner = s.workflow, .run = RUNS[r], .created_ns = stamp_ns, .first_seq = 0, .last_seq = 0, .final = ended, .completed_ms = 0, .records = "" }) catch return null;
+        return empty + event;
     }
 
     /// The start a call sends to its target's slot.
@@ -854,9 +888,16 @@ pub const WorkflowRuns = struct {
                         // Past its namespace's quota, judged before memory:
                         // nothing of it lands, and a child's parent is
                         // answered over_quota. One that starts ended
-                        // reserves nothing of its own.
+                        // reserves nothing of its own. What it sends at once
+                        // counts for either.
                         const own = if (s.status.isTerminal()) 0 else rm.reserveOf(s.workflow, RUNS[r]);
-                        if (hq.preCheck(.{ .store = store }, NS, own) != null) {
+                        const sent = startChunk(&s, r, e.header.timestamp_ns) orelse return null;
+                        const rv: view_mod.ReadView = .{ .store = store };
+                        const over = if (settings.heldPart(rv, NS)) |part| blk: {
+                            const use = hq.inFlight(rv, NS) +| sent;
+                            break :blk use >= part or use +| hq.reservedOf(hq.WorkflowReserved, rv, NS) +| hq.reservedOf(hq.ActionReserved, rv, NS) +| own > part;
+                        } else false;
+                        if (over) {
                             if (ev != CHILD) return refuse(.start, "past its namespace's quota");
                             const f = l.parents[r].?;
                             want.sends[0] = .{ .entry_type = .call_reply, .to = PARENT_SLOTS[f.slot], .run = RUNS[r], .answer = .over_quota };
@@ -898,14 +939,18 @@ pub const WorkflowRuns = struct {
                         }
                         l.deleted[r] = false;
                         const input = indexOf(&INPUTS, s.input) orelse return null;
-                        // A start that ends its run keeps no attributes; every start
-                        // made here is running, so a unit test holds that rule.
+                        if (s.status == .failed) {
+                            if (!std.mem.eql(u8, s.reason, REASON)) return null;
+                            want.classes.insert(.started_failed);
+                        }
+                        if (input == LARGE) want.classes.insert(.large_start);
+                        // A start that ends its run keeps no attributes.
                         const attributes = !s.status.isTerminal() and if (defs.ledger[w]) |d| d.version == defs_family.WITH_ATTRIBUTES else false;
                         l.runs[r] = .{ .input = input, .attributes = attributes, .wf = w, .status = s.status, .stepped = false, .idem = k, .created_ms = stamp_ms, .created_ns = e.header.timestamp_ns, .completed_ms = if (s.status.isTerminal()) stamp_ms else 0, .hist_next = 1, .started = ev };
                         if (attributes and LEFT_OUT_OF[input] != null) {
                             l.runs[r].?.hist[1] = .{ .kind = .left_out, .at_ms = stamp_ms };
                             l.runs[r].?.hist_next = 2;
-                            want.classes.insert(if (input == 1) .attributes_no_room else .attributes_unread);
+                            want.classes.insert(if (input == 2) .attributes_unread else .attributes_no_room);
                         }
                         if (k) |ki| l.idem[w][ki] = r;
                         var per = l.per_def[w] orelse PerDefL{ .active = 0, .fired_ms = 0 };
@@ -1579,8 +1624,9 @@ pub const Made = struct { entry_type: EntryType, payload: []const u8 };
 /// enough events that a run's history passes what it keeps, some waiting
 /// or calling, some taking a call's end before it has one), child calls
 /// and refusals, a call's answers, and cancels of runs it holds. `store` is
-/// the leader's, for how near its share it stands.
-pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store_mod.Store) ?Made {
+/// the leader's, for how near its share it stands. `large` when the ring has
+/// room for a start of `LARGE_ENTRY`.
+pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store_mod.Store, large: bool) ?Made {
     const l = &leader.ledger;
     // The runs as the leader holds them, so most entries find what they
     // name: a free id for a start, a pending parent for its child's start,
@@ -1828,8 +1874,25 @@ pub fn make(r: std.Random, buf: []u8, leader: *const WorkflowRuns, store: *store
     for (&rb) |*b| b.* = rr.int(u8);
     const rate_roll = rr.uintLessThan(u8, 100);
     const rate: ?[]const u8 = if (rate_roll < 20) null else if (rate_roll < 80) rb[0..5] else if (rate_roll < 96) rb[0 .. 1 + rr.uintLessThan(usize, rm.MAX_START_RATE)] else rb[0..];
-    var vb: [180 + INPUTS[1].len]u8 = undefined;
-    return command(buf, .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, startValue(&vb, NAMES[w], EVENTS[ev], idem, at, rate, INPUTS[inputOf(run)]));
+    // Now and then a trigger's start of a failed run, or one of the longest
+    // event a stream takes: from the same draws, for the same reason.
+    const kind = rr.uintLessThan(u8, 100);
+    const failed = at != null and kind < 15;
+    const input = if (failed) INPUT else if (at != null and large and kind < 20) &LARGE_INPUT else INPUTS[inputOf(run)];
+    const start: rm.Start = .{
+        .workflow = NAMES[w],
+        .version = "1",
+        .status = if (failed) .failed else .running,
+        .event = EVENTS[ev],
+        .idem = if (idem.len > 0) idem else null,
+        .trigger = at,
+        .rate = rate,
+        .reason = if (failed) REASON else "",
+        .input = input,
+    };
+    // Its value goes at the end of the buffer its entry is made in.
+    const vb = buf[buf.len / 2 ..];
+    return command(buf[0 .. buf.len / 2], .workflow_start, view_mod.idKey(&kb, NS, RUNS[run]) catch unreachable, start.encode(vb).?);
 }
 
 /// How often an entry made near the share is a waiting run's own signal.
@@ -1948,10 +2011,6 @@ fn command(buf: []u8, t: EntryType, key: []const u8, value: []const u8) ?Made {
     const cmd: entry_mod.CommandPayload = .{ .namespace_id = NS, .key_length = @intCast(key.len), .value_length = @intCast(value.len), .key = key, .value = value };
     const n = cmd.serialize(buf) orelse return null;
     return .{ .entry_type = t, .payload = buf[0..n] };
-}
-
-fn startValue(buf: []u8, wf: []const u8, event: []const u8, idem: []const u8, at: ?rm.TriggerAt, rate: ?[]const u8, input: []const u8) []const u8 {
-    return (rm.Start{ .workflow = wf, .version = "1", .status = .running, .event = event, .idem = if (idem.len > 0) idem else null, .trigger = at, .rate = rate, .input = input }).encode(buf).?;
 }
 
 /// Whether the machine's place is the ledger's (none: nothing recorded).

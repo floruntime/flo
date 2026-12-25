@@ -82,33 +82,19 @@ pub const JsonKeyByOperator = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
         // Parse JSON value to extract the key field
-        const parsed = std.json.parseFromSlice(
-            std.json.Value,
-            std.heap.page_allocator,
-            rec.value,
-            .{},
-        ) catch {
+        const root = std.json.parseFromSliceLeaky(std.json.Value, ctx.scratch(), rec.value, .{}) catch |err| {
+            // Out of memory says nothing of the record: passed on, it would
+            // be written under the wrong key.
+            if (err == error.OutOfMemory) return error.OutOfMemory;
             // Not valid JSON — pass through with original key
-            try ctx.emitWithKey(rec.key, rec.value, rec.event_time_ms);
-            return;
+            return ctx.emitWithKey(rec.key, rec.value, rec.event_time_ms);
         };
-        defer parsed.deinit();
 
-        // Walk segments to find the target field
-        var current = parsed.value;
-        for (self.segments) |seg| {
-            if (current != .object) {
-                try ctx.emitWithKey(rec.key, rec.value, rec.event_time_ms);
-                return;
-            }
-            current = current.object.get(seg) orelse {
-                try ctx.emitWithKey(rec.key, rec.value, rec.event_time_ms);
-                return;
-            };
-        }
+        const current = try path_segments.find(ctx.meter, root, self.segments) orelse
+            return ctx.emitWithKey(rec.key, rec.value, rec.event_time_ms);
 
-        // Extract key value — must dupe strings extracted from parsed JSON
-        // because parsed.deinit() will free them before the next operator runs.
+        // The key is copied: the parsed record is gone before the next
+        // operator runs.
         switch (current) {
             .string => |s| {
                 const duped = try ctx.allocator.dupe(u8, s);

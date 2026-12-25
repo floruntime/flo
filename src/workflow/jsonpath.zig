@@ -5,34 +5,24 @@
 //! - `$.input.customer_id` - Nested field from workflow input
 //! - `$.steps.{name}.output` - Previous step's output
 //! - `$.steps.{name}.output.email` - Nested field from step output
-//! - `$.flo.timestamp` - The time the caller gives `PathResolver.init`: an
-//!   entry's stamp at apply, the leader's time when it builds an entry. So
-//!   one run sees up to three numbers: a search attribute takes the start
-//!   entry's stamp (`runs_machine.zig` searchAttributes); a step's input takes
-//!   the leader's clock as it advances the run (`handler.zig` advanceCopy);
-//!   a step's output takes the leader's clock again as it proposes the step
-//!   (`handler.zig` proposeStep). Neither leader-side time is the step
-//!   entry's own stamp.
+//! - `$.flo.timestamp` - The time the caller gives: an entry's stamp at
+//!   apply, the leader's time when it builds an entry. So one run sees up to
+//!   three numbers: a search attribute takes the start entry's stamp
+//!   (`runs_machine.zig` searchAttributes); a step's input takes the leader's
+//!   clock as it advances the run (`handler.zig` advanceCopy); a run's output
+//!   takes the leader's clock again as it proposes the step (`handler.zig`
+//!   proposeStep). Neither leader-side time is the step entry's own stamp.
 //! - `$.flo.run_id` - Current run identifier
 //!
-//! # Usage
-//!
-//! ```zig
-//! var resolver = PathResolver.init(allocator, input, step_outputs, run_id, timestamp_ms);
-//! const value = try resolver.resolve("$.steps.enrich_company.output.email");
-//! ```
-//!
-//! JSON read or built here nests at most `json_depth.MAX_DEPTH` levels;
-//! deeper fails with `error.JsonTooDeep`.
+//! JSON read or built here nests at most `json_depth.MAX_DEPTH` levels.
 
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const log = @import("stdx").log;
 const json_depth = @import("../util/json_depth.zig");
+const names = @import("../protocol/names.zig");
 
 const types = @import("types.zig");
-const StepOutputMap = types.StepOutputMap;
 const StepOutput = types.StepOutput;
 
 // =============================================================================
@@ -222,591 +212,568 @@ pub const Found = union(enum) {
 };
 
 // =============================================================================
-// Path Resolver
+// Mappings: a step's input or a run's output, built from what a run has
 // =============================================================================
 
-pub const PathResolver = struct {
-    allocator: Allocator,
-    /// Workflow input JSON (for $.input resolution)
-    input: ?[]const u8,
-    /// Step outputs (for $.steps.{name}.output resolution)
-    step_outputs: ?*const StepOutputMap,
-    /// Current run ID (for $.flo.run_id)
+/// What a run has for its paths to read.
+pub const Docs = struct {
+    input: []const u8,
+    outputs: []const StepOutput,
     run_id: []const u8,
-    /// Current timestamp in ms (for $.flo.timestamp)
+    /// What `$.flo.timestamp` is: its caller's, never a clock read here.
     timestamp_ms: i64,
 
-    const Self = @This();
+    /// The place of the documents: the run's input, then each step's output.
+    const NONE = std.math.maxInt(u32);
 
-    /// `timestamp_ms` is what `$.flo.timestamp` resolves to. The caller
-    /// gives it, never a clock read here: a resolver run at apply must give
-    /// every replica, and every replay, the same value, so it passes its
-    /// entry's stamp; a leader building an entry passes its own time.
-    pub fn init(
-        allocator: Allocator,
-        input: ?[]const u8,
-        step_outputs: ?*const StepOutputMap,
-        run_id: []const u8,
-        timestamp_ms: i64,
-    ) Self {
-        return .{
-            .allocator = allocator,
-            .input = input,
-            .step_outputs = step_outputs,
-            .run_id = run_id,
-            .timestamp_ms = timestamp_ms,
-        };
-    }
-
-    /// Resolve a JSONPath expression to a value
-    /// Returns the extracted JSON value as a string, or null for missing paths
-    pub fn resolve(self: *Self, path: []const u8) !?[]u8 {
-        // Must start with $
-        if (path.len == 0 or path[0] != '$') return error.InvalidPath;
-
-        // Just "$" returns everything (not supported in our minimal impl)
-        if (path.len == 1) return error.InvalidPath;
-
-        // Must have "." after "$"
-        if (path[1] != '.') return error.InvalidPath;
-
-        const rest = path[2..]; // Skip "$."
-
-        // Dispatch based on prefix
-        if (mem.startsWith(u8, rest, "input")) {
-            return self.resolveInputPath(rest);
-        } else if (mem.startsWith(u8, rest, "steps.")) {
-            return self.resolveStepPath(rest[6..]); // Skip "steps."
-        } else if (mem.startsWith(u8, rest, "flo.")) {
-            return self.resolveFloPath(rest[4..]); // Skip "flo."
-        }
-
-        return error.UnknownPathPrefix;
-    }
-
-    /// Resolve $.input or $.input.field.subfield
-    fn resolveInputPath(self: *Self, path: []const u8) !?[]u8 {
-        const input_json = self.input orelse return null;
-
-        // Just $.input - return the whole input
-        if (mem.eql(u8, path, "input")) {
-            return try self.allocator.dupe(u8, input_json);
-        }
-
-        // $.input.something - extract nested field
-        if (path.len > 6 and mem.startsWith(u8, path, "input.")) {
-            const field_path = path[6..]; // Skip "input."
-            return self.extractJsonField(input_json, field_path);
-        }
-
-        return error.InvalidPath;
-    }
-
-    /// Resolve $.steps.{name}.output or $.steps.{name}.output.field
-    fn resolveStepPath(self: *Self, path: []const u8) !?[]u8 {
-        const outputs = self.step_outputs orelse return null;
-
-        // Find step name (until next '.')
-        const dot_pos = mem.indexOf(u8, path, ".") orelse return error.InvalidPath;
-        const step_name = path[0..dot_pos];
-        const rest = path[dot_pos + 1 ..]; // After the step name
-
-        // Get step output
-        const step = outputs.get(step_name) orelse return null;
-
-        // $.steps.{name}.output - return whole output
-        if (mem.eql(u8, rest, "output")) {
-            return try self.allocator.dupe(u8, step.output);
-        }
-
-        // $.steps.{name}.outcome - return outcome as a JSON string (quoted),
-        // so the mapper's JSON re-parse accepts it. A bare word like `success`
-        // is not valid JSON and would otherwise fall back to the literal path.
-        if (mem.eql(u8, rest, "outcome")) {
-            const result = try self.allocator.alloc(u8, step.outcome.len + 2);
-            result[0] = '"';
-            @memcpy(result[1 .. result.len - 1], step.outcome);
-            result[result.len - 1] = '"';
-            return result;
-        }
-
-        // $.steps.{name}.output.field - extract nested field
-        if (mem.startsWith(u8, rest, "output.")) {
-            const field_path = rest[7..]; // Skip "output."
-            return self.extractJsonField(step.output, field_path);
-        }
-
-        return error.InvalidPath;
-    }
-
-    /// Resolve $.flo.* meta fields
-    fn resolveFloPath(self: *Self, path: []const u8) !?[]u8 {
-        if (mem.eql(u8, path, "timestamp")) {
-            // Return timestamp as JSON number
-            var buf: [24]u8 = undefined;
-            const formatted = std.fmt.bufPrint(&buf, "{d}", .{self.timestamp_ms}) catch return error.InvalidTimestamp;
-            return try self.allocator.dupe(u8, formatted);
-        }
-
-        if (mem.eql(u8, path, "run_id")) {
-            // Return run_id as JSON string (quoted)
-            const result = try self.allocator.alloc(u8, self.run_id.len + 2);
-            result[0] = '"';
-            @memcpy(result[1 .. result.len - 1], self.run_id);
-            result[result.len - 1] = '"';
-            return result;
-        }
-
-        return error.UnknownFloField;
-    }
-
-    /// Extract a nested field from JSON
-    /// Supports dot-notation: "company.email" extracts obj.company.email
-    fn extractJsonField(self: *Self, json: []const u8, field_path: []const u8) !?[]u8 {
-        if (!json_depth.within(json)) return error.JsonTooDeep;
-        // Parse the JSON
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json, .{}) catch {
-            return error.InvalidJson;
-        };
-        defer parsed.deinit();
-
-        // Navigate through the path
-        var current = parsed.value;
-        var remaining = field_path;
-
-        while (remaining.len > 0) {
-            // Get next field name
-            const dot_pos = mem.indexOf(u8, remaining, ".");
-            const field_name = if (dot_pos) |pos| remaining[0..pos] else remaining;
-            remaining = if (dot_pos) |pos| remaining[pos + 1 ..] else "";
-
-            // Navigate into object
-            switch (current) {
-                .object => |obj| {
-                    if (obj.get(field_name)) |val| {
-                        current = val;
-                    } else {
-                        return null; // Field not found
-                    }
-                },
-                else => return null, // Not an object, can't navigate
-            }
-        }
-
-        // Stringify the result
-        return try std.json.Stringify.valueAlloc(self.allocator, current, .{});
+    fn text(d: *const Docs, doc: u32) []const u8 {
+        return if (doc == 0) d.input else d.outputs[doc - 1].output;
     }
 };
 
-// =============================================================================
-// Helpers
-// =============================================================================
+/// Why a mapping gives nothing. Its slices live as long as the arena the
+/// mapping was read into.
+pub const Refused = struct {
+    why: Why,
+    /// The path to blame, when it is one's.
+    path: []const u8 = "",
 
-/// Resolve JSONPath references in a step input JSON
-/// String values starting with "$." are treated as path references
-/// Example: {"domain": "$.input.company_domain"} → {"domain": "acme.com"}
-pub fn resolveInput(
-    allocator: Allocator,
-    input_json: []const u8,
-    workflow_input: ?[]const u8,
-    step_outputs: ?*const StepOutputMap,
-    run_id: []const u8,
-    timestamp_ms: i64,
-) ![]u8 {
-    if (!json_depth.within(input_json)) return error.JsonTooDeep;
-
-    // Fast path: no path references
-    if (mem.indexOf(u8, input_json, "$.") == null) {
-        return try allocator.dupe(u8, input_json);
-    }
-
-    var resolver = PathResolver.init(allocator, workflow_input, step_outputs, run_id, timestamp_ms);
-
-    // Parse input JSON
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, input_json, .{}) catch |err| {
-        log.warn("Failed to parse step input JSON: {}", .{err});
-        return try allocator.dupe(u8, input_json);
+    pub const Why = union(enum) {
+        /// The mapping itself.
+        mapping: Unreadable,
+        /// What the path reads.
+        document: Unreadable,
+        /// The path names nothing a run ever has.
+        path,
+        too_large,
+        too_deep,
     };
-    defer parsed.deinit();
 
-    // Resolve path references in the JSON tree
-    const resolved = try resolveJsonValue(allocator, &resolver, parsed.value, 0);
-    defer freeJsonValue(allocator, resolved);
+    /// A path as far as it is said.
+    const PATH_SHOWN = 256;
 
-    // Stringify back to JSON
-    return std.json.Stringify.valueAlloc(allocator, resolved, .{});
+    /// What is wrong, never with a value in it. `limit` is what `build` had.
+    pub fn say(r: Refused, w: *std.Io.Writer, limit: usize) std.Io.Writer.Error!void {
+        switch (r.why) {
+            .mapping => |u| return w.print("the mapping {s}", .{u.says()}),
+            .too_large => return w.print("it is over {d} bytes, the most there is room for", .{limit}),
+            .too_deep => try w.print("it nests past {d} levels", .{json_depth.MAX_DEPTH}),
+            .document => |u| try w.print("what a path reads {s}", .{u.says()}),
+            .path => try w.writeAll("a string that starts with \"$.\" is read as a path, and no run has this one"),
+        }
+        if (r.path.len == 0) return;
+        // Last: escaped, it may be cut by the room there is.
+        try w.print(": {f}{s}", .{ names.escaped(r.path[0..@min(r.path.len, PATH_SHOWN)]), if (r.path.len > PATH_SHOWN) "..." else "" });
+    }
+};
+
+/// Whether a string in a mapping stands for a path's value.
+fn isPath(text: []const u8) bool {
+    return text.len > 2 and mem.startsWith(u8, text, "$.");
 }
 
-/// Recursively resolve path references in JSON values. `depth` is how
-/// many containers enclose `value`; the tree built nests at most
-/// `json_depth.MAX_DEPTH` levels, references' values included.
-/// Returns a fully-owned JSON tree that must be freed with freeJsonValue.
-fn resolveJsonValue(allocator: Allocator, resolver: *PathResolver, value: std.json.Value, depth: usize) !std.json.Value {
-    switch (value) {
-        .object, .array => if (depth >= json_depth.MAX_DEPTH) return error.JsonTooDeep,
-        else => {},
+/// Whether building from `text` reads anything, itself included.
+pub fn reads(text: []const u8) bool {
+    return mem.indexOf(u8, text, "$.") != null;
+}
+
+/// A mapping read and its paths placed, none of its documents parsed yet:
+/// `read_bytes` says what building it costs before it is built.
+///
+/// Built one document at a time, each parsed once and dropped before the
+/// next, so its memory is two trees and two buffers of the limit however
+/// many paths and documents there are.
+pub const Mapping = struct {
+    arena: Allocator,
+    docs: Docs,
+    tree: std.json.Value,
+    refs: []Ref,
+    /// The mapping's length and that of each document it reads.
+    read_bytes: usize,
+
+    const Ref = struct {
+        path: Path,
+        text: []const u8,
+        doc: u32,
+        /// The containers around it.
+        depth: u16,
+        at: usize = 0,
+        len: usize = 0,
+    };
+
+    pub const Opened = union(enum) {
+        /// It names no path: used as it stands, JSON or not.
+        as_is,
+        mapping: Mapping,
+        refused: Refused,
+    };
+
+    /// `arena` is the caller's to drop, once done with the answer.
+    pub fn open(arena: Allocator, text: []const u8, docs: Docs) error{OutOfMemory}!Opened {
+        if (!json_depth.within(text)) return .{ .refused = .{ .why = .{ .mapping = .too_deep } } };
+        if (!reads(text)) return .as_is;
+        var source: Source = .{ .arena = arena, .text = text };
+        const tree = switch (try source.find("")) {
+            .node => |t| t,
+            .unreadable => |u| return .{ .refused = .{ .why = .{ .mapping = u } } },
+            else => unreachable, // a text that isn't empty, read to its top
+        };
+        var refs: std.ArrayListUnmanaged(Ref) = .empty;
+        if (try collect(arena, &refs, tree, 0)) |bad| return .{ .refused = .{ .why = .path, .path = bad } };
+
+        var by_name: std.StringHashMapUnmanaged(u32) = .empty;
+        for (refs.items) |r| if (r.path == .output or r.path == .outcome) {
+            for (docs.outputs, 1..) |o, doc| try by_name.put(arena, o.step_name, @intCast(doc));
+            break;
+        };
+        const used = try arena.alloc(bool, docs.outputs.len + 1);
+        @memset(used, false);
+        var read_bytes = text.len;
+        for (refs.items) |*r| {
+            r.doc = switch (r.path) {
+                .input => 0,
+                .output => |o| by_name.get(o.step) orelse continue,
+                .outcome => |name| {
+                    // Its place alone: the output beside it isn't read.
+                    r.doc = Docs.NONE;
+                    r.at = by_name.get(name) orelse 0;
+                    continue;
+                },
+                .run_id, .timestamp => continue,
+            };
+            if (used[r.doc]) continue;
+            used[r.doc] = true;
+            read_bytes += docs.text(r.doc).len;
+        }
+        return .{ .mapping = .{ .arena = arena, .docs = docs, .tree = tree, .refs = refs.items, .read_bytes = read_bytes } };
     }
-    return switch (value) {
-        .string => |s| {
-            // Check if string is a path reference
-            if (s.len > 2 and s[0] == '$' and s[1] == '.') {
-                // Resolve the path
-                if (try resolver.resolve(s)) |resolved| {
-                    defer allocator.free(resolved);
-                    // Parse the resolved value as JSON
-                    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resolved, .{}) catch {
-                        // If not valid JSON, keep as owned copy of original string
-                        return .{ .string = try allocator.dupe(u8, s) };
-                    };
-                    defer parsed.deinit();
-                    // Clone the parsed value since we're deferring deinit
-                    return cloneJsonValue(allocator, parsed.value, depth);
-                } else {
-                    // Path not found, return null
-                    return .null;
+
+    /// Every path in `value`, in the order `emit` meets them; the first that
+    /// names nothing, if any.
+    fn collect(arena: Allocator, refs: *std.ArrayListUnmanaged(Ref), value: std.json.Value, depth: u16) error{OutOfMemory}!?[]const u8 {
+        switch (value) {
+            .string => |s| if (isPath(s)) {
+                const path = Path.parse(s) orelse return s;
+                try refs.append(arena, .{ .path = path, .text = s, .doc = Docs.NONE, .depth = depth });
+            },
+            .object => |o| for (o.values()) |v| if (try collect(arena, refs, v, depth + 1)) |bad| return bad,
+            .array => |a| for (a.items) |v| if (try collect(arena, refs, v, depth + 1)) |bad| return bad,
+            else => {},
+        }
+        return null;
+    }
+
+    pub const Built = union(enum) { text: []u8, refused: Refused };
+
+    /// The mapping with each path's value in its place, `a`'s to free, at
+    /// most `limit` bytes. It stops at the first byte past it. `scratch`
+    /// holds one document's tree at a time: it must give back what is freed,
+    /// which an arena doesn't, or the build holds every tree it reads.
+    pub fn build(m: *Mapping, a: Allocator, scratch: Allocator, limit: usize) error{OutOfMemory}!Built {
+        const order = try m.arena.alloc(u32, m.refs.len);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        std.sort.pdq(u32, order, m.refs, struct {
+            fn less(refs: []Ref, x: u32, y: u32) bool {
+                return if (refs[x].doc != refs[y].doc) refs[x].doc < refs[y].doc else x < y;
+            }
+        }.less);
+
+        const values = try m.arena.alloc(u8, limit);
+        var vw = std.Io.Writer.fixed(values);
+        var one_doc = std.heap.ArenaAllocator.init(scratch);
+        defer one_doc.deinit();
+        var source: Source = undefined;
+        var open_doc: ?u32 = null;
+        for (order) |i| {
+            const r = &m.refs[i];
+            if (r.doc != Docs.NONE and open_doc != r.doc) {
+                // Little of it kept: a longer document's tree doesn't fit in
+                // the last one's, and would be held beside it.
+                _ = one_doc.reset(.{ .retain_with_limit = 1 << 20 });
+                source = .{ .arena = one_doc.allocator(), .text = m.docs.text(r.doc) };
+                open_doc = r.doc;
+            }
+            const found: Found = switch (r.path) {
+                .input => |f| try source.find(f),
+                .output => |o| if (r.doc == Docs.NONE) .nothing else try source.find(o.field),
+                .outcome => if (r.at == 0) .nothing else .{ .text = m.docs.outputs[r.at - 1].outcome },
+                .run_id => .{ .text = m.docs.run_id },
+                .timestamp => .{ .int = m.docs.timestamp_ms },
+            };
+            if (found == .unreadable) return .{ .refused = .{ .why = .{ .document = found.unreadable }, .path = r.text } };
+            if (found.outgrows(limit - vw.end)) return .{ .refused = .{ .why = .too_large } };
+            r.at = vw.end;
+            found.write(&vw) catch return .{ .refused = .{ .why = .too_large } };
+            r.len = vw.end - r.at;
+            if (r.depth + json_depth.depth(values[r.at..][0..r.len]) > json_depth.MAX_DEPTH) return .{ .refused = .{ .why = .too_deep, .path = r.text } };
+        }
+
+        const out = try m.arena.alloc(u8, limit);
+        var w = std.Io.Writer.fixed(out);
+        var js: std.json.Stringify = .{ .writer = &w, .options = .{} };
+        var next: usize = 0;
+        m.emit(&js, m.tree, values, &next) catch return .{ .refused = .{ .why = .too_large } };
+        return .{ .text = try a.dupe(u8, w.buffered()) };
+    }
+
+    fn emit(m: *const Mapping, js: *std.json.Stringify, value: std.json.Value, values: []const u8, next: *usize) std.Io.Writer.Error!void {
+        switch (value) {
+            .string => |s| if (isPath(s)) {
+                const r = m.refs[next.*];
+                next.* += 1;
+                try js.beginWriteRaw();
+                try js.writer.writeAll(values[r.at..][0..r.len]);
+                js.endWriteRaw();
+            } else try js.write(s),
+            .object => |o| {
+                try js.beginObject();
+                for (o.keys(), o.values()) |k, v| {
+                    try js.objectField(k);
+                    try m.emit(js, v, values, next);
                 }
-            }
-            // Not a path reference — return owned copy
-            return .{ .string = try allocator.dupe(u8, s) };
+                try js.endObject();
+            },
+            .array => |a| {
+                try js.beginArray();
+                for (a.items) |v| try m.emit(js, v, values, next);
+                try js.endArray();
+            },
+            else => try js.write(value),
+        }
+    }
+};
+
+/// What one path alone gives: a run's `output` may be one.
+pub const Alone = union(enum) { nothing, text: []u8, refused: Refused };
+
+/// `path`'s value, `a`'s to free, at most `limit` bytes; a whole document's
+/// own bytes, JSON or not.
+pub fn alone(a: Allocator, path: []const u8, docs: Docs, limit: usize) error{OutOfMemory}!Alone {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const p = Path.parse(path) orelse return .{ .refused = .{ .why = .path, .path = path } };
+    const at: ?*const StepOutput = switch (p) {
+        .output => |o| outputOf(docs, o.step) orelse return .nothing,
+        .outcome => |name| outputOf(docs, name) orelse return .nothing,
+        else => null,
+    };
+    const found: Found = switch (p) {
+        .input, .output => found: {
+            const text, const field = if (p == .input) .{ docs.input, p.input } else .{ at.?.output, p.output.field };
+            if (field == null) break :found if (text.len == 0) .nothing else .{ .bytes = text };
+            var source: Source = .{ .arena = arena.allocator(), .text = text };
+            break :found try source.find(field);
         },
-        .object => |obj| {
-            var new: std.json.Value = .{ .object = .empty };
-            errdefer freeJsonValue(allocator, new);
-            var iter = obj.iterator();
-            while (iter.next()) |entry| {
-                const owned_key = try allocator.dupe(u8, entry.key_ptr.*);
-                errdefer allocator.free(owned_key);
-                const resolved_val = try resolveJsonValue(allocator, resolver, entry.value_ptr.*, depth + 1);
-                errdefer freeJsonValue(allocator, resolved_val);
-                try new.object.put(allocator, owned_key, resolved_val);
-            }
-            return new;
-        },
-        .array => |arr| {
-            var new: std.json.Value = .{ .array = try std.json.Array.initCapacity(allocator, arr.items.len) };
-            errdefer freeJsonValue(allocator, new);
-            for (arr.items) |item| {
-                const resolved_item = try resolveJsonValue(allocator, resolver, item, depth + 1);
-                new.array.appendAssumeCapacity(resolved_item);
-            }
-            return new;
-        },
-        // A number too big for i64 is text in the parsed tree: copied, so
-        // the tree built owns it, as it owns its strings.
-        .number_string => |s| .{ .number_string = try allocator.dupe(u8, s) },
-        else => value, // bool, integer, float, null: value types, no alloc needed
+        .outcome => .{ .text = at.?.outcome },
+        .run_id => .{ .text = docs.run_id },
+        .timestamp => .{ .int = docs.timestamp_ms },
+    };
+    switch (found) {
+        .nothing => return .nothing,
+        .unreadable => |u| return .{ .refused = .{ .why = .{ .document = u }, .path = path } },
+        else => {},
+    }
+    if (found.outgrows(limit)) return .{ .refused = .{ .why = .too_large } };
+    const out = try arena.allocator().alloc(u8, limit);
+    var w = std.Io.Writer.fixed(out);
+    found.write(&w) catch return .{ .refused = .{ .why = .too_large } };
+    return .{ .text = try a.dupe(u8, w.buffered()) };
+}
+
+/// The bytes `alone` reads for `path`.
+pub fn reading(path: []const u8, docs: Docs) usize {
+    return path.len + switch (Path.parse(path) orelse return path.len) {
+        .input => docs.input.len,
+        .output => |o| if (outputOf(docs, o.step)) |x| x.output.len else 0,
+        else => 0,
     };
 }
 
-/// Deep clone a JSON value enclosed by `depth` containers, to at most
-/// `json_depth.MAX_DEPTH` levels in all.
-fn cloneJsonValue(allocator: Allocator, value: std.json.Value, depth: usize) !std.json.Value {
-    switch (value) {
-        .object, .array => if (depth >= json_depth.MAX_DEPTH) return error.JsonTooDeep,
-        else => {},
-    }
-    return switch (value) {
-        .string => |s| .{ .string = try allocator.dupe(u8, s) },
-        .object => |obj| {
-            var new: std.json.Value = .{ .object = .empty };
-            errdefer freeJsonValue(allocator, new);
-            var iter = obj.iterator();
-            while (iter.next()) |entry| {
-                const cloned_key = try allocator.dupe(u8, entry.key_ptr.*);
-                errdefer allocator.free(cloned_key);
-                const cloned_val = try cloneJsonValue(allocator, entry.value_ptr.*, depth + 1);
-                errdefer freeJsonValue(allocator, cloned_val);
-                try new.object.put(allocator, cloned_key, cloned_val);
-            }
-            return new;
-        },
-        .array => |arr| {
-            var new: std.json.Value = .{ .array = try std.json.Array.initCapacity(allocator, arr.items.len) };
-            errdefer freeJsonValue(allocator, new);
-            for (arr.items) |item| {
-                new.array.appendAssumeCapacity(try cloneJsonValue(allocator, item, depth + 1));
-            }
-            return new;
-        },
-        .number_string => |s| .{ .number_string = try allocator.dupe(u8, s) },
-        else => value,
-    };
+fn outputOf(docs: Docs, step: []const u8) ?*const StepOutput {
+    for (docs.outputs) |*o| if (mem.eql(u8, o.step_name, step)) return o;
+    return null;
 }
 
-/// Free a dynamically-constructed JSON value tree (inverse of cloneJsonValue).
-/// Only frees values that were allocated by resolveJsonValue/cloneJsonValue,
-/// not values borrowed from a parsed tree.
-fn freeJsonValue(allocator: Allocator, value: std.json.Value) void {
-    switch (value) {
-        .string, .number_string => |s| allocator.free(s),
-        .object => |obj| {
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                allocator.free(entry.key_ptr.*);
-                freeJsonValue(allocator, entry.value_ptr.*);
-            }
-            // ObjectMap = StringArrayHashMap(Value) (unmanaged in 0.16 — deinit takes allocator)
-            var mut_obj = obj;
-            mut_obj.deinit(allocator);
-        },
-        .array => |arr| {
-            for (arr.items) |item| {
-                freeJsonValue(allocator, item);
-            }
-            // Array = array_list.Managed(Value) (deinit takes no allocator)
-            var mut_arr = arr;
-            mut_arr.deinit();
-        },
-        else => {},
-    }
+/// What is wrong with a definition's `text`, a step's mapping or a run's
+/// `output`, whatever its runs hold. Null if a run may use it.
+pub fn check(arena: Allocator, text: []const u8, may_be_path: bool) error{OutOfMemory}!?Refused {
+    const trimmed = mem.trim(u8, text, " \t");
+    if (may_be_path and isPath(trimmed)) return if (Path.parse(trimmed) == null) .{ .why = .path, .path = trimmed } else null;
+    return switch (try Mapping.open(arena, text, .{ .input = "", .outputs = &.{}, .run_id = "", .timestamp_ms = 0 })) {
+        .as_is, .mapping => null,
+        .refused => |r| r,
+    };
 }
 
 // =============================================================================
 // Tests
 // =============================================================================
 
-test "PathResolver: resolve $.input" {
-    const allocator = std.testing.allocator;
-    var resolver = PathResolver.init(
-        allocator,
-        \\{"customer_id": "cust_123", "amount": 100}
-    ,
-        null,
-        "run_abc",
-        1_700_000_000_000,
-    );
+const TestOutcome = union(enum) { text: []const u8, says: []const u8 };
 
-    const result = try resolver.resolve("$.input");
-    defer if (result) |r| allocator.free(r);
-
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings(
-        \\{"customer_id": "cust_123", "amount": 100}
-    , result.?);
+/// `mapping` built in `arena`, or what is said of it.
+fn buildForTest(arena: Allocator, mapping: []const u8, docs: Docs, limit: usize) error{OutOfMemory}!TestOutcome {
+    return buildOnForTest(arena, std.testing.allocator, mapping, docs, limit);
 }
 
-test "PathResolver: resolve $.input.customer_id" {
-    const allocator = std.testing.allocator;
-    var resolver = PathResolver.init(
-        allocator,
-        \\{"customer_id": "cust_123", "amount": 100}
-    ,
-        null,
-        "run_abc",
-        1_700_000_000_000,
-    );
-
-    const result = try resolver.resolve("$.input.customer_id");
-    defer if (result) |r| allocator.free(r);
-
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings("\"cust_123\"", result.?);
+/// The same, each document's tree in `scratch`.
+fn buildOnForTest(arena: Allocator, scratch: Allocator, mapping: []const u8, docs: Docs, limit: usize) error{OutOfMemory}!TestOutcome {
+    const bad = switch (try Mapping.open(arena, mapping, docs)) {
+        .as_is => return .{ .text = mapping },
+        .refused => |r| r,
+        .mapping => |opened| bad: {
+            var m = opened;
+            switch (try m.build(arena, scratch, limit)) {
+                .text => |t| return .{ .text = t },
+                .refused => |r| break :bad r,
+            }
+        },
+    };
+    var w = std.Io.Writer.fixed(try arena.alloc(u8, 2048));
+    bad.say(&w, limit) catch unreachable;
+    return .{ .says = w.buffered() };
 }
 
-test "PathResolver: resolve $.flo.run_id" {
-    const allocator = std.testing.allocator;
-    var resolver = PathResolver.init(allocator, null, null, "run_xyz", 1_700_000_000_000);
-
-    const result = try resolver.resolve("$.flo.run_id");
-    defer if (result) |r| allocator.free(r);
-
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings("\"run_xyz\"", result.?);
+fn ranStep(step_name: []const u8, output: []const u8, outcome: []const u8) StepOutput {
+    return .{ .step_name = step_name, .output = output, .outcome = outcome };
 }
 
-test "PathResolver: resolve $.flo.timestamp" {
-    const allocator = std.testing.allocator;
-    var resolver = PathResolver.init(allocator, null, null, "run_xyz", 1_700_000_000_000);
-
-    const result = try resolver.resolve("$.flo.timestamp");
-    defer if (result) |r| allocator.free(r);
-
-    // The time the caller gave, as a number: never a clock read here.
-    try std.testing.expectEqualStrings("1700000000000", result.?);
+fn testDocs(input: []const u8, outputs: []const StepOutput) Docs {
+    return .{ .input = input, .outputs = outputs, .run_id = "wfr-1", .timestamp_ms = 1_700_000_000_000 };
 }
 
-test "PathResolver: resolve $.steps.step_name.output" {
-    const allocator = std.testing.allocator;
-
-    // Build step outputs
-    var outputs = StepOutputMap.init();
-    defer outputs.deinit(allocator);
-
-    try outputs.put(allocator, "validate",
-        \\{"valid": true, "score": 95}
-    , "success");
-
-    var resolver = PathResolver.init(allocator, null, &outputs, "run_test", 1_700_000_000_000);
-
-    const result = try resolver.resolve("$.steps.validate.output");
-    defer if (result) |r| allocator.free(r);
-
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings(
-        \\{"valid": true, "score": 95}
-    , result.?);
-}
-
-test "PathResolver: resolve $.steps.step_name.output.field" {
-    const allocator = std.testing.allocator;
-
-    var outputs = StepOutputMap.init();
-    defer outputs.deinit(allocator);
-
-    try outputs.put(allocator, "enrich",
-        \\{"email": "test@example.com", "verified": true}
-    , "success");
-
-    var resolver = PathResolver.init(allocator, null, &outputs, "run_test", 1_700_000_000_000);
-
-    const result = try resolver.resolve("$.steps.enrich.output.email");
-    defer if (result) |r| allocator.free(r);
-
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings("\"test@example.com\"", result.?);
-}
-
-test "PathResolver: resolveInput with path references" {
-    const allocator = std.testing.allocator;
-
-    var outputs = StepOutputMap.init();
-    defer outputs.deinit(allocator);
-
-    try outputs.put(allocator, "step1",
-        \\{"value": 42, "name": "test"}
-    , "success");
-
-    const input =
-        \\{"step1_val": "$.steps.step1.output.value", "run": "$.flo.run_id"}
-    ;
-
-    const result = try resolveInput(allocator, input, null, &outputs, "run_123", 1_700_000_000_000);
-    defer allocator.free(result);
-
-    // The resolved JSON should have the values replaced
-    try std.testing.expectEqualStrings(
-        \\{"step1_val":42,"run":"run_123"}
-    , result);
-}
-
-test "PathResolver: composed workflow output mapping" {
-    const allocator = std.testing.allocator;
-
-    var outputs = StepOutputMap.init();
-    defer outputs.deinit(allocator);
-
-    try outputs.put(allocator, "validate_order",
-        \\{"valid": true, "orderId": "ORD-123"}
-    , "success");
-    try outputs.put(allocator, "charge_payment",
-        \\{"charged": true, "orderId": "ORD-123", "amount": 99.99}
-    , "success");
-    try outputs.put(allocator, "ship_order",
-        \\{"shipped": true, "orderId": "ORD-123", "trackingId": "TRK-42"}
-    , "success");
-
-    const workflow_input =
-        \\{"orderId": "ORD-123", "amount": 99.99}
-    ;
-    const output_mapping =
-        \\{"order_id": "$.input.orderId", "tracking_id": "$.steps.ship_order.output.trackingId", "amount_charged": "$.steps.charge_payment.output.amount", "run_id": "$.flo.run_id"}
-    ;
-
-    const result = try resolveInput(allocator, output_mapping, workflow_input, &outputs, "wfr-ABC123", 1_700_000_000_000);
-    defer allocator.free(result);
-
-    // Verify all fields resolved correctly
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result, .{});
-    defer parsed.deinit();
-    const obj = parsed.value.object;
-
-    try std.testing.expectEqualStrings("ORD-123", obj.get("order_id").?.string);
-    try std.testing.expectEqualStrings("TRK-42", obj.get("tracking_id").?.string);
-    try std.testing.expect(obj.get("amount_charged").?.float == 99.99);
-    try std.testing.expectEqualStrings("wfr-ABC123", obj.get("run_id").?.string);
-}
-
-test "PathResolver: direct step output passthrough" {
-    const allocator = std.testing.allocator;
-
-    var outputs = StepOutputMap.init();
-    defer outputs.deinit(allocator);
-
-    // Step output could be any raw bytes (JSON, binary, etc.)
-    try outputs.put(allocator, "ship_order",
-        \\{"shipped": true, "trackingId": "TRK-42", "binaryRef": "s3://bucket/audio.wav"}
-    , "success");
-
-    var resolver = PathResolver.init(allocator, null, &outputs, "wfr-test", 1_700_000_000_000);
-
-    // Direct passthrough — resolves the whole step output
-    const result = try resolver.resolve("$.steps.ship_order.output");
-    defer allocator.free(result.?);
-    try std.testing.expectEqualStrings(
-        \\{"shipped": true, "trackingId": "TRK-42", "binaryRef": "s3://bucket/audio.wav"}
-    , result.?);
-}
-
-test "resolveInput: a mapping's result nests at most 128 levels" {
-    const allocator = std.testing.allocator;
-    for ([_]usize{ 128, 129, 300 }) |n| {
-        const input = try json_depth.nestedArrays(allocator, n);
-        defer allocator.free(input);
-
-        // The whole input, as the mapping's root.
-        if (n <= json_depth.MAX_DEPTH) {
-            const out = try resolveInput(allocator, "\"$.input\"", input, null, "run_test", 1_700_000_000_000);
-            defer allocator.free(out);
-            try std.testing.expectEqualStrings(input, out);
-        } else {
-            try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, "\"$.input\"", input, null, "run_test", 1_700_000_000_000));
-        }
-
-        // One level inside an object: the object's level counts too.
-        const inner = input[1 .. input.len - 1];
-        if (n <= json_depth.MAX_DEPTH) {
-            const out = try resolveInput(allocator, "{\"x\":\"$.input\"}", inner, null, "run_test", 1_700_000_000_000);
-            allocator.free(out);
-        } else {
-            try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, "{\"x\":\"$.input\"}", inner, null, "run_test", 1_700_000_000_000));
-        }
+test "Mapping: what each kind of path gives, and what isn't one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const docs = testDocs(
+        \\{"a":{"b":1.0},"big":123456789012345678901234567890,"path":"$.input.a","t":"q\"\n"}
+    , &.{
+        ranStep("one", "{\"x\":[1, 2]}", "success"),
+        ranStep("two", "", "say \"hi\""),
+    });
+    for ([_][2][]const u8{
+        .{ "\"$.input.a\"", "{\"b\":1.0}" },
+        .{ "{\"n\":\"$.input.big\",\"b\":\"$.input.a.b\"}", "{\"n\":123456789012345678901234567890,\"b\":1.0}" },
+        // A trailing dot after a field changes nothing.
+        .{ "[\"$.input.a.b.\"]", "[1.0]" },
+        .{ "[\"$.input.t\",\"$.steps.one.output\",\"$.steps.one.output.x\"]", "[\"q\\\"\\n\",{\"x\":[1, 2]},[1,2]]" },
+        // Nothing there: a field, a step that hasn't run, an empty output.
+        .{ "[\"$.input.zz\",\"$.input.a.b.c\",\"$.steps.no.output\",\"$.steps.no.outcome\",\"$.steps.two.output\"]", "[null,null,null,null,null]" },
+        // Quotes in an outcome are text.
+        .{ "[\"$.steps.one.outcome\",\"$.steps.two.outcome\"]", "[\"success\",\"say \\\"hi\\\"\"]" },
+        .{ "[\"$.flo.run_id\",\"$.flo.timestamp\"]", "[\"wfr-1\",1700000000000]" },
+        // A value that looks like a path isn't one, nor is a key, nor "$.".
+        .{ "{\"$.input\":\"$.input.path\",\"b\":\"$.\",\"c\":\"cost $.5\"}", "{\"$.input\":\"$.input.a\",\"b\":\"$.\",\"c\":\"cost $.5\"}" },
+        // Keys keep their order, numbers their text.
+        .{ "{\"z\":1.50,\"a\":\"$.flo.run_id\",\"m\":[true,null]}", "{\"z\":1.50,\"a\":\"wfr-1\",\"m\":[true,null]}" },
+        // With no path in it, it goes as it stands.
+        .{ "plain {text", "plain {text" },
+        .{ "{\"a\" : 1}", "{\"a\" : 1}" },
+    }) |c| {
+        const got = try buildForTest(arena.allocator(), c[0], docs, 4096);
+        errdefer std.debug.print("{s} gave {any}\n", .{ c[0], got });
+        try std.testing.expectEqualStrings(c[1], got.text);
     }
 }
 
-test "PathResolver: a field read from input nested past 128 levels fails" {
-    const allocator = std.testing.allocator;
-    for ([_]usize{ 128, 129, 300 }) |n| {
-        // {"a": <n-1 arrays>} nests n levels.
-        const arrays = try json_depth.nestedArrays(allocator, n - 1);
-        defer allocator.free(arrays);
-        const input = try std.fmt.allocPrint(allocator, "{{\"a\":{s}}}", .{arrays});
-        defer allocator.free(input);
+test "Mapping: what can't be built says why, and never a value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const docs = testDocs("secret text", &.{ ranStep("one", "{\"k\":1,\"k\":\"secret\"}", "success"), ranStep("ok", "{\"v\":\"secret secret\"}", "success") });
+    for ([_][2][]const u8{
+        .{ "[\"$.input\"]", "what a path reads isn't JSON: $.input" },
+        .{ "[\"$.input.a\"]", "what a path reads isn't JSON: $.input.a" },
+        .{ "[\"$.steps.ok.output\",\"$.steps.one.output.k\"]", "what a path reads repeats a key: $.steps.one.output.k" },
+        .{ "[\"$.steps.ok.output.v\"]", "it is over 16 bytes, the most there is room for" },
+        .{ "{\"a\":1,\"a\":\"$.input\"}", "the mapping repeats a key" },
+        .{ "{\"a\":$.input}", "the mapping isn't JSON" },
+        .{ "[\"$.50 off\"]", "a string that starts with \"$.\" is read as a path, and no run has this one: $.50 off" },
+        .{ "[\"$.steps.ok.foo\"]", "a string that starts with \"$.\" is read as a path, and no run has this one: $.steps.ok.foo" },
+        .{ "[\"$.input.\"]", "a string that starts with \"$.\" is read as a path, and no run has this one: $.input." },
+    }) |c| {
+        const got = try buildForTest(arena.allocator(), c[0], docs, 16);
+        errdefer std.debug.print("{s} gave {any}\n", .{ c[0], got });
+        try std.testing.expectEqualStrings(c[1], got.says);
+    }
+    // A long path is cut, with a mark, and nothing in it is written raw.
+    const long = "[\"$.input.\\u001b" ++ @as([400]u8, @splat('x')) ++ "\"]";
+    const got = try buildForTest(arena.allocator(), long, docs, 16);
+    try std.testing.expect(mem.endsWith(u8, got.says, "xxx..."));
+    try std.testing.expect(mem.indexOfScalar(u8, got.says, 0x1b) == null);
+    try std.testing.expect(got.says.len < 320);
+}
 
-        var resolver = PathResolver.init(allocator, input, null, "run_test", 1_700_000_000_000);
-        if (n <= json_depth.MAX_DEPTH) {
-            const out = (try resolver.resolve("$.input.a")).?;
-            defer allocator.free(out);
-            try std.testing.expectEqualStrings(arrays, out);
-        } else {
-            try std.testing.expectError(error.JsonTooDeep, resolver.resolve("$.input.a"));
-        }
+test "Mapping: a result exactly at its limit, and one byte more" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const docs = testDocs("{\"s\":\"0123456789\"}", &.{});
+    for ([_][2][]const u8{
+        .{ "[\"$.input.s\",\"$.input.s\"]", "[\"0123456789\",\"0123456789\"]" },
+        .{ "[\"$.input\",12345]", "[{\"s\":\"0123456789\"},12345]" },
+    }) |c| {
+        try std.testing.expectEqualStrings(c[1], (try buildForTest(arena.allocator(), c[0], docs, c[1].len)).text);
+        try std.testing.expect(try buildForTest(arena.allocator(), c[0], docs, c[1].len - 1) == .says);
     }
 }
 
-test "resolveInput: a mapping nested past 128 levels fails" {
-    const allocator = std.testing.allocator;
-    const arrays = try json_depth.nestedArrays(allocator, 129);
-    defer allocator.free(arrays);
-    const mapping = try std.fmt.allocPrint(allocator, "{s}\"$.input\"{s}", .{ arrays[0..129], arrays[129..] });
-    defer allocator.free(mapping);
-    try std.testing.expectError(error.JsonTooDeep, resolveInput(allocator, mapping, "1", null, "run_test", 1_700_000_000_000));
+test "Mapping: a document is parsed once, however its paths are ordered" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const docs = testDocs("{\"v\":1}", &.{ ranStep("one", "{\"v\":2}", "success"), ranStep("two", "{\"v\":3}", "success") });
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.writeAll("[0");
+    for (0..500) |_| try text.writer.writeAll(",\"$.steps.one.output.v\",\"$.steps.two.output.v\"");
+    try text.writer.writeAll("]");
+    var m = (try Mapping.open(a, text.written(), docs)).mapping;
+    // Its own text, and each document it reads once; not the input.
+    try std.testing.expectEqual(text.written().len + 14, m.read_bytes);
+    const before = Source.parses;
+    const got = (try m.build(a, std.testing.allocator, 65_536)).text;
+    try std.testing.expectEqual(@as(usize, 2), Source.parses - before);
+    try std.testing.expect(mem.startsWith(u8, got, "[0,2,3,2,3,"));
 }
 
-test "resolveInput: a referenced integer too big for i64 comes through intact" {
-    const out = try resolveInput(std.testing.allocator, "{\"n\": \"$.input.big\", \"m\": \"$.input\"}", "{\"big\": 123456789012345678901234567890}", null, "run-1", 1_700_000_000_000);
-    defer std.testing.allocator.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"n\":123456789012345678901234567890") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"m\":{\"big\":123456789012345678901234567890}") != null);
+/// The most of `child` in use at once.
+const PeakAllocator = struct {
+    child: Allocator,
+    now: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(p: *PeakAllocator) Allocator {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: mem.Alignment, ra: usize) ?[*]u8 {
+        const p: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const got = p.child.rawAlloc(len, al, ra) orelse return null;
+        p.now += len;
+        p.peak = @max(p.peak, p.now);
+        return got;
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: mem.Alignment, ra: usize) void {
+        const p: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        p.now -= m.len;
+        p.child.rawFree(m, al, ra);
+    }
+};
+
+test "Mapping: the memory a build takes doesn't grow with its paths or its documents" {
+    var list_buf: [2001]u8 = @splat(',');
+    for (0..1000) |i| list_buf[2 * i + 1] = '1';
+    list_buf[0] = '[';
+    list_buf[2000] = ']';
+    const list: []const u8 = &list_buf;
+    var outputs: [40]StepOutput = undefined;
+    var names_buf: [40][4]u8 = undefined;
+    for (&outputs, 0..) |*o, i| o.* = ranStep(std.fmt.bufPrint(&names_buf[i], "s{d}", .{i}) catch unreachable, list, "success");
+    const docs = testDocs("{}", &outputs);
+
+    var peaks: [3]usize = undefined;
+    // One path; a hundred to one document; a hundred over forty in turn.
+    for ([_][2]usize{ .{ 1, 1 }, .{ 100, 1 }, .{ 100, 40 } }, &peaks) |c, *peak| {
+        var p: PeakAllocator = .{ .child = std.testing.allocator };
+        var text_buf: [8192]u8 = undefined;
+        var w = std.Io.Writer.fixed(&text_buf);
+        try w.writeAll("[0");
+        for (0..c[0]) |i| try w.print(",\"$.steps.s{d}.output.none\"", .{i % c[1]});
+        try w.writeAll("]");
+        var arena = std.heap.ArenaAllocator.init(p.allocator());
+        defer arena.deinit();
+        try std.testing.expect(try buildOnForTest(arena.allocator(), p.allocator(), w.buffered(), docs, 4096) == .text);
+        peak.* = p.peak;
+    }
+    // The mapping's own tree and list of paths aside.
+    try std.testing.expect(peaks[1] < peaks[0] + 64 * 1024);
+    try std.testing.expect(peaks[2] < peaks[0] + 64 * 1024);
+
+    // And a hundred paths to one list, in under 2 MB.
+    var text_buf: [8192]u8 = undefined;
+    var w = std.Io.Writer.fixed(&text_buf);
+    try w.writeAll("[0");
+    for (0..100) |_| try w.writeAll(",\"$.steps.s0.output\"");
+    try w.writeAll("]");
+    var p: PeakAllocator = .{ .child = std.testing.allocator };
+    var arena = std.heap.ArenaAllocator.init(p.allocator());
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("it is over 65536 bytes, the most there is room for", (try buildOnForTest(arena.allocator(), p.allocator(), w.buffered(), docs, 65_536)).says);
+    try std.testing.expect(p.peak < 2_000_000);
+}
+
+test "Mapping: a build holds one document's tree at a time" {
+    // Numbers in a list: the most tree for its length.
+    var list: [60_001]u8 = @splat(',');
+    for (0..30_000) |i| list[2 * i + 1] = '1';
+    list[0] = '[';
+    // The longest, once and again and again; and each longer than the last,
+    // whose tree doesn't fit in the room of the one before.
+    for ([_][]const usize{ &.{60_000}, &.{ 60_000, 60_000, 60_000 }, &.{ 24_000, 36_000, 54_000, 60_000 } }) |ends| {
+        var texts: [4][60_001]u8 = @splat(list);
+        var outputs: [4]StepOutput = undefined;
+        for (ends, 0..) |end, i| {
+            texts[i][end] = ']';
+            outputs[i] = ranStep(([_][]const u8{ "a", "b", "c", "d" })[i], texts[i][0 .. end + 1], "success");
+        }
+        // As a step's input is built: what it leaves is in an arena, over
+        // the allocator the trees are in.
+        var p: PeakAllocator = .{ .child = std.testing.allocator };
+        var arena = std.heap.ArenaAllocator.init(p.allocator());
+        defer arena.deinit();
+        const paths = "[\"$.steps.a.output.x\",\"$.steps.b.output.x\",\"$.steps.c.output.x\",\"$.steps.d.output.x\"]";
+        const got = try buildOnForTest(arena.allocator(), p.allocator(), paths, testDocs("{}", outputs[0..ends.len]), 4096);
+        try std.testing.expectEqualStrings("[null,null,null,null]", got.text);
+        errdefer std.debug.print("{any} took {d}\n", .{ ends, p.peak });
+        // One tree takes 9.3 MB as it grows; held with another's, 17.
+        try std.testing.expect(p.peak < 12_000_000);
+    }
+}
+
+test "Mapping: its levels and its values' count together, to 128" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 126, 127, 128 }) |n| {
+        const docs = testDocs(try json_depth.nestedArrays(a, n), &.{});
+        try std.testing.expectEqual(n <= 127, try buildForTest(a, "[\"$.input\"]", docs, 4096) == .text);
+        try std.testing.expectEqual(n <= 126, try buildForTest(a, "{\"x\":[\"$.input\"]}", docs, 4096) == .text);
+        try std.testing.expect(try buildForTest(a, "\"$.input\"", docs, 4096) == .text);
+    }
+    const docs = testDocs(try json_depth.nestedArrays(a, 129), &.{});
+    try std.testing.expectEqualStrings("what a path reads nests past 128 levels: $.input", (try buildForTest(a, "\"$.input\"", docs, 4096)).says);
+    const deep = try json_depth.nestedArrays(a, 129);
+    try std.testing.expectEqualStrings("the mapping nests past 128 levels", (try buildForTest(a, deep, docs, 4096)).says);
+}
+
+test "Mapping: short of memory at any allocation is an error, never another answer" {
+    const docs = testDocs("{\"v\":[1,2,3]}", &.{ranStep("one", "{\"v\":2}", "success")});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: Allocator, d: Docs) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const got = try buildOnForTest(arena.allocator(), a, "{\"a\":\"$.input.v\",\"b\":\"$.steps.one.output.v\"}", d, 64);
+            try std.testing.expectEqualStrings("{\"a\":[1,2,3],\"b\":2}", got.text);
+        }
+    }.run, .{docs});
+}
+
+test "alone: a value as an output is one, nothing where there is none, and why it can't be" {
+    const a = std.testing.allocator;
+    const docs = testDocs("{\"s\":\"text\",\"n\":1.0}", &.{ ranStep("one", "not json", "success"), ranStep("two", "", "success") });
+    for ([_][2][]const u8{
+        .{ "$.input.s", "\"text\"" },
+        .{ "$.input.n", "1.0" },
+        .{ "$.input", docs.input },
+        .{ "$.steps.one.output", "not json" },
+        .{ "$.steps.one.outcome", "\"success\"" },
+        .{ "$.flo.run_id", "\"wfr-1\"" },
+        .{ "$.flo.timestamp", "1700000000000" },
+    }) |c| {
+        const got = try alone(a, c[0], docs, 64);
+        defer a.free(got.text);
+        try std.testing.expectEqualStrings(c[1], got.text);
+    }
+    for ([_][]const u8{ "$.input.zz", "$.steps.no.output.x", "$.steps.no.outcome", "$.steps.two.output" }) |p| try std.testing.expect(try alone(a, p, docs, 64) == .nothing);
+    for ([_][]const u8{ "$.steps.one.output.x", "$.foo" }) |p| try std.testing.expect(try alone(a, p, docs, 64) == .refused);
+    try std.testing.expect(try alone(a, "$.input.s", docs, 5) == .refused);
 }
 
 test "Path.parse: takes what a run can have, and nothing else" {

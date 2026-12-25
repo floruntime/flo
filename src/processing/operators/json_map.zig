@@ -43,6 +43,7 @@ const Operator = @import("../operator.zig").Operator;
 const OperatorContext = @import("../context.zig").OperatorContext;
 const record_mod = @import("../record.zig");
 const ProcessingRecord = record_mod.ProcessingRecord;
+const Meter = @import("../record_memory.zig").Meter;
 const log = @import("stdx").log;
 
 pub const JsonMapOperator = struct {
@@ -158,20 +159,14 @@ pub const JsonMapOperator = struct {
         }
 
         // Parse input JSON (lazy — only if we have JSONPath mappings)
-        const parsed = std.json.parseFromSlice(
-            std.json.Value,
-            self.allocator,
-            rec.value,
-            .{},
-        ) catch |err| return if (err == error.OutOfMemory) err else ctx.skip("map: the record isn't JSON it can read");
-        defer parsed.deinit();
+        const root = std.json.parseFromSliceLeaky(std.json.Value, ctx.scratch(), rec.value, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else ctx.skip("map: the record isn't JSON it can read");
 
         // Build output JSON object
-        var out: std.Io.Writer.Allocating = .init(self.allocator);
-        defer out.deinit();
+        var out: std.Io.Writer.Allocating = .init(ctx.scratch());
         var jw: std.json.Stringify = .{ .writer = &out.writer };
-        writeMapped(self, &jw, parsed.value) catch |err| return switch (err) {
-            error.WriteFailed => error.OutOfMemory,
+        writeMapped(self, &jw, ctx.meter, root) catch |err| return switch (err) {
+            error.WriteFailed, error.OutOfMemory => error.OutOfMemory,
             error.NestingTooDeep => error.NestingTooDeep,
         };
         const output_buf = out.written();
@@ -203,33 +198,16 @@ pub const JsonMapOperator = struct {
     // Helpers
     // =========================================================================
 
-    fn writeMapped(self: *const Self, jw: *std.json.Stringify, root: std.json.Value) json_out.Error!void {
+    fn writeMapped(self: *const Self, jw: *std.json.Stringify, meter: ?*Meter, root: std.json.Value) (json_out.Error || error{OutOfMemory})!void {
         try jw.beginObject();
         for (self.mappings) |mapping| {
             try jw.objectField(mapping.output_field);
             switch (mapping.source) {
                 .constant => |val| try jw.write(val),
-                .json_path => |segments| try json_out.writeValue(jw, navigateJson(root, segments)),
+                .json_path => |segments| try json_out.writeValue(jw, (try path_segments.find(meter, root, segments)) orelse .null),
             }
         }
         try jw.endObject();
-    }
-
-    fn navigateJson(root: std.json.Value, segments: []const []const u8) std.json.Value {
-        var current = root;
-        for (segments) |seg| {
-            switch (current) {
-                .object => |obj| {
-                    if (obj.get(seg)) |child| {
-                        current = child;
-                    } else {
-                        return .null;
-                    }
-                },
-                else => return .null,
-            }
-        }
-        return current;
     }
 };
 

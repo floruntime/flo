@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Meter = @import("../record_memory.zig").Meter;
 
 pub const Empties = enum { keep, skip };
 
@@ -37,4 +38,21 @@ test "splitOwned frees what it built when memory runs out" {
             try std.testing.expectEqual(@as(usize, 2), skipped.len);
         }
     }.run, .{});
+}
+
+/// The value at `segs` under `root`, or null where the path ends early or
+/// meets something that isn't an object. Every operator's lookups come
+/// through here, and count as steps in `meter`, when there is one.
+pub fn find(meter: ?*Meter, root: std.json.Value, segs: []const []const u8) error{OutOfMemory}!?std.json.Value {
+    if (meter) |m| {
+        var len = segs.len;
+        for (segs) |seg| len += seg.len;
+        try m.step(len);
+    }
+    var current = root;
+    for (segs) |seg| {
+        if (current != .object) return null;
+        current = current.object.get(seg) orelse return null;
+    }
+    return current;
 }
