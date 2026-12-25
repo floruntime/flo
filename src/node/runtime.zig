@@ -1153,7 +1153,7 @@ pub const Runtime = struct {
         const memory = @import("host_memory.zig").detect();
         const room: acceptor_mod.Room = .{
             .ram_bytes = memory.bytes,
-            .reserve = memory_budget.reserve(self.shard_count, memory_budget.ringBytesPerShard(self.config.tiered_log.hot_buffer_capacity), memory_budget.DEFAULT_MARGIN_BYTES),
+            .reserve = memory_budget.reserve(memory.bytes, self.shard_count, memory_budget.ringBytesPerShard(self.config.tiered_log.hot_buffer_capacity), memory_budget.DEFAULT_MARGIN_BYTES),
         };
         const cap = acceptor_mod.connectionCap(self.config.max_connections, soft_limit, self.shard_count, room);
         // No shard looks at it before the acceptor hands over a connection.
