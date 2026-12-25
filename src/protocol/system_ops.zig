@@ -1,4 +1,5 @@
-//! System ops. Here, ones a shard sends another, never a client: a list or
+//! System ops. `system.auth` is a client's; the rest one shard sends
+//! another, never a client: a list or
 //! scan asks each shard that holds part of it for its page
 //! (`system.walk_page`, and `system.runs_page` for a workflow's runs),
 //! answered on that shard's own thread from its own state, and the shard
@@ -57,7 +58,35 @@ pub const Run = Record(&.{
 const stop_size = schema.Optional(RunAt).max_size;
 pub const Runs = schema.BoundedList(Run, MAX_PAGE, @intCast(ops.MAX_RESPONSE_BODY - more_size - stop_size - @sizeOf(u32)));
 
+/// What the server makes of the key a connection has sent. It says no more
+/// of a bad one than that, whatever is wrong with it.
+pub const KeyState = enum(u8) {
+    /// It works: what it may do depends on its principal's grants.
+    ok = 1,
+    /// The connection has sent none.
+    none = 2,
+    /// Not known, revoked, or its principal disabled.
+    bad = 3,
+    /// This shard can't tell yet: ask again.
+    unsettled = 4,
+};
+
 pub const table = [_]ops.Op{
+    .{
+        .name = "system.auth",
+        .code = 0x005,
+        .class = .node,
+        .scope = .server,
+        .route = .local,
+        .request = Record(&.{}),
+        .response = Record(&.{
+            .{ .name = "key", .T = schema.Enum(KeyState), .doc = "ok, none (this connection has sent no key), bad, or unsettled (this shard can't tell yet: ask again)" },
+            .{ .name = "principal", .T = schema.Optional(@import("access_entries.zig").Name), .doc = "Who the key authenticates as, when it is ok" },
+            .{ .name = "key_needed", .T = schema.Bool, .doc = "Whether a request on this connection without a key would be refused for that" },
+        }),
+        .cli = .{ .expose = .none },
+        .doc = "Whether the key this connection sent works, for a client with nothing else to ask yet.",
+    },
     .{
         .name = "system.walk_page",
         .code = 0x001,
@@ -124,3 +153,8 @@ pub const table = [_]ops.Op{
         .doc = "A shard's part of the namespace its key names, and the run history it holds, for that namespace's info.",
     },
 };
+
+pub fn op(comptime name: []const u8) ops.Op {
+    for (table) |o| if (std.mem.eql(u8, o.name, name)) return o;
+    @compileError("no system op named '" ++ name ++ "'");
+}

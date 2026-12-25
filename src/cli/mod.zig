@@ -41,6 +41,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     defer root.deinit();
 
     @import("client/base.zig").stale_warning_fd = std.posix.STDERR_FILENO;
+    @import("client/base.zig").key_source = @import("client_key.zig").forAddress;
     // Pass through the args slice provided by main (Juicy Main).
     const result = root.executeSlice(args);
     // Only a server makes the first admin: to anything else this is a slip
@@ -53,7 +54,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     result catch |err| switch (err) {
         // Each of these already said why.
         error.HelpRequested, error.VersionRequested => {},
-        error.NotFound, error.Usage, error.Refused, error.Retryable, error.Pending, error.Unusable, error.Transport => {},
+        error.NotFound, error.Usage, error.Refused, error.Retryable, error.Pending, error.KeyRefused, error.Forbidden, error.NoNamespace, error.Unusable, error.Transport => {},
         // The commander names the word or flag it couldn't use.
         error.UnknownCommand, error.UnknownFlag, error.MissingFlagValue, error.InvalidFlagValue => {},
         error.MissingRequiredFlag, error.MissingRequiredArg, error.TooManyArgs => {},
@@ -119,6 +120,9 @@ fn buildRoot(allocator: std.mem.Allocator) !*commander.Command {
                 \\4  retryable: the server is overloaded or has no leader; try again
                 \\5  transport failure, timeout, version mismatch, a cut-off answer, or the CLI out of memory
                 \\6  pending: the write committed but hasn't applied; never resend it unchanged
+                \\7  no key was sent, or the server doesn't accept it
+                \\8  the key may not do this in this namespace
+                \\9  no such namespace, or the key has no access to it
                 \\78 the data directory can't be used: another format (see flo server wipe), or not Flo's
                 ,
             },

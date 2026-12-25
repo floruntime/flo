@@ -13,6 +13,7 @@ const std = @import("std");
 const proto = @import("proto.zig");
 const table = @import("table.zig");
 const wire = @import("cluster_wire.zig");
+const key_text = @import("../access/key_text.zig");
 
 pub const Vector = struct {
     op: proto.OpCode,
@@ -32,6 +33,15 @@ pub const vectors = [_]Vector{
 fn vector(comptime op: proto.OpCode, comptime name: []const u8) Vector {
     return .{ .op = op, .name = name, .bytes = @embedFile("golden/" ++ name ++ ".bin") };
 }
+
+/// What goes around every request, which belongs to no op: a kv.get with no
+/// key, and the same with a client's key at its end. Whole frames, for a
+/// table whose hash is `FRAME_HASH`: the real one is made of these bytes.
+pub const frames = [_]struct { name: []const u8, bytes: []const u8 }{
+    .{ .name = "request.frame", .bytes = @embedFile("golden/request.frame.bin") },
+    .{ .name = "request_with_key.frame", .bytes = @embedFile("golden/request_with_key.frame.bin") },
+};
+pub const FRAME_HASH: u64 = 0x0102030405060708;
 
 /// Hand-coded ops whose layouts have no vector yet: while any remain, a
 /// change to one of their layouts still needs `table.HAND_LAYOUT_EPOCH`
@@ -60,11 +70,14 @@ const NO_VECTOR_YET_CAP = 54;
 
 /// Every vector's name and bytes, for the table hash.
 pub fn hash(h: *std.hash.Wyhash) void {
-    for (vectors) |v| {
-        h.update(v.name);
-        h.update(std.mem.asBytes(&@as(u64, v.bytes.len)));
-        h.update(v.bytes);
-    }
+    for (vectors) |v| add(h, v.name, v.bytes);
+    for (frames) |f| add(h, f.name, f.bytes);
+}
+
+fn add(h: *std.hash.Wyhash, name: []const u8, bytes: []const u8) void {
+    h.update(name);
+    h.update(std.mem.asBytes(&@as(u64, bytes.len)));
+    h.update(bytes);
 }
 
 const testing = std.testing;
@@ -120,6 +133,36 @@ test "golden: each cluster layout encodes to its vector and decodes from it" {
     try testing.expectEqualSlices(u8, bytesOf("cluster_repair_skip.ans"), skip_answer.encode(&abuf));
     var ids: [8]u32 = undefined;
     try testing.expectEqualDeep(skip_answer, try wire.RepairSkipAnswer.decode(bytesOf("cluster_repair_skip.ans"), &ids));
+}
+
+test "golden: a request's frame, with a key and without, encodes to its vector and decodes from it" {
+    var secret: [32]u8 = undefined;
+    for (&secret, 0..) |*b, i| b.* = @intCast(i);
+    var text: [key_text.LEN]u8 = undefined;
+    key_text.format(&text, 7, &secret);
+    var req: proto.Request = .{ .header = proto.RequestHeader.init(.kv_get, 7), .namespace = "ns", .key = "k", .value = "\x00\x00\x00" };
+    req.header.table_hash = FRAME_HASH;
+    for (frames, [_]bool{ false, true }) |f, keyed| {
+        errdefer std.debug.print("{s}\n", .{f.name});
+        var buf: [256]u8 = undefined;
+        try testing.expectEqualSlices(u8, f.bytes, if (keyed) try req.serializeWithKey(&text, &buf) else try req.serialize(&buf));
+
+        // Read back under this build's own hash, as any other is refused.
+        const got = buf[0..f.bytes.len];
+        @memcpy(got, f.bytes);
+        const at = @sizeOf(proto.RequestHeader);
+        var header = std.mem.bytesToValue(proto.RequestHeader, got[0..at]);
+        header.table_hash = proto.TABLE_HASH;
+        header.crc32 = header.computeCRC32(got[at..]);
+        @memcpy(got[0..at], std.mem.asBytes(&header));
+        const taken = try proto.Request.takeKey(got);
+        if (keyed) try testing.expect(taken.key.?.eql(key_text.parse(&text).?)) else try testing.expect(taken.key == null);
+        const back = try proto.Request.parse(taken.frame);
+        try testing.expectEqual(@as(u64, 7), back.header.request_id);
+        try testing.expectEqualStrings("ns", back.namespace);
+        try testing.expectEqualStrings("k", back.key);
+        try testing.expectEqualStrings("\x00\x00\x00", back.value);
+    }
 }
 
 test "golden: a cluster answer cut short or with a flag out of range is refused" {

@@ -41,6 +41,17 @@ The groups, by size: `stream` `kv` `ts` `workflow` `processing` `dashboard`
 `scoping` `http` `server` …. List them all with
 `grep -rhoE '^test "e2e/[^:]+:' tests/e2e | sort | uniq -c | sort -rn`.
 
+## With keys
+
+Every server started with `FLO_ADMIN_KEY` set makes that key its first
+admin's, and the CLI presents it. `FLO_E2E_WOULD_DENY` names a file to which
+each test adds the requests its server would refuse if it asked for keys:
+
+    FLO_ADMIN_KEY=$(zig-out/bin/flo auth key generate) \
+    FLO_E2E_WOULD_DENY=/tmp/would-deny.tsv zig build test-e2e -Dtest-filter=...
+
+Only tests that write their own requests should be in it.
+
 ## Shards
 
 CI runs the suite as four shards, `zig build test-e2e -De2e-shard=i/4`. Each

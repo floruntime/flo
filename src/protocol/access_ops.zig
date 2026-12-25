@@ -11,6 +11,7 @@ const std = @import("std");
 const ops = @import("ops.zig");
 const schema = @import("schema.zig");
 const access_entries = @import("access_entries.zig");
+const limits = @import("limits.zig");
 
 const Int = schema.Int;
 const Optional = schema.Optional;
@@ -42,6 +43,33 @@ pub const KeyInfo = Record(&.{
     .{ .name = "id", .T = Int(u64), .doc = "The key's id" },
     .{ .name = "principal_id", .T = Int(u64), .doc = "The principal it authenticates as" },
     .{ .name = "revoked", .T = schema.Bool, .doc = "Whether it is revoked" },
+});
+
+/// Why a node that asks for keys would refuse a request.
+pub const WouldDeny = enum(u8) {
+    no_key = 1,
+    unknown_key,
+    revoked,
+    disabled,
+    no_namespace,
+    forbidden,
+    /// Retryable: the node couldn't judge the key yet.
+    not_visible,
+    not_ready,
+    fenced,
+};
+
+/// The most clients `auth.would_deny` lists.
+pub const MAX_WOULD_DENY: u32 = 1024;
+
+pub const WouldDenyInfo = Record(&.{
+    .{ .name = "address", .T = Int(u32), .doc = "The client's IPv4 address, its first number the highest byte; 0 when it isn't known. Behind a proxy or NAT, that one's" },
+    .{ .name = "why", .T = schema.Enum(WouldDeny), .doc = "Why its requests would be refused" },
+    .{ .name = "key_id", .T = Int(u64), .doc = "The id of the key it sent, which may be made up; 0 for none" },
+    .{ .name = "count", .T = Int(u64), .doc = "Its requests so counted since the node started" },
+    .{ .name = "ago_ms", .T = Int(u64), .doc = "How long ago the last was" },
+    .{ .name = "op", .T = Int(u16), .doc = "The last one's op code" },
+    .{ .name = "namespace", .T = schema.Bytes(limits.MAX_NAMESPACE_NAME), .doc = "The last one's namespace: the client's bytes, not checked" },
 });
 
 /// A change is answered once every shard of the node judges by it, or after
@@ -191,6 +219,20 @@ pub const table = [_]ops.Op{
         // It follows both cursors to their last pages, so it stays written by hand.
         .cli = .{ .expose = .hand, .key = null, .render = .table, .examples = &.{"flo auth list"} },
         .doc = "List principals, their grants, and keys as shard 0 has applied them, which may be ahead of what clients authenticate against, and of the disk: a change listed but not yet answered as done can still be undone by a crash. On the admin socket only.",
+    },
+    .{
+        .name = "auth.would_deny",
+        .code = 0x05A,
+        .class = .read,
+        .scope = .server,
+        .route = .shard0,
+        .request = Record(&.{}),
+        .response = Record(&.{
+            .{ .name = "clients", .T = schema.List(WouldDenyInfo, MAX_WOULD_DENY), .doc = "A row for each address, reason and key id: those whose key id may be made up last, then the most requests first" },
+            .{ .name = "other", .T = Int(u64), .doc = "Requests counted with no row here: the node keeps the latest clients only" },
+        }),
+        .cli = .{ .expose = .hand, .key = null, .render = .table, .examples = &.{"flo auth would-deny"} },
+        .doc = "List the clients whose requests a node that asks for keys would refuse, and why. Nothing is refused for it yet. Counted since the node started. On the admin socket only.",
     },
 };
 

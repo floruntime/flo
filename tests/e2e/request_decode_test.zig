@@ -125,6 +125,6 @@ test "e2e/decode: a client's alter is refused for the admin socket, the retired 
     try testing.expect(std.mem.startsWith(u8, internal.data, "invalid namespace name"));
     var info = try ctx.cli.run(&.{ "ns", "info", "fresh" });
     defer info.deinit();
-    try testing.expectEqual(@as(u8, 1), info.exit_code);
+    try testing.expectEqual(@as(u8, 9), info.exit_code);
     try alive(ctx);
 }

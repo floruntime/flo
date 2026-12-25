@@ -2426,7 +2426,7 @@ pub const Simulator = struct {
         const ae = access_entries;
         const r = self.action_prng.random();
         const rd = target.access.read();
-        const m = access_machine.meta(rd);
+        const m = access_machine.meta(rd) catch unreachable;
         // Mostly an id given; now and then 0 or the next, never given.
         const any_p = if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u64, m.next_principal_id + 1) else r.intRangeLessThan(u64, 1, @max(2, m.next_principal_id));
         const any_k = if (m.admin_key_id != 0 and r.uintLessThan(u8, 16) == 0) m.admin_key_id else if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u64, m.next_key_id + 1) else r.intRangeLessThan(u64, 1, @max(2, m.next_key_id));
@@ -2453,7 +2453,7 @@ pub const Simulator = struct {
                 break :blk .{ ae.KeyCreate.encodeInto(buf, .{ .key_id = id, .principal_id = any_p, .sha256 = &s }) catch return, .access_key_create };
             },
             6...7 => blk: {
-                const owner = if (access_machine.key(rd, any_k)) |k| (if (r.uintLessThan(u8, 8) == 0) k.principal_id + 1 else k.principal_id) else any_p;
+                const owner = if (access_machine.key(rd, any_k) catch unreachable) |k| (if (r.uintLessThan(u8, 8) == 0) k.principal_id + 1 else k.principal_id) else any_p;
                 break :blk .{ ae.KeyRevoke.encodeInto(buf, .{ .key_id = any_k, .principal_id = owner }) catch return, .access_key_revoke };
             },
             8 => blk: {
@@ -2482,7 +2482,7 @@ pub const Simulator = struct {
                         break;
                     };
                 }
-                const name = if (access_machine.principal(rd, pid)) |p| p.name else "p0";
+                const name = if (access_machine.principal(rd, pid) catch unreachable) |p| p.name else "p0";
                 break :blk .{ ae.PrincipalDelete.encodeInto(buf, .{ .principal_id = pid, .name = name }) catch return, .access_principal_delete };
             },
         };

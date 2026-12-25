@@ -261,6 +261,8 @@ test "e2e/data-dir: wipe deletes the admin key, the next start makes another, an
     try testing.expectEqualStrings("", wiped.stderr);
     try testing.expect(!exists(path));
 
+    // Made up, also where the run gives every server the same key.
+    server.extra_env = &.{.{ "FLO_ADMIN_KEY", "" }};
     try server.start();
     try waitForKey(server);
     server.stop();

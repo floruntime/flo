@@ -20,13 +20,20 @@ pub const MAGIC: u32 = 0x004F4C46;
 /// The frame layout's version. Its byte's offset never moves, so a client
 /// from any version can read a refusal answered in its own version byte.
 /// 3: the header checksum is CRC32C, not IEEE CRC32.
-pub const VERSION: u8 = 0x03;
+/// 4: a request may end with the client's key.
+pub const VERSION: u8 = 0x04;
+
+/// Request flag: the payload's last `key_text.LEN` bytes are the client's
+/// key, as text. Last, because the acceptor picks a shard from the first
+/// bytes, where the namespace and key are. One is enough per connection.
+pub const REQUEST_HAS_KEY: u8 = 0x01;
 
 /// The hash of the op and entry tables this build serves. Every request and
 /// answer header carries it; a server refuses a request carrying another.
 pub const TABLE_HASH: u64 = table.HASH;
 
 const table = @import("table.zig");
+const key_text = @import("../access/key_text.zig");
 
 /// Most records one stream append may carry; the server refuses more.
 pub const MAX_STREAM_BATCH_RECORDS: u32 = 1000;
@@ -70,6 +77,8 @@ pub const OpCode = enum(u16) {
     system_runs_page = 0x002,
     /// A shard asking another for a namespace's quota part and usage there.
     system_history_quota = 0x004,
+    /// A client's key with nothing to ask yet: says whether it works.
+    system_auth = 0x005,
 
     // ── Namespace (0x010 – 0x02F) ────────────────────────────────────────────
     namespace_create = 0x010,
@@ -106,6 +115,7 @@ pub const OpCode = enum(u16) {
     auth_grant = 0x057,
     auth_ungrant = 0x058,
     auth_list = 0x059,
+    auth_would_deny = 0x05A,
 
     // 0x070–0x0FF: infra reserve (rate-limit, telemetry, audit)
 
@@ -308,6 +318,8 @@ pub const StatusCode = enum(u8) {
     /// wait may pass; while the shard is contended it isn't sure to, as
     /// held triggers, schedules and children take the refill as it comes.
     limit = 15,
+    /// The client's key may act on the namespace, but not do this there.
+    forbidden = 16,
     _,
 };
 
@@ -577,7 +589,7 @@ pub const RequestHeader = extern struct {
     crc32: u32, // 16-19 (4 bytes)
     op_code: u16, // 20-21 (2 bytes)
     version: u8, // 22 (1 byte)
-    flags: u8, // 23 (1 byte) - none defined; any bit set is refused
+    flags: u8, // 23 (1 byte) - REQUEST_HAS_KEY; any other bit set is refused
     table_hash: u64, // 24-31 (8 bytes) - the client's TABLE_HASH
 
     /// A request header for this build: its version and table hash, no
@@ -615,7 +627,7 @@ pub const RequestHeader = extern struct {
         if (self.foreign()) {
             return error.TableMismatch;
         }
-        if (self.flags != 0) {
+        if (self.flags & ~REQUEST_HAS_KEY != 0) {
             return error.UnknownFlag;
         }
         // Validate reasonable sizes (prevent DoS)
@@ -731,7 +743,61 @@ pub const Request = struct {
     /// the wire. `.invalid` for a name the table doesn't have.
     ns_id: NamespaceId = .invalid,
 
-    /// Parse request from wire format
+    /// What `takeKey` found at a frame's end.
+    pub const TakenKey = struct {
+        /// The whole frame without its key, as if none had been sent.
+        frame: []const u8,
+        key: ?key_text.Known,
+    };
+
+    /// Takes the key off the request at the front of `data`, where the
+    /// header says it has one, and wipes its text there: what is parsed,
+    /// copied or sent on after this holds no secret. Before any field is
+    /// read, since a table op's body is all that is left of the payload.
+    /// The checksum is checked first, then made anew.
+    pub fn takeKey(data: []u8) !TakenKey {
+        const header_size = @sizeOf(RequestHeader);
+        if (data.len < header_size) return error.IncompleteRequest;
+        var header = std.mem.bytesToValue(RequestHeader, data[0..header_size]);
+        try header.validate();
+        const size = header.frameSize();
+        if (data.len < size) return error.IncompleteRequest;
+        const frame = data[0..@intCast(size)];
+        if (header.flags & REQUEST_HAS_KEY == 0) return .{ .frame = frame, .key = null };
+
+        const payload = frame[header_size..];
+        // A frame that is refused is still wiped: its sender meant a key.
+        errdefer std.crypto.secureZero(u8, payload);
+        if (header.computeCRC32(payload) != header.crc32) return error.InvalidChecksum;
+        if (payload.len < key_text.LEN) return error.MalformedKey;
+        const rest = payload[0 .. payload.len - key_text.LEN];
+        const text = payload[rest.len..];
+        const known = key_text.parse(text) orelse return error.MalformedKey;
+        std.crypto.secureZero(u8, text);
+
+        header.flags &= ~REQUEST_HAS_KEY;
+        header.payload_length = @intCast(rest.len);
+        header.crc32 = header.computeCRC32(rest);
+        @memcpy(frame[0..header_size], std.mem.asBytes(&header));
+        return .{ .frame = frame[0 .. header_size + rest.len], .key = known };
+    }
+
+    /// `serialize`, with the client's key at the end.
+    pub fn serializeWithKey(self: Request, key: *const [key_text.LEN]u8, buffer: []u8) ![]const u8 {
+        const bare = try self.serialize(buffer);
+        const size = bare.len + key_text.LEN;
+        if (buffer.len < size) return error.BufferTooSmall;
+        buffer[bare.len..][0..key_text.LEN].* = key.*;
+        var header = std.mem.bytesToValue(RequestHeader, buffer[0..@sizeOf(RequestHeader)]);
+        header.flags |= REQUEST_HAS_KEY;
+        header.payload_length += key_text.LEN;
+        header.crc32 = header.computeCRC32(buffer[@sizeOf(RequestHeader)..size]);
+        @memcpy(buffer[0..@sizeOf(RequestHeader)], std.mem.asBytes(&header));
+        return buffer[0..size];
+    }
+
+    /// Parse request from wire format. One whose key is still on it is
+    /// refused: `takeKey` goes first.
     pub fn parse(data: []const u8) !Request {
         const header_size = @sizeOf(RequestHeader);
         if (data.len < header_size) {
@@ -741,6 +807,7 @@ pub const Request = struct {
         // Parse header
         const header = @as(*align(1) const RequestHeader, @ptrCast(data.ptr)).*;
         try header.validate();
+        if (header.flags & REQUEST_HAS_KEY != 0) return error.KeyNotTaken;
 
         // Verify total size
         const expected_size = header.frameSize();
@@ -1154,9 +1221,9 @@ comptime {
 
 test "a frame's checksum is CRC32C over the header without its crc32 field, then the body" {
     // The SDKs check their own against these frames. Request: header bytes
-    // 464c4f00 05000000 0700000000000000, then 0101 03 00 0807060504030201,
-    // then "hello", checksum 0xa2996e56. Answer: the same first 16 bytes,
-    // then 03 00 00 00 0807060504030201, then "hello", checksum 0x47cfdc15.
+    // 464c4f00 05000000 0700000000000000, then 0101 04 00 0807060504030201,
+    // then "hello", checksum 0x91ddeba0. Answer: the same first 16 bytes,
+    // then 04 00 00 00 0807060504030201, then "hello", checksum 0xdd9dbf79.
     const body = "hello";
     var header = RequestHeader.init(.kv_get, 7);
     header.payload_length = body.len;
@@ -1167,8 +1234,8 @@ test "a frame's checksum is CRC32C over the header without its crc32 field, then
     reference.update(bytes[20..32]);
     reference.update(body);
     try std.testing.expectEqual(reference.final(), header.computeCRC32(body));
-    try std.testing.expectEqual(@as(u32, 0xa2996e56), header.computeCRC32(body));
-    try std.testing.expectEqual(@as(u32, 0xa2996e56), bitwiseCrc32c(&.{ bytes[0..16], bytes[20..32], body }));
+    try std.testing.expectEqual(@as(u32, 0x91ddeba0), header.computeCRC32(body));
+    try std.testing.expectEqual(@as(u32, 0x91ddeba0), bitwiseCrc32c(&.{ bytes[0..16], bytes[20..32], body }));
 
     var answer: ResponseHeader = std.mem.zeroes(ResponseHeader);
     answer.magic = MAGIC;
@@ -1182,8 +1249,8 @@ test "a frame's checksum is CRC32C over the header without its crc32 field, then
     areference.update(abytes[20..32]);
     areference.update(body);
     try std.testing.expectEqual(areference.final(), answer.computeCRC32(body));
-    try std.testing.expectEqual(@as(u32, 0x47cfdc15), answer.computeCRC32(body));
-    try std.testing.expectEqual(@as(u32, 0x47cfdc15), bitwiseCrc32c(&.{ abytes[0..16], abytes[20..32], body }));
+    try std.testing.expectEqual(@as(u32, 0xdd9dbf79), answer.computeCRC32(body));
+    try std.testing.expectEqual(@as(u32, 0xdd9dbf79), bitwiseCrc32c(&.{ abytes[0..16], abytes[20..32], body }));
     try std.testing.expectEqual(@as(u32, 0xe3069283), bitwiseCrc32c(&.{"123456789"}));
 }
 
@@ -1353,6 +1420,68 @@ test "ranOf: only a status that can follow a write in the log is unknown" {
     }
 }
 
+test "Request.takeKey: a key leaves the frame as if none had been sent, a frame cut anywhere is waited for untouched, and a bad one is refused with its key wiped" {
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    // A table op, whose body is all that is left of the payload, and one
+    // coded by hand, whose options may be left out.
+    for ([_]Request{
+        .{ .header = RequestHeader.init(.kv_get, 7), .namespace = "ns", .key = "k", .value = "\x00\x00\x00" },
+        .{ .header = RequestHeader.init(.stream_append, 8), .namespace = "", .key = "s", .value = "v", .options = "" },
+        .{ .header = RequestHeader.init(.ping, 9), .namespace = "", .key = "", .value = "" },
+    }) |req| {
+        var bare_buf: [256]u8 = undefined;
+        const bare = try req.serialize(&bare_buf);
+        var sent_buf: [256]u8 = undefined;
+        const sent = try req.serializeWithKey(&text, &sent_buf);
+        try std.testing.expectEqual(bare.len + key_text.LEN, sent.len);
+
+        var buf: [256]u8 = undefined;
+        for (0..sent.len) |cut| {
+            @memcpy(buf[0..cut], sent[0..cut]);
+            try std.testing.expectError(error.IncompleteRequest, Request.takeKey(buf[0..cut]));
+            try std.testing.expectEqualSlices(u8, sent[0..cut], buf[0..cut]);
+        }
+        @memcpy(buf[0..sent.len], sent);
+        try std.testing.expectError(error.KeyNotTaken, Request.parse(buf[0..sent.len]));
+        // What is behind it is another request's.
+        buf[sent.len] = 0x5a;
+        const got = try Request.takeKey(buf[0 .. sent.len + 1]);
+        try std.testing.expectEqualSlices(u8, bare, got.frame);
+        try std.testing.expect(got.key.?.eql(key_text.parse(&text).?));
+        try std.testing.expect(std.mem.allEqual(u8, buf[bare.len..sent.len], 0));
+        try std.testing.expectEqual(@as(u8, 0x5a), buf[sent.len]);
+        _ = try Request.parse(got.frame);
+
+        const again = try Request.takeKey(@constCast(got.frame));
+        try std.testing.expect(again.key == null);
+
+        // A damaged byte anywhere in the payload.
+        @memcpy(buf[0..sent.len], sent);
+        buf[sent.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidChecksum, Request.takeKey(buf[0..sent.len]));
+        try std.testing.expect(std.mem.allEqual(u8, buf[@sizeOf(RequestHeader)..sent.len], 0));
+    }
+
+    // Keys of every wrong shape, in frames whose checksum is right.
+    var upper = text;
+    upper[key_text.LEN - 1] = 'A';
+    var prefix = text;
+    prefix[0] = 'F';
+    for ([_][]const u8{ "", "flo_key_", text[1..], &upper, &prefix, &(@as([key_text.LEN]u8, @splat(0))) }) |payload| {
+        var buf: [256]u8 = undefined;
+        var h = RequestHeader.init(.ping, 1);
+        h.flags |= REQUEST_HAS_KEY;
+        h.payload_length = @intCast(payload.len);
+        h.crc32 = h.computeCRC32(payload);
+        const frame = buf[0 .. @sizeOf(RequestHeader) + payload.len];
+        @memcpy(frame[0..@sizeOf(RequestHeader)], std.mem.asBytes(&h));
+        @memcpy(frame[@sizeOf(RequestHeader)..], payload);
+        try std.testing.expectError(error.MalformedKey, Request.takeKey(frame));
+        try std.testing.expect(std.mem.allEqual(u8, frame[@sizeOf(RequestHeader)..], 0));
+    }
+}
+
 test "Request.parse: a request with every byte its header promises is parsed or refused, never waited on" {
     // Payloads cut inside each field, and garbage, for every op: whole by
     // length, so the caller must never wait for more (it would wait for good).
@@ -1378,4 +1507,28 @@ test "Request.parse: a request with every byte its header promises is parsed or 
             if (Request.parse(frame)) |_| {} else |err| try std.testing.expect(err != error.IncompleteRequest);
         }
     }
+}
+
+test "Request.takeKey: a hand-coded op whose options trailer is left out keeps its value, and its key isn't read as options" {
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    const req: Request = .{ .header = RequestHeader.init(.stream_append, 7), .namespace = "ns", .key = "s", .value = "body" };
+    try std.testing.expect(!table.isOp(req.header.op_code));
+    var buf: [512]u8 = undefined;
+    const whole = try req.serialize(&buf);
+    // Off with the two bytes of an empty trailer, on with the key.
+    const bare = whole.len - 2;
+    buf[bare..][0..key_text.LEN].* = text;
+    const len = bare + key_text.LEN;
+    const header: *align(1) RequestHeader = std.mem.bytesAsValue(RequestHeader, buf[0..@sizeOf(RequestHeader)]);
+    header.flags = REQUEST_HAS_KEY;
+    header.payload_length = @intCast(len - @sizeOf(RequestHeader));
+    header.crc32 = header.computeCRC32(buf[@sizeOf(RequestHeader)..len]);
+    const taken = try Request.takeKey(buf[0..len]);
+    try std.testing.expect(taken.key.?.eql(key_text.parse(&text).?));
+    const got = try Request.parse(taken.frame);
+    try std.testing.expectEqualStrings("ns", got.namespace);
+    try std.testing.expectEqualStrings("s", got.key);
+    try std.testing.expectEqualStrings("body", got.value);
+    try std.testing.expectEqualStrings("", got.options);
 }

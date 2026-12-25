@@ -86,7 +86,7 @@ pub fn createNamespaceCommand(allocator: Allocator) !*commander.Command {
         .subcommand(
             commander.newBuilder(allocator)
                 .name("info")
-                .about("Show when a namespace was created; exits 1 if there is none")
+                .about("Show when a namespace was created; exits 9 if there is none")
                 .examples(&.{
                     "flo namespace info myapp",
                 })

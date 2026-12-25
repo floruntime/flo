@@ -31,6 +31,7 @@ const machine = @import("machine.zig");
 const hub_mod = @import("hub.zig");
 const waits_mod = @import("waits.zig");
 const mint_mod = @import("mint.zig");
+const would_deny = @import("would_deny.zig");
 
 const Request = proto.Request;
 const Result = persistence.Result;
@@ -40,6 +41,7 @@ const Changed = access_ops.Changed;
 /// What a create answers: `auth.key.create`'s is the same record.
 const Created = access_ops.op("auth.principal.create").response;
 const ListResponse = access_ops.op("auth.list").response;
+const WouldDenyResponse = access_ops.op("auth.would_deny").response;
 
 /// A client waiting for its change to reach every shard.
 pub const Reply = struct {
@@ -91,6 +93,8 @@ pub const AccessHandler = struct {
     mint: mint_mod.Mint = .{},
     /// What a list page is built in, kept between lists.
     list_buf: ?*ListBuf = null,
+    /// The same for the clients without a good key.
+    would_deny_buf: ?*[WouldDenyResponse.max_size]u8 = null,
 
     const ListBuf = struct {
         principals: [ListResponse.field_list[0].T.byte_bound.?]u8,
@@ -112,6 +116,7 @@ pub const AccessHandler = struct {
         self.waits.takeAll(hub, 0, Drop{});
         self.waits.deinit(gpa);
         if (self.list_buf) |b| gpa.destroy(b);
+        if (self.would_deny_buf) |b| gpa.destroy(b);
     }
 
     pub fn register(d: *dispatcher_mod.Dispatcher) void {
@@ -126,6 +131,7 @@ pub const AccessHandler = struct {
             .{ "auth.grant", proto.OpCode.auth_grant, runGrant },
             .{ "auth.ungrant", proto.OpCode.auth_ungrant, runUngrant },
             .{ "auth.list", proto.OpCode.auth_list, runList },
+            .{ "auth.would_deny", proto.OpCode.auth_would_deny, runWouldDeny },
         }) |o| {
             d.register(o[1], table_run.handler(o[0], AccessHandler, o[2]));
             d.setShardRoute(o[1], toShard0);
@@ -144,7 +150,7 @@ pub const AccessHandler = struct {
         self.mint.stoppedLeading();
     }
 
-    pub const Error = error{ OutOfMemory, NotReady, TooManyWaiting, LeaderUnknown, WritesStopped, TooManyProposals, Internal };
+    pub const Error = error{ OutOfMemory, NotReady, TooManyWaiting, LeaderUnknown, WritesStopped, TooManyProposals, Malformed, Internal };
 
     pub fn refusal(err: Error) Refused {
         return switch (err) {
@@ -154,6 +160,7 @@ pub const AccessHandler = struct {
             error.LeaderUnknown => refused(.unavailable, .leader_unknown, persistence.failureMessage(error.NotLeader, "")),
             error.WritesStopped => refused(.unavailable, .writes_stopped, persistence.failureMessage(error.WritesStopped, "")),
             error.TooManyProposals => refused(.overloaded, .too_many_proposals, persistence.failureMessage(error.Overloaded, "")),
+            error.Malformed => refused(.internal_error, .internal, "the stored keys are damaged on this node; restore its data from another node or a backup"),
             error.Internal => refused(.internal_error, .internal, "internal error: the request couldn't be run"),
         };
     }
@@ -210,7 +217,7 @@ pub const AccessHandler = struct {
     /// id comes from the allocator every principal's does.
     pub fn proposeInit(shard: *Shard, key_id: u64, sha256: []const u8) Error!persistence.ProposeResult {
         const self = &shard.access_handler;
-        const id = @max(machine.meta(rows(shard)).next_principal_id, self.next_principal_id);
+        const id = @max((try machine.meta(rows(shard))).next_principal_id, self.next_principal_id);
         const p = try propose(shard, ae.AuthInit, .access_auth_init, .{ .principal_id = id, .key_id = key_id, .sha256 = sha256 });
         self.next_principal_id = id + 1;
         return p;
@@ -236,10 +243,10 @@ pub const AccessHandler = struct {
         const self = &shard.access_handler;
         if (ns_machine.nameRefusal(req.key)) |why| return .{ .refused = refused(.bad_request, .malformed, why) };
         if (std.mem.eql(u8, req.key, machine.ADMIN_NAME)) return .{ .refused = refused(.bad_request, .reserved_key, "the name admin is kept for the first admin") };
-        if (machine.principalByName(read, req.key) != null) return rests(Created, shard, conn, req, refused(.conflict, .condition_failed, "a principal with this name exists"));
+        if (try machine.principalByName(read, req.key) != null) return rests(Created, shard, conn, req, refused(.conflict, .condition_failed, "a principal with this name exists"));
         var it = grants.iterator();
         while (it.next() catch return error.Internal) |g| if (machine.patternRefusal(g.pattern)) |why| return .{ .refused = refused(.bad_request, .malformed, why) };
-        const m = machine.meta(read);
+        const m = try machine.meta(read);
         if (m.principals >= machine.MAX_PRINCIPALS) return rests(Created, shard, conn, req, refused(.limit, .out_of_range, "the most principals exist"));
         const id = @max(m.next_principal_id, self.next_principal_id);
         const proposed = try propose(shard, ae.PrincipalCreate, .access_principal_create, .{ .principal_id = id, .name = req.key, .grants = grants });
@@ -253,15 +260,15 @@ pub const AccessHandler = struct {
         const read = try ready(shard);
         const self = &shard.access_handler;
         if (sha256.len != 32) return .{ .refused = refused(.bad_request, .malformed, "a key's hash is 32 bytes") };
-        const owner = machine.principalByName(read, req.key) orelse return rests(Created, shard, conn, req, NO_PRINCIPAL);
-        if (machine.keyByHash(read, sha256)) |id| switch (existing(read, id, owner)) {
+        const owner = try machine.principalByName(read, req.key) orelse return rests(Created, shard, conn, req, NO_PRINCIPAL);
+        if (try machine.keyByHash(read, sha256)) |id| switch (try existing(read, id, owner)) {
             .live => |index| {
                 self.hold(shard, conn, req.header.request_id, index, .addition, .{ .created = id });
                 return .wait;
             },
             .refused => |r| return rests(Created, shard, conn, req, r),
         };
-        const m = machine.meta(read);
+        const m = try machine.meta(read);
         if (m.keys >= machine.MAX_KEYS) return rests(Created, shard, conn, req, refused(.limit, .out_of_range, "4096 keys exist, revoked ones included; delete a revoked key to make room"));
         const id = @max(m.next_key_id, self.next_key_id);
         const proposed = try propose(shard, ae.KeyCreate, .access_key_create, .{ .key_id = id, .principal_id = owner, .sha256 = sha256 });
@@ -278,8 +285,8 @@ pub const AccessHandler = struct {
     /// What a create whose secret already is key `id`'s comes to, asked for
     /// principal `owner`. Another principal's key is told apart from none
     /// only by the conflict: nothing says whose it is.
-    fn existing(read: ReadView, id: u64, owner: u64) Existing {
-        const k = machine.key(read, id) orelse return .{ .refused = refused(.conflict, .condition_failed, machine.SECRET_TAKEN) };
+    fn existing(read: ReadView, id: u64, owner: u64) error{Malformed}!Existing {
+        const k = try machine.key(read, id) orelse return .{ .refused = refused(.conflict, .condition_failed, machine.SECRET_TAKEN) };
         if (k.principal_id != owner) return .{ .refused = refused(.conflict, .condition_failed, machine.SECRET_TAKEN) };
         if (k.revoked) return .{ .refused = refused(.conflict, .condition_failed, "that key was revoked") };
         return .{ .live = k.created_index };
@@ -295,13 +302,13 @@ pub const AccessHandler = struct {
     }
 
     fn runKeyRevoke(shard: *Shard, conn: *Connection, req: Request, id: u64) Error!Outcome(Changed) {
-        const k = machine.key(try ready(shard), id) orelse return rests(Changed, shard, conn, req, NO_KEY);
+        const k = try machine.key(try ready(shard), id) orelse return rests(Changed, shard, conn, req, NO_KEY);
         if (k.revoked) return again(shard, conn, req.header.request_id, machine.REVOKED_ALREADY);
         return change(shard, ae.KeyRevoke, .access_key_revoke, .{ .key_id = id, .principal_id = k.principal_id });
     }
 
     fn runKeyDelete(shard: *Shard, conn: *Connection, req: Request, id: u64) Error!Outcome(Changed) {
-        const k = machine.key(try ready(shard), id) orelse return rests(Changed, shard, conn, req, NO_KEY);
+        const k = try machine.key(try ready(shard), id) orelse return rests(Changed, shard, conn, req, NO_KEY);
         if (!k.revoked) return rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "only a revoked key is deleted; revoke it first"));
         return change(shard, ae.KeyDelete, .access_key_delete, .{ .key_id = id, .sha256 = k.sha256 });
     }
@@ -316,16 +323,16 @@ pub const AccessHandler = struct {
 
     fn enable(shard: *Shard, conn: *Connection, req: Request, enabled: bool) Error!Outcome(Changed) {
         const read = try ready(shard);
-        const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
-        const p = machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const id = try machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const p = try machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
         if (p.enabled == enabled) return if (enabled) rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "principal already enabled")) else again(shard, conn, req.header.request_id, machine.DISABLED_ALREADY);
         return change(shard, ae.Enable, .access_principal_enable, .{ .principal_id = id, .enabled = enabled });
     }
 
     fn runPrincipalDelete(shard: *Shard, conn: *Connection, req: Request) Error!Outcome(Changed) {
         const read = try ready(shard);
-        const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
-        const p = machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const id = try machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const p = try machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
         if (p.live_keys != 0) return rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "the principal has keys not revoked; revoke them first"));
         if (p.grants != 0) return rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "the principal holds grants; remove them first"));
         return change(shard, ae.PrincipalDelete, .access_principal_delete, .{ .principal_id = id, .name = req.key });
@@ -334,9 +341,9 @@ pub const AccessHandler = struct {
     fn runGrant(shard: *Shard, conn: *Connection, req: Request, role: ae.Role, pattern: []const u8) Error!Outcome(Changed) {
         const read = try ready(shard);
         if (machine.patternRefusal(pattern)) |why| return .{ .refused = refused(.bad_request, .malformed, why) };
-        const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
-        const p = machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
-        if (machine.grant(read, id, pattern)) |held| {
+        const id = try machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const p = try machine.principal(read, id) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        if (try machine.grant(read, id, pattern)) |held| {
             if (held.role == role) return rests(Changed, shard, conn, req, refused(.conflict, .condition_failed, "grant already held"));
         } else if (p.grants >= machine.MAX_GRANTS) return rests(Changed, shard, conn, req, refused(.limit, .out_of_range, "a principal holds at most 64 grants"));
         return change(shard, ae.GrantSet, .access_grant, .{ .principal_id = id, .role = role, .pattern = pattern });
@@ -344,11 +351,11 @@ pub const AccessHandler = struct {
 
     fn runUngrant(shard: *Shard, conn: *Connection, req: Request, pattern: []const u8) Error!Outcome(Changed) {
         const read = try ready(shard);
-        const id = machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
+        const id = try machine.principalByName(read, req.key) orelse return rests(Changed, shard, conn, req, NO_PRINCIPAL);
         // For the disk alone, though a shard may not have the table without
         // it yet: the fence moved as it went, so that shard refuses every key
         // rather than honor it.
-        if (machine.grant(read, id, pattern) == null) return rests(Changed, shard, conn, req, refused(.not_found, .not_found, machine.NO_GRANT));
+        if (try machine.grant(read, id, pattern) == null) return rests(Changed, shard, conn, req, refused(.not_found, .not_found, machine.NO_GRANT));
         return change(shard, ae.Ungrant, .access_ungrant, .{ .principal_id = id, .pattern = pattern });
     }
 
@@ -390,7 +397,12 @@ pub const AccessHandler = struct {
         if (result.body().len == 0) return refusedAtApply(shard, conn, request_id, result.index, .{ .status = r.status, .refusal = r.refusal });
         var ids = result.reader();
         const id = ids.int(u64).?;
-        switch (existing(rows(shard), id, ids.int(u64).?)) {
+        // A key's row it can't read rests on nothing to wait for.
+        const found = existing(rows(shard), id, ids.int(u64).?) catch |err| {
+            const why = refusal(err);
+            return shard.sendRefusal(conn, request_id, why.status, why.refusal);
+        };
+        switch (found) {
             .live => |index| shard.access_handler.hold(shard, conn, request_id, index, .addition, .{ .created = id }),
             .refused => |why| refusedAtApply(shard, conn, request_id, result.index, why),
         }
@@ -528,6 +540,25 @@ pub const AccessHandler = struct {
         return .{ .answer = try page(rows(shard), buf, limit, principal_cursor orelse 0, key_cursor orelse 0) };
     }
 
+    fn runWouldDeny(shard: *Shard, _: *Connection, _: Request) Error!Outcome(WouldDenyResponse) {
+        const self = &shard.access_handler;
+        const buf = self.would_deny_buf orelse blk: {
+            const b = try shard.allocator.create([WouldDenyResponse.max_size]u8);
+            self.would_deny_buf = b;
+            break :blk b;
+        };
+        const m = try would_deny.Merged.of(shard.allocator, shard.access_hub.?.would_deny);
+        defer m.deinit(shard.allocator);
+        const now = Shard.nowMs();
+        var clients = WouldDenyResponse.field_list[0].T.Builder.init(buf);
+        var other = m.other;
+        for (m.rows) |*r| {
+            const row: access_ops.WouldDenyInfo.Value = .{ .address = std.mem.bigToNative(u32, r.address), .why = r.why, .key_id = r.key_id, .count = r.count, .ago_ms = now -| r.last_ms, .op = r.op, .namespace = r.namespace() };
+            if (!(clients.add(row) catch return error.Internal)) other += r.count;
+        }
+        return .{ .answer = .{ .clients = clients.value(), .other = other } };
+    }
+
     /// The principals past `principal_cursor` and the keys past `key_cursor`
     /// in id order, at most `limit` of each. No id is 0 or past the last a
     /// cursor can name, so a cursor of the largest id lists none.
@@ -540,13 +571,13 @@ pub const AccessHandler = struct {
         var principals_next: ?u64 = null;
         var last: u64 = 0;
         var pit = read.rangeAfter(machine.PrincipalFam, "\x00", machine.idKey(&kb, principal_cursor));
-        while (pit.next() catch return error.Internal) |item| {
+        while (try pit.next()) |item| {
             const p = item.value.v;
-            const id = std.mem.readInt(u64, item.key[1..9], .big);
+            const id = try machine.rowId(item.key);
             var grants = access_ops.Grants.Builder.init(&buf.grants);
             var gb: [9]u8 = undefined;
             var git = read.range(machine.GrantFam, machine.grantPrefix(&gb, id));
-            while (git.next() catch return error.Internal) |g| {
+            while (try git.next()) |g| {
                 if (!(grants.add(.{ .role = g.value.v.role, .pattern = g.key[9..] }) catch return error.Internal)) return error.Internal;
             }
             if (principals.count == limit or !(principals.add(.{ .id = id, .name = p.name, .enabled = p.enabled, .grants = grants.value(), .live_keys = p.live_keys }) catch return error.Internal)) {
@@ -560,9 +591,9 @@ pub const AccessHandler = struct {
         var keys_next: ?u64 = null;
         last = 0;
         var kit = read.rangeAfter(machine.KeyFam, "\x00", machine.idKey(&kb, key_cursor));
-        while (kit.next() catch return error.Internal) |item| {
+        while (try kit.next()) |item| {
             const k = item.value.v;
-            const id = std.mem.readInt(u64, item.key[1..9], .big);
+            const id = try machine.rowId(item.key);
             if (keys.count == limit or !(keys.add(.{ .id = id, .principal_id = k.principal_id, .revoked = k.revoked }) catch return error.Internal)) {
                 keys_next = last;
                 break;

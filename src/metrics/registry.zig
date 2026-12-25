@@ -10,6 +10,7 @@ const StartHeldBy = @import("../workflow/start_rate.zig").By;
 /// Why a trigger waits to read its events again.
 pub const TriggerHeldBy = enum { memory, other };
 const MAX_SHARDS = @import("../config/server.zig").MAX_SHARDS;
+const WouldDeny = @import("../access/would_deny.zig").Why;
 /// The lateness edges `flo_ts_late_points_total` labels, fixed: a shard's
 /// late points are summed over its fields, never one series per field.
 const TS_LATE_EDGES = @import("../ts/machine.zig").LATE_EDGE_NAMES;
@@ -1141,6 +1142,10 @@ pub const ShardMetrics = struct {
     /// as float seconds.
     read_blocked_ms_total: Atomic(u64) = Atomic(u64).init(0),
 
+    /// Requests a node asking for keys would refuse, by why.
+    would_deny: [WOULD_DENY.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
+    const WOULD_DENY = @typeInfo(WouldDeny).@"enum".field_names;
+
     /// Labels for `connections_paused`: the shard's wait reasons, in order,
     /// then paused for unsent answers, throttled for their refusals, and
     /// resting after one for want of room.
@@ -1261,6 +1266,10 @@ pub const ShardMetrics = struct {
         for (counts, &self.connections_paused) |n, *g| g.store(n, .monotonic);
     }
 
+    pub fn recordWouldDeny(self: *ShardMetrics, why: WouldDeny) void {
+        _ = self.would_deny[@backingInt(why) - 1].fetchAdd(1, .monotonic);
+    }
+
     pub const RemovalOutcome = enum(u2) { counted, duplicate, ignored, conflict };
 
     pub fn recordRemovalNotice(self: *ShardMetrics, outcome: RemovalOutcome) void {
@@ -1336,6 +1345,7 @@ pub const ShardMetrics = struct {
         vouched_config_index: u64,
         oldest_cross_shard_wait_s: u64,
         connections_paused: [PAUSE_REASONS.len]u64,
+        would_deny: [WOULD_DENY.len]u64,
         stamp_skew_ms: i64,
         silent_loss: [silent_loss.PATH_COUNT]u64,
         duplicate_index: u64,
@@ -1523,6 +1533,11 @@ pub const ShardMetrics = struct {
             .connections_paused = blk: {
                 var out: [PAUSE_REASONS.len]u64 = undefined;
                 for (&out, &self.connections_paused) |*o, *g| o.* = g.load(.monotonic);
+                break :blk out;
+            },
+            .would_deny = blk: {
+                var out: [WOULD_DENY.len]u64 = undefined;
+                for (&out, &self.would_deny) |*o, *c| o.* = c.load(.monotonic);
                 break :blk out;
             },
         };
@@ -2539,6 +2554,9 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_kv_txns_reaped_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.kv_txns_reaped });
     inline for (ShardMetrics.PAUSE_REASONS, 0..) |reason, i| {
         try writer.print("flo_shard_connections_paused{{shard_id=\"{d}\",reason=\"" ++ reason ++ "\"}} {d}\n", .{ snap.shard_id, snap.connections_paused[i] });
+    }
+    inline for (ShardMetrics.WOULD_DENY, 0..) |why, i| {
+        try writer.print("flo_auth_would_deny_total{{shard_id=\"{d}\",reason=\"" ++ why ++ "\"}} {d}\n", .{ snap.shard_id, snap.would_deny[i] });
     }
 }
 

@@ -335,3 +335,90 @@ test "e2e/auth: another user who can reach the admin socket is closed without an
     try testing.expectEqual(@as(u8, OtherUser.CLOSED), try OtherUser.ask(65534, path));
     try testing.expect(try ctx.serverLogsContain("closed a connection from user 65534"));
 }
+
+/// Runs `args` against the server's client port as a user whose home is
+/// `home`, with `api_key` in FLO_API_KEY when there is one.
+fn asUser(ctx: *TestContext, code: u8, home: []const u8, api_key: ?[]const u8, args: []const []const u8) !stdx.testing.CommandResult {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    if (api_key) |k| try env.put("FLO_API_KEY", k);
+    var port_buf: [8]u8 = undefined;
+    var all: [12][]const u8 = undefined;
+    @memcpy(all[0..args.len], args);
+    all[args.len] = "--port";
+    all[args.len + 1] = try std.fmt.bufPrint(&port_buf, "{d}", .{ctx.getPort()});
+    var r = try ctx.cli.runRawIn(all[0 .. args.len + 2], &env, null);
+    errdefer r.deinit();
+    if (r.exit_code != code) std.debug.print("{s} {s}: exit {d}: {s}{s}\n", .{ args[0], args[1], r.exit_code, r.stdout, r.stderr });
+    try testing.expectEqual(code, r.exit_code);
+    return r;
+}
+
+test "e2e/auth: a client without a key is listed and still served; logged in, it is listed no more; a revoked key can't log in" {
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    defer ctx.deinit();
+    const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
+    defer testing.allocator.free(home);
+    try stdx.fs.makePath(home);
+    try ok(ctx, &.{ "auth", "principal", "create", "ci", "writer:*" });
+    var made = try runs(ctx, 0, &.{ "auth", "key", "create", "ci" });
+    defer made.deinit();
+    const key = made.stdoutTrimmed();
+    var idb: [24]u8 = undefined;
+    const id = try std.fmt.bufPrint(&idb, "{d}", .{try std.fmt.parseInt(u64, key["flo_key_".len..][0..16], 16)});
+
+    for ([_][]const u8{ "a", "b", "c" }) |k| {
+        var r = try asUser(ctx, 0, home, null, &.{ "kv", "set", k, "v" });
+        r.deinit();
+    }
+    const Row = struct {
+        /// The requests counted from this host for `why`.
+        fn count(c: *TestContext, why: []const u8) !u64 {
+            var l = try runs(c, 0, &.{ "auth", "would-deny", "-o", "raw" });
+            defer l.deinit();
+            var buf: [64]u8 = undefined;
+            const start = try std.fmt.bufPrint(&buf, "127.0.0.1\t{s}\t", .{why});
+            var lines = std.mem.tokenizeScalar(u8, l.stdout, '\n');
+            while (lines.next()) |line| if (std.mem.startsWith(u8, line, start)) {
+                var fields = std.mem.splitScalar(u8, line[start.len..], '\t');
+                _ = fields.next();
+                return std.fmt.parseInt(u64, fields.next().?, 10);
+            };
+            return 0;
+        }
+    };
+    const without = try Row.count(ctx, "no_key");
+    try testing.expect(without >= 3);
+
+    const file = try std.fs.path.join(testing.allocator, &.{ home, "key" });
+    defer testing.allocator.free(file);
+    {
+        const f = try stdx.fs.createFile(file, .{});
+        defer stdx.fs.closeFile(f);
+        try stdx.fs.writeAll(f, key);
+    }
+    var login = try asUser(ctx, 0, home, null, &.{ "auth", "login", "--key-file", file });
+    defer login.deinit();
+    try testing.expect(std.mem.indexOf(u8, login.stdout, " as ci with key ") != null);
+    for ([_][]const u8{ login.stdout, login.stderr }) |said| try testing.expect(std.mem.indexOf(u8, said, "flo_key_") == null);
+    for ([_][]const u8{ "a", "b", "c" }) |k| {
+        var r = try asUser(ctx, 0, home, null, &.{ "kv", "get", k });
+        r.deinit();
+    }
+    try testing.expectEqual(without, try Row.count(ctx, "no_key"));
+
+    try ok(ctx, &.{ "auth", "key", "revoke", id });
+    var again = try asUser(ctx, 7, home, null, &.{ "auth", "login", "--key-file", file });
+    defer again.deinit();
+    try testing.expect(again.stderrContains("isn't accepted by this server"));
+    // Trying to log in with it is a use of it too.
+    try testing.expectEqual(@as(u64, 1), try Row.count(ctx, "revoked"));
+    var served = try asUser(ctx, 0, home, key, &.{ "kv", "get", "a" });
+    served.deinit();
+    try testing.expectEqual(@as(u64, 2), try Row.count(ctx, "revoked"));
+    var typo = try asUser(ctx, 2, home, "flo_key_12", &.{ "kv", "get", "a" });
+    defer typo.deinit();
+    try testing.expect(typo.stderrContains("nothing was sent"));
+    try testing.expect(std.mem.indexOf(u8, typo.stderr, "flo_key_") == null);
+}

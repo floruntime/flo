@@ -381,7 +381,7 @@ const sections = [_]Section{
 /// Sections and keys that are refused with a reason rather than the list of
 /// what is valid: they were removed, or nothing reads them yet.
 const removed = [_]struct { name: []const u8, why: []const u8 }{
-    .{ .name = "auth", .why = "[auth] was removed: clients aren't authenticated yet. Remove the section, and keep the client port on a private interface." },
+    .{ .name = "auth", .why = "[auth] was removed: keys and grants are managed with `flo auth`, and no request needs a key yet. Remove the section, and keep the client port on a private interface." },
     .{ .name = "websocket", .why = "[websocket] was removed along with the WebSocket endpoint. Remove the section." },
     .{ .name = "background_tasks", .why = "[background_tasks] was removed: namespace delete is refused, so there is no deletion task to tune. Remove the section." },
     .{ .name = "kv.expose_internal_keys", .why = "[kv] expose_internal_keys was never read: internal keys stay hidden. Remove the line." },

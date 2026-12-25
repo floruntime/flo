@@ -58,7 +58,9 @@ pub const RingBuffer = struct {
         };
     }
 
+    /// Wiped, as every buffer this frees is: a client's key comes through.
     pub fn deinit(self: *RingBuffer) void {
+        std.crypto.secureZero(u8, self.buf);
         self.allocator.free(self.buf);
     }
 
@@ -85,6 +87,16 @@ pub const RingBuffer = struct {
     /// Consume `n` bytes from the read side.
     pub fn consume(self: *RingBuffer, n: usize) void {
         const actual = @min(n, self.readable());
+        self.read_pos += actual;
+    }
+
+    /// `consume`, leaving none of the bytes behind.
+    pub fn consumeWiped(self: *RingBuffer, n: usize) void {
+        const actual = @min(n, self.readable());
+        const start = self.read_pos & (self.buf.len - 1);
+        const first_len = @min(actual, self.buf.len - start);
+        std.crypto.secureZero(u8, self.buf[start..][0..first_len]);
+        std.crypto.secureZero(u8, self.buf[0 .. actual - first_len]);
         self.read_pos += actual;
     }
 
@@ -150,6 +162,7 @@ pub const RingBuffer = struct {
         std.debug.assert(new_cap >= self.readable() and new_cap & (new_cap - 1) == 0);
         const fresh = try self.allocator.alloc(u8, new_cap);
         const held = self.read(fresh[0..self.readable()]);
+        std.crypto.secureZero(u8, self.buf);
         self.allocator.free(self.buf);
         self.buf = fresh;
         self.read_pos = 0;
@@ -306,12 +319,19 @@ pub const Connection = struct {
     closing: bool = false,
     /// Who sent this connection's requests; see `run.authorize`.
     principal: @import("run.zig").Principal = .anonymous,
+    /// The key this client sent, as its id and its secret's hash, whether
+    /// or not it was good: each request is judged by it anew, so one sent
+    /// while the node couldn't judge it yet needs no second send.
+    claimed: ?@import("../access/key_text.zig").Known = null,
     /// Accepted on the node's admin socket.
     admin: bool = false,
     /// The IPv4 address (network order) this connection holds a slot under
     /// in the acceptor's per-address counts, given back when it closes; 0
     /// when it holds none.
     peer: u32 = 0,
+    /// `clientAddress`, where `peer` holds none.
+    address: u32 = 0,
+    address_asked: bool = false,
 
     /// The client's requests are not read or run while its unsent answers
     /// pile up; resumed once they drain, or once it has read nothing for a
@@ -568,8 +588,21 @@ pub const Connection = struct {
     }
 
     pub fn deinit(self: *Connection) void {
+        if (self.claimed) |*k| std.crypto.secureZero(u8, std.mem.asBytes(k));
         self.read_buf.deinit();
         self.write_buf.deinit();
+    }
+
+    /// The client's IPv4 address, network order, or 0 where the system
+    /// doesn't say. Asked of it once.
+    pub fn clientAddress(self: *Connection) u32 {
+        if (self.peer != 0) return self.peer;
+        if (self.address_asked) return self.address;
+        self.address_asked = true;
+        var addr: std.posix.sockaddr.in = undefined;
+        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+        if (self.fd >= 0 and std.c.getpeername(self.fd, @ptrCast(&addr), &len) == 0 and addr.family == std.posix.AF.INET) self.address = addr.addr;
+        return self.address;
     }
 
     /// Detect protocol from the read buffer contents.

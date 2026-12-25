@@ -23,7 +23,7 @@ fn refusedAtOnce(ctx: *stdx.testing.TestContext, args: []const []const u8) !void
     var r = try ctx.cli.run(args);
     defer r.deinit();
     const took = time.monotonicMs() - t0;
-    if (r.exit_code != 1 or !r.stderrContains("[no_namespace/") or took >= AT_ONCE_MS) {
+    if (r.exit_code != 9 or !r.stderrContains("[no_namespace/") or took >= AT_ONCE_MS) {
         std.debug.print("{s} {s}: exit {d} after {d} ms\n  stdout: {s}\n  stderr: {s}\n", .{ args[0], args[1], r.exit_code, took, r.stdout, r.stderr });
         return error.NotRefusedAtOnce;
     }
@@ -34,7 +34,7 @@ fn neverCreated(ctx: *stdx.testing.TestContext) !void {
     try refusedAtOnce(ctx, &.{ "queue", "dequeue", "jobs", "--block", BLOCK_MS, "-n", "never-made" });
     var read = try ctx.cli.run(&.{ "stream", "group", "read", "events", "--group", "g", "--consumer", "c1", "-n", "never-made" });
     defer read.deinit();
-    try testing.expectEqual(1, read.exit_code);
+    try testing.expectEqual(9, read.exit_code);
     try testing.expectEqualStrings("Error: namespace not found [no_namespace/not_found]", std.mem.trim(u8, read.stderr, " \r\n"));
     // Refusing the wait made nothing.
     var listed = try ctx.cli.run(&.{ "namespace", "list", "-o", "json" });

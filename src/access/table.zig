@@ -14,6 +14,7 @@
 //! index into a copy, so nothing can outlive the copy it came from.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const view_mod = @import("../contract/view.zig");
 const access_entries = @import("../protocol/access_entries.zig");
 const machine = @import("machine.zig");
@@ -35,6 +36,8 @@ pub const Key = struct {
 
 pub const Principal = struct {
     id: u64,
+    /// Told to the holder of a key just accepted, and to nobody else.
+    name: []const u8,
     enabled: bool,
     grants_start: u32,
     grants_len: u32,
@@ -123,22 +126,43 @@ pub const Copy = struct {
         return best;
     }
 
-    /// Who a presented key is, judged against this copy alone.
+    /// Who a presented key is, judged against this copy alone. Every answer
+    /// costs the same: the row is found, the secret compared and the
+    /// principal looked up before any is given, so its timing doesn't say
+    /// whether an id exists or why a key isn't accepted.
     pub fn authenticate(c: *const Copy, key_id: u64, sha256: *const [32]u8) Authentication {
+        const found = c.key(key_id);
+        const k = found orelse NO_KEY;
+        const same_secret = std.crypto.timing_safe.eql([32]u8, k.sha256, sha256.*);
+        const p = c.principal(k.principal_id);
+        // Unused on some of the paths below: kept from being skipped there.
+        std.mem.doNotOptimizeAway(same_secret);
+        std.mem.doNotOptimizeAway(&p);
+        if (builtin.is_test) {
+            work_done.compared += 1;
+            work_done.looked_up += 1;
+        }
         // An id made off the server isn't the counter's, so its horizon
         // says nothing of one: it is looked up.
         const off_server = machine.offServer(key_id);
         if (!off_server and key_id >= c.next_key_id) return .not_visible;
-        const k = c.key(key_id) orelse return if (off_server and c.admin_key_id == 0) .not_visible else .unknown_key;
-        // A wrong secret answers as an unknown key does: no oracle on which
-        // ids exist below the horizon beyond what `unknown_key` gives.
-        if (!std.crypto.timing_safe.eql([32]u8, k.sha256, sha256.*)) return .unknown_key;
+        if (found == null) return if (off_server and c.admin_key_id == 0) .not_visible else .unknown_key;
+        // Told apart for the operator only: a client gets one answer for
+        // these and for an unknown key.
+        if (!same_secret) return .unknown_key;
         if (k.revoked) return .revoked;
-        const p = c.principal(k.principal_id) orelse return .unknown_key;
-        if (!p.enabled) return .disabled;
+        const holder = p orelse return .unknown_key;
+        if (!holder.enabled) return .disabled;
         return .{ .ok = k.principal_id };
     }
 };
+
+/// What an id with no row is compared against. Never accepted, whatever is
+/// sent: the missing row is what answers.
+const NO_KEY: Key = .{ .id = 0, .principal_id = 0, .sha256 = @splat(0), .revoked = false };
+
+/// Tests only: how often `authenticate` did each half of its work.
+threadlocal var work_done: struct { compared: u32 = 0, looked_up: u32 = 0 } = .{};
 
 pub const Authentication = union(enum) {
     ok: u64,
@@ -176,7 +200,7 @@ pub fn build(gpa: Allocator, read: ReadView, prev: ?*const Copy, stamp: Stamp) B
     errdefer arena.deinit();
     const a = arena.allocator();
     const wm = stamp.watermark;
-    const m = machine.meta(read);
+    const m = try machine.meta(read);
     var oldest: u64 = 0;
     const noteHeld = struct {
         fn f(o: *u64, index: u64) void {
@@ -194,7 +218,8 @@ pub fn build(gpa: Allocator, read: ReadView, prev: ?*const Copy, stamp: Stamp) B
         var it = read.range(machine.KeyFam, "\x00");
         while (try it.next()) |item| {
             const v = item.value.v;
-            const id = std.mem.readInt(u64, item.key[1..9], .big);
+            const id = try machine.rowId(item.key);
+            if (v.sha256.len != 32) return error.Malformed;
             if (v.created_index > wm) {
                 noteHeld(&oldest, v.created_index);
                 const was = if (prev) |p| p.key(id) else null;
@@ -221,7 +246,7 @@ pub fn build(gpa: Allocator, read: ReadView, prev: ?*const Copy, stamp: Stamp) B
         var it = read.range(machine.PrincipalFam, "\x00");
         while (try it.next()) |item| {
             const v = item.value.v;
-            const id = std.mem.readInt(u64, item.key[1..9], .big);
+            const id = try machine.rowId(item.key);
             const was = if (prev) |p| p.principal(id) else null;
             if (v.created_index > wm) noteHeld(&oldest, v.created_index);
             if (v.created_index > wm and was == null) continue;
@@ -236,6 +261,7 @@ pub fn build(gpa: Allocator, read: ReadView, prev: ?*const Copy, stamp: Stamp) B
             var git = read.range(machine.GrantFam, machine.grantPrefix(&pb, id));
             while (try git.next()) |g| {
                 const pattern = g.key[9..];
+                if (pattern.len > MAX_PATTERN) return error.Malformed;
                 var role: ?Role = g.value.v.role;
                 if (g.value.v.set_index > wm) {
                     noteHeld(&oldest, g.value.v.set_index);
@@ -246,7 +272,7 @@ pub fn build(gpa: Allocator, read: ReadView, prev: ?*const Copy, stamp: Stamp) B
                 @memcpy(gr.pattern[0..pattern.len], pattern);
                 try grants.append(a, gr);
             }
-            try principals.append(a, .{ .id = id, .enabled = enabled, .grants_start = start, .grants_len = @as(u32, @intCast(grants.items.len)) - start });
+            try principals.append(a, .{ .id = id, .name = try a.dupe(u8, v.name), .enabled = enabled, .grants_start = start, .grants_len = @as(u32, @intCast(grants.items.len)) - start });
         }
     }
 
@@ -610,6 +636,53 @@ test "access table: every read of a shared copy takes it const, so no read can r
     }
 }
 
+test "access table: every answer to a key is given after the same work, whatever the key" {
+    const sha: [32]u8 = @splat(7);
+    const wrong: [32]u8 = @splat(8);
+    const zero: [32]u8 = @splat(0);
+    var c: Copy = .{
+        .arena = .init(testing.allocator),
+        .stamp = .{ .build_seq = 1, .removed_through = 0, .watermark = 1 },
+        .next_key_id = 10,
+        .admin_key_id = 0,
+        .keys = &.{
+            .{ .id = 1, .principal_id = 1, .sha256 = sha, .revoked = false },
+            .{ .id = 2, .principal_id = 1, .sha256 = sha, .revoked = true },
+            .{ .id = 3, .principal_id = 2, .sha256 = sha, .revoked = false },
+            .{ .id = 4, .principal_id = 9, .sha256 = sha, .revoked = false },
+        },
+        .principals = &.{
+            .{ .id = 1, .name = "", .enabled = true, .grants_start = 0, .grants_len = 0 },
+            .{ .id = 2, .name = "", .enabled = false, .grants_start = 0, .grants_len = 0 },
+        },
+        .grants = &.{},
+        .oldest_unflushed = 0,
+    };
+    const Case = struct { u64, *const [32]u8, Authentication };
+    for ([_]Case{
+        .{ 1, &sha, .{ .ok = 1 } },
+        .{ 1, &wrong, .unknown_key },
+        .{ 2, &sha, .revoked },
+        .{ 2, &wrong, .unknown_key },
+        .{ 3, &sha, .disabled },
+        // Its principal has no row.
+        .{ 4, &sha, .unknown_key },
+        .{ 5, &sha, .unknown_key },
+        // The very value an id with no row is compared against.
+        .{ 5, &zero, .unknown_key },
+        .{ 0, &zero, .unknown_key },
+        .{ 10, &sha, .not_visible },
+        .{ 10, &zero, .not_visible },
+        .{ machine.OFF_SERVER_FIRST, &sha, .not_visible },
+    }) |case| {
+        const id, const secret, const want = case;
+        work_done = .{};
+        try testing.expectEqual(want, c.authenticate(id, secret));
+        try testing.expectEqual(@as(u32, 1), work_done.compared);
+        try testing.expectEqual(@as(u32, 1), work_done.looked_up);
+    }
+}
+
 test "access table: an id made off the server is looked up past the counter's horizon: not visible until keys are initialized, then unknown unless it is the admin's key with its secret" {
     var f = Fixture.init(0);
     defer f.deinit();
@@ -644,4 +717,34 @@ test "access table: an id made off the server is looked up past the counter's ho
     defer gone.destroy(testing.allocator);
     try testing.expectEqual(@as(u64, off), gone.admin_key_id);
     try testing.expectEqual(Authentication.unknown_key, gone.authenticate(off, &sha));
+}
+
+test "access table: a damaged row of any kind a build reads is an error, not a panic, and no copy comes of it" {
+    for ([_]u16{ machine.KeyFam.ID, machine.PrincipalFam.ID, machine.GrantFam.ID, machine.MetaFam.ID }) |fam| {
+        var f = Fixture.init(0);
+        defer f.deinit();
+        _ = try f.principalCreate(1, 1, "ci", &.{.{ .role = .reader, .pattern = "*" }});
+        _ = try f.keyCreate(2, 10, 1);
+        try Fixture.damage(&f.store, fam);
+        try testing.expectError(error.Malformed, build(testing.allocator, f.read(), null, stampAt(1, 2)));
+    }
+    // One that decodes, with a hash too short to be one.
+    var f = Fixture.init(0);
+    defer f.deinit();
+    _ = try f.principalCreate(1, 1, "ci", &.{});
+    _ = try f.keyCreate(2, 10, 1);
+    var buf: [machine.KeyRow.max_size]u8 = undefined;
+    const row = try machine.KeyRow.encodeInto(&buf, .{ .principal_id = 1, .sha256 = "short", .revoked = false, .created_index = 2 });
+    var it = f.store.range(machine.KeyFam.ID, "\x00");
+    const node = f.store.find(machine.KeyFam.ID, it.next().?.key()).?;
+    f.store.replace(machine.KeyFam.ID, node, try f.store.allocator.dupe(u8, row));
+    try testing.expectError(error.Malformed, build(testing.allocator, f.read(), null, stampAt(1, 2)));
+    for ([_]u16{ machine.KeyFam.ID, machine.PrincipalFam.ID }) |fam| {
+        var g = Fixture.init(0);
+        defer g.deinit();
+        _ = try g.principalCreate(1, 1, "ci", &.{});
+        _ = try g.keyCreate(2, 10, 1);
+        try Fixture.shortKey(&g.store, fam);
+        try testing.expectError(error.Malformed, build(testing.allocator, g.read(), null, stampAt(1, 2)));
+    }
 }

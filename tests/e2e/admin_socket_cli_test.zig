@@ -330,7 +330,7 @@ test "e2e/admin_socket_cli: the namespace catalog and the cluster's commands are
     // Nothing was created; the socket still answers.
     var late = try ctx.cli.run(&.{ "namespace", "info", "late" });
     defer late.deinit();
-    try testing.expectEqual(@as(u8, 1), late.exit_code);
+    try testing.expectEqual(@as(u8, 9), late.exit_code);
     var list = try ctx.cli.run(&.{ "namespace", "list" });
     defer list.deinit();
     try testing.expectEqual(@as(u8, 0), list.exit_code);

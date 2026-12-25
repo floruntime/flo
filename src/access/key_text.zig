@@ -21,7 +21,7 @@ pub const Known = struct {
     sha256: [32]u8,
 
     pub fn eql(a: Known, b: Known) bool {
-        return a.id == b.id and std.mem.eql(u8, &a.sha256, &b.sha256);
+        return a.id == b.id and std.crypto.timing_safe.eql([32]u8, a.sha256, b.sha256);
     }
 };
 

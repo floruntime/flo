@@ -1,4 +1,4 @@
-//! How a command ends. Every failure is one of seven outcomes, each with its
+//! How a command ends. Every failure is one of ten outcomes, each with its
 //! own exit code, so a script can tell "absent" from "fix your command" from
 //! "refused" from "retry" from "can't reach" from "wait":
 //!
@@ -6,7 +6,9 @@
 //!   4 retryable · 5 transport
 //!   (or a cut-off answer, or the CLI out of memory) · 6 pending (the write
 //!   committed, not applied: it applies on resume, or a repair skips it, as
-//!   the message says; never resend it unchanged) · 78 the data directory
+//!   the message says; never resend it unchanged) · 7 no key, or one that
+//!   isn't accepted · 8 a key without the role the command needs · 9 no such
+//!   namespace, or none the key may act on · 78 the data directory
 //!   can't be used (another format, or not Flo's): sysexits' EX_CONFIG, so a
 //!   service manager told to can stop restarting a server that never starts
 //!
@@ -17,6 +19,7 @@ const std = @import("std");
 const commander = @import("commander/mod.zig");
 const base = @import("client/base.zig");
 const proto = @import("../protocol/proto.zig");
+const client_key = @import("client_key.zig");
 
 const Context = commander.Context;
 const Error = commander.Error;
@@ -41,6 +44,9 @@ pub fn exitCode(result: Error!void) u8 {
         error.Refused => 3,
         error.Retryable => 4,
         error.Pending => 6,
+        error.KeyRefused => 7,
+        error.Forbidden => 8,
+        error.NoNamespace => 9,
         error.Unusable => 78,
         // The CLI couldn't finish for a reason outside the command and the
         // server's answer, like a lost connection.
@@ -52,9 +58,11 @@ pub fn exitCode(result: Error!void) u8 {
 /// The outcome a response status stands for.
 pub fn ofStatus(status: proto.StatusCode) Error {
     return switch (status) {
-        .not_found, .no_namespace => error.NotFound,
+        .not_found => error.NotFound,
+        .no_namespace => error.NoNamespace,
         .overloaded, .rate_limited, .unavailable => error.Retryable,
         .outcome_pending => error.Pending,
+        .forbidden => error.Forbidden,
         .ok,
         .error_generic,
         .bad_request,
@@ -96,11 +104,18 @@ pub fn refusal(ctx: *Context, status: proto.StatusCode, reason: proto.Reason, me
     // A halted shard refuses every write until an operator repairs it:
     // retrying never helps.
     if (status == .unavailable and reason == .shard_halted) return error.Refused;
+    if (reason == .no_key or reason == .bad_key) return error.KeyRefused;
     return ofStatus(status);
 }
 
 /// Connecting to `endpoint` failed.
 pub fn connectFailed(ctx: *Context, err: anyerror, endpoint: []const u8) Error {
+    switch (err) {
+        error.KeyOffLoopback => return localRefusal(ctx, "nothing was sent to {s}: the connection isn't encrypted, so your key would cross the network in clear. If only trusted hosts can reach that network, set " ++ client_key.TRUST_VAR ++ "=trusted-network", .{endpoint}),
+        error.KeyMalformed => return usage(ctx, client_key.KEY_VAR ++ " is not a Flo key; nothing was sent", .{}),
+        error.CredentialsUnusable => return localRefusal(ctx, "nothing was sent: the file of saved keys, " ++ client_key.PATH ++ ", {s}. Fix it (chmod 600, owned by you) or delete it and log in again", .{client_key.unusable}),
+        else => {},
+    }
     if (isLocal(err)) {
         ctx.printErr("Error: {s} is not an endpoint (host:port): {s}\n", .{ endpoint, @errorName(err) });
         return error.Usage;
@@ -385,16 +400,20 @@ fn statusName(status: proto.StatusCode) []const u8 {
 
 test "outcome: each status has its exit code" {
     try std.testing.expectEqual(@as(u8, 1), exitCode(ofStatus(.not_found)));
-    try std.testing.expectEqual(@as(u8, 1), exitCode(ofStatus(.no_namespace)));
+    try std.testing.expectEqual(@as(u8, 9), exitCode(ofStatus(.no_namespace)));
     inline for (.{ .bad_request, .conflict, .unauthorized, .group_locked, .internal_error, .error_generic, .limit }) |s|
         try std.testing.expectEqual(@as(u8, 3), exitCode(ofStatus(s)));
     inline for (.{ .overloaded, .rate_limited, .unavailable }) |s|
         try std.testing.expectEqual(@as(u8, 4), exitCode(ofStatus(s)));
     try std.testing.expectEqual(@as(u8, 3), exitCode(ofStatus(@fromBackingInt(@intCast(200)))));
     try std.testing.expectEqual(@as(u8, 6), exitCode(ofStatus(.outcome_pending)));
+    try std.testing.expectEqual(@as(u8, 8), exitCode(ofStatus(.forbidden)));
     // A halted shard's refusal is final; its pending write still waits.
     var q = try QuietContext.init(std.testing.allocator);
     defer q.deinit();
+    inline for (.{ .no_key, .bad_key }) |why|
+        try std.testing.expectEqual(@as(u8, 7), exitCode(refusal(&q.ctx, .unauthorized, why, "", "", .{})));
+    try std.testing.expectEqual(@as(u8, 3), exitCode(refusal(&q.ctx, .unauthorized, .admin_only, "", "", .{})));
     try std.testing.expectEqual(@as(u8, 3), exitCode(refusal(&q.ctx, .unavailable, .shard_halted, "halted", "", .{})));
     try std.testing.expectEqual(@as(u8, 6), exitCode(refusal(&q.ctx, .outcome_pending, .shard_halted, "halted", "", .{})));
     try std.testing.expectEqual(@as(u8, 0), exitCode({}));
@@ -488,6 +507,8 @@ fn declaresFn(line: []const u8) bool {
 fn isFailurePrint(args: []const u8) bool {
     const t = std.mem.trimStart(u8, args, " \t\r\n");
     if (t.len == 0 or t[0] != '"') return true;
+    // Asking for a key at the terminal, and the line end nobody saw typed.
+    for ([_][]const u8{ "\"Key: \"", "\"\\n\"" }) |whole| if (std.mem.startsWith(u8, t, whole)) return false;
     // Report lines (validate's ERR/WARN) are decided by the summary after them.
     for ([_][]const u8{ "[verbose]", "Warning", "Note", "Hint", "Tip", "  ", "ERR", "WARN" }) |p| {
         if (std.mem.startsWith(u8, t[1..], p)) return false;
@@ -638,6 +659,9 @@ test "outcome: the lint finds an error print the command can succeed after" {
         .{ .src = "fn f() E!void {\n    const r = blk: {\n        ctx.printErr(\"Error: x\\n\", .{});\n        break :blk error.Usage;\n    };\n    _ = r;\n}", .line = null },
         .{ .src = "fn f() E!void {\n    ctx.printErr(\"Error: x\\n\", .{});\n    ctx.printErr(\"  hint\\n\", .{});\n    return error.Usage;\n}", .line = null },
         .{ .src = "fn f() E!void {\n    ctx.printErr(\"[verbose] x\\n\", .{});\n    ok();\n}", .line = null },
+        // The prompt alone, not an error that starts like it.
+        .{ .src = "fn f() E!void {\n    ctx.printErr(\"Key: \", .{});\n    ctx.printErr(\"\\n\", .{});\n    ok();\n}", .line = null },
+        .{ .src = "fn f() E!void {\n    ctx.printErr(\"Key: none\\n\", .{});\n    ok();\n}", .line = 2 },
         .{ .src = "fn f() E!void {\n    x() catch |e| {\n        ctx.printErr(\"Error: {}\\n\", .{e});\n        return outcome.usage(ctx, \"y\", .{});\n    };\n}", .line = null },
         .{ .src = "fn f() E!void {\n    if (a) {\n        ctx.printErr(\"Error: a\\n\", .{});\n    } else {\n        ctx.printErr(\"Error: b\\n\", .{});\n    }\n    return error.Refused;\n}", .line = null },
         .{ .src = "fn f() E!void {\n    switch (e) {\n        error.A => {},\n        else => ctx.printErr(\"Error: {}\\n\", .{e}),\n    }\n    return error.Usage;\n}", .line = null },

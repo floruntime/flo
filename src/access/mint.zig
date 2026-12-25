@@ -81,7 +81,8 @@ pub const Mint = struct {
         const dir = m.dir orelse return;
         if (!m.look and (!m.allowed or !leads or m.in_flight != null or now_ms < m.retry_at_ms)) return;
         const read: ReadView = .{ .store = &shard.defaultPartition().store };
-        const admin = machine.meta(read).admin_key_id;
+        // Damaged rows: the table's build says so, and no admin is made.
+        const admin = (machine.meta(read) catch return).admin_key_id;
         if (admin != 0) {
             if (m.in_flight != null) m.made = true;
             m.in_flight = null;
@@ -165,7 +166,7 @@ pub const Mint = struct {
                 return;
             },
         };
-        const row = machine.key(read, admin);
+        const row = machine.key(read, admin) catch return;
         if (row != null and key.id == admin and std.mem.eql(u8, &key.sha256, row.?.sha256)) {
             if (!m.said_kept) {
                 if (m.made)
@@ -246,10 +247,10 @@ fn adminMayBeUnapplied(shard: *const Shard) bool {
 /// At start, with shard 0 replayed and nothing running yet: refuses a node
 /// that is to make its first admin from a file it can't use. Found now, not
 /// after it serves with no admin.
-pub fn startRefusal(shard: *Shard) error{ AdminKeyMalformed, AdminKeyUnusable }!void {
+pub fn startRefusal(shard: *Shard) error{ AdminKeyMalformed, AdminKeyUnusable, Malformed }!void {
     const m = &shard.access_handler.mint;
     const dir = m.dir orelse return;
-    if (!m.allowed or machine.meta(.{ .store = &shard.defaultPartition().store }).admin_key_id != 0) return;
+    if (!m.allowed or (try machine.meta(.{ .store = &shard.defaultPartition().store })).admin_key_id != 0) return;
     if (adminMayBeUnapplied(shard)) return;
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrint(&pb, "{s}/" ++ FILENAME, .{dir}) catch return;
@@ -265,11 +266,11 @@ pub fn startRefusal(shard: *Shard) error{ AdminKeyMalformed, AdminKeyUnusable }!
 /// from `tick` where the admin shows only then.
 pub fn unusedSeed(m: *const Mint, read: ReadView) void {
     const s = m.seed orelse return;
-    const admin = machine.meta(read).admin_key_id;
+    const admin = (machine.meta(read) catch return).admin_key_id;
     if (!s.set or (m.allowed and admin == 0 and m.dir != null)) return;
     defer s.wipe();
     const k = key_text.parse(&s.text).?;
-    const row = machine.key(read, k.id);
+    const row = machine.key(read, k.id) catch return;
     const known = if (row) |r| std.mem.eql(u8, r.sha256, &k.sha256) else false;
     if (m.dir == null) {
         log.warn("FLO_ADMIN_KEY ignored: this node keeps nothing on disk, so it makes no first admin", .{});
