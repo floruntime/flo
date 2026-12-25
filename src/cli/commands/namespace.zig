@@ -266,7 +266,11 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
                 (if (s.held_runs) |h| out.print(ctx.allocator, "{d}", .{h}) else out.appendSlice(ctx.allocator, "null")) catch return error.OutOfMemory;
                 out.print(ctx.allocator, ",\"log_bytes\":{d},\"runs_bytes\":{d}}}", .{ s.log_bytes, s.runs_bytes }) catch return error.OutOfMemory;
             }
-            ctx.print("{{\"name\":{f},\"created_at_ms\":{d},\"history_quota\":", .{ output.jsonString(name), info.created_at_ms });
+            ctx.print("{{\"name\":{f},\"created_at_ms\":{d},\"creator\":", .{ output.jsonString(name), info.created_at_ms });
+            if (info.creator) |c| ctx.print("\"{t}\"", .{c}) else ctx.print("null", .{});
+            ctx.print(",\"principal_id\":", .{});
+            if (info.principal_id) |id| ctx.print("{d}", .{id}) else ctx.print("null", .{});
+            ctx.print(",\"history_quota\":", .{});
             if (info.history_quota) |q| ctx.print("{d}", .{q}) else ctx.print("null", .{});
             ctx.print(",\"history_quota_own\":{},\"shards\":[{s}]}}\n", .{ info.history_quota_own, out.items });
         },
@@ -274,6 +278,11 @@ fn runInfo(ctx: *commander.Context) commander.Error!void {
             ctx.print("Namespace:  {s}\n", .{name});
             // "default" was never created: it is there from the start.
             if (info.created_at_ms == 0) ctx.print("Created at: built in\n", .{}) else ctx.print("Created at: {d} (ms since the epoch)\n", .{info.created_at_ms});
+            if (info.creator) |c| switch (c) {
+                .admin => ctx.print("Created by: admin\n", .{}),
+                .principal => ctx.print("Created by: principal {d}\n", .{info.principal_id orelse return outcome.malformed(ctx, "namespace.info answer")}),
+                .unnamed => ctx.print("Created by: a client without a valid key\n", .{}),
+            };
             var qb: [32]u8 = undefined;
             if (info.history_quota) |q| ctx.print("History quota: {s} over every shard ({s})\n", .{ bytesText(&qb, q), if (info.history_quota_own) "its own" else "the default" }) else ctx.print("History quota: none ({s})\n", .{if (info.history_quota_own) "its own" else "the default"});
             var table = output.Table.init(ctx.allocator);

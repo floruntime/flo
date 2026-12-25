@@ -763,6 +763,8 @@ const NsSubmits = struct {
     proposed: u64 = 0,
     /// Refused while the leader applied an earlier term's entries.
     catching_up: u64 = 0,
+    /// Refused at its principal's limit.
+    at_limit: u64 = 0,
     refused: u64 = 0,
     /// Not offered: the leader's families went stale in an apply rewind,
     /// so its handler holds less than it applied. Production rebuilds the
@@ -2754,10 +2756,23 @@ pub const Simulator = struct {
             else => {},
         }
         const ready = target.raft.leaderReady();
-        const res = switch (target.ns.handler.proposeCreateOn(&target.raft, name)) {
+        const creator: @import("../namespace/machine.zig").Creator = switch (op_id % 8) {
+            0 => .admin,
+            1 => .unnamed,
+            2 => .{ .principal = 2 },
+            // Most to one, so that a longer run meets its limit.
+            else => .{ .principal = 1 },
+        };
+        // The mutant: a leader doesn't count what it has in flight.
+        if (self.options.family_mutant == .ns_limit_skips_in_flight) {
+            var it = target.ns.handler.pending_creates.valueIterator();
+            while (it.next()) |p| p.principal = null;
+        }
+        const res = switch (target.ns.handler.proposeCreateOn(&target.raft, name, creator)) {
             .proposed => |res| res,
             .refused => |r| {
-                if (std.mem.eql(u8, r.message, NamespaceHandler.CATCHING_UP_MESSAGE)) self.ns_submits.catching_up += 1 else self.ns_submits.refused += 1;
+                const counted = if (std.mem.eql(u8, r.message, NamespaceHandler.CATCHING_UP_MESSAGE)) &self.ns_submits.catching_up else if (std.mem.eql(u8, r.message, NamespaceHandler.PRINCIPAL_LIMIT_MESSAGE)) &self.ns_submits.at_limit else &self.ns_submits.refused;
+                counted.* += 1;
                 self.workload.markRefused(op_id);
                 return;
             },
@@ -4806,7 +4821,8 @@ test "vopr sim: a truncated uncommitted config leaves the node with the members 
 // which the old 2, 3, 4, 6 no longer do.
 const CATCHING_UP_SEEDS = [_]u64{ 3, 4, 6, 76 };
 
-test "vopr sim: in every catching-up run, leaders refuse creates until ready, and no create loses its id" {
+test "vopr sim: in every catching-up run, leaders refuse creates until ready, and no create loses its id; some reach a principal's limit" {
+    var at_limit: u64 = 0;
     for (CATCHING_UP_SEEDS) |seed| {
         var sim = try Simulator.init(testing.allocator, Scenario.catchingUp(seed), .{});
         defer sim.deinit();
@@ -4816,7 +4832,9 @@ test "vopr sim: in every catching-up run, leaders refuse creates until ready, an
         try testing.expect(s.ns.created >= 20);
         try testing.expect(s.ns_submits.catching_up >= 5);
         try testing.expectEqual(@as(u64, 0), s.ns.stale_ids);
+        at_limit += s.ns_submits.at_limit;
     }
+    try testing.expect(at_limit > 0);
 }
 
 test "vopr sim: a run a violation stopped sums its unapplied acked ops in one secondary line, not as durability violations" {

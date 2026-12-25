@@ -167,7 +167,7 @@ pub const StreamHandler = struct {
     /// Register stream and consumer-group opcode handlers with the Dispatcher.
     pub fn register(dispatcher: *Dispatcher) void {
         // Stream operations (0x10–0x1F)
-        dispatcher.registerWithRoute(.stream_append, dispatchAppend, preRouteByStream);
+        dispatcher.registerWithRoute(.stream_append, dispatchStream, preRouteByStream);
         dispatcher.registerWithRoute(.stream_read, dispatchRead, preRouteByStream);
         dispatcher.registerWithRoute(.stream_trim, dispatchStream, preRouteByStream);
         dispatcher.registerWithRoute(.stream_info, dispatchStream, preRouteByStream);
@@ -397,11 +397,9 @@ pub const StreamHandler = struct {
     }
 
     /// Park a stream write on its entry, answered from what its applier
-    /// recorded. An append counts against its namespace here, where it is
-    /// accepted.
+    /// recorded.
     fn parkStream(shard: *Shard, conn: *Connection, req: Request, proposed: persistence_mod.ProposeResult) void {
         const op: proto.OpCode = @fromBackingInt(@intCast(req.header.op_code));
-        if (op == .stream_append or op == .stream_create) shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
         shard.park(conn, req, proposed, switch (op) {
             .stream_append => answerAppend,
             .stream_trim => answerTrim,
@@ -428,20 +426,6 @@ pub const StreamHandler = struct {
         var r = result.reader();
         const seq = r.int(u64) orelse 0;
         return appendOk(.{ .sequence = seq, .timestamp_ms = r.int(u64) orelse 0 });
-    }
-
-    /// Dedicated dispatch for stream_append; parks until the append commits.
-    fn dispatchAppend(shard_ptr: *anyopaque, conn_ptr: *anyopaque, req: Request) void {
-        const shard: *Shard = @ptrCast(@alignCast(shard_ptr));
-        const conn: *Connection = @ptrCast(@alignCast(conn_ptr));
-        const cmd_result = shard.stream_handler.handleCommand(req);
-        defer shard.stream_handler.freeResult(cmd_result);
-        if (cmd_result == .parked) return parkStream(shard, conn, req, cmd_result.parked);
-        switch (cmd_result) {
-            .stream_append_ok => shard.namespace_handler.markNamespaceHasData(req.namespace, shard),
-            else => {},
-        }
-        sendStreamResponse(shard, conn, req.header.request_id, cmd_result);
     }
 
     /// Dedicated dispatch for stream_read — supports blocking via block_ms.
@@ -635,9 +619,6 @@ pub const StreamHandler = struct {
                 return .{ .err = .{ .code = .internal_error, .message = "stream encode failed" } };
             };
             defer self.allocator.free(stored_value);
-            // The entry is stamped with its namespace's id, so a namespace
-            // nobody created is created first.
-            shard.namespace_handler.proposeImplicitCreate(req.namespace, shard);
             const proposed = persistence_mod.proposeEntry(shard, .stream_append, entry_mod.Flags.NONE, req.namespace, req.key, stored_value) catch |err| {
                 return .{ .err = persistence_mod.failureError(err, "append not persisted") };
             };
@@ -1401,8 +1382,7 @@ pub const StreamHandler = struct {
         // prefix so the entry decodes consistently on replay.
         const stored_value = try stream_mod.encodeAppendValue(self.allocator, 0, batch_value);
         defer self.allocator.free(stored_value);
-        // The applier registers the stream's name; the caller proposed the
-        // namespace's implicit create first where it could.
+        // The applier registers the stream's name.
         return persistence_mod.proposeEntry(shard, .stream_append, entry_mod.Flags.SINK, namespace, stream_name, stored_value);
     }
 

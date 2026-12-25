@@ -297,7 +297,6 @@ pub fn dispatchRemoved(shard_ptr: *anyopaque, conn_ptr: *anyopaque, req: Request
 pub fn dispatchCreate(shard_ptr: *anyopaque, conn_ptr: *anyopaque, req: Request) void {
     const shard: *Shard = @ptrCast(@alignCast(shard_ptr));
     const conn: *Connection = @ptrCast(@alignCast(conn_ptr));
-    shard.namespace_handler.proposeImplicitCreate(req.namespace, shard);
     if (!check(shard, conn, req)) return;
     const n = named(req, false) orelse return refuse(shard, conn, req.header.request_id, .bad_request, "bad request: a group name is required");
     const lease_ms: u64 = if (req.findOption(.ack_timeout_ms)) |o| o.asU32() orelse return refuse(shard, conn, req.header.request_id, .bad_request, "bad request: ack_timeout_ms is a u32") else ge.DEFAULT_LEASE_MS;

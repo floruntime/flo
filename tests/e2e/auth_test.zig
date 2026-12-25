@@ -55,7 +55,7 @@ test "e2e/auth: a principal is made, given a key and grants, and taken apart aga
     const key_arg = try std.fmt.bufPrint(&idb, "{d}", .{key_id});
 
     var rows_buf: [256]u8 = undefined;
-    const rows = try std.fmt.bufPrint(&rows_buf, "principal\t{d}\tci\tenabled\t1\twriter:team-a-*,reader:*\n", .{id});
+    const rows = try std.fmt.bufPrint(&rows_buf, "principal\t{d}\tci\tenabled\t1\t0\twriter:team-a-*,reader:*\n", .{id});
     const key_row = try std.fmt.allocPrint(testing.allocator, "key\t{d}\tci\tlive\n", .{key_id});
     defer testing.allocator.free(key_row);
     for (0..2) |round| {
@@ -64,17 +64,32 @@ test "e2e/auth: a principal is made, given a key and grants, and taken apart aga
         defer l.deinit();
         errdefer std.debug.print("{s}\n", .{l.stdout});
         // Grants list in their patterns' order.
-        try testing.expect(l.stdoutContains(rows) or l.stdoutContains("\tci\tenabled\t1\treader:*,writer:team-a-*\n"));
+        try testing.expect(l.stdoutContains(rows) or l.stdoutContains("\tci\tenabled\t1\t0\treader:*,writer:team-a-*\n"));
         try testing.expect(l.stdoutContains(key_row));
     }
 
-    try ok(ctx, &.{ "auth", "grant", "ci", "admin", "team-a-*" });
+    try ok(ctx, &.{ "auth", "grant", "ci", "admin:team-a-*" });
+    // One that can't be read is refused before anything is sent, by either
+    // command that takes one.
+    const long = "reader:" ++ @as([access_ops.Pattern.bound + 1]u8, @splat('x'));
+    for ([_][2][]const u8{
+        .{ "team-a-*", "team-a-* is not a grant: give role:pattern" },
+        .{ "owner:team-a-*", "owner is not a role: give reader, writer or admin" },
+        .{ long, "the pattern is too long" },
+    }) |bad| for ([_][]const []const u8{ &.{ "auth", "grant", "ci", bad[0] }, &.{ "auth", "principal", "create", "new", bad[0] } }) |args| {
+        var r = try runs(ctx, 2, args);
+        defer r.deinit();
+        errdefer std.debug.print("{s}\n", .{r.stderr});
+        try testing.expect(std.mem.indexOf(u8, r.stderr, bad[1]) != null);
+    };
+    var two = try runs(ctx, 2, &.{ "auth", "grant", "ci", "writer", "team-a-*" });
+    two.deinit();
     try ok(ctx, &.{ "auth", "ungrant", "ci", "*" });
     try ok(ctx, &.{ "auth", "principal", "disable", "ci" });
     {
         var l = try listed(ctx);
         defer l.deinit();
-        try testing.expect(l.stdoutContains("\tci\tdisabled\t1\tadmin:team-a-*\n"));
+        try testing.expect(l.stdoutContains("\tci\tdisabled\t1\t0\tadmin:team-a-*\n"));
     }
     try ok(ctx, &.{ "auth", "principal", "enable", "ci" });
 
@@ -115,8 +130,8 @@ test "e2e/auth: a key revoked, a grant taken or a principal disabled stays so wh
 
     // Each answer came first, so each must outlive the crash.
     const steps = [_]struct { args: []const []const u8, want: []const u8 }{
-        .{ .args = &.{ "auth", "ungrant", "ci", "orders" }, .want = "\tci\tenabled\t1\twriter:team-a-*\n" },
-        .{ .args = &.{ "auth", "principal", "disable", "ci" }, .want = "\tci\tdisabled\t1\twriter:team-a-*\n" },
+        .{ .args = &.{ "auth", "ungrant", "ci", "orders" }, .want = "\tci\tenabled\t1\t0\twriter:team-a-*\n" },
+        .{ .args = &.{ "auth", "principal", "disable", "ci" }, .want = "\tci\tdisabled\t1\t0\twriter:team-a-*\n" },
         .{ .args = &.{ "auth", "key", "revoke", id }, .want = revoked },
     };
     for (steps, 0..) |step, i| {
@@ -186,7 +201,7 @@ test "e2e/auth: a client port refuses every op on principals and keys, on every 
     }
     var l = try listed(ctx);
     defer l.deinit();
-    try testing.expect(l.stdoutContains("\tci\tenabled\t0\t\n"));
+    try testing.expect(l.stdoutContains("\tci\tenabled\t0\t0\t\n"));
 }
 
 test "e2e/auth: a node with no admin makes one, its key in admin.key for its owner alone, once" {
@@ -529,5 +544,84 @@ fn expectListed(ctx: *TestContext, row: []const u8) !void {
         if (l.stdoutContains(row)) return;
         if (stdx.time.monotonicMs() > until) return error.TestNoAdmin;
         stdx.time.sleep(50 * std.time.ns_per_ms);
+    }
+}
+
+/// The line or lines `flo namespace info` says of who made `name`, and the
+/// same in JSON.
+fn expectMadeBy(ctx: *TestContext, name: []const u8, line: ?[]const u8, json: []const u8) !void {
+    var said = try runs(ctx, 0, &.{ "namespace", "info", name });
+    defer said.deinit();
+    errdefer std.debug.print("{s}\n", .{said.stdout});
+    if (line) |l| {
+        try testing.expect(said.stdoutContains(l));
+    } else try testing.expect(!said.stdoutContains("Created by"));
+    var j = try runs(ctx, 0, &.{ "namespace", "info", name, "-o", "json" });
+    defer j.deinit();
+    errdefer std.debug.print("{s}\n", .{j.stdout});
+    try testing.expect(j.stdoutContains(json));
+}
+
+test "e2e/auth: a namespace says who made it, over four shards and a restart: the admin socket, a client with a key, or one without; default was made by nobody" {
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    defer ctx.deinit();
+    const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
+    defer testing.allocator.free(home);
+    try stdx.fs.makePath(home);
+    var p = try runs(ctx, 0, &.{ "auth", "principal", "create", "ci", "writer:*", "-o", "raw" });
+    defer p.deinit();
+    const id = try std.fmt.parseInt(u64, p.stdoutTrimmed(), 10);
+    var made = try runs(ctx, 0, &.{ "auth", "key", "create", "ci" });
+    defer made.deinit();
+
+    try ok(ctx, &.{ "namespace", "create", "by-admin" });
+    // Several each, so their connections land on several shards.
+    const N = 6;
+    var nb: [32]u8 = undefined;
+    for (0..N) |i| for ([_]?[]const u8{ made.stdoutTrimmed(), null }) |key| {
+        const name = try std.fmt.bufPrint(&nb, "{s}-{d}", .{ if (key != null) "keyed" else "keyless", i });
+        var r = try asUser(ctx, 0, home, key, &.{ "kv", "set", "k", "v", "-n", name });
+        r.deinit();
+    };
+    var lb: [64]u8 = undefined;
+    const line = try std.fmt.bufPrint(&lb, "Created by: principal {d}\n", .{id});
+    var jb: [64]u8 = undefined;
+    const json = try std.fmt.bufPrint(&jb, "\"creator\":\"principal\",\"principal_id\":{d},", .{id});
+    for (0..2) |round| {
+        if (round == 1) try ctx.restartServer();
+        try expectMadeBy(ctx, "by-admin", "Created by: admin\n", "\"creator\":\"admin\",\"principal_id\":null,");
+        try expectMadeBy(ctx, "default", null, "\"creator\":null,\"principal_id\":null,");
+        for (0..N) |i| {
+            try expectMadeBy(ctx, try std.fmt.bufPrint(&nb, "keyed-{d}", .{i}), line, json);
+            try expectMadeBy(ctx, try std.fmt.bufPrint(&nb, "keyless-{d}", .{i}), "Created by: a client without a valid key\n", "\"creator\":\"unnamed\",\"principal_id\":null,");
+        }
+    }
+}
+
+test "e2e/auth: a client's key makes 32 namespaces over four shards, and no more after a restart; its writes to ones that exist go on" {
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    defer ctx.deinit();
+    const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
+    defer testing.allocator.free(home);
+    try stdx.fs.makePath(home);
+    try ok(ctx, &.{ "auth", "principal", "create", "ci", "writer:*" });
+    var made = try runs(ctx, 0, &.{ "auth", "key", "create", "ci" });
+    defer made.deinit();
+    const key = made.stdoutTrimmed();
+    var nb: [32]u8 = undefined;
+    for (0..32) |i| {
+        var r = try asUser(ctx, 0, home, key, &.{ "kv", "set", "k", "v", "-n", try std.fmt.bufPrint(&nb, "mine-{d}", .{i}) });
+        r.deinit();
+    }
+    for (0..2) |round| {
+        if (round == 1) try ctx.restartServer();
+        var refused = try asUser(ctx, 3, home, key, &.{ "kv", "set", "k", "v", "-n", "one-more" });
+        defer refused.deinit();
+        try testing.expect(std.mem.indexOf(u8, refused.stderr, "namespace limit reached: this client may create 32") != null);
+        var again = try asUser(ctx, 0, home, key, &.{ "kv", "set", "k", "v2", "-n", "mine-7" });
+        again.deinit();
+        var list = try runs(ctx, 0, &.{ "auth", "list", "-o", "json" });
+        defer list.deinit();
+        try testing.expect(std.mem.indexOf(u8, list.stdout, "\"live_keys\":1,\"namespaces\":32,") != null);
     }
 }

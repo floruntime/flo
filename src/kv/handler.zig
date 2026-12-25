@@ -310,7 +310,6 @@ pub const KVHandler = struct {
             return .{ .answer = .{ .version = null } };
         }
         const proposed = proposeKV(shard, .kv_put, .{ .key = key.stored, .value = value, .ttl_ms = if (ttl == 0) null else ttl, .condition = condition, .cas_version = cas_version }) catch |err| return proposeError(err);
-        shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
         return .{ .park = .{ .proposed = proposed, .answer = answerSet } };
     }
 
@@ -621,7 +620,6 @@ pub const KVHandler = struct {
             return .{ .answer = .{ .version = null, .value = null } };
         }
         const proposed = proposeKV(shard, .kv_incr, .{ .key = key.stored, .delta = delta }) catch |err| return proposeError(err);
-        shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
         return .{ .park = .{ .proposed = proposed, .answer = answerIncr } };
     }
 
@@ -718,7 +716,6 @@ pub const KVHandler = struct {
         // Merged with the key's value at apply, not here: a write between
         // this read and the apply would otherwise be lost.
         const proposed = proposeKV(shard, .kv_json_patch, .{ .key = key.stored, .path = path, .document = document }) catch |err| return proposeError(err);
-        shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
         return .{ .park = .{ .proposed = proposed, .answer = answerJsonSet } };
     }
 

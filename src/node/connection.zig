@@ -838,6 +838,21 @@ pub const Connection = struct {
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════════
 
+test "Connection: an answer that a key can't be judged yet counts against its client, another for want of room against the shard" {
+    var conn = try Connection.init(std.testing.allocator, -1, 1, 0);
+    defer conn.deinit();
+    conn.counts_refusals = true;
+    var buf: [256]u8 = undefined;
+    for ([_]proto.Reason{ .keys_behind, .shard_busy }, 0..) |reason, shortages| {
+        const held = conn.refusals;
+        var w: [128]u8 = undefined;
+        const frame = try proto.Response.refusal(.unavailable, 1, (proto.Refusal{ .reason = reason, .ran = .no, .message = "x" }).encode(&w)).serialize(&buf);
+        conn.noteAnswer(frame);
+        try std.testing.expectEqual(@as(u32, @intCast(shortages)), conn.shortages);
+        try std.testing.expectEqual(reason == .keys_behind, !std.meta.eql(held, conn.refusals));
+    }
+}
+
 test "Connection: protocol detection — binary (Flo magic)" {
     const data = [_]u8{ 0x46, 0x4C, 0x4F, 0x00, 0x01, 0x02, 0x03 };
     try std.testing.expectEqual(Protocol.binary, detectProtocol(&data));

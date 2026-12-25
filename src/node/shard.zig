@@ -3043,9 +3043,9 @@ pub const Shard = struct {
         if (self.shardCount() > 1 and req.ns_id == .invalid and keyed and op < proto.MAX_OPCODES and dispatcher_mod.opCreates(@fromBackingInt(@intCast(op)))) {
             if (self.id != 0) return self.ensureThenRun(conn, req, auth.origin);
             // Shard 0 proposes the create and routes by the id it gave.
-            switch (self.namespace_handler.prepareWrite(self, req.namespace)) {
+            switch (self.namespace_handler.prepareWrite(self, req.namespace, auth.principal)) {
                 .go => {},
-                .refused => |r| return self.sendRefusal(conn, req.header.request_id, r.status, proto.notRun(r.message)),
+                .refused => |r| return self.sendRefusal(conn, req.header.request_id, r.status, r.notRun()),
                 .ensure => unreachable, // shard 0 creates
             }
             var routed = req;
@@ -3733,10 +3733,10 @@ pub const Shard = struct {
         // again by the id: its home was found by that id.
         const unknown_submit = req.header.op_code == @backingInt(proto.OpCode.processing_submit) and req.ns_id == .invalid and self.id != 0 and self.shardCount() > 1;
         if ((req.key.len > 0 or unknown_submit) and req.header.op_code < proto.MAX_OPCODES and dispatcher_mod.opCreates(@fromBackingInt(@intCast(req.header.op_code)))) {
-            switch (self.namespace_handler.prepareWrite(self, req.namespace)) {
+            switch (self.namespace_handler.prepareWrite(self, req.namespace, auth.principal)) {
                 .go => {},
                 // Refused before anything was proposed, so a retry is safe.
-                .refused => |r| return self.sendRefusal(conn, req.header.request_id, r.status, proto.notRun(r.message)),
+                .refused => |r| return self.sendRefusal(conn, req.header.request_id, r.status, r.notRun()),
                 .ensure => return self.ensureThenRun(conn, req, auth.origin),
             }
             if (req.ns_id == .invalid) req.ns_id = self.namespaceIdOf(req);
@@ -29321,11 +29321,11 @@ test "Shard: shard 0 creates no namespace until its leader has applied earlier t
     a.raft_node.ready_index = a.raft_node.last_applied + 1;
     const last = a.raft_node.log.lastIndex();
     // A write to a new namespace is refused: its create can't be proposed.
-    switch (a.namespace_handler.prepareWrite(a, "fresh")) {
+    switch (a.namespace_handler.prepareWrite(a, "fresh", .nobody)) {
         .refused => |r| try std.testing.expectEqualStrings(handler_mod.NamespaceHandler.CATCHING_UP_MESSAGE, r.message),
         else => return error.TestUnexpectedResult,
     }
-    switch (a.namespace_handler.proposeCreateOn(a.raft_node, "fresh")) {
+    switch (a.namespace_handler.proposeCreateOn(a.raft_node, "fresh", .unnamed)) {
         .refused => |r| {
             try std.testing.expectEqual(proto.StatusCode.unavailable, r.status);
             try std.testing.expectEqualStrings(handler_mod.NamespaceHandler.CATCHING_UP_MESSAGE, r.message);
@@ -29334,9 +29334,549 @@ test "Shard: shard 0 creates no namespace until its leader has applied earlier t
     }
     try std.testing.expectEqual(last, a.raft_node.log.lastIndex());
     // A namespace it knows needs nothing proposed, and goes.
-    try std.testing.expect(a.namespace_handler.prepareWrite(a, "default") == .go);
+    try std.testing.expect(a.namespace_handler.prepareWrite(a, "default", .nobody) == .go);
     a.raft_node.ready_index = a.raft_node.last_applied;
-    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh") == .proposed);
+    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh", .unnamed) == .proposed);
+}
+
+/// A job in the namespace "fresh".
+const FRESH_JOB =
+    \\kind: Processing
+    \\name: j
+    \\namespace: fresh
+    \\sources:
+    \\  - name: src
+    \\    stream: { name: in }
+    \\sinks:
+    \\  - name: out
+    \\    stream: { name: out }
+;
+
+/// Who the namespace `name` was made by, as `shard`'s log, shard 0's, says.
+fn madeBy(shard: *Shard, name: []const u8) !@import("../namespace/machine.zig").Creator {
+    return (shard.namespace_handler.metaOf(name) orelse return error.NoNamespace).creator orelse error.NoCreator;
+}
+
+/// `namespace.info` of `name` on the admin socket: its creator and
+/// principal.
+fn infoOf(f: *CarriedTest, name: []const u8) !struct { ?@import("../protocol/namespace_ops.zig").Creator, ?u64 } {
+    const sh = &f.t.two.shards[0];
+    const c = try TestClient.open(sh);
+    defer _ = std.c.close(c.pair[1]);
+    c.conn.admin = true;
+    try CarriedTest.send(sh, c, testReq(.namespace_info, 1, "", name, "", ""), null);
+    try f.run();
+    var buf: [4096]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(sh, c.conn, c.pair[1], &buf, &one);
+    var diag: schema.Diagnostic = .{};
+    const v = try table_run.op("namespace.info").response.decodeAll(one[0].data, &diag);
+    return .{ v.creator, v.principal_id };
+}
+
+const NsBy = enum { admin, keyed, keyless, unknown_key };
+
+test "Shard: a namespace says who made it, by a create or a first write on either shard: the admin socket, a client's principal, or a client without a valid key" {
+    for ([_]enum { create, write, submit }{ .create, .write, .submit }) |how| for (0..2) |i| for (std.enums.values(NsBy)) |who| {
+        // A client may not create but by writing, and admin connections are
+        // given to shard 0.
+        if (how == .create and (who != .admin or i != 0)) continue;
+        errdefer std.debug.print("{t} on shard {d} by {t}\n", .{ how, i, who });
+        var f: CarriedTest = undefined;
+        try f.init();
+        defer f.deinit();
+        const s0 = &f.t.two.shards[0];
+        const sh = &f.t.two.shards[i];
+        const c = try TestClient.open(sh);
+        defer _ = std.c.close(c.pair[1]);
+        c.conn.admin = who == .admin;
+        var other: [key_text.LEN]u8 = undefined;
+        // An id this node never gave out: another server's key.
+        key_text.format(&other, 900, &@as([32]u8, @splat(0x77)));
+        const text: ?*const [key_text.LEN]u8 = switch (who) {
+            .keyed => &f.text,
+            .unknown_key => &other,
+            else => null,
+        };
+        try CarriedTest.send(sh, c, switch (how) {
+            .create => testReq(.namespace_create, 7, "", "fresh", "", ""),
+            .write => testReq(.kv_put, 7, "fresh", "k", "v", ""),
+            .submit => testReq(.processing_submit, 7, "fresh", "", FRESH_JOB, ""),
+        }, text);
+        try f.run();
+        const want: @import("../namespace/machine.zig").Creator = switch (who) {
+            .admin => .admin,
+            .keyed => .{ .principal = f.known().principal },
+            .keyless, .unknown_key => .unnamed,
+        };
+        try std.testing.expectEqual(want, try madeBy(s0, "fresh"));
+        const shown = try infoOf(&f, "fresh");
+        try std.testing.expectEqual(std.meta.activeTag(want), shown[0].?);
+        try std.testing.expectEqual(want.principalId(), shown[1]);
+        // "default" was made by nobody.
+        const built_in = try infoOf(&f, "default");
+        try std.testing.expect(built_in[0] == null and built_in[1] == null);
+    };
+}
+
+test "Shard: while a client's key can't be judged it makes no namespace and is told to send it again; its writes to one that exists, or is being made, run" {
+    // Shard 0's answers, byte for byte, are what the other shard's client gets.
+    var said_first: [2][512]u8 = undefined;
+    for (0..2) |i| {
+        errdefer std.debug.print("on shard {d}\n", .{i});
+        var f: CarriedTest = undefined;
+        try f.init();
+        defer f.deinit();
+        const s0 = &f.t.two.shards[0];
+        const sh = &f.t.two.shards[i];
+        const c = try TestClient.open(sh);
+        defer _ = std.c.close(c.pair[1]);
+        const last = s0.raft_node.log.lastIndex();
+        _ = f.t.hub.removed_through.fetchAdd(1, .release);
+        for (&said_first, [_]proto.Request{
+            testReq(.kv_put, 1, "fresh", "k", "v", ""),
+            testReq(.processing_submit, 2, "fresh", "", FRESH_JOB, ""),
+        }) |*first, req| {
+            errdefer std.debug.print("op 0x{x}\n", .{req.header.op_code});
+            try CarriedTest.send(sh, c, req, &f.text);
+            for (0..4) |_| f.t.two.settle();
+            var buf: [1024]u8 = undefined;
+            var one: [1]proto.Response = undefined;
+            try ParkTest.responses(sh, c.conn, c.pair[1], &buf, &one);
+            try std.testing.expectEqual(@backingInt(proto.StatusCode.unavailable), one[0].header.status);
+            const said = (try proto.Refusal.decode(one[0].data));
+            try std.testing.expectEqual(proto.Reason.keys_behind, said.reason);
+            try std.testing.expectEqual(proto.Ran.no, said.ran);
+            if (i == 0) @memcpy(first[0..one[0].data.len], one[0].data);
+            try std.testing.expectEqualStrings(first[0..one[0].data.len], one[0].data);
+            try std.testing.expectEqual(last, s0.raft_node.log.lastIndex());
+        }
+        // Another client's create of it is under way: the write goes on,
+        // and it stays the first's.
+        try std.testing.expect(s0.namespace_handler.prepareWrite(s0, "fresh", .admin) == .go);
+        try CarriedTest.send(sh, c, testReq(.kv_put, 3, "fresh", "k", "v", ""), &f.text);
+        try CarriedTest.send(sh, c, testReq(.kv_put, 4, "", "k", "v", ""), &f.text);
+        try f.run();
+        _ = f.t.hub.removed_through.fetchSub(1, .release);
+        var buf: [1024]u8 = undefined;
+        var two: [2]proto.Response = undefined;
+        try ParkTest.responses(sh, c.conn, c.pair[1], &buf, &two);
+        for (&two) |*r| try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), r.header.status);
+        try std.testing.expectEqual(.admin, std.meta.activeTag(try madeBy(s0, "fresh")));
+        // Judged again, the same client makes its own.
+        try CarriedTest.send(sh, c, testReq(.kv_put, 5, "later", "k", "v", ""), &f.text);
+        try f.run();
+        try std.testing.expectEqual(f.known().principal, (try madeBy(s0, "later")).principal);
+    }
+}
+
+test "Shard: an explicit create by one whose key can't be judged makes nothing, and a client may neither create nor ask who made one" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const last = sh.raft_node.log.lastIndex();
+    var buf: [1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    t.conn.asking = .{ .is = .{ .unsettled = 7 } };
+    sh.runRequest(t.conn, testReq(.namespace_create, 1, "", "fresh", "", ""), .admin);
+    try ParkTest.responses(sh, t.conn, t.pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.unavailable), one[0].header.status);
+    const said = try one[0].refused();
+    try std.testing.expectEqual(proto.Reason.keys_behind, said.reason);
+    try std.testing.expectEqual(proto.Ran.no, said.ran);
+    for ([_]Asker{ .nobody, .{ .is = .{ .known = .{ .principal = 3, .key = 7 } } } }) |by| for ([_]proto.OpCode{ .namespace_create, .namespace_info }) |op| {
+        t.conn.asking = by;
+        sh.runRequest(t.conn, testReq(op, 2, "", if (op == .namespace_info) "default" else "fresh", "", ""), .client);
+        try ParkTest.responses(sh, t.conn, t.pair[1], &buf, &one);
+        try std.testing.expectEqual(proto.Reason.admin_only, (try one[0].refused()).reason);
+    };
+    try std.testing.expectEqual(last, sh.raft_node.log.lastIndex());
+}
+
+test "Shard: the server itself makes no namespace: asked for one in its own name, it refuses and logs nothing" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const last = sh.raft_node.log.lastIndex();
+    switch (sh.namespace_handler.prepareWrite(sh, "fresh", .system)) {
+        .refused => |r| {
+            try std.testing.expectEqual(proto.StatusCode.internal_error, r.status);
+            try std.testing.expectEqual(proto.Reason.internal, r.reason);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(last, sh.raft_node.log.lastIndex());
+}
+
+test "Shard: a namespace whose create was lost to a step-down is made by who writes to it next" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const r = sh.raft_node;
+    while (r.last_applied < r.commit_index) _ = sh.applyCommitted();
+    const last = r.last_applied;
+    try std.testing.expect(sh.namespace_handler.proposeCreateOn(r, "fresh", .{ .principal = 3 }) == .proposed);
+    try std.testing.expectEqual(last, r.last_applied);
+    r.commit_index = last;
+    r.log.truncateAfter(last);
+    sh.namespace_handler.stoppedLeading();
+    t.conn.asking = .{ .is = .{ .known = .{ .principal = 4, .key = 8 } } };
+    sh.runRequest(t.conn, testReq(.kv_put, 2, "fresh", "k", "v", ""), .client);
+    while (r.last_applied < r.commit_index) _ = sh.applyCommitted();
+    try std.testing.expectEqual(@as(u64, 4), (try madeBy(sh, "fresh")).principal);
+}
+
+test "Shard: two clients racing for one name: the first proposed made it, and both writes run" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s0 = &f.t.two.shards[0];
+    const s1 = &f.t.two.shards[1];
+    const c0 = try TestClient.open(s0);
+    defer _ = std.c.close(c0.pair[1]);
+    const c1 = try TestClient.open(s1);
+    defer _ = std.c.close(c1.pair[1]);
+    try CarriedTest.send(s1, c1, testReq(.kv_put, 1, "fresh", "k", "v", ""), &f.text);
+    // Shard 0 hasn't seen that one's yet.
+    try CarriedTest.send(s0, c0, testReq(.kv_put, 1, "fresh", "k", "v", ""), null);
+    try f.run();
+    try std.testing.expect(try madeBy(s0, "fresh") == .unnamed);
+    for ([_]TestClient{ c0, c1 }, [_]*Shard{ s0, s1 }) |c, sh| {
+        var buf: [256]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        try ParkTest.responses(sh, c.conn, c.pair[1], &buf, &one);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    }
+}
+
+test "Shard: on a node of one shard a submit makes its namespace for who sent it, and one whose key can't be judged leaves nothing" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    const last = sh.raft_node.log.lastIndex();
+    t.conn.asking = .{ .is = .{ .unsettled = 7 } };
+    sh.runRequest(t.conn, testReq(.processing_submit, 1, "fresh", "", FRESH_JOB, ""), .client);
+    try std.testing.expectEqual(last, sh.raft_node.log.lastIndex());
+    var buf: [1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(sh, t.conn, t.pair[1], &buf, &one);
+    try std.testing.expectEqual(proto.Reason.keys_behind, (try proto.Refusal.decode(one[0].data)).reason);
+    t.conn.asking = .{ .is = .{ .known = .{ .principal = 3, .key = 7 } } };
+    sh.runRequest(t.conn, testReq(.processing_submit, 2, "fresh", "", FRESH_JOB, ""), .client);
+    try std.testing.expectEqual(last + 2, sh.raft_node.log.lastIndex());
+    while (sh.raft_node.last_applied < sh.raft_node.commit_index) _ = sh.applyCommitted();
+    try std.testing.expectEqual(@as(u64, 3), (try madeBy(sh, "fresh")).principal);
+}
+
+test "Shard: a submit whose namespace its shard doesn't show is refused, and proposes nothing" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const b = &two.shards[1];
+    const c = try TestClient.open(b);
+    defer _ = std.c.close(c.pair[1]);
+    const last = b.raft_node.log.lastIndex();
+    const req = testReq(.processing_submit, 1, "fresh", "", FRESH_JOB, "");
+    b.dispatcher.dispatch(run_mod.authorize(.nobody, .client, .yes, req).ok, @ptrCast(b), @ptrCast(c.conn), req);
+    var buf: [1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(b, c.conn, c.pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.unavailable), one[0].header.status);
+    try std.testing.expectEqual(proto.Ran.no, (try one[0].refused()).ran);
+    try std.testing.expectEqual(last, b.raft_node.log.lastIndex());
+}
+
+/// The answer to `req` run as `by`'s on a lone shard.
+fn askAlone(t: *AsyncAlone, by: Asker, req: proto.Request, buf: []u8) !proto.Response {
+    t.conn.asking = by;
+    t.shard.runRequest(t.conn, req, if (by.is == .admin) .admin else .client);
+    while (t.shard.raft_node.last_applied < t.shard.raft_node.commit_index) _ = t.shard.applyCommitted();
+    t.shard.namespace_handler.settle(&t.shard);
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(&t.shard, t.conn, t.pair[1], buf, &one);
+    return one[0];
+}
+
+fn knownAs(principal: u64, key: u64) Asker {
+    return .{ .is = .{ .known = .{ .principal = principal, .key = key } } };
+}
+
+const NS_LIMIT = handler_mod.NamespaceHandler.MAX_PER_PRINCIPAL;
+
+fn expectLimit(r: proto.Response) !void {
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.bad_request), r.header.status);
+    const said = try proto.Refusal.decode(r.data);
+    try std.testing.expectEqual(proto.Ran.no, said.ran);
+    try std.testing.expectEqualStrings("namespace limit reached: this client may create 32; write to one that exists, or have it created on the server's own machine (flo ns create <name>)", said.message);
+}
+
+test "Shard: a principal's writes make 32 namespaces, whichever of its keys it sends; the next is refused and logs nothing, and what others make isn't counted to it" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const nh = t.shard.namespace_handler;
+    var buf: [1024]u8 = undefined;
+    var nb: [16]u8 = undefined;
+    const ok = @backingInt(proto.StatusCode.ok);
+    for (0..NS_LIMIT) |i| {
+        const r = try askAlone(&t, knownAs(3, 7 + i % 2), testReq(.kv_put, i + 1, try std.fmt.bufPrint(&nb, "mine-{d}", .{i}), "k", "v", ""), &buf);
+        try std.testing.expectEqual(ok, r.header.status);
+    }
+    const last = t.shard.raft_node.log.lastIndex();
+    try expectLimit(try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 100, "one-more", "k", "v", ""), &buf));
+    try expectLimit(try askAlone(&t, knownAs(3, 8), testReq(.processing_submit, 101, "fresh", "", FRESH_JOB, ""), &buf));
+    try std.testing.expectEqual(last, t.shard.raft_node.log.lastIndex());
+    // Its writes to what exists run, and so does one to a namespace the
+    // operator makes for it.
+    try std.testing.expectEqual(ok, (try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 102, "mine-0", "k", "v", ""), &buf)).header.status);
+    try std.testing.expectEqual(ok, (try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 103, "", "k", "v", ""), &buf)).header.status);
+    try std.testing.expectEqual(ok, (try askAlone(&t, .admin, testReq(.namespace_create, 104, "", "one-more", "", ""), &buf)).header.status);
+    try std.testing.expectEqual(ok, (try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 105, "one-more", "k", "v", ""), &buf)).header.status);
+    // Others aren't held to its count, and the admin socket and a client
+    // without a valid key to none.
+    try std.testing.expectEqual(ok, (try askAlone(&t, knownAs(4, 9), testReq(.kv_put, 106, "theirs", "k", "v", ""), &buf)).header.status);
+    for (0..NS_LIMIT + 1) |i| {
+        const r = try askAlone(&t, .nobody, testReq(.kv_put, 200 + i, try std.fmt.bufPrint(&nb, "open-{d}", .{i}), "k", "v", ""), &buf);
+        try std.testing.expectEqual(ok, r.header.status);
+        const c = try askAlone(&t, .admin, testReq(.namespace_create, 300 + i, "", try std.fmt.bufPrint(&nb, "op-{d}", .{i}), "", ""), &buf);
+        try std.testing.expectEqual(ok, c.header.status);
+    }
+    const made = @import("../namespace/machine.zig").made;
+    const read: @import("../contract/view.zig").ReadView = .{ .store = nh.store };
+    try std.testing.expectEqual(NS_LIMIT, made(read, 3));
+    try std.testing.expectEqual(@as(u32, 1), made(read, 4));
+}
+
+test "Shard: first writes sent at once from two shards make exactly 32 namespaces for their principal" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s0 = &f.t.two.shards[0];
+    var clients: [2]TestClient = undefined;
+    for (&clients, &f.t.two.shards) |*c, *sh| c.* = try TestClient.open(sh);
+    defer for (clients) |c| {
+        _ = std.c.close(c.pair[1]);
+    };
+    const EACH = 20;
+    var nb: [16]u8 = undefined;
+    for (0..EACH) |i| for (clients, &f.t.two.shards, 0..) |c, *sh, s|
+        try CarriedTest.send(sh, c, testReq(.kv_put, i + 1, try std.fmt.bufPrint(&nb, "n-{d}-{d}", .{ s, i }), "k", "v", ""), &f.text);
+    try f.run();
+    var made: u32 = 0;
+    for (clients, &f.t.two.shards) |c, *sh| {
+        var buf: [32 * 1024]u8 = undefined;
+        var all: [EACH]proto.Response = undefined;
+        try ParkTest.responses(sh, c.conn, c.pair[1], &buf, &all);
+        for (&all) |*r| if (r.header.status == @backingInt(proto.StatusCode.ok)) {
+            made += 1;
+        } else try expectLimit(r.*);
+    }
+    try std.testing.expectEqual(NS_LIMIT, made);
+    var held: u32 = 0;
+    for (0..EACH) |i| for (0..2) |s| {
+        held += @intFromBool(s0.namespace_handler.known(try std.fmt.bufPrint(&nb, "n-{d}-{d}", .{ s, i })));
+    };
+    try std.testing.expectEqual(NS_LIMIT, held);
+    // Each refusal is charged to the client's own allowance, on shard 0 and
+    // when shard 0's answer comes back through the shard it asked.
+    for (clients, &f.t.two.shards) |c, *sh| {
+        c.conn.counts_refusals = true;
+        const whole = c.conn.refusals.milli;
+        for (0..4) |i| try CarriedTest.send(sh, c, testReq(.kv_put, 80 + i, "one-more", "k", "v", ""), &f.text);
+        try f.run();
+        var buf: [4096]u8 = undefined;
+        var all: [4]proto.Response = undefined;
+        try ParkTest.responses(sh, c.conn, c.pair[1], &buf, &all);
+        for (&all) |r| try expectLimit(r);
+        try std.testing.expect(c.conn.refusals.milli < whole);
+        c.conn.counts_refusals = false;
+    }
+    // At its limit, on either shard, a write to one the operator is just
+    // making runs, before the other shard is shown it.
+    try std.testing.expect(s0.namespace_handler.prepareWrite(s0, "helped", .admin) == .go);
+    for (clients, &f.t.two.shards) |c, *sh| try CarriedTest.send(sh, c, testReq(.kv_put, 90, "helped", "k", "v", ""), &f.text);
+    try f.run();
+    for (clients, &f.t.two.shards) |c, *sh| {
+        var buf: [256]u8 = undefined;
+        var one: [1]proto.Response = undefined;
+        try ParkTest.responses(sh, c.conn, c.pair[1], &buf, &one);
+        try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    }
+    // Its principal deleted, its key is nobody's: while keys aren't asked
+    // for, its next write makes a namespace counted to no one.
+    _ = try f.t.ok("auth.key.revoke", "", .{ .id = f.key_id });
+    _ = try f.t.ok("auth.ungrant", "ci", .{ .pattern = "*" });
+    _ = try f.t.ok("auth.principal.delete", "ci", .{});
+    try CarriedTest.send(s0, clients[0], testReq(.kv_put, 91, "after", "k", "v", ""), &f.text);
+    try f.run();
+    try std.testing.expect(try madeBy(s0, "after") == .unnamed);
+}
+
+test "Shard: a leader still applying earlier creates tells no one a limit is reached, the node's or a principal's: it says to send it again" {
+    for ([_]bool{ false, true }) |full| {
+        errdefer std.debug.print("node full: {}\n", .{full});
+        var t: AsyncAlone = undefined;
+        try t.init();
+        defer t.deinit();
+        const r = t.shard.raft_node;
+        const nh = t.shard.namespace_handler;
+        var buf: [1024]u8 = undefined;
+        var nb: [16]u8 = undefined;
+        for (0..if (full) handler_mod.NamespaceHandler.MAX_NAMESPACES - 1 else NS_LIMIT) |i| {
+            const name = try std.fmt.bufPrint(&nb, "ns-{d}", .{i});
+            if (full) {
+                try std.testing.expectEqual(.created, nh.applyCreate(name));
+            } else _ = try askAlone(&t, knownAs(3, 7), testReq(.kv_put, i + 1, name, "k", "v", ""), &buf);
+        }
+        const ready = r.ready_index;
+        r.ready_index = r.last_applied + 1;
+        const said = try proto.Refusal.decode((try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 5000, "earlier", "k", "v", ""), &buf)).data);
+        try std.testing.expectEqualStrings(handler_mod.NamespaceHandler.CATCHING_UP_MESSAGE, said.message);
+        r.ready_index = ready;
+        const now = try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 5001, "earlier", "k", "v", ""), &buf);
+        if (full) {
+            try std.testing.expectEqualStrings(handler_mod.NamespaceHandler.LIMIT_MESSAGE, (try proto.Refusal.decode(now.data)).message);
+        } else try expectLimit(now);
+    }
+}
+
+test "Shard: at its limit, a principal is told to send again by a leader yet to apply the namespace the operator made for it, and its write then runs" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const r = t.shard.raft_node;
+    const nh = t.shard.namespace_handler;
+    var buf: [1024]u8 = undefined;
+    var nb: [16]u8 = undefined;
+    for (0..NS_LIMIT) |i| _ = try askAlone(&t, knownAs(3, 7), testReq(.kv_put, i + 1, try std.fmt.bufPrint(&nb, "ns-{d}", .{i}), "k", "v", ""), &buf);
+    // As after a restart: in the log, not applied, and nothing pending.
+    try std.testing.expect(nh.proposeCreateOn(r, "orders", .admin) == .proposed);
+    nh.stoppedLeading();
+    r.ready_index = r.log.lastIndex();
+    try std.testing.expect(!r.leaderReady());
+    const early = try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 100, "orders", "k", "v", ""), &buf);
+    try std.testing.expectEqualStrings(handler_mod.NamespaceHandler.CATCHING_UP_MESSAGE, (try proto.Refusal.decode(early.data)).message);
+    const then = try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 101, "orders", "k", "v", ""), &buf);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), then.header.status);
+}
+
+test "Shard: a principal at its namespace limit that keeps trying spends its own refusals, not what the shard has for others" {
+    var t: AsyncAlone = undefined;
+    try t.init();
+    defer t.deinit();
+    const sh = &t.shard;
+    var buf: [16 * 1024]u8 = undefined;
+    var nb: [16]u8 = undefined;
+    for (0..NS_LIMIT) |i| _ = try askAlone(&t, knownAs(3, 7), testReq(.kv_put, i + 1, try std.fmt.bufPrint(&nb, "ns-{d}", .{i}), "k", "v", ""), &buf);
+    const ROOM = 8;
+    sh.shortage_budget = .{ .milli = ROOM * 1000, .refilled_ms = std.math.maxInt(u64) };
+    t.conn.counts_refusals = true;
+    const whole = t.conn.refusals.milli;
+    for (0..3 * ROOM) |i| try expectLimit(try askAlone(&t, knownAs(3, 7), testReq(.kv_put, 100 + i, "one-more", "k", "v", ""), &buf));
+    sh.settleConnections();
+    try std.testing.expect(t.conn.refusals.milli < whole);
+    try std.testing.expectEqual(@as(i64, ROOM * 1000), sh.shortage_budget.milli);
+    // Another client's refusal for want of room is answered at once, and
+    // it isn't made to wait.
+    const c = try TestClient.open(sh);
+    defer _ = std.c.close(c.pair[1]);
+    c.conn.counts_refusals = true;
+    sh.sendRefusal(c.conn, 1, .overloaded, .{ .reason = .unclassified, .ran = .no, .message = "no room" });
+    sh.flushToClient(c.conn.fd);
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(sh, c.conn, c.pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.overloaded), one[0].header.status);
+    try std.testing.expect(!c.conn.resting);
+    try std.testing.expectEqual(@as(i64, (ROOM - 1) * 1000), sh.shortage_budget.milli);
+}
+
+test "Shard: a principal deleted while its write waits makes the namespace under its old id, and is counted for it" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s0 = &f.t.two.shards[0];
+    const s1 = &f.t.two.shards[1];
+    const was = f.known();
+    _ = try f.t.ok("auth.key.revoke", "", .{ .id = f.key_id });
+    _ = try f.t.ok("auth.ungrant", "ci", .{ .pattern = "*" });
+    _ = try f.t.ok("auth.principal.delete", "ci", .{});
+    const c = try TestClient.open(s1);
+    defer _ = std.c.close(c.pair[1]);
+    // Judged before the delete.
+    c.conn.asking = .{ .is = .{ .known = was } };
+    s1.runRequest(c.conn, testReq(.kv_put, 1, "late", "k", "v", ""), .client);
+    try f.run();
+    var buf: [256]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(s1, c.conn, c.pair[1], &buf, &one);
+    try std.testing.expectEqual(@backingInt(proto.StatusCode.ok), one[0].header.status);
+    try std.testing.expectEqual(was.principal, (try madeBy(s0, "late")).principal);
+    try std.testing.expectEqual(@as(u32, 1), @import("../namespace/machine.zig").made(.{ .store = s0.namespace_handler.store }, was.principal));
+}
+
+test "Shard: creates in flight at a step-down count to their principal if they were kept, and not if they were cut" {
+    for (0..3) |kept| {
+        errdefer std.debug.print("kept {d}\n", .{kept});
+        var t: AsyncAlone = undefined;
+        try t.init();
+        defer t.deinit();
+        const r = t.shard.raft_node;
+        const nh = t.shard.namespace_handler;
+        var buf: [1024]u8 = undefined;
+        var nb: [16]u8 = undefined;
+        for (0..NS_LIMIT - 2) |i| _ = try askAlone(&t, knownAs(3, 7), testReq(.kv_put, i + 1, try std.fmt.bufPrint(&nb, "ns-{d}", .{i}), "k", "v", ""), &buf);
+        // Another's create in flight takes none of it.
+        try std.testing.expect(nh.proposeCreateOn(r, "theirs", .{ .principal = 4 }) == .proposed);
+        const last = r.log.lastIndex();
+        for ([_][]const u8{ "a", "b" }) |name| try std.testing.expect(nh.proposeCreateOn(r, name, .{ .principal = 3 }) == .proposed);
+        // In flight, they take the last of its room.
+        switch (nh.proposeCreateOn(r, "c", .{ .principal = 3 })) {
+            .refused => |why| try std.testing.expectEqualStrings(handler_mod.NamespaceHandler.PRINCIPAL_LIMIT_MESSAGE, why.message),
+            else => return error.TestUnexpectedResult,
+        }
+        r.commit_index = last + kept;
+        r.log.truncateAfter(last + kept);
+        nh.stoppedLeading();
+        while (r.last_applied < r.commit_index) _ = t.shard.applyCommitted();
+        var more: usize = 0;
+        while (nh.proposeCreateOn(r, try std.fmt.bufPrint(&nb, "more-{d}", .{more}), .{ .principal = 3 }) == .proposed) more += 1;
+        try std.testing.expectEqual(2 - kept, more);
+    }
+}
+
+test "Shard: a write that names nothing is refused and creates no namespace, on a node of one shard and on either shard of two" {
+    for ([_]enum { alone, first, second }{ .alone, .first, .second }) |where| {
+        errdefer std.debug.print("{t}\n", .{where});
+        var alone: AsyncAlone = undefined;
+        var two: TwoShards = undefined;
+        if (where == .alone) try alone.init() else try two.init();
+        defer if (where == .alone) alone.deinit() else two.deinit();
+        const s0 = if (where == .alone) &alone.shard else &two.shards[0];
+        const a = if (where == .second) &two.shards[1] else s0;
+        const c = try TestClient.open(a);
+        defer _ = std.c.close(c.pair[1]);
+        const last = s0.raft_node.log.lastIndex();
+        const own = a.raft_node.log.lastIndex();
+        for (std.enums.values(proto.OpCode), 1..) |op, id| {
+            // A submit's namespace is made by its name alone: what it names
+            // is in its body.
+            if (!dispatcher_mod.opCreates(op) or op == .processing_submit) continue;
+            errdefer std.debug.print("{t}\n", .{op});
+            a.runRequest(c.conn, .{ .header = proto.RequestHeader.init(op, id), .namespace = "fresh", .key = "", .value = "", .options = "" }, .client);
+            if (where != .alone) for (0..4) |_| two.settle();
+            var buf: [1024]u8 = undefined;
+            var one: [1]proto.Response = undefined;
+            try ParkTest.responses(a, c.conn, c.pair[1], &buf, &one);
+            try std.testing.expectEqual(id, one[0].header.request_id);
+            try std.testing.expect(one[0].header.status != @backingInt(proto.StatusCode.ok));
+            try std.testing.expectEqual(last, s0.raft_node.log.lastIndex());
+            try std.testing.expectEqual(own, a.raft_node.log.lastIndex());
+        }
+    }
 }
 
 test "Shard: a leader short of memory to note its create proposes none, and a retry proposes it once" {
@@ -29350,7 +29890,7 @@ test "Shard: a leader short of memory to note its create proposes none, and a re
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     nh.allocator = failing.allocator();
     const last = a.raft_node.log.lastIndex();
-    switch (nh.proposeCreateOn(a.raft_node, "fresh")) {
+    switch (nh.proposeCreateOn(a.raft_node, "fresh", .unnamed)) {
         .failed => |err| try std.testing.expectEqual(error.OutOfMemory, err),
         else => return error.TestUnexpectedResult,
     }
@@ -29358,8 +29898,8 @@ test "Shard: a leader short of memory to note its create proposes none, and a re
     // again by the next write, and the second halts shard 0 at apply.
     try std.testing.expectEqual(last, a.raft_node.log.lastIndex());
     nh.allocator = real;
-    try std.testing.expect(nh.proposeCreateOn(a.raft_node, "fresh") == .proposed);
-    try std.testing.expect(a.namespace_handler.prepareWrite(a, "fresh") == .go);
+    try std.testing.expect(nh.proposeCreateOn(a.raft_node, "fresh", .unnamed) == .proposed);
+    try std.testing.expect(a.namespace_handler.prepareWrite(a, "fresh", .nobody) == .go);
     two.settle();
     try std.testing.expectEqual(@as(usize, 1), entriesOf(a, .namespace_create, last + 1));
     try std.testing.expect(a.halted == null);
@@ -29373,8 +29913,8 @@ test "Shard: a leader short of memory to note its create proposes none, and a re
     bh.allocator = b_failing.allocator();
     defer bh.allocator = b_real;
     const b_last = b.raft_node.log.lastIndex();
-    try std.testing.expect(bh.prepareWrite(b, "fresh") == .go);
-    try std.testing.expect(bh.prepareWrite(b, "other") == .ensure);
+    try std.testing.expect(bh.prepareWrite(b, "fresh", .nobody) == .go);
+    try std.testing.expect(bh.prepareWrite(b, "other", .nobody) == .ensure);
     try std.testing.expectEqual(b_last, b.raft_node.log.lastIndex());
 }
 
@@ -29386,7 +29926,7 @@ test "Shard: a pipeline's stream read finds a namespace by the node's table only
     for (&two.shards) |*s| s.wireHandlerShardPtrs();
     // Shard 0 creates it and appends behind the create; both apply, and
     // nothing is published yet.
-    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh") == .proposed);
+    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh", .unnamed) == .proposed);
     _ = try a.stream_handler.appendPayloadToStream("s", "fresh", "x");
     _ = a.applyCommitted();
     try std.testing.expect(two.namespaces.lookup("fresh") == null);
@@ -29412,7 +29952,7 @@ test "Shard: at boot, shard 0 proposes no id another shard's entry names, though
     // A group read's deliver, made under an id shard 0's log lost.
     try applyEntryUnder(b, lost, 1);
     try raiseNamespaceIdFloor(&two.shards);
-    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh") == .proposed);
+    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh", .unnamed) == .proposed);
     try std.testing.expectEqual(@as(?ns_table.Id, .of(lost + 1)), a.namespace_handler.idOf("fresh"));
     try std.testing.expect(a.halted == null);
 }
@@ -29436,8 +29976,8 @@ test "Shard: at boot, shard 0 proposes no id another shard's store holds data un
     try contract_machine.applyEntry(&kv_machine.machine, &part.store, &part.apply_scratch, &e, &out);
     try raiseNamespaceIdFloor(&two.shards);
     // Each create after takes an id past it, and none takes one twice.
-    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh") == .proposed);
-    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresher") == .proposed);
+    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh", .unnamed) == .proposed);
+    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresher", .unnamed) == .proposed);
     try std.testing.expectEqual(@as(?ns_table.Id, .of(lost + 1)), a.namespace_handler.idOf("fresh"));
     try std.testing.expectEqual(@as(?ns_table.Id, .of(lost + 2)), a.namespace_handler.idOf("fresher"));
 }
@@ -29469,7 +30009,7 @@ test "Shard: at boot, shard 0 proposes no id a message parked on another shard n
     try v.commit();
     try std.testing.expectEqual(lost, highestNamespaceIn(&part.store));
     try raiseNamespaceIdFloor(&two.shards);
-    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh") == .proposed);
+    try std.testing.expect(a.namespace_handler.proposeCreateOn(a.raft_node, "fresh", .unnamed) == .proposed);
     try std.testing.expectEqual(@as(?ns_table.Id, .of(lost + 1)), a.namespace_handler.idOf("fresh"));
 }
 
@@ -29543,7 +30083,7 @@ test "Shard: ids another shard holds data under, past shard 0's creates, are log
     try std.testing.expectEqual(@as(u64, 4), registry.server.namespace_ids_unknown.load(.monotonic));
 
     // Nothing is refused: a new namespace takes an id past them.
-    try std.testing.expect(nh.proposeCreateOn(a.raft_node, "fresh") == .proposed);
+    try std.testing.expect(nh.proposeCreateOn(a.raft_node, "fresh", .unnamed) == .proposed);
     two.settle();
     try std.testing.expectEqual(@as(?ns_table.Id, .of(lost + 3)), two.namespaces.lookup("fresh"));
     try std.testing.expect(a.halted == null and b.halted == null);
@@ -29597,7 +30137,7 @@ test "Shard: with every namespace id spent, a create is refused as such, not as 
     const a = &two.shards[0];
     // Ids spent by creates refused or lost to leader changes.
     a.namespace_handler.next_alloc = @import("../namespace/table.zig").CAPACITY;
-    switch (a.namespace_handler.proposeCreateOn(a.raft_node, "fresh")) {
+    switch (a.namespace_handler.proposeCreateOn(a.raft_node, "fresh", .unnamed)) {
         .failed => |err| {
             const r = handler_mod.NamespaceHandler.refusal(err);
             try std.testing.expectEqual(proto.StatusCode.bad_request, r.status);
@@ -31779,7 +32319,7 @@ test "Shard: a step-down forgets the steps in flight and the in-flight implicit 
     try ParkTest.send(&shard, conn, .workflow_start, 21, "gate", "");
     try ParkTest.ack(&shard);
     shard.workflow_handler.advanceStartedRuns(&shard);
-    shard.namespace_handler.markNamespaceHasData("other", &shard);
+    try std.testing.expect(shard.namespace_handler.prepareWrite(&shard, "other", .nobody) == .go);
     try std.testing.expectEqual(@as(u32, 1), shard.workflow_handler.stepping.count());
     try std.testing.expectEqual(@as(u32, 1), shard.namespace_handler.pending_creates.count());
 
@@ -33618,14 +34158,14 @@ test "Shard: a burst of first writes to a new namespace proposes one implicit cr
         }
     };
     const first = raft.log.lastIndex() + 1;
-    for (0..3) |_| ns.markNamespaceHasData("fresh", &shard);
+    for (0..3) |_| try std.testing.expect(ns.prepareWrite(&shard, "fresh", .nobody) == .go);
     try std.testing.expectEqual(@as(u32, 1), Count.creates(raft, first));
 
     // Once it applies the namespace exists, and its next write proposes nothing.
     try ParkTest.ack(&shard);
     try std.testing.expect(ns.known("fresh"));
     const again = raft.log.lastIndex() + 1;
-    ns.markNamespaceHasData("fresh", &shard);
+    try std.testing.expect(ns.prepareWrite(&shard, "fresh", .nobody) == .go);
     try std.testing.expectEqual(@as(u32, 0), Count.creates(raft, again));
 }
 
@@ -40791,11 +41331,11 @@ test "Shard: until shard 0 publishes a namespace, another shard's write to it wa
     // yet in the table.
     const id: ns_table.Id = .of(a.namespace_handler.nextId());
     try std.testing.expectEqual(.created, a.namespace_handler.applyCreateAt("orders", id, 1, 1));
-    try std.testing.expect(a.namespace_handler.prepareWrite(a, "orders") == .go);
-    try std.testing.expect(b.namespace_handler.prepareWrite(b, "orders") == .ensure);
+    try std.testing.expect(a.namespace_handler.prepareWrite(a, "orders", .nobody) == .go);
+    try std.testing.expect(b.namespace_handler.prepareWrite(b, "orders", .nobody) == .ensure);
     try std.testing.expectEqual(ns_table.INVALID, b.forwardedNamespaceId("orders"));
     try raiseNamespaceIdFloor(&two.shards);
-    try std.testing.expect(b.namespace_handler.prepareWrite(b, "orders") == .go);
+    try std.testing.expect(b.namespace_handler.prepareWrite(b, "orders", .nobody) == .go);
     try std.testing.expectEqual(id, b.forwardedNamespaceId("orders"));
 }
 
@@ -47592,7 +48132,7 @@ test "Shard: a cluster repair never skips a namespace create, even one the group
     // A create of an id already taken: the leader halts at it once it commits.
     const P = @import("../protocol/namespace_entries.zig").Create;
     var pbuf: [P.max_size]u8 = undefined;
-    const h = (try raft.propose(.namespace_create, entry_mod.Flags.NONE, try P.encodeInto(&pbuf, .{ .name = "late", .id = ns_table.DEFAULT.int() }))).index;
+    const h = (try raft.propose(.namespace_create, entry_mod.Flags.NONE, try P.encodeInto(&pbuf, .{ .name = "late", .id = ns_table.DEFAULT.int(), .creator = .unnamed, .principal_id = null }))).index;
     raft.peers[0].sent_up_to = h;
     raft.handleAppendResponse(.{ .term = raft.current_term, .success = true, .match_index = h, .from = 2 });
     try std.testing.expect(!t.shard.applyCommitted());
@@ -49111,7 +49651,7 @@ test "Shard: a forward lost after it went to the leader tells a read it didn't r
 const CreateLog = struct {
     fn create(shard: *Shard, name: []const u8, id: u32) !u64 {
         var buf: [@import("../protocol/namespace_entries.zig").Create.max_size]u8 = undefined;
-        const bytes = try @import("../protocol/namespace_entries.zig").Create.encodeInto(&buf, .{ .name = name, .id = id });
+        const bytes = try @import("../protocol/namespace_entries.zig").Create.encodeInto(&buf, .{ .name = name, .id = id, .creator = .unnamed, .principal_id = null });
         return (try shard.raft_node.propose(.namespace_create, entry_mod.Flags.NONE, bytes)).index;
     }
 
@@ -49246,7 +49786,7 @@ test "Shard: a create cut with the log's tail by a new leader takes its write wi
             stamp += 1;
             const at = before + kept + 1 + i;
             entries[i] = if (kept == 0 and i == 0)
-                entry_mod.buildEntry(.namespace_create, entry_mod.Flags.NONE, term + 1, at, stamp, try @import("../protocol/namespace_entries.zig").Create.encodeInto(&create_buf, .{ .name = "ledger", .id = id.int() }))
+                entry_mod.buildEntry(.namespace_create, entry_mod.Flags.NONE, term + 1, at, stamp, try @import("../protocol/namespace_entries.zig").Create.encodeInto(&create_buf, .{ .name = "ledger", .id = id.int(), .creator = .unnamed, .principal_id = null }))
             else
                 entry_mod.buildEntry(.kv_put, entry_mod.Flags.NONE, term + 1, at, stamp, try kv_entries.Put.encodeInto(&put_buf, .{ .key = &key, .value = "new leader's", .ttl_ms = null, .condition = .always, .cas_version = null }));
             entries[i].header.crc32c = entries[i].computeCrc();
@@ -49296,7 +49836,7 @@ test "Shard: a leader is ready only once its next id is past every create in its
     var entries: [2]entry_mod.Entry = undefined;
     var bufs: [2][@import("../protocol/namespace_entries.zig").Create.max_size]u8 = undefined;
     for (&entries, 0..) |*e, i| {
-        e.* = entry_mod.buildEntry(.namespace_create, entry_mod.Flags.NONE, term + 1, before + 1 + i, r.log.last_stamp + 1 + i, try @import("../protocol/namespace_entries.zig").Create.encodeInto(&bufs[i], .{ .name = if (i == 0) "a" else "b", .id = first + @as(u32, @intCast(i)) }));
+        e.* = entry_mod.buildEntry(.namespace_create, entry_mod.Flags.NONE, term + 1, before + 1 + i, r.log.last_stamp + 1 + i, try @import("../protocol/namespace_entries.zig").Create.encodeInto(&bufs[i], .{ .name = if (i == 0) "a" else "b", .id = first + @as(u32, @intCast(i)), .creator = .unnamed, .principal_id = null }));
         e.header.crc32c = e.computeCrc();
     }
     _ = try r.handleAppendEntries(.{ .term = term + 1, .leader_id = 2, .prev_log_index = before, .prev_log_term = term, .entries = &entries, .leader_commit = before + 1 });
@@ -49309,7 +49849,7 @@ test "Shard: a leader is ready only once its next id is past every create in its
     r.leader_id = r.id;
     r.ready_index = r.log.lastIndex();
     try std.testing.expect(!r.leaderReady());
-    switch (nh.proposeCreateOn(r, "fresh")) {
+    switch (nh.proposeCreateOn(r, "fresh", .unnamed)) {
         .refused => |why| try std.testing.expectEqualStrings(NamespaceHandler.CATCHING_UP_MESSAGE, why.message),
         else => return error.TestUnexpectedResult,
     }
@@ -49323,7 +49863,7 @@ test "Shard: a leader is ready only once its next id is past every create in its
     try std.testing.expectEqualStrings("b", nh.createdName(.of(first + 1)).?);
     // Its first create takes the id after them.
     const at = r.log.lastIndex() + 1;
-    try std.testing.expect(nh.proposeCreateOn(r, "fresh") == .proposed);
+    try std.testing.expect(nh.proposeCreateOn(r, "fresh", .unnamed) == .proposed);
     try std.testing.expectEqual(@as(?ns_table.Id, .of(first + 2)), nh.idOf("fresh"));
     try ParkTest.ack(&t.shard);
     try std.testing.expectEqual(at, nh.metaOf("fresh").?.created_index);
@@ -57780,7 +58320,7 @@ test "Shard: started from a snapshot, a shard holds what replaying its whole log
             // figures for each namespace are records of the store.
             var sh = try t.open(durability, .off);
             defer sh.deinit();
-            try std.testing.expect(sh.namespace_handler.proposeCreateOn(sh.raft_node, "other") == .proposed);
+            try std.testing.expect(sh.namespace_handler.proposeCreateOn(sh.raft_node, "other", .unnamed) == .proposed);
             _ = try sh.stream_handler.appendPayloadToStream("s", "other", "x");
             _ = try proposeAction(&sh, .action_register, testRegister("act"));
             _ = try proposeAction(&sh, .action_invoke, testInvoke("act", "run-1"));

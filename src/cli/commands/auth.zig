@@ -33,6 +33,9 @@ const WouldDeny = access_ops.op("auth.would_deny");
 const KeyCreate = access_ops.op("auth.key.create");
 const PrincipalCreate = access_ops.op("auth.principal.create");
 const DenyKey = access_ops.op("auth.deny_key");
+const GrantOp = access_ops.op("auth.grant");
+
+const ROLE_PATTERN = "role:pattern: reader, writer or admin on a namespace's name, prefix-* or *";
 
 fn wrapHandler(comptime handler: fn (*commander.Context) commander.Error!void) commander.RunFn {
     return struct {
@@ -49,7 +52,7 @@ pub fn createAuthCommand(allocator: Allocator) !*commander.Command {
         .about(PrincipalCreate.doc)
         .examples(PrincipalCreate.cli.examples)
         .arg("principal", "The principal's name")
-        .variadicArg("grants", "Its roles from the start, each role:pattern: reader, writer or admin on a namespace's name, prefix-* or *"))
+        .variadicArg("grants", "Its roles from the start, each " ++ ROLE_PATTERN))
         .action(wrapHandler(runPrincipalCreate)));
     const key = commander.newBuilder(allocator).name("key").about("Keys: what a client presents")
         .subcommand(admin.flags(commander.newBuilder(allocator)
@@ -90,6 +93,13 @@ pub fn createAuthCommand(allocator: Allocator) !*commander.Command {
         .subcommand(principal)
         .subcommand(key)
         .subcommand(admin.flags(commander.newBuilder(allocator)
+            .name("grant")
+            .about(GrantOp.doc)
+            .examples(GrantOp.cli.examples)
+            .arg("principal", "The principal's name")
+            .arg("grant", "The role, as " ++ ROLE_PATTERN))
+            .action(wrapHandler(runGrant)))
+        .subcommand(admin.flags(commander.newBuilder(allocator)
             .name("list")
             .about(List.doc)
             .examples(List.cli.examples))
@@ -106,6 +116,24 @@ fn lagging(ctx: *commander.Context, shard: ?u16) void {
     if (shard) |s| ctx.printErr("Note: shard {d} has yet to catch up with this: until it does, by itself, it may refuse keys or judge by what was there before.\n", .{s});
 }
 
+/// The grant `text` gives, as `role:pattern`.
+fn grantOf(ctx: *commander.Context, text: []const u8) commander.Error!access_ops.Grant.Value {
+    const colon = std.mem.indexOfScalar(u8, text, ':') orelse return outcome.usage(ctx, "{s} is not a grant: give role:pattern, as in writer:team-a-*", .{text});
+    const role = std.meta.stringToEnum(access_ops.Role, text[0..colon]) orelse return outcome.usage(ctx, "{s} is not a role: give reader, writer or admin", .{text[0..colon]});
+    const pattern = text[colon + 1 ..];
+    if (pattern.len > access_ops.Pattern.bound) return patternTooLong(ctx, text);
+    return .{ .role = role, .pattern = pattern };
+}
+
+fn patternTooLong(ctx: *commander.Context, text: []const u8) commander.Error {
+    return outcome.usage(ctx, "{s}: the pattern is too long", .{text});
+}
+
+fn runGrant(ctx: *commander.Context) commander.Error!void {
+    const g = try grantOf(ctx, ctx.getPositional("grant").?);
+    return gen.send(ctx, GrantOp, ctx.getPositional("principal").?, .{ .role = g.role, .pattern = g.pattern });
+}
+
 fn runPrincipalCreate(ctx: *commander.Context) commander.Error!void {
     const name = ctx.getPositional("principal").?;
     const Grants = access_ops.Grants;
@@ -113,9 +141,7 @@ fn runPrincipalCreate(ctx: *commander.Context) commander.Error!void {
     defer ctx.allocator.free(buf);
     var grants = Grants.Builder.init(buf);
     for (ctx.getVariadicArgs("grants") orelse &.{}) |text| {
-        const colon = std.mem.indexOfScalar(u8, text, ':') orelse return outcome.usage(ctx, "{s} is not a grant: give role:pattern, as in writer:team-a-*", .{text});
-        const role = std.meta.stringToEnum(access_ops.Role, text[0..colon]) orelse return outcome.usage(ctx, "{s} is not a role: give reader, writer or admin", .{text[0..colon]});
-        const added = grants.add(.{ .role = role, .pattern = text[colon + 1 ..] }) catch return outcome.usage(ctx, "{s}: the pattern is too long", .{text});
+        const added = grants.add(try grantOf(ctx, text)) catch return patternTooLong(ctx, text);
         if (!added) return outcome.usage(ctx, "a principal holds at most {d} grants", .{access_ops.MAX_GRANTS});
     }
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -341,12 +367,13 @@ fn runList(ctx: *commander.Context) commander.Error!void {
 fn tables(ctx: *commander.Context, a: Allocator, all: *const Listed) !void {
     if (all.principals.items.len == 0) return output.printEmptyList(ctx, "(no principals)");
     var principals = output.Table.init(a);
-    for ([_][]const u8{ "PRINCIPAL", "ID", "STATE", "KEYS", "GRANTS" }) |h| try principals.addColumn(h, .left);
+    for ([_][]const u8{ "PRINCIPAL", "ID", "STATE", "KEYS", "NAMESPACES", "GRANTS" }) |h| try principals.addColumn(h, .left);
     for (all.principals.items) |p| try principals.addRow(&.{
         p.name,
         try std.fmt.allocPrint(a, "{d}", .{p.id}),
         if (p.enabled) "enabled" else "disabled",
         try std.fmt.allocPrint(a, "{d}", .{p.live_keys}),
+        try std.fmt.allocPrint(a, "{d}", .{p.namespaces}),
         if (p.grants.len == 0) "-" else p.grants,
     });
     principals.print(ctx);
@@ -363,7 +390,7 @@ fn tables(ctx: *commander.Context, a: Allocator, all: *const Listed) !void {
 }
 
 const Listed = struct {
-    const Principal = struct { id: u64, name: []const u8, enabled: bool, live_keys: u32, grants: []const u8 };
+    const Principal = struct { id: u64, name: []const u8, enabled: bool, live_keys: u32, namespaces: u32, grants: []const u8 };
 
     principals: std.ArrayList(Principal) = .empty,
     keys: std.ArrayList(access_ops.KeyInfo.Value) = .empty,
@@ -380,7 +407,7 @@ const Listed = struct {
             var grants: std.ArrayList(u8) = .empty;
             var git = p.grants.iterator();
             while (try git.next()) |g| try grants.print(a, "{s}{s}:{s}", .{ if (grants.items.len == 0) "" else ",", @tagName(g.role), g.pattern });
-            try l.principals.append(a, .{ .id = p.id, .name = try a.dupe(u8, p.name), .enabled = p.enabled, .live_keys = p.live_keys, .grants = grants.items });
+            try l.principals.append(a, .{ .id = p.id, .name = try a.dupe(u8, p.name), .enabled = p.enabled, .live_keys = p.live_keys, .namespaces = p.namespaces, .grants = grants.items });
             l.principal_at = p.id;
         }
         var kit = page.keys.iterator();
@@ -412,13 +439,13 @@ const Listed = struct {
         switch (format) {
             .table => {},
             .raw => {
-                for (l.principals.items) |p| try out.print(a, "principal\t{d}\t{s}\t{s}\t{d}\t{s}\n", .{ p.id, p.name, if (p.enabled) "enabled" else "disabled", p.live_keys, p.grants });
+                for (l.principals.items) |p| try out.print(a, "principal\t{d}\t{s}\t{s}\t{d}\t{d}\t{s}\n", .{ p.id, p.name, if (p.enabled) "enabled" else "disabled", p.live_keys, p.namespaces, p.grants });
                 for (l.keys.items) |k| try out.print(a, "key\t{d}\t{s}\t{s}\n", .{ k.id, try l.nameOf(a, k.principal_id), if (k.revoked) "revoked" else "live" });
             },
             .json => {
                 try out.appendSlice(a, "{\"principals\":[");
                 for (l.principals.items, 0..) |p, i| {
-                    try out.print(a, "{s}{{\"id\":{f},\"name\":{f},\"enabled\":{},\"live_keys\":{d},\"grants\":[", .{ if (i == 0) "" else ",", jsonId(p.id), output.jsonString(p.name), p.enabled, p.live_keys });
+                    try out.print(a, "{s}{{\"id\":{f},\"name\":{f},\"enabled\":{},\"live_keys\":{d},\"namespaces\":{d},\"grants\":[", .{ if (i == 0) "" else ",", jsonId(p.id), output.jsonString(p.name), p.enabled, p.live_keys, p.namespaces });
                     var it = std.mem.tokenizeScalar(u8, p.grants, ',');
                     var n: usize = 0;
                     while (it.next()) |g| : (n += 1) {
@@ -819,7 +846,7 @@ fn testPage(a: Allocator, principals: []const u64, p_more: ?u64, keys: []const u
     _ = try grants.add(.{ .role = .writer, .pattern = "team-a-*" });
     _ = try grants.add(.{ .role = .reader, .pattern = "*" });
     var pb = Principals.Builder.init(try a.alloc(u8, 4096));
-    for (principals) |id| _ = try pb.add(.{ .id = id, .name = try std.fmt.allocPrint(a, "p{d}", .{id}), .enabled = id != 2, .grants = grants.value(), .live_keys = 1 });
+    for (principals) |id| _ = try pb.add(.{ .id = id, .name = try std.fmt.allocPrint(a, "p{d}", .{id}), .enabled = id != 2, .grants = grants.value(), .live_keys = 1, .namespaces = @intCast(id * 10) });
     var kb = Keys.Builder.init(try a.alloc(u8, 4096));
     for (keys) |id| _ = try kb.add(.{ .id = id, .principal_id = id % 10, .revoked = id == 2 });
     return .{ .principals = pb.value(), .principal_cursor = p_more, .keys = kb.value(), .key_cursor = k_more };
@@ -839,9 +866,9 @@ test "auth list: each list is followed to its own end, a key made off the server
     try testing.expect(!try l.take(a, try testPage(a, &.{3}, null, &.{far}, null)));
     try testing.expectEqualStrings(
         "{\"principals\":[" ++
-            "{\"id\":1,\"name\":\"p1\",\"enabled\":true,\"live_keys\":1,\"grants\":[{\"role\":\"writer\",\"pattern\":\"team-a-*\"},{\"role\":\"reader\",\"pattern\":\"*\"}]}," ++
-            "{\"id\":2,\"name\":\"p2\",\"enabled\":false,\"live_keys\":1,\"grants\":[{\"role\":\"writer\",\"pattern\":\"team-a-*\"},{\"role\":\"reader\",\"pattern\":\"*\"}]}," ++
-            "{\"id\":3,\"name\":\"p3\",\"enabled\":true,\"live_keys\":1,\"grants\":[{\"role\":\"writer\",\"pattern\":\"team-a-*\"},{\"role\":\"reader\",\"pattern\":\"*\"}]}" ++
+            "{\"id\":1,\"name\":\"p1\",\"enabled\":true,\"live_keys\":1,\"namespaces\":10,\"grants\":[{\"role\":\"writer\",\"pattern\":\"team-a-*\"},{\"role\":\"reader\",\"pattern\":\"*\"}]}," ++
+            "{\"id\":2,\"name\":\"p2\",\"enabled\":false,\"live_keys\":1,\"namespaces\":20,\"grants\":[{\"role\":\"writer\",\"pattern\":\"team-a-*\"},{\"role\":\"reader\",\"pattern\":\"*\"}]}," ++
+            "{\"id\":3,\"name\":\"p3\",\"enabled\":true,\"live_keys\":1,\"namespaces\":30,\"grants\":[{\"role\":\"writer\",\"pattern\":\"team-a-*\"},{\"role\":\"reader\",\"pattern\":\"*\"}]}" ++
             "],\"keys\":[{\"id\":1,\"principal_id\":1,\"revoked\":false},{\"id\":\"9223372036854775809\",\"principal_id\":9,\"revoked\":false}]}\n",
         try l.render(a, .json),
     );

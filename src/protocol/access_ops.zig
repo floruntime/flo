@@ -37,6 +37,7 @@ pub const PrincipalInfo = Record(&.{
     .{ .name = "enabled", .T = schema.Bool, .doc = "Whether its keys authenticate" },
     .{ .name = "grants", .T = Grants, .doc = "Its roles, each on the namespaces a pattern matches" },
     .{ .name = "live_keys", .T = Int(u32), .doc = "Its keys not revoked" },
+    .{ .name = "namespaces", .T = Int(u32), .doc = "The namespaces its writes made, which the server limits" },
 });
 
 pub const KeyInfo = Record(&.{
@@ -210,7 +211,8 @@ pub const table = [_]ops.Op{
             .{ .name = "pattern", .T = Pattern, .doc = "A namespace's name, prefix-* or *" },
         }),
         .response = Changed,
-        .cli = .{ .key = principal_key, .args = &.{ "role", "pattern" }, .examples = &.{"flo auth grant ci writer team-a-*"} },
+        // Takes role:pattern as one argument, as principal create does.
+        .cli = .{ .expose = .hand, .key = principal_key, .examples = &.{"flo auth grant ci writer:team-a-*"} },
         .doc = "Set a principal's role on the namespaces a pattern matches, replacing its role on that pattern. On the admin socket only.",
     },
     .{
