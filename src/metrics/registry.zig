@@ -1175,7 +1175,21 @@ pub const ShardMetrics = struct {
 
     /// Requests a node asking for keys would refuse, by why.
     would_deny: [WOULD_DENY.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
+    /// Requests another shard sent here that this one judges differently,
+    /// each a bug but the last.
+    judged_apart: [JUDGED_APART.len]Atomic(u64) = @splat(Atomic(u64).init(0)),
+    /// Requests in a KV transaction from another client than began it, or
+    /// begun by the same connection before it sent its key.
+    kv_txn_other_client: Atomic(u64) = Atomic(u64).init(0),
     const WOULD_DENY = @typeInfo(WouldDeny).@"enum".field_names;
+    const JUDGED_APART = @typeInfo(JudgedApart).@"enum".field_names;
+    pub const JudgedApart = enum {
+        /// It was let in there and would be refused here.
+        refused_here,
+        allowed_here,
+        /// Either, by a newer copy of the key table.
+        newer_table,
+    };
 
     /// Labels for `connections_paused`: the shard's wait reasons, in order,
     /// then paused for unsent answers, throttled for their refusals, and
@@ -1301,6 +1315,14 @@ pub const ShardMetrics = struct {
         _ = self.would_deny[@backingInt(why) - 1].fetchAdd(1, .monotonic);
     }
 
+    pub fn recordJudgedApart(self: *ShardMetrics, how: JudgedApart) void {
+        _ = self.judged_apart[@backingInt(how)].fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordKvTxnOtherClient(self: *ShardMetrics) void {
+        _ = self.kv_txn_other_client.fetchAdd(1, .monotonic);
+    }
+
     pub const RemovalOutcome = enum(u2) { counted, duplicate, ignored, conflict };
 
     pub fn recordRemovalNotice(self: *ShardMetrics, outcome: RemovalOutcome) void {
@@ -1377,6 +1399,8 @@ pub const ShardMetrics = struct {
         oldest_cross_shard_wait_s: u64,
         connections_paused: [PAUSE_REASONS.len]u64,
         would_deny: [WOULD_DENY.len]u64,
+        judged_apart: [JUDGED_APART.len]u64,
+        kv_txn_other_client: u64,
         stamp_skew_ms: i64,
         silent_loss: [silent_loss.PATH_COUNT]u64,
         duplicate_index: u64,
@@ -1564,6 +1588,12 @@ pub const ShardMetrics = struct {
             .connections_paused = blk: {
                 var out: [PAUSE_REASONS.len]u64 = undefined;
                 for (&out, &self.connections_paused) |*o, *g| o.* = g.load(.monotonic);
+                break :blk out;
+            },
+            .kv_txn_other_client = self.kv_txn_other_client.load(.monotonic),
+            .judged_apart = blk: {
+                var out: [JUDGED_APART.len]u64 = undefined;
+                for (&out, &self.judged_apart) |*o, *c| o.* = c.load(.monotonic);
                 break :blk out;
             },
             .would_deny = blk: {
@@ -2585,6 +2615,10 @@ fn writeShardMetrics(writer: anytype, snap: ShardMetrics.Snapshot) !void {
     try writer.print("flo_kv_txns_reaped_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.kv_txns_reaped });
     inline for (ShardMetrics.PAUSE_REASONS, 0..) |reason, i| {
         try writer.print("flo_shard_connections_paused{{shard_id=\"{d}\",reason=\"" ++ reason ++ "\"}} {d}\n", .{ snap.shard_id, snap.connections_paused[i] });
+    }
+    try writer.print("flo_kv_txn_other_client_total{{shard_id=\"{d}\"}} {d}\n", .{ snap.shard_id, snap.kv_txn_other_client });
+    inline for (ShardMetrics.JUDGED_APART, 0..) |how, i| {
+        try writer.print("flo_auth_shards_disagree_total{{shard_id=\"{d}\",how=\"" ++ how ++ "\"}} {d}\n", .{ snap.shard_id, snap.judged_apart[i] });
     }
     inline for (ShardMetrics.WOULD_DENY, 0..) |why, i| {
         try writer.print("flo_auth_would_deny_total{{shard_id=\"{d}\",reason=\"" ++ why ++ "\"}} {d}\n", .{ snap.shard_id, snap.would_deny[i] });

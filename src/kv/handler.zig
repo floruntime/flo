@@ -238,7 +238,7 @@ pub const KVHandler = struct {
         wait_for: kv_ops.WaitFor,
         txn: ?u64,
     ) Error!table_run.Outcome(GetResponse) {
-        const in_txn = try txnOf(shard, req, txn);
+        const in_txn = try txnOf(shard, conn, req, txn);
         var kbuf: [MAX_KV_KEY]u8 = undefined;
         const key = try tableKey(&kbuf, req);
         const kv = shard.kv_handler.*.kv;
@@ -291,7 +291,7 @@ pub const KVHandler = struct {
     /// transaction, buffer the write until it commits.
     fn set(
         shard: *Shard,
-        _: *Connection,
+        conn: *Connection,
         req: Request,
         value: []const u8,
         ttl_ms: ?u64,
@@ -299,7 +299,7 @@ pub const KVHandler = struct {
         cas_version: ?u64,
         txn: ?u64,
     ) Error!table_run.Outcome(SetResponse) {
-        const in_txn = try txnOf(shard, req, txn);
+        const in_txn = try txnOf(shard, conn, req, txn);
         var kbuf: [MAX_KV_KEY]u8 = undefined;
         const key = try tableKey(&kbuf, req);
         const ttl = ttl_ms orelse 0;
@@ -346,8 +346,8 @@ pub const KVHandler = struct {
     /// Transaction `id`, open in the request's namespace, if the request's
     /// key routes with the key it was begun with. The routing hash is
     /// compared, not the shard: keys that share a shard today needn't later.
-    fn openTxn(shard: *Shard, req: Request, id: u64) Error!*txn_mod.TxnState {
-        const t = txnIn(&shard.kv_handler.*.txn_table, id, req.ns_id) orelse return error.NoSuchTransaction;
+    fn openTxn(shard: *Shard, conn: *const Connection, req: Request, id: u64) Error!*txn_mod.TxnState {
+        const t = txnIn(shard, conn, id, req.ns_id) orelse return error.NoSuchTransaction;
         if (t.pinned_hash != router.routeNsKey(req.ns_id, req.key)) return error.KeysNotColocated;
         return t;
     }
@@ -355,8 +355,8 @@ pub const KVHandler = struct {
     /// The transaction a request names, if any. Looked up before any other
     /// check: a request refused for its key still uses the
     /// transaction, and one that is gone is answered as gone.
-    fn txnOf(shard: *Shard, req: Request, txn: ?u64) Error!?*txn_mod.TxnState {
-        return if (txn) |id| try openTxn(shard, req, id) else null;
+    fn txnOf(shard: *Shard, conn: *const Connection, req: Request, txn: ?u64) Error!?*txn_mod.TxnState {
+        return if (txn) |id| try openTxn(shard, conn, req, id) else null;
     }
 
     fn proposeError(err: anyerror) Error {
@@ -395,12 +395,12 @@ pub const KVHandler = struct {
     /// exist succeeds. Inside a transaction, buffer the delete.
     fn delete(
         shard: *Shard,
-        _: *Connection,
+        conn: *Connection,
         req: Request,
         cas_version: ?u64,
         txn: ?u64,
     ) Error!table_run.Outcome(DeleteResponse) {
-        const in_txn = try txnOf(shard, req, txn);
+        const in_txn = try txnOf(shard, conn, req, txn);
         var kbuf: [MAX_KV_KEY]u8 = undefined;
         const key = try tableKey(&kbuf, req);
         if (in_txn) |t| {
@@ -604,12 +604,12 @@ pub const KVHandler = struct {
     /// transaction, buffer it: the sum isn't known until commit.
     fn incr(
         shard: *Shard,
-        _: *Connection,
+        conn: *Connection,
         req: Request,
         delta: i64,
         txn: ?u64,
     ) Error!table_run.Outcome(IncrResponse) {
-        const in_txn = try txnOf(shard, req, txn);
+        const in_txn = try txnOf(shard, conn, req, txn);
         var kbuf: [MAX_KV_KEY]u8 = undefined;
         const key = try tableKey(&kbuf, req);
         var delta_bytes: [8]u8 = undefined;
@@ -636,13 +636,13 @@ pub const KVHandler = struct {
     /// if `cas_version` holds. Inside a transaction, buffer it.
     fn expire(
         shard: *Shard,
-        _: *Connection,
+        conn: *Connection,
         req: Request,
         ttl_ms: u64,
         cas_version: ?u64,
         txn: ?u64,
     ) Error!table_run.Outcome(ExpireResponse) {
-        const in_txn = try txnOf(shard, req, txn);
+        const in_txn = try txnOf(shard, conn, req, txn);
         var kbuf: [MAX_KV_KEY]u8 = undefined;
         const key = try tableKey(&kbuf, req);
         if (in_txn) |t| {
@@ -662,11 +662,11 @@ pub const KVHandler = struct {
     /// transaction sees it (a buffered write has no version yet).
     fn exists(
         shard: *Shard,
-        _: *Connection,
+        conn: *Connection,
         req: Request,
         txn: ?u64,
     ) Error!table_run.Outcome(ExistsResponse) {
-        const in_txn = try txnOf(shard, req, txn);
+        const in_txn = try txnOf(shard, conn, req, txn);
         var kbuf: [MAX_KV_KEY]u8 = undefined;
         const key = try tableKey(&kbuf, req);
         if (in_txn) |t| {
@@ -759,10 +759,10 @@ pub const KVHandler = struct {
     /// Begin a transaction pinned to the routing hash of the request's key:
     /// its {tag}, or the whole key when it has none. Every key in the
     /// transaction must route with it.
-    fn txnBegin(shard: *Shard, _: *Connection, req: Request) Error!table_run.Outcome(TxnBeginResponse) {
+    fn txnBegin(shard: *Shard, conn: *Connection, req: Request) Error!table_run.Outcome(TxnBeginResponse) {
         if (req.key.len == 0) return error.KeyEmpty;
         const pinned = router.routeNsKey(req.ns_id, req.key);
-        const id = shard.kv_handler.*.txn_table.begin(pinned, req.ns_id) catch |err| return switch (err) {
+        const id = shard.kv_handler.*.txn_table.begin(pinned, req.ns_id, conn.askedBy()) catch |err| return switch (err) {
             error.TooManyOpenTxns => error.TooManyTransactions,
             error.OutOfMemory => error.Internal,
         };
@@ -770,9 +770,9 @@ pub const KVHandler = struct {
     }
 
     /// Commit a transaction's writes as one log entry.
-    fn txnCommit(shard: *Shard, _: *Connection, req: Request, txn: u64) Error!table_run.Outcome(TxnCommitResponse) {
+    fn txnCommit(shard: *Shard, conn: *Connection, req: Request, txn: u64) Error!table_run.Outcome(TxnCommitResponse) {
         const self = shard.kv_handler;
-        const t = txnIn(&self.txn_table, txn, req.ns_id) orelse return error.NoSuchTransaction;
+        const t = txnIn(shard, conn, txn, req.ns_id) orelse return error.NoSuchTransaction;
         if (t.ops.items.len == 0) {
             self.txn_table.drop(txn);
             return .{ .answer = .{ .commit_index = shard.raft_node.commit_index, .ops = 0 } };
@@ -800,9 +800,9 @@ pub const KVHandler = struct {
     }
 
     /// Drop a transaction and its buffered writes.
-    fn txnRollback(shard: *Shard, _: *Connection, req: Request, txn: u64) Error!table_run.Outcome(TxnRollbackResponse) {
+    fn txnRollback(shard: *Shard, conn: *Connection, req: Request, txn: u64) Error!table_run.Outcome(TxnRollbackResponse) {
         const table = &shard.kv_handler.*.txn_table;
-        _ = txnIn(table, txn, req.ns_id) orelse return error.NoSuchTransaction;
+        _ = txnIn(shard, conn, txn, req.ns_id) orelse return error.NoSuchTransaction;
         table.drop(txn);
         return .{ .answer = .{} };
     }
@@ -939,11 +939,13 @@ pub const KVHandler = struct {
     /// Transaction `txn_id`, if it is open and was begun in `namespace`.
     /// Ids are small per-shard counters, so one begun in another namespace
     /// is not found from this one. One whose commit is in the log is closed.
-    /// Marks it used, so the idle reaper leaves it.
-    fn txnIn(txn_table: anytype, txn_id: u64, ns_id: router.NamespaceId) ?*txn_mod.TxnState {
-        const t = txn_table.get(txn_id) orelse return null;
+    /// Marks it used, so the idle reaper leaves it. One another client began
+    /// is counted, and still found.
+    fn txnIn(shard: *Shard, conn: *const Connection, txn_id: u64, ns_id: router.NamespaceId) ?*txn_mod.TxnState {
+        const t = shard.kv_handler.*.txn_table.get(txn_id) orelse return null;
         if (t.committing) return null;
         if (t.ns_id != ns_id) return null;
+        if (t.by.sameClient(conn.askedBy()) == false) shard.noteTxnOtherClient();
         t.last_active_ms = @import("stdx").time.monotonicMs();
         return t;
     }

@@ -61,6 +61,9 @@ pub const Stamp = struct {
     /// The highest index whose additions this copy may hold: what is on
     /// disk.
     watermark: u64,
+    /// Whether this node makes the first admin. While a copy shows none, a
+    /// key made off the server may be the one it is about to be made with.
+    makes_admin: bool = false,
 };
 
 pub const Copy = struct {

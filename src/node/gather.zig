@@ -89,6 +89,8 @@ pub fn GatherTable(comptime Context: type) type {
             /// Where the answer goes instead, for a request another shard
             /// forwarded here: its client is that shard's, not this one's.
             reply_to: ?ReplyTo = null,
+            /// Who asked, for its merge to run as.
+            asker: @import("../access/asker.zig").Asker = .nobody,
             request_id: u64 = 0,
             /// The client's op, for a report naming it.
             op_code: u16 = 0,

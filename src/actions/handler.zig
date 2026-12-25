@@ -1097,7 +1097,7 @@ pub const ActionsHandler = struct {
         if (shard.gathers.inUse() == 0) return;
         for (shard.gathers.entries) |*e| {
             if (!e.active or e.context.op != &Ask.op) continue;
-            const reply_to = e.reply_to orelse ReplyTo.socketOf(@intCast(shard.id), e.fd, e.conn_id);
+            const reply_to = e.reply_to orelse ReplyTo.socketOf(@intCast(shard.id), e.fd, e.conn_id, e.asker);
             if (!reply_to.isSocket(owner, fd, conn_id)) continue;
             const a: *Ask = @ptrCast(@alignCast(e.context.state));
             a.closed = true;

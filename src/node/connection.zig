@@ -24,6 +24,7 @@
 const std = @import("std");
 const monotonicMs = @import("stdx").time.monotonicMs;
 const ReplyTo = @import("reply_to.zig").ReplyTo;
+const Asker = @import("../access/asker.zig").Asker;
 const Ticket = @import("reply_pool.zig").ReplyPool.Ticket;
 const proto = @import("../protocol/proto.zig");
 const Bucket = @import("refusal_bucket.zig").Bucket;
@@ -317,8 +318,11 @@ pub const Connection = struct {
     /// tick's events are handled, never while code up the stack still holds
     /// it.
     closing: bool = false,
-    /// Who sent this connection's requests; see `run.authorize`.
-    principal: @import("run.zig").Principal = .anonymous,
+    /// Who asked for the request being run for this client, set and put back
+    /// around it: never read off `claimed`, as a request held meanwhile may
+    /// have come before the key did. A proxy's is in `proxy_for`; `askedBy`
+    /// reads the right one.
+    asking: Asker = .nobody,
     /// The key this client sent, as its id and its secret's hash, whether
     /// or not it was good: each request is judged by it anew, so one sent
     /// while the node couldn't judge it yet needs no second send.
@@ -558,7 +562,12 @@ pub const Connection = struct {
     /// Where an answer to the request this connection is running goes: the
     /// client itself, or, on a proxy, whoever the proxied request came from.
     pub fn replyTo(self: *const Connection) ReplyTo {
-        return self.proxy_for orelse ReplyTo.socketOf(self.owner_shard, self.fd, self.id);
+        return self.proxy_for orelse ReplyTo.socketOf(self.owner_shard, self.fd, self.id, self.asking);
+    }
+
+    /// Who asked for the request this connection is running.
+    pub fn askedBy(self: *const Connection) Asker {
+        return if (self.proxy_for) |to| to.askerOf() else self.asking;
     }
 
     pub fn init(allocator: std.mem.Allocator, fd: i32, conn_id: u32, owner_shard: u16) !Connection {

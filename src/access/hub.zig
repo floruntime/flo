@@ -33,6 +33,7 @@ const entry_mod = @import("../storage/ual/entry.zig");
 const view_mod = @import("../contract/view.zig");
 const machine = @import("machine.zig");
 const would_deny = @import("would_deny.zig");
+const Asker = @import("asker.zig").Asker;
 
 const Atomic = std.atomic.Value;
 const Allocator = std.mem.Allocator;
@@ -54,6 +55,10 @@ pub const Hub = struct {
     /// refuse. Here and not in the shard, as shard 0 reads them all.
     would_deny: []would_deny.Shared,
     would_deny_line: would_deny.Line = .{},
+    /// The same, for shards that judge one request differently and for a
+    /// transaction used by another client than began it.
+    apart_line: would_deny.Line = .{},
+    txn_line: would_deny.Line = .{},
     /// Offers that released a copy never taken: tests read it.
     replaced: Atomic(u64) = .init(0),
 
@@ -177,9 +182,54 @@ pub const Local = struct {
             .revoked => return .revoked,
             .disabled => return .disabled,
         };
+        return roleVerdict(c, who, ns, need);
+    }
+
+    fn roleVerdict(c: *const Copy, principal: u64, ns: []const u8, need: ?table.Role) Verdict {
         const least = need orelse return .ok;
-        const role = c.roleOn(who, ns) orelse return .no_namespace;
+        const role = c.roleOn(principal, ns) orelse return .no_namespace;
         return if (role.level() >= least.level()) .ok else .forbidden;
+    }
+
+    /// `check` for a request another shard sent here, whose client's key
+    /// that shard already accepted: by its ids, as the key itself isn't
+    /// sent on. `known` is only ever what a shard of this node carried; a
+    /// client that names a key is judged by `check`, which wants its secret.
+    pub fn checkCarried(l: *Local, hub: *const Hub, known: Asker.Known, seen: u64, ns: []const u8, need: ?table.Role) Carried {
+        l.borrows += 1;
+        defer l.borrows -= 1;
+        const c: *const Copy = l.copy orelse return .{ .verdict = .not_ready, .copy = .older };
+        const copy: Carried.Age = switch (std.math.order(c.stamp.build_seq, seen)) {
+            .lt => .older,
+            .eq => .same,
+            .gt => .newer,
+        };
+        if (c.stamp.removed_through < hub.fence()) return .{ .verdict = .fenced, .copy = copy };
+        const k = c.key(known.key) orelse return .{ .verdict = .unknown_key, .copy = copy };
+        if (k.revoked) return .{ .verdict = .revoked, .copy = copy };
+        const holder = c.principal(k.principal_id);
+        if (holder == null or k.principal_id != known.principal) return .{ .verdict = .unknown_key, .copy = copy };
+        if (!holder.?.enabled) return .{ .verdict = .disabled, .copy = copy };
+        return .{ .verdict = roleVerdict(c, known.principal, ns, need), .copy = copy };
+    }
+};
+
+/// What a shard makes of a request another one let in.
+pub const Carried = struct {
+    verdict: Verdict,
+    /// This shard's copy, against the one that judged the request first.
+    copy: Age,
+
+    pub const Age = enum { older, same, newer };
+
+    /// A no from an older copy is never final: the grant or key the first
+    /// shard went by may not have reached this one.
+    pub fn says(c: Carried) enum { yes, no, ask_again } {
+        return switch (c.verdict) {
+            .ok => .yes,
+            .not_ready, .fenced, .not_visible => .ask_again,
+            .unknown_key, .revoked, .disabled, .no_namespace, .forbidden => if (c.copy == .older) .ask_again else .no,
+        };
     }
 };
 
@@ -204,6 +254,11 @@ pub const Builder = struct {
     oldest_unflushed: u64 = 0,
     last_build_ms: i64 = std.math.minInt(i64) / 2,
     retry_at_ms: i64 = 0,
+    /// The last change to keys in the log that shard 0 hadn't applied when
+    /// it started, or 0. The fence stands there, and nothing is built until
+    /// it applies: a build would lift the fence without that change.
+    tail: u64 = 0,
+    makes_admin: bool = false,
 
     pub fn removalPending(b: *const Builder, hub: *const Hub) bool {
         return hub.fence() > b.built_removed_through;
@@ -236,14 +291,40 @@ pub const Builder = struct {
     }
 
     pub fn shouldBuild(b: *const Builder, hub: *const Hub, now_ms: i64) bool {
-        if (!b.dirty or now_ms < b.retry_at_ms) return false;
+        if (b.tail != 0 or !b.dirty or now_ms < b.retry_at_ms) return false;
         return b.removalPending(hub) or now_ms - b.last_build_ms >= ADDITION_BUILD_MS;
+    }
+
+    /// Every shard has the first copy, built with nothing of the log above
+    /// what had applied: no key is accepted until `index` applies.
+    pub fn holdForTail(b: *Builder, hub: *Hub, index: u64) void {
+        std.debug.assert(hub.fence() < index);
+        b.tail = index;
+        hub.removed_through.store(index, .release);
+    }
+
+    /// Before each build. A new leader can cut the tail off a follower's
+    /// log: the fence falls to the log's end then, or it would stand until
+    /// the log grew that long again. While it holds, no applied removal has
+    /// moved it, as each is below it; and nothing was built, so no copy is
+    /// stamped with an index a later removal could take.
+    pub fn settleTail(b: *Builder, hub: *Hub, applied_index: u64, log_end: u64) void {
+        if (b.tail == 0) return;
+        if (log_end < b.tail) {
+            b.tail = log_end;
+            hub.removed_through.store(log_end, .release);
+        }
+        if (applied_index < b.tail) return;
+        b.tail = 0;
+        b.dirty = true;
     }
 
     /// How long shard 0 may sleep with the builder as it is: 0 only for a
     /// removal not yet built and not backing off.
     pub fn timeoutMs(b: *const Builder, hub: *const Hub, now_ms: i64) ?u32 {
-        if (!b.dirty) return null;
+        // The loop is kept up by committed entries left to apply, if any, and
+        // sleeps as ever while none are.
+        if (b.tail != 0 or !b.dirty) return null;
         if (now_ms < b.retry_at_ms) return @intCast(b.retry_at_ms - now_ms);
         if (b.removalPending(hub)) return 0;
         const at = b.last_build_ms + ADDITION_BUILD_MS;
@@ -257,7 +338,8 @@ pub const Builder = struct {
     /// the last entry `read` holds.
     pub fn buildAll(b: *Builder, hub: *Hub, local0: *Local, read: view_mod.ReadView, applied_index: u64, on_disk: u64, now_ms: i64) table.BuildError!void {
         const n = hub.slots.len;
-        const stamp: table.Stamp = .{ .build_seq = b.seq + 1, .removed_through = hub.fence(), .watermark = on_disk };
+        std.debug.assert(b.tail == 0);
+        const stamp: table.Stamp = .{ .build_seq = b.seq + 1, .removed_through = hub.fence(), .watermark = on_disk, .makes_admin = b.makes_admin };
         const c = table.build(hub.gpa, read, local0.copy, stamp) catch |err| {
             b.retry_at_ms = now_ms + RETRY_MS;
             return err;
@@ -619,4 +701,30 @@ test "access hub: a removal built inside the 50 ms window carries an addition al
     try testing.expect(l0.copy.?.principal(2) != null);
     try testing.expect(l0.copy.?.authenticate(10, &Fixture.hashOf(10)) == .revoked);
     try testing.expect(!b.removalPending(hub));
+}
+
+test "access hub: a log cut below the change to keys a start waits for lowers the fence to its end, and a removal after it fences again" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const hub = try Hub.create(testing.allocator, 1);
+    defer hub.destroy();
+    var l0: Local = .{};
+    defer l0.deinit(hub);
+    var b: Builder = .{ .dirty = true };
+    try b.buildAll(hub, &l0, f.read(), 3, 3, 0);
+    b.holdForTail(hub, 9);
+    b.settleTail(hub, 5, 12);
+    try testing.expectEqual(@as(u64, 9), hub.fence());
+    // Cut to 7, which hasn't applied either.
+    b.settleTail(hub, 5, 7);
+    try testing.expectEqual(@as(u64, 7), hub.fence());
+    try testing.expect(!b.shouldBuild(hub, 1000) and b.timeoutMs(hub, 1000) == null);
+    // Longer again: what came after the cut isn't waited for.
+    b.settleTail(hub, 7, 20);
+    try testing.expect(b.shouldBuild(hub, 1000));
+    try b.buildAll(hub, &l0, f.read(), 7, 7, 1000);
+    const sha: [32]u8 = @splat(1);
+    try testing.expectEqual(Verdict.not_visible, l0.check(hub, false, 1, &sha, "", null));
+    markRemoval(&b, hub, 8);
+    try testing.expectEqual(Verdict.fenced, l0.check(hub, false, 1, &sha, "", null));
 }

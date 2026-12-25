@@ -374,7 +374,7 @@ fn mockErrorHandler(_: *anyopaque, conn: *anyopaque, _: u64, op_code: u16) void 
 }
 
 fn testAuth(req: proto.Request) run_mod.Authorized {
-    return run_mod.authorize(.anonymous, .client, req).ok;
+    return run_mod.authorize(.nobody, .client, req).ok;
 }
 
 fn makeRequest(opcode: proto.OpCode) proto.Request {

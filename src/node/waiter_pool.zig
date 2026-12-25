@@ -490,7 +490,7 @@ test "WaiterPool: register and count" {
 
     const ok = pool.register(.{
         .kind = .kv_get,
-        .reply_to = ReplyTo.socketOf(0, 10, 1),
+        .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody),
         .request_id = 1,
         .key = "mykey",
         .timeout_ms = 5000,
@@ -506,7 +506,7 @@ test "WaiterPool: register rejects empty key" {
     defer pool.deinit(std.testing.allocator);
     const ok = pool.register(.{
         .kind = .kv_get,
-        .reply_to = ReplyTo.socketOf(0, 10, 1),
+        .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody),
         .request_id = 1,
         .key = "",
         .timeout_ms = 5000,
@@ -518,13 +518,13 @@ test "WaiterPool: register rejects empty key" {
 test "WaiterPool: a closed connection removes its own waiters, not another shard's or an older one's on the same fd" {
     var pool = try WaiterPool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
-    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1), .request_id = 1, .key = "a", .timeout_ms = 1_000 });
-    _ = pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(0, 10, 1), .request_id = 2, .key = "b", .timeout_ms = 1_000 });
-    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 20, 2), .request_id = 3, .key = "c", .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody), .request_id = 1, .key = "a", .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody), .request_id = 2, .key = "b", .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 20, 2, .nobody), .request_id = 3, .key = "c", .timeout_ms = 1_000 });
     // Forwarded here for a client of shard 3 whose socket is also fd 10.
-    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(3, 10, 1), .request_id = 4, .key = "d", .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(3, 10, 1, .nobody), .request_id = 4, .key = "d", .timeout_ms = 1_000 });
     // An earlier connection on shard 0 that also held fd 10.
-    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 9), .request_id = 5, .key = "e", .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 9, .nobody), .request_id = 5, .key = "e", .timeout_ms = 1_000 });
     try std.testing.expectEqual(@as(u16, 5), pool.totalActive());
 
     pool.removeByConnection(0, 10, 1, null, @ptrCast(&pool));
@@ -536,7 +536,7 @@ test "WaiterPool: a waiter's deadline is its wait from now, on the monotonic clo
     var pool = try WaiterPool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
     const before = @import("stdx").time.monotonicMs();
-    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 1, 1), .request_id = 1, .key = "a", .timeout_ms = 2_000 });
+    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 1, 1, .nobody), .request_id = 1, .key = "a", .timeout_ms = 2_000 });
     const after = @import("stdx").time.monotonicMs();
     try std.testing.expect(pool.waiters[0].expires_at_ms >= before + 2_000 and pool.waiters[0].expires_at_ms <= after + 2_000);
 }
@@ -544,9 +544,9 @@ test "WaiterPool: a waiter's deadline is its wait from now, on the monotonic clo
 test "WaiterPool: notify wakes matching waiters" {
     var pool = try WaiterPool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
-    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1), .request_id = 1, .key = "mykey", .min_version = 0, .timeout_ms = 1_000 });
-    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 20, 2), .request_id = 2, .key = "other", .min_version = 0, .timeout_ms = 1_000 });
-    _ = pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(0, 30, 3), .request_id = 3, .key = "mykey", .min_version = 0, .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody), .request_id = 1, .key = "mykey", .min_version = 0, .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 20, 2, .nobody), .request_id = 2, .key = "other", .min_version = 0, .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(0, 30, 3, .nobody), .request_id = 3, .key = "mykey", .min_version = 0, .timeout_ms = 1_000 });
 
     // Resolver that always satisfies
     const always_resolve = struct {
@@ -567,7 +567,7 @@ test "WaiterPool: notify wakes matching waiters" {
 test "WaiterPool: notify respects resolver returning false" {
     var pool = try WaiterPool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
-    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1), .request_id = 1, .key = "mykey", .min_version = 5, .timeout_ms = 1_000 });
+    _ = pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody), .request_id = 1, .key = "mykey", .min_version = 5, .timeout_ms = 1_000 });
 
     // Resolver that never satisfies (version too low)
     const never_resolve = struct {
@@ -585,14 +585,14 @@ test "WaiterPool: this shard's clients and other shards' each have their part of
     var pool = try WaiterPool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
     pool.owner = 2;
-    for (0..LOCAL_WAITERS) |i| try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(2, @intCast(i), 1), .request_id = i, .key = "k", .timeout_ms = 1_000 }));
-    try std.testing.expect(!pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(2, 9999, 1), .request_id = 0, .key = "k", .timeout_ms = 1_000 }));
+    for (0..LOCAL_WAITERS) |i| try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(2, @intCast(i), 1, .nobody), .request_id = i, .key = "k", .timeout_ms = 1_000 }));
+    try std.testing.expect(!pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(2, 9999, 1, .nobody), .request_id = 0, .key = "k", .timeout_ms = 1_000 }));
     // Other shards' reads still have theirs.
-    for (0..MAX_WAITERS - LOCAL_WAITERS) |i| try std.testing.expect(pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(0, @intCast(i), 1), .request_id = i, .key = "s", .timeout_ms = 1_000 }));
-    try std.testing.expect(!pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(1, 1, 1), .request_id = 0, .key = "s", .timeout_ms = 1_000 }));
+    for (0..MAX_WAITERS - LOCAL_WAITERS) |i| try std.testing.expect(pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(0, @intCast(i), 1, .nobody), .request_id = i, .key = "s", .timeout_ms = 1_000 }));
+    try std.testing.expect(!pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(1, 1, 1, .nobody), .request_id = 0, .key = "s", .timeout_ms = 1_000 }));
     // One gone, one comes back in its place.
     pool.removeByConnection(0, 0, 1, null, @ptrCast(&pool));
-    try std.testing.expect(pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(1, 1, 1), .request_id = 0, .key = "s", .timeout_ms = 1_000 }));
+    try std.testing.expect(pool.register(.{ .kind = .stream_read, .reply_to = ReplyTo.socketOf(1, 1, 1, .nobody), .request_id = 0, .key = "s", .timeout_ms = 1_000 }));
     try std.testing.expectEqual(@as(u16, 0), pool.of_kind[@backingInt(WaiterKind.queue_dequeue)]);
     try std.testing.expectEqual(LOCAL_WAITERS, pool.of_kind[@backingInt(WaiterKind.kv_get)]);
     try std.testing.expectEqual(MAX_WAITERS - LOCAL_WAITERS, pool.of_kind[@backingInt(WaiterKind.stream_read)]);
@@ -609,23 +609,23 @@ test "WaiterPool: the split holds whichever side comes first, counts other nodes
     defer pool.deinit(std.testing.allocator);
     pool.owner = 0;
     // Forwarded first, from another shard and another node.
-    try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(1, 1, 1), .request_id = 1, .key = "k", .timeout_ms = 1_000 }));
-    try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = .{ .remote = .{ .node = 7, .forward_id = 1 } }, .request_id = 2, .key = "k", .timeout_ms = 1_000 }));
+    try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(1, 1, 1, .nobody), .request_id = 1, .key = "k", .timeout_ms = 1_000 }));
+    try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = .{ .remote = .{ .node = 7, .forward_id = 1, .asker = .nobody } }, .request_id = 2, .key = "k", .timeout_ms = 1_000 }));
     try std.testing.expectEqual(@as(u16, 2), pool.forwarded);
-    for (0..LOCAL_WAITERS) |i| try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, @intCast(i), 1), .request_id = i, .key = "k", .timeout_ms = 1_000 }));
-    try std.testing.expect(!pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 9999, 1), .request_id = 0, .key = "k", .timeout_ms = 1_000 }));
+    for (0..LOCAL_WAITERS) |i| try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, @intCast(i), 1, .nobody), .request_id = i, .key = "k", .timeout_ms = 1_000 }));
+    try std.testing.expect(!pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 9999, 1, .nobody), .request_id = 0, .key = "k", .timeout_ms = 1_000 }));
 
     // Other shards' part holds with no local waiters at all.
     var remote = try WaiterPool.init(std.testing.allocator);
     defer remote.deinit(std.testing.allocator);
-    for (0..MAX_WAITERS - LOCAL_WAITERS) |i| try std.testing.expect(remote.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(1, @intCast(i), 1), .request_id = i, .key = "k", .timeout_ms = 1_000 }));
-    try std.testing.expect(!remote.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(1, 9999, 1), .request_id = 0, .key = "k", .timeout_ms = 1_000 }));
+    for (0..MAX_WAITERS - LOCAL_WAITERS) |i| try std.testing.expect(remote.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(1, @intCast(i), 1, .nobody), .request_id = i, .key = "k", .timeout_ms = 1_000 }));
+    try std.testing.expect(!remote.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(1, 9999, 1, .nobody), .request_id = 0, .key = "k", .timeout_ms = 1_000 }));
 
     var one = try WaiterPool.init(std.testing.allocator);
     defer one.deinit(std.testing.allocator);
     one.split = false;
-    for (0..MAX_WAITERS) |i| try std.testing.expect(one.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, @intCast(i), 1), .request_id = i, .key = "k", .timeout_ms = 1_000 }));
-    try std.testing.expect(!one.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 9999, 1), .request_id = 0, .key = "k", .timeout_ms = 1_000 }));
+    for (0..MAX_WAITERS) |i| try std.testing.expect(one.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, @intCast(i), 1, .nobody), .request_id = i, .key = "k", .timeout_ms = 1_000 }));
+    try std.testing.expect(!one.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 9999, 1, .nobody), .request_id = 0, .key = "k", .timeout_ms = 1_000 }));
 }
 
 test "WaiterPool: a key past the inline buffer, up to a qualified key's length, waits and is freed" {
@@ -633,10 +633,10 @@ test "WaiterPool: a key past the inline buffer, up to a qualified key's length, 
     defer pool.deinit(std.testing.allocator);
     var long: [MAX_WAITER_KEY]u8 = undefined;
     @memset(&long, 'k');
-    try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1), .request_id = 1, .key = long[0..300], .timeout_ms = 1_000 }));
-    try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1), .request_id = 2, .key = &long, .timeout_ms = 1_000 }));
+    try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody), .request_id = 1, .key = long[0..300], .timeout_ms = 1_000 }));
+    try std.testing.expect(pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody), .request_id = 2, .key = &long, .timeout_ms = 1_000 }));
     try std.testing.expectEqualSlices(u8, long[0..300], pool.waiters[0].key());
-    try std.testing.expect(!pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1), .request_id = 3, .key = &(long ++ [_]u8{'k'}), .timeout_ms = 1_000 }));
+    try std.testing.expect(!pool.register(.{ .kind = .kv_get, .reply_to = ReplyTo.socketOf(0, 10, 1, .nobody), .request_id = 3, .key = &(long ++ [_]u8{'k'}), .timeout_ms = 1_000 }));
     // Removing one frees its copy; the other is freed by deinit.
     pool.swapRemove(0);
     try std.testing.expectEqual(@as(u16, 1), pool.count);
@@ -646,7 +646,7 @@ test "WaiterPool: a key past the inline buffer, up to a qualified key's length, 
 test "WaiterPool: expireKinds takes every waiter of the kinds named, including one swapped into a taken slot" {
     var pool = try WaiterPool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
-    const r = ReplyTo.socketOf(0, 10, 1);
+    const r = ReplyTo.socketOf(0, 10, 1, .nobody);
     // The last slot is a match, so removing slot 0 swaps a match into it.
     _ = pool.register(.{ .kind = .queue_dequeue, .reply_to = r, .request_id = 1, .key = "a", .timeout_ms = 1_000 });
     _ = pool.register(.{ .kind = .kv_get, .reply_to = r, .request_id = 2, .key = "b", .timeout_ms = 1_000 });

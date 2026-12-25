@@ -8,10 +8,8 @@ const proto = @import("../protocol/proto.zig");
 const table = @import("../protocol/table.zig");
 const op_class = @import("../protocol/op_class.zig");
 
-/// Who is asking. Every connection is anonymous until clients authenticate.
-pub const Principal = union(enum) {
-    anonymous,
-};
+/// Who is asking. Carried and counted; nothing is refused for it yet.
+pub const Principal = @import("../access/asker.zig").Asker;
 
 /// Where a request came from, which decides the checks it has already had.
 pub const Origin = enum {
@@ -193,7 +191,7 @@ test "run: each way of forging an Authorized or skipping dispatch is caught" {
     const dispatcher: Allowed = .{ .authorized = true, .handlers = true };
     // Caught even in the files that may pass an Authorized along.
     const forged_anywhere = [_][]const u8{
-        "const x: run.Authorized = .{ .op = 1, .principal = .anonymous, .origin = .client, .seal = .{} };",
+        "const x: run.Authorized = .{ .op = 1, .principal = .nobody, .origin = .client, .seal = .{} };",
         "x.seal= .{};",
         "var x: run.Authorized = undefined;",
         "var x: Authorized=   undefined;",
@@ -220,7 +218,7 @@ test "run: each way of forging an Authorized or skipping dispatch is caught" {
 
     try std.testing.expectEqual(@as(?usize, null), try forgery(a, "self.handlers[idx] = handler; const h = @field(self, \"handlers\");", dispatcher));
     try std.testing.expect((try forgery(a, "const h = d.handlers;", shard)) != null);
-    try std.testing.expectEqual(@as(?usize, null), try forgery(a, "const auth = run.authorize(.anonymous, .client, req).ok; d.handlers_count += 1;", nobody));
+    try std.testing.expectEqual(@as(?usize, null), try forgery(a, "const auth = run.authorize(.nobody, .client, req).ok; d.handlers_count += 1;", nobody));
     try std.testing.expectEqual(@as(?usize, null), try forgery(a, "fn dispatchLocal(auth: run_mod.Authorized) void {\n    return x;\n}\nw.commit_index_at_seal = 1;", shard));
     try std.testing.expectEqual(@as(?usize, 3), try forgery(a, "a\nb\nx.seal = y;", nobody));
 }
@@ -267,9 +265,9 @@ test "run: the namespace catalog and the node's state run only for a request tha
     for ([_]proto.OpCode{ .namespace_create, .namespace_delete, .namespace_list, .namespace_info, .namespace_alter, .cluster_status, .cluster_members, .cluster_promote, .cluster_remove, .cluster_repair_skip }) |op| {
         errdefer std.debug.print("op {s}\n", .{@tagName(op)});
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "orders", .value = "" };
-        inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o| try std.testing.expect(authorize(.anonymous, o, req) == .ok);
+        inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o| try std.testing.expect(authorize(.nobody, o, req) == .ok);
         inline for (.{ Origin.client, Origin.shard, Origin.peer, Origin.held }) |o| {
-            const r = authorize(.anonymous, o, req).refused;
+            const r = authorize(.nobody, o, req).refused;
             try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
             try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
             try std.testing.expectEqualStrings(ADMIN_ONLY_MESSAGE, r.refusal.message);
@@ -278,16 +276,16 @@ test "run: the namespace catalog and the node's state run only for a request tha
     // Liveness, and what a shard asks shard 0 for, aren't the catalog.
     for ([_]proto.OpCode{ .ping, .namespace_ensure, .namespace_published }) |op| {
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "", .value = "" };
-        inline for (@typeInfo(Origin).@"enum".field_names) |name| try std.testing.expect(authorize(.anonymous, @field(Origin, name), req) == .ok);
+        inline for (@typeInfo(Origin).@"enum".field_names) |name| try std.testing.expect(authorize(.nobody, @field(Origin, name), req) == .ok);
     }
 }
 
-/// Every principal a request may carry. A new kind of principal (a client
-/// key, once clients authenticate) fails the count until it is listed
-/// here, so the access tests below cover it too.
+/// Every kind of principal a request may carry. A new one fails the count
+/// until it is listed here, so the access tests below cover it too.
 const every_principal = blk: {
-    if (@typeInfo(Principal).@"union".field_names.len != 1) @compileError("a new kind of principal: list one of each in run.every_principal");
-    break :blk [_]Principal{.anonymous};
+    const list = [_]Principal{ .nobody, .admin, .system, .{ .is = .{ .unsettled = 7 } }, .{ .is = .{ .known = .{ .principal = 3, .key = 7 } }, .seen = 1, .home = .yes } };
+    if (@typeInfo(Principal.Is).@"union".field_names.len != list.len) @compileError("a new kind of principal: list one of each in run.every_principal");
+    break :blk list;
 };
 
 test "run: who may use the node is managed only by a request that came in on an admin socket, whatever the principal and wherever it went since" {
@@ -335,17 +333,17 @@ test "run: across the whole cluster page, nothing is open to a client" {
             // The cluster's state, membership or the repair: refused from a
             // client, carried from an admin socket.
             try std.testing.expectEqual(op_class.Capability.node_admin, op_class.of(op).?.capability.?);
-            const r = authorize(.anonymous, .client, req).refused;
+            const r = authorize(.nobody, .client, req).refused;
             try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
             inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o|
-                try std.testing.expect(authorize(.anonymous, o, req) == .ok);
+                try std.testing.expect(authorize(.nobody, o, req) == .ok);
         } else {
             // No class, so it must be an *unused* code: OpCode is
             // non-exhaustive, so `tagName` (not `fromInt`) tells a declared op
             // from a bare value. The gate passes an unused code; dispatch
             // answers it as unknown.
             try std.testing.expect(std.enums.tagName(proto.OpCode, @fromBackingInt(op)) == null);
-            try std.testing.expect(authorize(.anonymous, .client, req) == .ok);
+            try std.testing.expect(authorize(.nobody, .client, req) == .ok);
         }
     }
 }

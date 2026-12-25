@@ -112,7 +112,12 @@ pub const LastWrites = struct {
 const testing = std.testing;
 
 fn socket(shard: u16, conn_id: u32) Who {
-    return Who.of(ReplyTo.socketOf(shard, 5, conn_id)).?;
+    return Who.of(ReplyTo.socketOf(shard, 5, conn_id, .nobody)).?;
+}
+
+test "last writes: a connection's writes are its own whatever key it sent, before or after" {
+    const known: @import("../access/asker.zig").Asker = .{ .is = .{ .known = .{ .principal = 3, .key = 7 } }, .seen = 5, .home = .yes };
+    try testing.expectEqual(Who.of(ReplyTo.socketOf(2, 5, 9, .nobody)).?, Who.of(ReplyTo.socketOf(2, 5, 9, known)).?);
 }
 
 fn named(on: op_order.Thing, bytes: []const u8) Name {
