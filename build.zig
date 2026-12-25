@@ -231,11 +231,9 @@ pub fn build(b: *std.Build) void {
         orphan.root_module.addImport("stdx", stdx_module);
         run_e2e_tests.step.dependOn(&b.addInstallArtifact(orphan, .{}).step);
     }
-    // The tests spawn the installed flo (and flo-faults, for the fault files).
-    // Their bytes are part of the run's cache key, or a change to either binary
-    // alone would replay the last result without running anything.
-    run_e2e_tests.addFileInput(exe.getEmittedBin());
-    run_e2e_tests.addFileInput(exe_faults.getEmittedBin());
+    // Always run them: they start servers, on this machine and its kernel, so
+    // an earlier pass kept in Zig's cache says nothing about this run.
+    run_e2e_tests.has_side_effects = true;
 
     // ── Integration Tests ──
 
