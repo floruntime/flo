@@ -45,7 +45,7 @@ pub const Row = struct {
 
 fn vouches(why: Why) bool {
     return switch (why) {
-        .no_key, .revoked, .disabled, .no_namespace, .forbidden => true,
+        .no_key, .revoked, .disabled, .no_namespace, .forbidden, .denied => true,
         .unknown_key, .not_visible, .not_ready, .fenced => false,
     };
 }

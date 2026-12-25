@@ -32,6 +32,7 @@ const hub_mod = @import("hub.zig");
 const waits_mod = @import("waits.zig");
 const mint_mod = @import("mint.zig");
 const would_deny = @import("would_deny.zig");
+const denied_mod = @import("denied.zig");
 
 const Request = proto.Request;
 const Result = persistence.Result;
@@ -42,6 +43,7 @@ const Changed = access_ops.Changed;
 const Created = access_ops.op("auth.principal.create").response;
 const ListResponse = access_ops.op("auth.list").response;
 const WouldDenyResponse = access_ops.op("auth.would_deny").response;
+const DenyResponse = access_ops.op("auth.deny_key").response;
 
 /// A client waiting for its change to reach every shard.
 pub const Reply = struct {
@@ -132,6 +134,7 @@ pub const AccessHandler = struct {
             .{ "auth.ungrant", proto.OpCode.auth_ungrant, runUngrant },
             .{ "auth.list", proto.OpCode.auth_list, runList },
             .{ "auth.would_deny", proto.OpCode.auth_would_deny, runWouldDeny },
+            .{ "auth.deny_key", proto.OpCode.auth_deny_key, runDenyKey },
         }) |o| {
             d.register(o[1], table_run.handler(o[0], AccessHandler, o[2]));
             d.setShardRoute(o[1], toShard0);
@@ -557,6 +560,93 @@ pub const AccessHandler = struct {
             if (!(clients.add(row) catch return error.Internal)) other += r.count;
         }
         return .{ .answer = .{ .clients = clients.value(), .other = other } };
+    }
+
+    // ── Denied keys ─────────────────────────────────────────────────────
+
+    /// Runs whatever state the shard is in, so it asks nothing of the log or
+    /// of a leader.
+    fn runDenyKey(shard: *Shard, _: *Connection, _: Request, key_id: ?u64, sha256: ?[]const u8, denied: bool) Error!Outcome(DenyResponse) {
+        const hub = shard.access_hub orelse return error.NotReady;
+        const list = &hub.denied;
+        const id = key_id orelse {
+            if (sha256 != null) return .{ .refused = refused(.bad_request, .malformed, "a key's hash is given with its id") };
+            return deniedKeys(shard, list, null);
+        };
+        if (sha256) |s| if (s.len != 32) return .{ .refused = refused(.bad_request, .malformed, "a key's hash is 32 bytes") };
+        if (!denied) return undeny(shard, list, id, sha256);
+        if (list.path == null) return .{ .refused = refused(.conflict, .condition_failed, "this node keeps nothing on disk, so a restart would accept the key again; nothing was changed") };
+        const slot = list.deny(.{ .id = id, .sha256 = hashFor(shard, id, sha256) orelse return .{ .refused = refused(.not_found, .not_found, "this node doesn't know the key, so it accepts none by that id now; to deny it anyway, give the key itself (--key-file)") } }) catch
+            return .{ .refused = refused(.limit, .out_of_range, "256 keys were denied since the node started, the most it can; those taken back make room at its next start") };
+        // A revoke made just before has raised the fence, and the syncs below
+        // would keep every shard refusing every key until its build.
+        shard.buildRemoval();
+        if (list.save()) |_| {
+            log.warn("key {d} is denied on this node, on every shard and after a restart too", .{id});
+        } else |err| {
+            log.err("key {d} is denied on this node now, but {s} couldn't be written ({s}): it may be accepted again after a restart", .{ id, denied_mod.FILENAME, @errorName(err) });
+        }
+        std.debug.assert(slot.on.raw);
+        return deniedKeys(shard, list, null);
+    }
+
+    /// By the list, not the rows: the key may be gone from them.
+    fn undeny(shard: *Shard, list: *denied_mod.List, id: u64, sha256: ?[]const u8) Error!Outcome(DenyResponse) {
+        var found: ?*denied_mod.Slot = null;
+        for (list.all()) |*s| if (s.on.raw and s.key.id == id and (sha256 == null or std.mem.eql(u8, &s.key.sha256, sha256.?))) {
+            if (found != null) return .{ .refused = refused(.conflict, .condition_failed, "two keys with that id are denied; give the key itself (--key-file)") };
+            found = s;
+        };
+        const slot = found orelse return .{ .refused = refused(.not_found, .not_found, "that key isn't denied on this node") };
+        // As before a denial's save.
+        shard.buildRemoval();
+        list.undo(slot) catch |err| {
+            log.err("key {d} stays denied on this node: {s} couldn't be written ({s}), and it may be accepted again after a restart", .{ id, denied_mod.FILENAME, @errorName(err) });
+            return .{ .refused = .{ .status = .unavailable, .refusal = .{ .reason = .unsaved, .ran = .unknown, .message = "the key is still denied: the list couldn't be written, as the server's log says, and a restart may accept the key" } } };
+        };
+        const state = stateOf(shard, slot.key);
+        log.warn("key {d} is no longer denied on this node; the key itself: {t}", .{ id, state });
+        return deniedKeys(shard, list, state);
+    }
+
+    /// The hash of key `id`: from the copy keys are accepted by, which stays
+    /// when the rows can't be read, then from the rows.
+    fn hashFor(shard: *Shard, id: u64, given: ?[]const u8) ?[32]u8 {
+        if (given) |g| return g[0..32].*;
+        if (shard.access_local.copy) |c| if (c.key(id)) |k| return k.sha256;
+        const row = (machine.key(rows(shard), id) catch return null) orelse return null;
+        return if (row.sha256.len == 32) row.sha256[0..32].* else null;
+    }
+
+    fn stateOf(shard: *Shard, key: denied_mod.Known) access_ops.DeniedState {
+        const read = rows(shard);
+        const row = machine.key(read, key.id) catch return .unknown;
+        const now: access_ops.DeniedState = if (row) |k|
+            (if (!std.mem.eql(u8, k.sha256, &key.sha256)) .gone else if (k.revoked) .revoked else return .live)
+        else none: {
+            // No row may also mean that its create hasn't applied here.
+            const m = machine.meta(read) catch return .unknown;
+            const came = if (machine.offServer(key.id)) m.admin_key_id != 0 else key.id < m.next_key_id;
+            break :none if (came) .gone else return .unknown;
+        };
+        return if (shard.accessWatermark() < shard.access_builder.last_change) .unsaved else now;
+    }
+
+    fn deniedKeys(shard: *Shard, list: *denied_mod.List, undone: ?access_ops.DeniedState) Error!Outcome(DenyResponse) {
+        var keys = DenyResponse.field_list[0].T.Builder.init(shard.access_hub.?.denied_out);
+        for (list.all()) |*s| if (s.on.raw) {
+            const added = keys.add(.{ .key_id = s.key.id, .principal = holderOf(shard, s.key), .saved = s.saved, .state = stateOf(shard, s.key) }) catch return error.Internal;
+            if (!added) return error.Internal;
+        };
+        return .{ .answer = .{ .keys = keys.value(), .undone = undone } };
+    }
+
+    fn holderOf(shard: *Shard, key: denied_mod.Known) ?[]const u8 {
+        const read = rows(shard);
+        const k = (machine.key(read, key.id) catch return null) orelse return null;
+        if (!std.mem.eql(u8, k.sha256, &key.sha256)) return null;
+        const p = (machine.principal(read, k.principal_id) catch return null) orelse return null;
+        return p.name;
     }
 
     /// The principals past `principal_cursor` and the keys past `key_cursor`

@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 96;
+pub const CURRENT: u32 = 97;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -394,6 +394,9 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // and a trigger's may be longer than 64 KiB: a log from before would
     // have its starts misread. A start's value isn't in the hash.
     .{ .format = 96, .segment_version = 52, .entries = 0xa6ce79292319b200 },
+    // The data directory may hold `denied_keys`, keys this node refuses: an
+    // earlier build would ignore the file and accept them.
+    .{ .format = 97, .segment_version = 52, .entries = 0xa6ce79292319b200 },
 };
 
 comptime {
@@ -497,6 +500,9 @@ pub const Kind = enum {
     /// and a directory holding one isn't empty: a start there would take
     /// the key as its admin's.
     key,
+    /// The list of keys denied on the node, likewise: a start over it would
+    /// have none of the keys it names.
+    denied_keys,
     /// Anything else, a name Flo uses holding something else among them.
     other,
 };
@@ -506,6 +512,7 @@ pub const Kind = enum {
 pub fn classify(allocator: Allocator, dir: stdx.fs.Dir, name: []const u8, kind: stdx.fs.File.Kind) Kind {
     if (emptyAllows(name)) return .allowed;
     if (isMarker(allocator, dir, name, kind)) return .marker;
+    if (kind == .file and (std.mem.eql(u8, name, DENIED_FILENAME) or std.mem.eql(u8, name, DENIED_FILENAME ++ stdx.fs.TMP_SUFFIX))) return .denied_keys;
     return if (isKeyFile(dir, name, kind)) .key else .other;
 }
 
@@ -530,6 +537,8 @@ fn isMarker(allocator: Allocator, dir: stdx.fs.Dir, name: []const u8, kind: stdx
     const st = dir.statFile(io, segs, .{ .follow_symlinks = false }) catch return false;
     return st.kind == .directory;
 }
+
+const DENIED_FILENAME = @import("../access/denied.zig").FILENAME;
 
 /// The admin key file holding a key, or what a crash left of writing it.
 fn isKeyFile(dir: stdx.fs.Dir, name: []const u8, kind: stdx.fs.File.Kind) bool {
@@ -563,7 +572,7 @@ pub fn scan(allocator: Allocator, dir: stdx.fs.Dir) !Contents {
         switch (classify(allocator, dir, entry.name, entry.kind)) {
             .marker => c.flo = true,
             .allowed => {},
-            .key, .other => if (c.other == null) {
+            .key, .denied_keys, .other => if (c.other == null) {
                 const n = @min(entry.name.len, c.other_buf.len);
                 @memcpy(c.other_buf[0..n], entry.name[0..n]);
                 c.other = c.other_buf[0..n];
@@ -810,6 +819,10 @@ test "data format: the admin key's file is Flo's, but neither marks a directory 
     try testing.expectEqualStrings(name, c.other.?);
     // Cut short by a crash, it holds anything.
     try testing.expectEqual(Kind.key, classify(testing.allocator, tmp.dir, name ++ stdx.fs.TMP_SUFFIX, .file));
+    for ([_][]const u8{ DENIED_FILENAME, DENIED_FILENAME ++ stdx.fs.TMP_SUFFIX }) |n| {
+        try testing.expectEqual(Kind.denied_keys, classify(testing.allocator, tmp.dir, n, .file));
+        try testing.expectEqual(Kind.other, classify(testing.allocator, tmp.dir, n, .sym_link));
+    }
     // Someone else's file of that name.
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "mine\n" });
     try testing.expectEqual(Kind.other, classify(testing.allocator, tmp.dir, name, .file));

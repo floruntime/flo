@@ -116,6 +116,7 @@ pub const OpCode = enum(u16) {
     auth_ungrant = 0x058,
     auth_list = 0x059,
     auth_would_deny = 0x05A,
+    auth_deny_key = 0x05B,
 
     // 0x070–0x0FF: infra reserve (rate-limit, telemetry, audit)
 

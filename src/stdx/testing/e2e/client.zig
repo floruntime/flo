@@ -610,6 +610,7 @@ test "CommandResult: count occurrences" {
 fn goesToSocket(args: []const []const u8) bool {
     if (args.len < 2) return false;
     if (std.mem.eql(u8, args[0], "auth")) return !generatesKey(args);
+    if (std.mem.eql(u8, args[0], "server")) return std.mem.eql(u8, args[1], "deny-key");
     if (std.mem.eql(u8, args[0], "cluster"))
         return std.mem.eql(u8, args[1], "status") or std.mem.eql(u8, args[1], "members");
     if (std.mem.eql(u8, args[0], "namespace") or std.mem.eql(u8, args[0], "ns")) {

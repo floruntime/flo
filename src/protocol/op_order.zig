@@ -58,10 +58,11 @@ const groups = [_]Group{
     // The node's own, and what shards ask shard 0 about namespaces, which
     // tracks the creates in flight itself. A removed op is only refused.
     // `system_auth` says how the connection's key is judged now, which is by
-    // the node's published table, whatever the log still holds.
+    // the node's published table, whatever the log still holds. The list of
+    // denied keys is in no log.
     .{ .{ .on = .none, .waits = .nothing }, &.{
-        .ping,             .system_auth,         .cluster_status,    .cluster_members,    .cluster_promote,    .cluster_remove,                 .cluster_repair_skip,
-        .namespace_ensure, .namespace_published, .stream_group_join, .stream_group_leave, .stream_group_claim, .stream_group_configure_sweeper,
+        .ping,          .system_auth,      .cluster_status,      .cluster_members,   .cluster_promote,    .cluster_remove,     .cluster_repair_skip,
+        .auth_deny_key, .namespace_ensure, .namespace_published, .stream_group_join, .stream_group_leave, .stream_group_claim, .stream_group_configure_sweeper,
     } },
     // A worker's registration is kept in memory: these log nothing and read
     // nothing a logged write changes.

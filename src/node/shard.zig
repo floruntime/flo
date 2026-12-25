@@ -3578,6 +3578,11 @@ pub const Shard = struct {
         // Taken through every check below as an unknown op is, then answered
         // as one, so nothing tells the two apart.
         const internal_from_client = run_mod.internalFromClient(req.header.op_code, auth.origin);
+        // This node's own list of denied keys: in no log, so nothing below
+        // applies to it. It is there for a shard that is halted, offline or
+        // can't reach a leader, and must never go to the leader, which would
+        // deny the key on another node.
+        if (req.header.op_code == @backingInt(proto.OpCode.auth_deny_key)) return self.dispatcher.dispatch(auth, @ptrCast(self), @ptrCast(conn), req);
         const writes = !internal_from_client and requestWrites(req);
         // What a client's write proposes counts against its namespace's
         // share of the log's room; a duty's never does.
@@ -8651,7 +8656,7 @@ pub const Shard = struct {
     }
 
     /// Shard 0: builds a removal that applied, if one waits.
-    fn buildRemoval(self: *Shard) void {
+    pub fn buildRemoval(self: *Shard) void {
         if (self.id != 0) return;
         const hub = self.access_hub orelse return;
         if (self.access_builder.removalPending(hub)) self.buildAccess(hub);
@@ -8697,7 +8702,7 @@ pub const Shard = struct {
         if (self.node_health.len > 0) self.node_health[0].keys_damaged.store(unreadable, .monotonic);
     }
 
-    const KEYS_REPAIR = "Stop it and restore its data directory from another node or a backup";
+    const KEYS_REPAIR = "Stop it and restore its data directory from another node or a backup, but keep the file denied_keys in it: it names the keys denied on this node";
 
     fn wakeAccessPeers(self: *Shard) void {
         const all = self.peer_mailboxes orelse return;
@@ -10538,6 +10543,12 @@ pub const Shard = struct {
             .no => false,
             .ask_again => return,
         };
+        // The first shard hadn't seen the denial yet: no bug, and no matter
+        // whose copy is newer.
+        if (got.verdict == .denied) {
+            if (by.home == .yes) if (self.shard_metrics) |sm| sm.recordJudgedApart(.denied);
+            return;
+        }
         if (got.copy == .older or yes == (by.home == .yes)) return;
         // What a shard asks another on a request's account may need less than
         // the request: a signal by run id, a write, asks each for the run, a
@@ -10584,6 +10595,7 @@ pub const Shard = struct {
             .disabled => .disabled,
             .no_namespace => .no_namespace,
             .forbidden => .forbidden,
+            .denied => .denied,
         };
         self.noteWouldDeny(hub, conn, req, why, known.id);
         return self.askerOf(known, verdict, .no);
@@ -10599,7 +10611,7 @@ pub const Shard = struct {
             .not_ready, .fenced => .{ .is = .{ .unsettled = known.id }, .seen = seen },
             // Mostly an id this node never gave out, which no wait settles.
             .not_visible => if (self.maybeFirstAdmin(known.id)) .{ .is = .{ .unsettled = known.id }, .seen = seen } else .{ .is = .nobody, .seen = seen, .home = home },
-            .unknown_key, .revoked, .disabled => .{ .is = .nobody, .seen = seen, .home = home },
+            .unknown_key, .revoked, .disabled, .denied => .{ .is = .nobody, .seen = seen, .home = home },
         };
     }
 
@@ -12234,7 +12246,7 @@ pub const Shard = struct {
             // One the newest copy doesn't know never settles, and a client
             // told that it might would wait for ever.
             .not_visible => if (self.maybeFirstAdmin(known.id)) .unsettled else .bad,
-            .unknown_key, .revoked, .disabled => .bad,
+            .unknown_key, .revoked, .disabled, .denied => .bad,
             .not_ready, .fenced => .unsettled,
             // Asked of no namespace, so with nothing to be refused on.
             .no_namespace, .forbidden => unreachable,
@@ -18296,6 +18308,450 @@ test "Shard: auth.would_deny gives a client one row for what every shard counted
     try std.testing.expectEqual(@as(u64, 7), row.key_id);
     try std.testing.expectEqualStrings("a\nb", row.namespace);
     try std.testing.expectEqual(@as(u64, 0), got.other);
+}
+
+/// Two shards, a list of denied keys in a directory of its own, and two keys
+/// of one principal.
+const DenyTest = struct {
+    f: CarriedTest,
+    tmp: std.testing.TmpDir,
+    /// The second key, never denied.
+    other: Asker.Known,
+    path_buf: [std.fs.max_path_bytes]u8,
+    path: []const u8,
+
+    const op = AccessTest.auth_ops.op("auth.deny_key");
+    const State = AccessTest.auth_ops.DeniedState;
+    const Row = AccessTest.auth_ops.DeniedInfo.Value;
+
+    fn init(d: *DenyTest) !void {
+        d.tmp = std.testing.tmpDir(.{});
+        errdefer d.tmp.cleanup();
+        d.path = try std.fmt.bufPrint(&d.path_buf, ".zig-cache/tmp/{s}", .{d.tmp.sub_path});
+        try d.f.init();
+        errdefer d.f.deinit();
+        try d.f.t.hub.denied.load(std.testing.allocator, d.path);
+        var text: [key_text.LEN]u8 = undefined;
+        const id = try d.f.newKey("ci", 0xcd, &text);
+        d.other = .{ .principal = d.f.known().principal, .key = id };
+    }
+
+    fn deinit(d: *DenyTest) void {
+        d.f.deinit();
+        d.tmp.cleanup();
+    }
+
+    fn shaOf(d: *DenyTest) [32]u8 {
+        return key_text.parse(&d.f.text).?.sha256;
+    }
+
+    /// Asked with no tick between: it needs nothing of the shard.
+    fn ask(d: *DenyTest, v: op.request.Value) !proto.Response {
+        try d.f.t.ask("auth.deny_key", "", v);
+        return (try d.f.t.answer()) orelse error.NoAnswer;
+    }
+
+    fn ok(d: *DenyTest, v: op.request.Value) !op.response.Value {
+        const r = try d.ask(v);
+        errdefer std.debug.print("{s}\n", .{if (r.refused()) |why| why.message else |_| "?"});
+        try std.testing.expectEqual(proto.StatusCode.ok, r.getStatus());
+        var diag: schema.Diagnostic = .{};
+        return op.response.decodeAll(r.data, &diag);
+    }
+
+    fn deny(d: *DenyTest) !Row {
+        return only(try d.ok(.{ .key_id = d.f.key_id, .sha256 = null, .denied = true }));
+    }
+
+    fn undo(d: *DenyTest) !State {
+        const got = try d.ok(.{ .key_id = d.f.key_id, .sha256 = null, .denied = false });
+        try std.testing.expectEqual(@as(u32, 0), got.keys.count);
+        return got.undone.?;
+    }
+
+    fn state(d: *DenyTest) !State {
+        return (try only(try d.ok(.{ .key_id = null, .sha256 = null, .denied = true }))).state;
+    }
+
+    fn only(got: op.response.Value) !Row {
+        try std.testing.expectEqual(@as(u32, 1), got.keys.count);
+        var it = got.keys.iterator();
+        return (try it.next()).?;
+    }
+
+    fn refused(d: *DenyTest, v: op.request.Value, status: proto.StatusCode, want: []const u8) !void {
+        const r = try d.ask(v);
+        try std.testing.expectEqual(status, r.getStatus());
+        try std.testing.expect(std.mem.indexOf(u8, (try r.refused()).message, want) != null);
+    }
+
+    fn expectEverywhere(d: *DenyTest, want: access_hub_mod.Verdict) !void {
+        const sha = d.shaOf();
+        for (0..2) |i| try std.testing.expectEqual(want, d.f.t.check(i, d.f.key_id, &sha, "orders", .writer));
+    }
+};
+
+test "Shard: a key is denied on every shard by its id alone, and that taken back, whatever keeps shard 0 from revoking it, and nothing goes to the log or a leader" {
+    const Case = enum { serving, catching_up, cold_boot, tail_waits, halted, offline, removed, no_leader, replica, diverged, rows_damaged };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var d: DenyTest = undefined;
+        try d.init();
+        defer d.deinit();
+        const s0 = &d.f.t.two.shards[0];
+        var rn = try RaftNetwork.init(std.testing.allocator, 1, 0, 9000, .{ 127, 0, 0, 1 }, "s");
+        defer rn.deinit();
+        const ready = s0.raft_node.ready_index;
+        const role = s0.raft_node.role;
+        const timer = s0.raft_node.timer_enabled;
+        const named = s0.raft_node.self_named;
+        const applied = s0.raft_node.last_applied;
+        const fence = d.f.t.hub.fence();
+        defer {
+            s0.cold_gate = false;
+            s0.raft_node.last_applied = applied;
+            s0.access_builder.tail = 0;
+            d.f.t.hub.removed_through.store(fence, .release);
+            s0.raft_node.ready_index = ready;
+            s0.raft_node.role = role;
+            s0.raft_node.timer_enabled = timer;
+            s0.raft_node.self_named = named;
+            s0.halted = null;
+            s0.offline = null;
+            s0.removed_at_ms = null;
+            s0.replica.diverged = false;
+            s0.raft_network = null;
+        }
+        switch (case) {
+            .serving => {},
+            .catching_up => s0.raft_node.ready_index = std.math.maxInt(u64),
+            .cold_boot => s0.cold_gate = true,
+            .tail_waits => {
+                s0.raft_node.last_applied = applied - 1;
+                s0.access_builder.holdForTail(d.f.t.hub, applied);
+            },
+            .halted => s0.halted = .{ .index = s0.raft_node.last_applied + 1, .term = 1, .crc = 0 },
+            .offline => s0.offline = silent_loss.Damage.init(.applier_failed, "test", .{}),
+            .removed => s0.removed_at_ms = 1,
+            .no_leader, .replica, .diverged => {
+                s0.raft_network = &rn;
+                s0.raft_node.role = .follower;
+                s0.replica.diverged = case == .diverged;
+                if (case == .replica) {
+                    s0.raft_node.timer_enabled = false;
+                    s0.raft_node.self_named = true;
+                }
+            },
+            .rows_damaged => for ([_]u16{ access_machine.KeyFam.ID, access_machine.MetaFam.ID }) |fam| try access_machine.Fixture.damage(&s0.defaultPartition().store, fam),
+        }
+        // While the tail waits no key is judged; the denial is there when it
+        // has applied.
+        const fenced = case == .tail_waits;
+        const last = s0.raft_node.log.lastIndex();
+        try d.expectEverywhere(if (fenced) .fenced else .ok);
+        const row = try d.deny();
+        try std.testing.expectEqual(d.f.key_id, row.key_id);
+        try std.testing.expect(row.saved);
+        try std.testing.expectEqual(@as(DenyTest.State, if (case == .rows_damaged) .unknown else .live), row.state);
+        if (case != .rows_damaged) try std.testing.expectEqualStrings("ci", row.principal.?);
+        try d.expectEverywhere(if (fenced) .fenced else .denied);
+        const sha = d.shaOf();
+        try std.testing.expect(d.f.t.hub.denied.has(d.f.key_id, &sha));
+        if (fenced) {
+            try std.testing.expectEqual(row.state, try d.undo());
+            try std.testing.expect(!d.f.t.hub.denied.has(d.f.key_id, &sha));
+            continue;
+        }
+        // Another key of the same principal, and this id with another secret.
+        for (&d.f.t.two.shards) |*sh| try std.testing.expectEqual(access_hub_mod.Verdict.ok, sh.access_local.checkCarried(d.f.t.hub, d.other, 0, "orders", .writer).verdict);
+        try std.testing.expectEqual(access_hub_mod.Verdict.unknown_key, d.f.t.check(1, d.f.key_id, &@splat(1), "orders", .writer));
+
+        try std.testing.expectEqual(row.state, try d.undo());
+        try d.expectEverywhere(.ok);
+        try std.testing.expectEqual(last, s0.raft_node.log.lastIndex());
+        for (s0.forwards) |*fw| try std.testing.expect(!fw.active);
+    }
+}
+
+test "Shard: a denied key's client is told what a bad key's is, its principal named nowhere, and a request let in elsewhere before is refused from any copy, as no bug" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const t = &d.f.t;
+    const by: Asker = .{ .is = .{ .known = d.f.known() }, .seen = t.two.shards[0].access_local.copy.?.stamp.build_seq, .home = .yes };
+    _ = try d.deny();
+    for (&t.two.shards) |*sh| {
+        const c = try TestClient.open(sh);
+        defer _ = std.c.close(c.pair[1]);
+        defer sh.closeConnection(c.conn.fd);
+        c.conn.claimed = key_text.parse(&d.f.text).?;
+        try std.testing.expect(sh.keyState(c.conn) == .bad);
+        const who = sh.judgeKey(c.conn, testReq(.kv_get, 1, "", "k", "", ""));
+        try std.testing.expect(who.is == .nobody);
+        // Before the role: its grant is a writer's, and that isn't said.
+        try std.testing.expectEqual(access_hub_mod.Verdict.denied, sh.access_local.check(t.hub, false, d.f.key_id, &d.shaOf(), "orders", .admin));
+        try std.testing.expectEqual(access_hub_mod.Verdict.denied, sh.access_local.checkCarried(t.hub, d.f.known(), by.seen, "orders", .admin).verdict);
+        for ([_]u64{ by.seen + 1, by.seen, by.seen - 1 }) |seen| {
+            const got = sh.access_local.checkCarried(t.hub, d.f.known(), seen, "orders", .writer);
+            try std.testing.expectEqual(access_hub_mod.Verdict.denied, got.verdict);
+            try std.testing.expectEqual(.no, got.says());
+        }
+        // Counted on its own, by an older, an equal and a newer copy alike;
+        // not when the first shard refused it too.
+        for ([_]u64{ by.seen + 1, by.seen, by.seen - 1 }) |seen| {
+            var from = by;
+            from.seen = seen;
+            sh.judgeForwarded(from, 1 - sh.id, testReq(.kv_get, 1, "", "k", "", ""));
+        }
+        var no = by;
+        no.home = .no;
+        sh.judgeForwarded(no, 1 - sh.id, testReq(.kv_get, 1, "", "k", "", ""));
+    }
+    try std.testing.expectEqual(@as(u64, 2), KeyedTest.counted(t, .denied));
+    try d.f.expectApart(0, 0, 0);
+    try std.testing.expectEqual(@as(u64, 6), d.f.apart(.denied));
+    try std.testing.expectEqual(@as(u64, 0), t.hub.apart_line.last.load(.monotonic));
+    // While a removal waits for its build every key is judged alike.
+    _ = t.hub.removed_through.fetchAdd(1, .release);
+    defer _ = t.hub.removed_through.fetchSub(1, .release);
+    try d.expectEverywhere(.fenced);
+}
+
+test "Shard: a denied key is called revoked or gone only once that is on disk, and one this node hasn't come to is unknown" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const s0 = &d.f.t.two.shards[0];
+    const b = &s0.access_builder;
+    const v = d.shaOf();
+    _ = try d.deny();
+    try std.testing.expectEqual(.live, try d.state());
+    // The disk behind the last change: here all that applied is flushed.
+    const Behind = struct {
+        fn expect(t: *DenyTest, bu: *access_hub_mod.Builder, want: DenyTest.State) !void {
+            const last = bu.last_change;
+            try std.testing.expect(last > 0);
+            bu.last_change = t.f.t.two.shards[0].accessWatermark() + 1;
+            try std.testing.expectEqual(.unsaved, try t.state());
+            bu.last_change = last;
+            try std.testing.expectEqual(want, try t.state());
+        }
+    };
+    _ = try d.f.t.ok("auth.key.revoke", "", .{ .id = d.f.key_id });
+    try Behind.expect(&d, b, .revoked);
+    _ = try d.f.t.ok("auth.key.delete", "", .{ .id = d.f.key_id });
+    try Behind.expect(&d, b, .gone);
+    // By the list alone: the row is gone.
+    try std.testing.expectEqual(.gone, try d.undo());
+    try d.expectEverywhere(.unknown_key);
+
+    // An id the counter hasn't come to, given with its hash.
+    const next = d.other.key + 1;
+    const ahead = try DenyTest.only(try d.ok(.{ .key_id = next, .sha256 = &v, .denied = true }));
+    try std.testing.expectEqual(.unknown, ahead.state);
+    try std.testing.expect(ahead.principal == null);
+    // Another key gets that id, and is judged by its own hash.
+    const made = try d.f.t.ok("auth.key.create", "ci", .{ .sha256 = &@as([32]u8, @splat(3)) });
+    try std.testing.expectEqual(next, made.id);
+    try std.testing.expectEqual(access_hub_mod.Verdict.ok, d.f.t.check(1, next, &@splat(3), "orders", .writer));
+    const gone = try DenyTest.only(try d.ok(.{ .key_id = null, .sha256 = null, .denied = true }));
+    try std.testing.expectEqual(.gone, gone.state);
+    // Its holder isn't the one of the key denied.
+    try std.testing.expect(gone.principal == null);
+}
+
+test "Shard: a denial that can't be saved holds and says so, one that names no key this node knows is refused, and a revoke made just before is built first" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const t = &d.f.t;
+    const s0 = &t.two.shards[0];
+    const id = d.f.key_id;
+    const short = "short";
+    try d.refused(.{ .key_id = 999, .sha256 = null, .denied = true }, .not_found, "--key-file");
+    try d.refused(.{ .key_id = id, .sha256 = short, .denied = true }, .bad_request, "32 bytes");
+    try d.refused(.{ .key_id = null, .sha256 = short, .denied = true }, .bad_request, "with its id");
+    try d.refused(.{ .key_id = id, .sha256 = null, .denied = false }, .not_found, "isn't denied");
+    try d.expectEverywhere(.ok);
+
+    // A removal applied and not built: no shard would accept a key while the
+    // list is written.
+    access_hub_mod.markRemoval(&s0.access_builder, t.hub, s0.raft_node.last_applied);
+    try std.testing.expect(s0.access_builder.removalPending(t.hub));
+    // A directory where the file is first written.
+    var fb: [std.fs.max_path_bytes]u8 = undefined;
+    const beside = try std.fmt.bufPrint(&fb, "{s}/denied_keys" ++ stdx.fs.TMP_SUFFIX, .{d.path});
+    try stdx.fs.makePath(beside);
+    try std.testing.expect(!(try d.deny()).saved);
+    try std.testing.expect(!s0.access_builder.removalPending(t.hub));
+    try t.install();
+    try d.expectEverywhere(.denied);
+    // Nor while a denial is taken back.
+    _ = try t.ok("auth.key.create", "ci", .{ .sha256 = &@as([32]u8, @splat(11)) });
+    access_hub_mod.markRemoval(&s0.access_builder, t.hub, s0.raft_node.last_applied);
+    try std.testing.expect(s0.access_builder.removalPending(t.hub));
+    try d.refused(.{ .key_id = id, .sha256 = null, .denied = false }, .unavailable, "still denied");
+    try std.testing.expect(!s0.access_builder.removalPending(t.hub));
+    try t.install();
+    try d.expectEverywhere(.denied);
+    const z = try std.posix.toPosixPath(beside);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.rmdir(&z));
+    try std.testing.expect((try d.deny()).saved);
+
+    // Two keys by one id: the id alone doesn't say which.
+    const fake: [32]u8 = @splat(5);
+    try std.testing.expectEqual(@as(u32, 2), (try d.ok(.{ .key_id = id, .sha256 = &fake, .denied = true })).keys.count);
+    try d.refused(.{ .key_id = id, .sha256 = null, .denied = false }, .conflict, "two keys");
+    _ = try DenyTest.only(try d.ok(.{ .key_id = id, .sha256 = &fake, .denied = false }));
+    try std.testing.expectEqual(.live, try d.undo());
+
+    // A node that keeps nothing on disk.
+    var bare: AccessTest = undefined;
+    try bare.init();
+    defer bare.deinit();
+    try bare.ask("auth.deny_key", "", .{ .key_id = 1, .sha256 = &fake, .denied = true });
+    try std.testing.expectEqual(proto.StatusCode.conflict, (try bare.answer()).?.getStatus());
+}
+
+test "Shard: a denied, a revoked and an unknown key get the same bytes, during a fence too" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const t = &d.f.t;
+    const sha: [32]u8 = @splat(4);
+    const gone = try t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+    _ = try t.ok("auth.key.revoke", "", .{ .id = gone.id });
+    _ = try d.deny();
+    const keys = [_]key_text.Known{ key_text.parse(&d.f.text).?, .{ .id = gone.id, .sha256 = sha }, .{ .id = gone.id + 9, .sha256 = sha } };
+    for ([_]bool{ false, true }) |fenced| {
+        if (fenced) _ = t.hub.removed_through.fetchAdd(1, .release);
+        defer if (fenced) {
+            _ = t.hub.removed_through.fetchSub(1, .release);
+        };
+        for (&t.two.shards) |*sh| {
+            var first: [512]u8 = undefined;
+            var len: usize = 0;
+            for (keys, 0..) |k, i| {
+                errdefer std.debug.print("shard {d}, key {d}, fenced {}\n", .{ sh.id, i, fenced });
+                const c = try TestClient.open(sh);
+                defer _ = std.c.close(c.pair[1]);
+                defer sh.closeConnection(c.conn.fd);
+                c.conn.claimed = k;
+                sh.runRequest(c.conn, .{ .header = proto.RequestHeader.init(.system_auth, 1), .namespace = "", .key = "", .value = "" }, .client);
+                sh.flushToClient(c.conn.fd);
+                var out: [512]u8 = undefined;
+                const n = std.c.read(c.pair[1], &out, out.len);
+                try std.testing.expect(n > 0);
+                if (i == 0) {
+                    len = @intCast(n);
+                    @memcpy(first[0..len], out[0..len]);
+                } else try std.testing.expectEqualSlices(u8, first[0..len], out[0..@intCast(n)]);
+            }
+        }
+    }
+}
+
+test "Shard: a denial needs no memory, and a row with a hash cut short names no key" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const s0 = &d.f.t.two.shards[0];
+    {
+        const allocator = s0.allocator;
+        s0.allocator = std.testing.failing_allocator;
+        defer s0.allocator = allocator;
+        try std.testing.expect((try d.deny()).saved);
+        try d.expectEverywhere(.denied);
+        try std.testing.expectEqual(.live, try d.undo());
+    }
+    // In the rows alone: no copy is built from such a row.
+    const id: u64 = 500;
+    var ib: [8]u8 = undefined;
+    std.mem.writeInt(u64, &ib, id, .big);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ks = contract_view.KeySet.init(arena.allocator());
+    try ks.add(access_machine.KeyFam.ID, "", &ib);
+    var view = contract_view.View.init(&s0.defaultPartition().store, arena.allocator(), &ks);
+    var kb: [access_machine.ID_KEY_LEN]u8 = undefined;
+    try view.put(access_machine.KeyFam, access_machine.idKey(&kb, id), .{ .v = .{ .principal_id = d.other.principal, .sha256 = "short", .revoked = false, .created_index = 1 } });
+    try view.commit();
+    try d.refused(.{ .key_id = id, .sha256 = null, .denied = true }, .not_found, "--key-file");
+}
+
+test "Shard: a key denied before its create applies is unknown until it does, and denied after; a shard with no rows knows none" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const s0 = &d.f.t.two.shards[0];
+    const sha: [32]u8 = @splat(6);
+    const id = d.other.key + 1;
+    {
+        s0.halted = .{ .index = s0.raft_node.last_applied + 1, .term = 1, .crc = 0 };
+        defer s0.halted = null;
+        const row = try DenyTest.only(try d.ok(.{ .key_id = id, .sha256 = &sha, .denied = true }));
+        try std.testing.expectEqual(.unknown, row.state);
+    }
+    const made = try d.f.t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
+    try std.testing.expectEqual(id, made.id);
+    for (0..2) |i| try std.testing.expectEqual(access_hub_mod.Verdict.denied, d.f.t.check(i, id, &sha, "orders", .writer));
+    try std.testing.expectEqual(.live, try d.state());
+
+    // Offline before anything applied, as after a start that can't go on.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var bare: AccessTest = undefined;
+    try bare.init();
+    defer bare.deinit();
+    try bare.hub.denied.load(std.testing.allocator, try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    const shard = &bare.two.shards[0];
+    shard.offline = silent_loss.Damage.init(.applier_failed, "test", .{});
+    defer shard.offline = null;
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    const admin = key_text.parse(&text).?;
+    for ([_]Asker.Known{ .{ .principal = 0, .key = 1 }, .{ .principal = 0, .key = admin.id } }) |k| {
+        for ([_]bool{ true, false }) |denied| {
+            try bare.ask("auth.deny_key", "", .{ .key_id = k.key, .sha256 = if (denied) &sha else null, .denied = denied });
+            const r = (try bare.answer()) orelse return error.NoAnswer;
+            try std.testing.expectEqual(proto.StatusCode.ok, r.getStatus());
+            var diag: schema.Diagnostic = .{};
+            const got = try DenyTest.op.response.decodeAll(r.data, &diag);
+            try std.testing.expectEqual(DenyTest.State.unknown, if (denied) (try DenyTest.only(got)).state else got.undone.?);
+        }
+    }
+}
+
+test "Shard: a denied first admin's key is unsettled like any until a copy shows an admin, then bad" {
+    var m: MintTest = undefined;
+    try m.init();
+    defer m.deinit();
+    var text: [key_text.LEN]u8 = undefined;
+    try key_text.generate(&text);
+    try m.put(&text);
+    const admin = key_text.parse(&text).?;
+    try StartTest.again(&m.t);
+    _ = try m.t.hub.denied.deny(admin);
+    try StartTest.expect(&m.t, admin, .unsettled);
+    m.tick(0);
+    try m.expectCommitted(admin);
+    try StartTest.settle(&m.t);
+    try StartTest.expect(&m.t, admin, .bad);
+}
+
+test "Shard: another node's request to deny a key is refused: each node's list is its own operator's" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const s0 = &d.f.t.two.shards[0];
+    var buf: [64]u8 = undefined;
+    const body = try DenyTest.op.request.encodeInto(&buf, .{ .key_id = d.f.key_id, .sha256 = null, .denied = true });
+    for ([_]run_mod.Origin{ .peer, .peer_admin, .client }, 1..) |origin, id| {
+        s0.runRequest(d.f.t.client.conn, .{ .header = proto.RequestHeader.init(.auth_deny_key, id), .namespace = "", .key = "", .value = body }, origin);
+        try std.testing.expect((try d.f.t.answer()).?.getStatus() != .ok);
+        try d.expectEverywhere(.ok);
+    }
 }
 
 test "Shard: auth.list pages principals with their grants, and keys, each by its own cursor" {

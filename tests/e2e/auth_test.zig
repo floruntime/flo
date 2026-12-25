@@ -151,6 +151,8 @@ fn expectAllRefused(conn: *src.cli_client.Client) !void {
             .{ .pattern = "*" }
         else if (comptime std.mem.eql(u8, op.name, "auth.list"))
             .{ .limit = 10, .principal_cursor = null, .key_cursor = null }
+        else if (comptime std.mem.eql(u8, op.name, "auth.deny_key"))
+            .{ .key_id = 1, .sha256 = null, .denied = true }
         else
             .{};
         var r = try conn.call(op, "", "ci", body);
@@ -421,4 +423,111 @@ test "e2e/auth: a client without a key is listed and still served; logged in, it
     defer typo.deinit();
     try testing.expect(typo.stderrContains("nothing was sent"));
     try testing.expect(std.mem.indexOf(u8, typo.stderr, "flo_key_") == null);
+}
+
+test "e2e/auth: a key denied on a node is refused on every shard at once and after the server is killed, until that is taken back" {
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    defer ctx.deinit();
+    const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
+    defer testing.allocator.free(home);
+    try stdx.fs.makePath(home);
+    try ok(ctx, &.{ "auth", "principal", "create", "ci", "writer:*" });
+    var made = try runs(ctx, 0, &.{ "auth", "key", "create", "ci" });
+    defer made.deinit();
+    const key = made.stdoutTrimmed();
+    var idb: [24]u8 = undefined;
+    const id = try std.fmt.bufPrint(&idb, "{d}", .{try std.fmt.parseInt(u64, key["flo_key_".len..][0..16], 16)});
+    const file = try std.fs.path.join(testing.allocator, &.{ home, "key" });
+    defer testing.allocator.free(file);
+    {
+        const f = try stdx.fs.createFile(file, .{});
+        defer stdx.fs.closeFile(f);
+        try stdx.fs.writeAll(f, key);
+    }
+    const Login = struct {
+        /// Each connection may be another shard's.
+        fn expect(c: *TestContext, code: u8, dir: []const u8, with: []const u8) !void {
+            for (0..8) |_| {
+                var r = try asUser(c, code, dir, null, &.{ "auth", "login", "--key-file", with });
+                r.deinit();
+            }
+        }
+    };
+    try Login.expect(ctx, 0, home, file);
+
+    const row = try std.fmt.allocPrint(testing.allocator, "{s}\tci\tlive\tsaved\n", .{id});
+    defer testing.allocator.free(row);
+    var denied = try runs(ctx, 0, &.{ "server", "deny-key", id, "-o", "raw" });
+    defer denied.deinit();
+    try testing.expectEqualStrings(row, denied.stdout);
+    try Login.expect(ctx, 7, home, file);
+
+    ctx.server.kill();
+    try ctx.restartServer();
+    try Login.expect(ctx, 7, home, file);
+    var after = try runs(ctx, 0, &.{ "server", "deny-key", "-o", "raw" });
+    defer after.deinit();
+    try testing.expectEqualStrings(row, after.stdout);
+
+    var undone = try runs(ctx, 0, &.{ "server", "deny-key", "--key-file", file, "--undo", "-o", "json" });
+    defer undone.deinit();
+    try testing.expectEqualStrings("{\"keys\":[],\"undone\":\"live\"}\n", undone.stdout);
+    try testing.expect(undone.stderrContains("accepts it again"));
+    try Login.expect(ctx, 0, home, file);
+
+    var none = try runs(ctx, 2, &.{ "server", "deny-key", "--undo" });
+    none.deinit();
+    const logs = try ctx.readServerLogs();
+    defer testing.allocator.free(logs);
+    try testing.expect(std.mem.indexOf(u8, logs, key["flo_key_".len..]) == null);
+}
+
+test "e2e/auth: the first admin's key, denied, stays refused after a restart that still names it, and the admin socket works" {
+    var generated = blk: {
+        var plain = try TestContext.init(testing.allocator);
+        defer plain.deinit();
+        break :blk try runs(plain, 0, &.{ "auth", "key", "generate" });
+    };
+    defer generated.deinit();
+    const key = generated.stdoutTrimmed();
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 }, .env = &.{.{ "FLO_ADMIN_KEY", key }} });
+    defer ctx.deinit();
+    const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
+    defer testing.allocator.free(home);
+    try stdx.fs.makePath(home);
+    const file = try std.fs.path.join(testing.allocator, &.{ home, "key" });
+    defer testing.allocator.free(file);
+    {
+        const f = try stdx.fs.createFile(file, .{});
+        defer stdx.fs.closeFile(f);
+        try stdx.fs.writeAll(f, key);
+    }
+    var idb: [24]u8 = undefined;
+    const id = try std.fmt.bufPrint(&idb, "{d}", .{try std.fmt.parseInt(u64, key["flo_key_".len..][0..16], 16)});
+    const row = try std.fmt.allocPrint(testing.allocator, "key\t{s}\t", .{id});
+    defer testing.allocator.free(row);
+    try expectListed(ctx, row);
+    var denied = try runs(ctx, 0, &.{ "server", "deny-key", id });
+    denied.deinit();
+    for (0..2) |i| {
+        if (i > 0) try ctx.restartServer();
+        try expectListed(ctx, row);
+        // Each connection may be another shard's.
+        for (0..8) |_| {
+            var r = try asUser(ctx, 7, home, null, &.{ "auth", "login", "--key-file", file });
+            r.deinit();
+        }
+    }
+}
+
+/// `flo auth list`, over the admin socket, shows `row` within 10 s.
+fn expectListed(ctx: *TestContext, row: []const u8) !void {
+    const until = stdx.time.monotonicMs() + 10_000;
+    while (true) {
+        var l = try listed(ctx);
+        defer l.deinit();
+        if (l.stdoutContains(row)) return;
+        if (stdx.time.monotonicMs() > until) return error.TestNoAdmin;
+        stdx.time.sleep(50 * std.time.ns_per_ms);
+    }
 }

@@ -32,8 +32,10 @@ pub const table = @import("table.zig");
 const entry_mod = @import("../storage/ual/entry.zig");
 const view_mod = @import("../contract/view.zig");
 const machine = @import("machine.zig");
+const denied_mod = @import("denied.zig");
 const would_deny = @import("would_deny.zig");
 const Asker = @import("asker.zig").Asker;
+const DeniedOut = [@import("../protocol/access_ops.zig").op("auth.deny_key").response.max_size]u8;
 
 const Atomic = std.atomic.Value;
 const Allocator = std.mem.Allocator;
@@ -59,12 +61,19 @@ pub const Hub = struct {
     /// transaction used by another client than began it.
     apart_line: would_deny.Line = .{},
     txn_line: would_deny.Line = .{},
+    /// The keys this node refuses whatever a copy says.
+    denied: denied_mod.List = .{},
+    /// Shard 0's room to list them in. Made with the hub, so that denying a
+    /// key needs no memory.
+    denied_out: *DeniedOut,
     /// Offers that released a copy never taken: tests read it.
     replaced: Atomic(u64) = .init(0),
 
     pub fn create(gpa: Allocator, shards: usize) error{OutOfMemory}!*Hub {
         const h = try gpa.create(Hub);
         errdefer gpa.destroy(h);
+        const denied_out = try gpa.create(DeniedOut);
+        errdefer gpa.destroy(denied_out);
         const slots = try gpa.alloc(Atomic(?*Copy), shards);
         errdefer gpa.free(slots);
         const seqs = try gpa.alloc(Atomic(u64), shards);
@@ -73,7 +82,7 @@ pub const Hub = struct {
         for (denied) |*d| d.* = .{};
         for (slots) |*s| s.* = .init(null);
         for (seqs) |*s| s.* = .init(0);
-        h.* = .{ .gpa = gpa, .slots = slots, .installed_seq = seqs, .would_deny = denied };
+        h.* = .{ .gpa = gpa, .slots = slots, .installed_seq = seqs, .would_deny = denied, .denied_out = denied_out };
         return h;
     }
 
@@ -86,6 +95,8 @@ pub const Hub = struct {
         h.gpa.free(h.slots);
         h.gpa.free(h.installed_seq);
         h.gpa.free(h.would_deny);
+        h.denied.deinit(h.gpa);
+        h.gpa.destroy(h.denied_out);
         h.gpa.destroy(h);
     }
 
@@ -143,6 +154,8 @@ pub const Verdict = enum {
     no_namespace,
     /// A grant covers it, at too low a role.
     forbidden,
+    /// The key is good, but an operator denied it on this node.
+    denied,
 };
 
 pub const Local = struct {
@@ -173,6 +186,9 @@ pub const Local = struct {
     pub fn check(l: *Local, hub: *const Hub, admin_origin: bool, key_id: u64, sha256: *const [32]u8, ns: []const u8, need: ?table.Role) Verdict {
         l.borrows += 1;
         defer l.borrows -= 1;
+        // Before the fence, though used after it: a shard that misses a denial
+        // taken back sees the fence, if the key's revoke raised it before that.
+        const denied = hub.denied.has(key_id, sha256);
         const c: *const Copy = l.copy orelse return .not_ready;
         if (!admin_origin and c.stamp.removed_through < hub.fence()) return .fenced;
         const who = switch (c.authenticate(key_id, sha256)) {
@@ -182,6 +198,8 @@ pub const Local = struct {
             .revoked => return .revoked,
             .disabled => return .disabled,
         };
+        // Before the role: a denied key learns nothing of its grants.
+        if (denied) return .denied;
         return roleVerdict(c, who, ns, need);
     }
 
@@ -204,12 +222,18 @@ pub const Local = struct {
             .eq => .same,
             .gt => .newer,
         };
+        // By this copy's hash: an id gets another one only after a restart
+        // that lost the log's end, and then every copy is new. Before the
+        // fence, as in `check`.
+        const row = c.key(known.key);
+        const denied = if (row) |r| hub.denied.has(known.key, &r.sha256) else false;
         if (c.stamp.removed_through < hub.fence()) return .{ .verdict = .fenced, .copy = copy };
-        const k = c.key(known.key) orelse return .{ .verdict = .unknown_key, .copy = copy };
+        const k = row orelse return .{ .verdict = .unknown_key, .copy = copy };
         if (k.revoked) return .{ .verdict = .revoked, .copy = copy };
         const holder = c.principal(k.principal_id);
         if (holder == null or k.principal_id != known.principal) return .{ .verdict = .unknown_key, .copy = copy };
         if (!holder.?.enabled) return .{ .verdict = .disabled, .copy = copy };
+        if (denied) return .{ .verdict = .denied, .copy = copy };
         return .{ .verdict = roleVerdict(c, known.principal, ns, need), .copy = copy };
     }
 };
@@ -223,10 +247,12 @@ pub const Carried = struct {
     pub const Age = enum { older, same, newer };
 
     /// A no from an older copy is never final: the grant or key the first
-    /// shard went by may not have reached this one.
+    /// shard went by may not have reached this one. A denial is no part of a
+    /// copy.
     pub fn says(c: Carried) enum { yes, no, ask_again } {
         return switch (c.verdict) {
             .ok => .yes,
+            .denied => .no,
             .not_ready, .fenced, .not_visible => .ask_again,
             .unknown_key, .revoked, .disabled, .no_namespace, .forbidden => if (c.copy == .older) .ask_again else .no,
         };
@@ -259,6 +285,9 @@ pub const Builder = struct {
     /// it applies: a build would lift the fence without that change.
     tail: u64 = 0,
     makes_admin: bool = false,
+    /// The last change to keys that applied. A row that is gone says nothing
+    /// of when it went, so this stands for each of them.
+    last_change: u64 = 0,
 
     pub fn removalPending(b: *const Builder, hub: *const Hub) bool {
         return hub.fence() > b.built_removed_through;
@@ -271,6 +300,7 @@ pub const Builder = struct {
     /// fence, which is what an answer to it waits on (`waits.zig`).
     pub fn applied(b: *Builder, hub: *Hub, prev: ?*const Copy, e: *const entry_mod.Entry, refused: bool) bool {
         if (refused or !isAccess(e)) return false;
+        b.last_change = e.header.index;
         if (table.lowers(prev, e)) {
             markRemoval(b, hub, e.header.index);
             return true;
@@ -530,7 +560,7 @@ test "access hub: an addition waits for its flush, then builds no sooner than 50
     try testing.expectEqual(@as(u64, 0), b.oldest_unflushed);
 }
 
-test "access hub: threaded stress, copies hand off and free under load, and no shard allows a key once its revoke applied" {
+test "access hub: threaded stress, copies hand off and free under load, and no shard allows a key once it is denied, nor as its revoke takes over" {
     const KEYS = 24;
     const READERS = 3;
     var gpa_state: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
@@ -552,8 +582,7 @@ test "access hub: threaded stress, copies hand off and free under load, and no s
     try b.buildAll(hub, &locals[0], f.read(), flushed, flushed, 0);
     for (1..READERS + 1) |i| locals[i].install(hub, i, hub.take(i).?);
 
-    // Per key: whether its revoke has applied (set after the fence moved,
-    // as `afterApply` runs after the rows are written).
+    // Per key: whether it was denied, which its revoke then takes over from.
     var revoked: [KEYS]Atomic(bool) = @splat(.init(false));
     var stop: Atomic(bool) = .init(false);
     var violations: Atomic(u32) = .init(0);
@@ -583,12 +612,16 @@ test "access hub: threaded stress, copies hand off and free under load, and no s
     // The builder: revoke each key in turn, as shard 0 does: rows, then
     // the fence, then a build; between revokes, extra builds churn copies.
     var index: u64 = flushed + 1;
+    // Each is denied before its revoke and until after it, so it is refused
+    // at every moment from the denial on.
     for (0..KEYS) |k| {
         var buf: [64]u8 = undefined;
+        const denial = try hub.denied.deny(.{ .id = 100 + k, .sha256 = Fixture.hashOf(100 + k) });
+        revoked[k].store(true, .release);
         _ = try f.run(ae.KeyRevoke, .access_key_revoke, index, .{ .key_id = 100 + k, .principal_id = 1 });
         const e = try entryOf(ae.KeyRevoke, .access_key_revoke, index, .{ .key_id = 100 + k, .principal_id = 1 }, &buf);
         _ = b.applied(hub, locals[0].copy, &e, false);
-        revoked[k].store(true, .release);
+        denial.on.store(false, .release);
         try b.buildAll(hub, &locals[0], f.read(), index, index, @intCast(index * 100));
         // Mixed: a grant lowered (a removal) and raised back (an addition,
         // flushed at once), each built.

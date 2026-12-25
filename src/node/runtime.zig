@@ -933,6 +933,8 @@ pub const Runtime = struct {
         if (self.access) |h| h.destroy();
         self.access = null;
         self.access = try access_hub.Hub.create(self.allocator, self.shard_count);
+        // Before the shards replay, which can take long.
+        try self.access.?.denied.load(self.allocator, data_dir);
         var boot: ShardBoot = .{
             .runtime = self,
             .shards = shards,
@@ -1834,6 +1836,32 @@ test "Runtime: boot 2 shards and shutdown" {
 
     runtime.stop();
     try std.testing.expect(!runtime.started);
+}
+
+test "Runtime: a list of denied keys that can't be read stops the start, and one that can is there before any shard runs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(data_dir);
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "{s}/" ++ @import("../access/denied.zig").FILENAME, .{data_dir});
+    const config: RuntimeConfig = .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .metrics_enabled = false, .dashboard_enabled = false };
+    try writeFormatFile(data_dir);
+    try stdx.fs.createOwnerNoReplace(path, "7\n");
+    {
+        var refused = try Runtime.init(std.testing.allocator, config);
+        defer refused.deinit();
+        try std.testing.expectError(error.DeniedKeysUnusable, refused.start());
+    }
+    const sha: [32]u8 = @splat(0xab);
+    const line = try std.fmt.allocPrint(std.testing.allocator, "{x:0>16} {x}\n", .{ 7, &sha });
+    defer std.testing.allocator.free(line);
+    try stdx.fs.replaceOwner(path, line);
+    var runtime = try Runtime.init(std.testing.allocator, config);
+    defer runtime.deinit();
+    try runtime.start();
+    defer runtime.stop();
+    try std.testing.expect(runtime.access.?.denied.has(7, &sha));
 }
 
 test "Runtime: a first start leaves the first admin's key in the data directory, and a file there that holds no key refuses one" {

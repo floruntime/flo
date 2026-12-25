@@ -1189,6 +1189,10 @@ pub const ShardMetrics = struct {
         allowed_here,
         /// Either, by a newer copy of the key table.
         newer_table,
+        /// Refused here as denied on this node: before a shard sees a denial
+        /// it lets a request or two through, and one that never does shows as
+        /// a count that keeps growing.
+        denied,
     };
 
     /// Labels for `connections_paused`: the shard's wait reasons, in order,
