@@ -25,7 +25,7 @@ const http = @import("../../util/http/mod.zig");
 const DashboardContext = api.DashboardContext;
 const Readiness = @import("../health.zig").Readiness;
 const log = @import("stdx").log;
-const dashboard_config = @import("../../config/dashboard.zig");
+const listen = @import("../../config/listen.zig");
 
 // =============================================================================
 // Server Configuration and Implementation
@@ -86,7 +86,7 @@ pub const DashboardServer = struct {
         const one: u32 = 1;
         try std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one));
 
-        const bind_ip = switch (dashboard_config.bindRule(self.config.bind, self.config.trusted_network)) {
+        const bind_ip = switch (listen.bindRule(self.config.bind, self.config.trusted_network)) {
             .ok => |ip| ip,
             .invalid => return error.InvalidBindAddress,
             .untrusted => return error.UntrustedBind,

@@ -7,20 +7,27 @@ Provisions a single Flo server on EC2 with a dedicated EBS data volume.
 - EC2 instance (default: `c6i.xlarge` — 4 vCPU, 8 GiB RAM)
 - Separate gp3 EBS volume for data at `/var/lib/flo`
 - Flo installed via the official installer, running as a systemd service
-- Security group with ports 9000 (wire), 9001 (metrics), 22 (SSH); the dashboard
-  (9002) stays on the instance's loopback, reached through an SSH tunnel
+- Security group with ports 9000 (wire) and 9001 (metrics) open to `clients_cidr`,
+  and 22 (SSH) to `ssh_cidr`; the dashboard (9002) stays on the instance's
+  loopback, reached through an SSH tunnel
+
+Clients aren't authenticated yet and nothing is encrypted: whoever reaches port
+9000 can read and change everything. So `clients_cidr` has no default and
+should name a network you trust, such as your VPC's.
 
 ## Quick Start
 
 ```bash
 terraform init
-terraform apply -var="key_name=my-key" -var="region=us-east-1"
+terraform apply -var="key_name=my-key" -var="region=us-east-1" \
+  -var="ssh_cidr=203.0.113.7/32" -var="clients_cidr=172.31.0.0/16"
 ```
 
 After apply, Terraform outputs the connection details:
 
 ```
-wire_endpoint = "54.xx.xx.xx:9000"
+wire_endpoint = "172.31.xx.xx:9000"
+wire_ssh_tunnel = "ssh -i ~/.ssh/my-key.pem -N -L 9000:127.0.0.1:9000 ubuntu@54.xx.xx.xx"
 dashboard_url = "http://127.0.0.1:9002"
 dashboard_ssh_tunnel = "ssh -i ~/.ssh/my-key.pem -N -L 9002:127.0.0.1:9002 ubuntu@54.xx.xx.xx"
 ssh_command   = "ssh -i ~/.ssh/my-key.pem ubuntu@54.xx.xx.xx"
@@ -29,13 +36,16 @@ ssh_command   = "ssh -i ~/.ssh/my-key.pem ubuntu@54.xx.xx.xx"
 ## Connect
 
 ```bash
-# Point your CLI at the remote server
-flo kv set hello world --endpoint 54.xx.xx.xx
-flo kv get hello --endpoint 54.xx.xx.xx
+# From a host in clients_cidr
+flo kv set hello world --endpoint 172.31.xx.xx
+flo kv get hello --endpoint 172.31.xx.xx
 
 # Or from SDKs
-# Python: client = Flo(host="54.xx.xx.xx", port=9000)
-# Node:   const client = new FloClient({ host: "54.xx.xx.xx" })
+# Python: client = Flo(host="172.31.xx.xx", port=9000)
+# Node:   const client = new FloClient({ host: "172.31.xx.xx" })
+
+# From your own machine: run the wire_ssh_tunnel command, then
+flo kv get hello
 ```
 
 ## Variables
@@ -45,7 +55,8 @@ flo kv get hello --endpoint 54.xx.xx.xx
 | `region` | `us-east-1` | AWS region |
 | `instance_type` | `c6i.xlarge` | EC2 instance type |
 | `key_name` | — | EC2 key pair name **(required)** |
-| `allowed_cidr` | `0.0.0.0/0` | CIDR for inbound access |
+| `ssh_cidr` | — | CIDR allowed to access SSH **(required)** |
+| `clients_cidr` | — | CIDR whose hosts may use Flo, ports 9000 and 9001 **(required)** |
 | `flo_version` | latest | Flo release tag (e.g. `v0.1.0`) |
 | `shard_count` | `0` (auto) | Number of shards |
 | `data_volume_size_gb` | `50` | Data volume size in GiB |

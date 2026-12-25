@@ -77,25 +77,28 @@ RUN mkdir -p -m 0700 /data/flo
 
 # Copy the binary, default config, and entrypoint from builder
 COPY --from=zig-builder /build/zig-out/bin/flo /usr/local/bin/flo
+# This config binds 0.0.0.0, as published ports need, but doesn't say who can
+# reach them: `docker run` without -e FLO_PLAINTEXT_CLIENTS=trusted-network
+# stops and says so. Never set it in the image; only an operator knows.
 COPY examples/docker-compose/flo.toml /etc/flo/flo.toml
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # Expose ports: 9000=API, 9001=Metrics (port+1). The dashboard (port+2) stays
-# on the container's loopback, where the health check reaches it.
+# on the container's loopback.
 # The peer port (port+500) is bound only by a cluster member
 EXPOSE 9000 9001
 
 # Liveness, not readiness: runtimes that replace unhealthy containers would
 # otherwise kill a node mid-replay, or one that needs an operator, and
 # restart it forever. /ready is for routing (see the compose example).
-# HTTP is up before replay, so a short start period is enough. The metrics
-# port answers /health too, for --no-dashboard. The TCP fallback covers only
-# dashboard and metrics both off, and the client port opens after replay,
+# HTTP is up before replay, so a short start period is enough. The dashboard's
+# port answers /health too, for --no-metrics. The TCP fallback covers only
+# metrics and dashboard both off, and the client port opens after replay,
 # so that case cannot see a replay in progress.
 HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=10 \
-    CMD curl -sf http://localhost:9002/health \
-     || curl -sf http://localhost:9001/health \
+    CMD curl -sf http://localhost:9001/health \
+     || curl -sf http://localhost:9002/health \
      || nc -z localhost 9000 \
      || exit 1
 

@@ -281,8 +281,10 @@ docker.run:
         echo "Running flo:{{tag}} on port {{port}}..."
         docker run -d \
             --name flo-local \
-            -p {{port}}:9000 \
-            -p 9001:9001 \
+            --security-opt seccomp=unconfined \
+            -e FLO_PLAINTEXT_CLIENTS=trusted-network \
+            -p 127.0.0.1:{{port}}:9000 \
+            -p 127.0.0.1:9001:9001 \
             -v flo-data:/data/flo \
             flo:{{tag}}
         echo "✓ Flo container running"

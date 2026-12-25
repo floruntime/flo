@@ -27,10 +27,19 @@ variable "key_name" {
   description = "Existing EC2 key pair name for SSH access"
 }
 
-variable "allowed_cidr" {
+variable "ssh_cidr" {
   type        = string
-  description = "CIDR allowed to access SSH and Flo ports"
-  default     = "0.0.0.0/0"
+  description = "CIDR allowed to access SSH, such as your own address (203.0.113.7/32)"
+}
+
+variable "clients_cidr" {
+  type        = string
+  description = "CIDR whose hosts may use Flo (ports 9000 and 9001), such as your VPC's. Clients aren't authenticated yet and nothing is encrypted, so name only a network you trust"
+
+  validation {
+    condition     = try(tonumber(split("/", var.clients_cidr)[1]) >= 8, false)
+    error_message = "Name the network your clients are in as an IPv4 CIDR, no wider than a /8. Clients aren't authenticated yet, so a wider one would open Flo to much of the internet."
+  }
 }
 
 variable "ami_id" {

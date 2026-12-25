@@ -57,6 +57,9 @@ cat > /etc/flo/flo.toml <<'TOML'
 [server]
 port = 9000
 bind = "0.0.0.0"
+# Clients aren't authenticated yet and nothing is encrypted. This says that only
+# trusted hosts can reach the ports: the security group lets in clients_cidr.
+plaintext_clients = "trusted-network"
 data_dir = "${data_mount}"
 shards = ${shard_count}
 
@@ -69,6 +72,7 @@ level = "info"
 
 [metrics]
 enabled = true
+bind = "0.0.0.0"
 
 [dashboard]
 # The console and its REST API authenticate no one, so they stay on
@@ -119,7 +123,7 @@ done
 
 echo ""
 echo "=== Flo setup completed at $(date -u) ==="
-echo "  Wire protocol: 0.0.0.0:9000"
+echo "  Wire protocol: port 9000, for clients_cidr only"
 echo "  Dashboard:     http://127.0.0.1:9002 (loopback; use an SSH tunnel)"
 echo "  Data dir:      $DATA_MOUNT"
 echo "  Config:        /etc/flo/flo.toml"
