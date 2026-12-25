@@ -1163,6 +1163,8 @@ pub const Shard = struct {
         /// test carries no bound unless it asks for one.
         async_flush_bound_ms: u64 = 0,
         async_flush_bound_bytes: u64 = 0,
+        /// `[processing] aggregate_memory_mb`, in bytes: null when not set.
+        aggregate_bytes: ?u64 = null,
         /// `[storage] snapshots`: written at each bar, and started from.
         snapshots: @import("../config/server.zig").Snapshots = .off,
         /// `[server] request_receive_timeout_ms`.
@@ -1227,10 +1229,10 @@ pub const Shard = struct {
         var self_reserve: u64 = 0;
         if (shard_id == 0) {
             const mem = host_memory.detect();
-            self_reserve = memory_budget.reserve(mem.bytes, shard_count, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES);
+            self_reserve = memory_budget.reserve(mem.bytes, shard_count, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES, boot.aggregate_bytes);
             if (startupRefusal(mem.bytes, mem.source == .fallback, self_reserve)) |why| {
                 var mb: [96]u8 = undefined;
-                log.err("shard 0: {s}; host memory {s}, reserve {d} MiB over {d} shard(s) including a {d} MiB margin — run at most {d} shard(s), or a smaller hot buffer", .{ why, mem.describe(&mb), self_reserve >> 20, shard_count, memory_budget.DEFAULT_MARGIN_BYTES >> 20, memory_budget.shardsThatFit(mem.bytes, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES) });
+                log.err("shard 0: {s}; host memory {s}, reserve {d} MiB over {d} shard(s) including a {d} MiB margin — run at most {d} shard(s), or set a smaller hot buffer{s}", .{ why, mem.describe(&mb), self_reserve >> 20, shard_count, memory_budget.DEFAULT_MARGIN_BYTES >> 20, memory_budget.shardsThatFit(mem.bytes, memory_budget.ringBytesPerShard(ual_capacity), memory_budget.DEFAULT_MARGIN_BYTES, boot.aggregate_bytes), if (boot.aggregate_bytes != null) " or [processing] aggregate_memory_mb" else "" });
                 return error.MemoryBudgetTooLow;
             }
             self_ram = mem.bytes;
@@ -1340,7 +1342,9 @@ pub const Shard = struct {
         processing_handler.peer_shard_count = shard_count;
         processing_handler.layout = layout;
         processing_handler.own_shard = shard_id;
-        processing_handler.page_places = memory_budget.pagePlaces(host_memory.detect().bytes / @max(shard_count, 1));
+        const ram_per_shard = host_memory.detect().bytes / @max(shard_count, 1);
+        processing_handler.page_places = memory_budget.pagePlaces(ram_per_shard);
+        processing_handler.groups.limit = memory_budget.aggregateBytes(ram_per_shard, boot.aggregate_bytes);
         processing_handler.local_kv = kv_handler;
         processing_handler.ns_table = namespace_handler.table;
         processing_handler.store = &partition.store;
@@ -13623,15 +13627,15 @@ test "memory budget: small nodes start with some budget left, and one shard more
     const rings = memory_budget.ringBytesPerShard((@import("../config/tiered_log.zig").TieredLogConfig{}).hot_buffer_capacity);
     const MiB = 1 << 20;
     for ([_]struct { ram: u64, shards: u32 }{ .{ .ram = 512 * MiB, .shards = 1 }, .{ .ram = 2048 * MiB, .shards = 12 } }) |n| {
-        const held = memory_budget.reserve(n.ram, n.shards, rings, margin);
+        const held = memory_budget.reserve(n.ram, n.shards, rings, margin, null);
         try std.testing.expect(Shard.startupRefusal(n.ram, false, held) == null);
         try std.testing.expect(n.ram - held >= 64 * MiB);
-        const fit: u32 = @intCast(memory_budget.shardsThatFit(n.ram, rings, margin));
+        const fit: u32 = @intCast(memory_budget.shardsThatFit(n.ram, rings, margin, null));
         try std.testing.expect(fit >= n.shards);
-        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(n.ram, fit, rings, margin)) == null);
-        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(n.ram, fit + 1, rings, margin)) != null);
+        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(n.ram, fit, rings, margin, null)) == null);
+        try std.testing.expect(Shard.startupRefusal(n.ram, false, memory_budget.reserve(n.ram, fit + 1, rings, margin, null)) != null);
     }
-    try std.testing.expectEqual(@as(u64, 0), memory_budget.shardsThatFit(margin, rings, margin));
+    try std.testing.expectEqual(@as(u64, 0), memory_budget.shardsThatFit(margin, rings, margin, null));
 }
 
 test "memory budget: the leader records the clean budget once it has moved, and not again" {
@@ -20961,6 +20965,82 @@ test "Shard: a record many sinks read and none keep is stopped by what they read
     try std.testing.expectEqual(@as(u64, 1), job.drops);
     try std.testing.expectEqual(@as(u64, 0), job.write_drops);
     try std.testing.expect(std.mem.indexOf(u8, job.last_drop, "its operators and sinks read more than 512 KiB for this one record") != null);
+}
+
+test "Shard: an aggregate with no room for a new key skips its record, says so in the job's status, and a job that ends gives its room back" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const h = a.processing_handler;
+    h.groups.limit = 8 << 10;
+    const pipe = try sinkJob(&two, c, source, "  - name: s\n    kv: {}\noperators:\n  - name: by\n    type: keyby\n    key_expression: \"$.k\"\n  - name: n\n    type: aggregate\n    function: count");
+    var nb: [1024]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), h.liveNote(&h.firstJob().?, &nb));
+
+    // Two rounds of the same 100 keys: what found no room the first time
+    // finds none the second, and what did is counted twice.
+    for (0..2) |_| for (0..100) |k| {
+        var rb: [32]u8 = undefined;
+        _ = try a.stream_handler.appendPayloadToStream(source, "default", try std.fmt.bufPrint(&rb, "{{\"k\":\"u{d}\"}}", .{k}));
+        two.settle();
+    };
+    for (0..8) |_| {
+        tickNow(a, pipe);
+        two.settle();
+        pumpChannels(&two);
+    }
+    try std.testing.expectEqual(@as(u64, 200), pipe.records_in);
+    const agg = pipe.operator_backings[1].backing.json_aggregate;
+    const kept = agg.groupCount();
+    try std.testing.expect(kept >= 8 and kept < 100);
+    try std.testing.expectEqual(@as(u64, 2), agg.getGroup("u0").?.count);
+    try std.testing.expect(h.groups.held > 0 and h.groups.held <= h.groups.limit / 2);
+    const job = h.firstJob().?;
+    try std.testing.expectEqual(@as(u64, 2 * (100 - kept)), job.drops);
+    try std.testing.expect(std.mem.indexOf(u8, job.last_drop, "aggregate: no room for a new key") != null);
+    var wb: [64]u8 = undefined;
+    const note = h.liveNote(&job, &nb).?;
+    try std.testing.expect(std.mem.indexOf(u8, note, try std.fmt.bufPrint(&wb, "its aggregates keep {d} keys in ", .{kept})) != null);
+    try std.testing.expect(std.mem.endsWith(u8, note, "with no room for more: a record with a new key is skipped"));
+
+    h.stopLeading(a);
+    try std.testing.expectEqual(@as(usize, 0), h.pipelines.count());
+    try std.testing.expectEqual(@as(u64, 0), h.groups.held);
+}
+
+test "Shard: a new term gives back what every pipeline's aggregates kept in the last one, those not yet due too" {
+    var two: TwoShards = undefined;
+    try two.init();
+    defer two.deinit();
+    const a = &two.shards[0];
+    for (&two.shards) |*s| s.wireHandlerShardPtrs();
+    var sbuf: [16]u8 = undefined;
+    const source = try keyOn(a, .default, 0, &sbuf);
+    const c = try TestClient.open(a);
+    defer _ = std.c.close(c.pair[1]);
+    const h = a.processing_handler;
+    const pipe = try sinkJob(&two, c, source, "  - name: s\n    kv: {}\noperators:\n  - name: n\n    type: aggregate\n    function: count");
+    _ = try a.stream_handler.appendPayloadToStream(source, "default", "{}");
+    two.settle();
+    tickNow(a, pipe);
+    two.settle();
+    try std.testing.expect(h.groups.held > 0);
+    // It leads again with no tick in between that saw it not leading.
+    const raft = a.raft_node;
+    raft.current_term += 1;
+    raft.ready_index = raft.last_applied;
+    pipe.last_poll_ms = h.nowMs();
+    pipe.src_poll_ms = 60_000;
+    pipe.more = false;
+    _ = h.tickPipelines(a);
+    try std.testing.expect(pipe.ops_term != raft.current_term);
+    try std.testing.expectEqual(@as(u64, 0), h.groups.held);
 }
 
 test "Shard: what an output costs a sink that writes nothing counts: each field it looks for, a long shared key, and an output no sink takes" {

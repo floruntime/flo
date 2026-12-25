@@ -78,6 +78,8 @@ const ReadAt = ts_mod.TSProjection.ReadAt;
 const operator_mod = @import("operator.zig");
 const Operator = operator_mod.Operator;
 const record_memory = @import("record_memory.zig");
+const group_memory = @import("group_memory.zig");
+const JsonAggregateOperator = @import("operators/json_aggregate.zig").JsonAggregateOperator;
 const RecordMemory = record_memory.RecordMemory;
 const turns_mod = @import("../budget/turns.zig");
 const collector_mod = @import("collector.zig");
@@ -139,6 +141,10 @@ pub const ProcessingHandler = struct {
     /// What a record's memory comes from, when set. For tests only, which
     /// give it an allocator that fails; null, the shard's, in every server.
     chain_backing: ?Allocator = null,
+    /// What this shard's aggregates may keep, and do.
+    groups: group_memory.GroupMemory = .{},
+    /// The leader term `forgetGroups` last ran in.
+    groups_term: u64 = 0,
     /// What one source record may use. A field so a test can lower it.
     record_limits: record_memory.Limits = .{},
     /// The work one tick's pipelines may do together before the rest wait for
@@ -508,6 +514,7 @@ pub const ProcessingHandler = struct {
         self.dropRuns();
         self.runs.deinit();
         self.pipelines.deinit();
+        self.groups.deinit(self.allocator);
         self.turns.deinit(self.allocator);
         self.ran_kept.deinit(self.allocator);
         self.due.deinit(self.allocator);
@@ -1246,12 +1253,12 @@ pub const ProcessingHandler = struct {
         return .none;
     }
 
-    const LIVE_NOTE_MAX = 512;
+    const LIVE_NOTE_MAX = 768;
 
     /// What a running job's pipelines here are waiting for, and the last
     /// record skipped for good, if any: "waiting for namespace X",
     /// "waiting for room on shard N (target)"; "N records skipped, the
-    /// last <where>: <why>".
+    /// last <where>: <why>". And what its aggregates keep in memory.
     pub fn liveNote(self: *const ProcessingHandler, job: *const JobRecord, buf: []u8) ?[]const u8 {
         if (job.status != .running) return null;
         var w: std.Io.Writer = .fixed(buf);
@@ -1286,7 +1293,32 @@ pub const ProcessingHandler = struct {
             if (w.end > 0) w.writeAll("; ") catch {};
             w.print("{d} batch{s} stopped short of memory, each record tried again", .{ job.memory_stalls, if (job.memory_stalls == 1) "" else "es" }) catch {};
         }
+        self.noteGroups(job, &w) catch {};
         return if (w.end == 0) null else w.buffered();
+    }
+
+    fn noteGroups(self: *const ProcessingHandler, job: *const JobRecord, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var keys: usize = 0;
+        var held: u64 = 0;
+        var room: JsonAggregateOperator.Room = .plenty;
+        var it = self.pipelines.iterator();
+        while (it.next()) |e| {
+            if (pipelineSource(e.key_ptr.*, job.job_id_owned) == null) continue;
+            for (e.value_ptr.operator_backings) |b| if (b.backing == .json_aggregate) {
+                const op = b.backing.json_aggregate;
+                keys += op.groupCount();
+                held += op.memory.held;
+                room = @fromBackingInt(@max(@backingInt(room), @backingInt(op.roomLeft())));
+            };
+        }
+        if (held == 0 and room == .plenty) return;
+        if (w.end > 0) try w.writeAll("; ");
+        var bb: [16]u8 = undefined;
+        try w.print("its aggregates keep {d} key{s} in {s}{s}", .{ keys, if (keys == 1) "" else "s", channel_driver.bytesText(&bb, held), switch (room) {
+            .plenty => "",
+            .little => ", with little room left for more: a record with a new key will be skipped",
+            .none => ", with no room for more: a record with a new key is skipped",
+        } });
     }
 
     const Note = union(enum) {
@@ -1513,7 +1545,9 @@ pub const ProcessingHandler = struct {
             return false;
         };
 
-        const count = self.fillOperators(job_id, op_specs, tags, ops, backings, true) orelse {
+        // The run is made before its pipelines.
+        const ns: NamespaceId = if (self.runs.getPtr(jobOfKey(job_id))) |run| run.ns_id else .default;
+        const count = self.fillOperators(ns, job_id, op_specs, tags, ops, backings, true) orelse {
             self.allocator.free(backings);
             self.allocator.free(ops);
             return false;
@@ -1535,8 +1569,7 @@ pub const ProcessingHandler = struct {
             self.allocator.free(ops);
             self.allocator.free(backings);
         }
-        // The run is made before its pipelines.
-        pipe_state.ns = if (self.runs.getPtr(jobOfKey(job_id))) |run| run.ns_id else .default;
+        pipe_state.ns = ns;
         pipe_state.run_num = self.turns.joined(self.allocator, pipe_state.ns) catch {
             self.freePipelineState(&pipe_state);
             self.allocator.free(job_id);
@@ -1556,22 +1589,32 @@ pub const ProcessingHandler = struct {
 
     /// Builds `specs` into `ops` and `backings`, each as long; how many, or
     /// null with none left built when one can't be.
-    fn fillOperators(self: *ProcessingHandler, job_id: []const u8, specs: []const definition.OperatorSpec, tags: *const definition.TagRegistry, ops: []Operator, backings: []native_registry.CreateResult, loud: bool) ?usize {
+    fn fillOperators(self: *ProcessingHandler, ns: NamespaceId, job_id: []const u8, specs: []const definition.OperatorSpec, tags: *const definition.TagRegistry, ops: []Operator, backings: []native_registry.CreateResult, loud: bool) ?usize {
         var count: usize = 0;
         for (specs) |*spec| {
-            const result = native_registry.create(self.allocator, spec, tags) catch |err| {
+            const result = self.createOperator(ns, spec, tags) catch |err| {
                 if (loud) log.err("processing job {s}: pipeline not started: operator '{f}' (type {f}) can't be built: {}", .{ job_id, client_names.escaped(spec.name), client_names.escaped(spec.type_name), err });
                 for (backings[0..count]) |*b| b.deinit(self.allocator);
                 return null;
             };
-            if (result.backing == .kv_lookup) {
-                result.backing.kv_lookup.setLookupFn(shardKvLookup, @ptrCast(self));
-            }
             backings[count] = result;
             ops[count] = result.op;
             count += 1;
         }
         return count;
+    }
+
+    /// One operator, given what it uses of the shard's: a lookup its KV, an
+    /// aggregate its namespace's share of the memory for groups.
+    fn createOperator(self: *ProcessingHandler, ns: NamespaceId, spec: *const definition.OperatorSpec, tags: *const definition.TagRegistry) native_registry.CreateError!native_registry.CreateResult {
+        const result = try native_registry.create(self.allocator, spec, tags);
+        errdefer result.deinit(self.allocator);
+        switch (result.backing) {
+            .kv_lookup => |op| op.setLookupFn(shardKvLookup, @ptrCast(self)),
+            .json_aggregate => |op| op.memory.share = try self.groups.join(self.allocator, ns),
+            else => {},
+        }
+        return result;
     }
 
     /// The pipeline's operators built again from its job's definition,
@@ -1594,7 +1637,7 @@ pub const ProcessingHandler = struct {
             self.allocator.free(ops);
             return "out of memory";
         };
-        _ = self.fillOperators(job_id, def.operators.items, &tags, ops, backings, false) orelse {
+        _ = self.fillOperators(ns, job_id, def.operators.items, &tags, ops, backings, false) orelse {
             self.allocator.free(ops);
             self.allocator.free(backings);
             return "an operator can't be built";
@@ -2000,6 +2043,19 @@ pub const ProcessingHandler = struct {
         });
     }
 
+    /// What pipelines of an earlier term keep in their aggregates, given
+    /// back at the first tick of `term`. Each builds its operators anew only
+    /// when it is next due, and until then its old keys would take the room
+    /// of a job that reads again before it.
+    fn forgetGroups(self: *ProcessingHandler, term: u64) void {
+        if (self.groups_term == term) return;
+        self.groups_term = term;
+        var it = self.pipelines.valueIterator();
+        while (it.next()) |pipe| if (pipe.ops_term != term) for (pipe.operator_backings) |b| {
+            if (b.backing == .json_aggregate) b.backing.json_aggregate.forget();
+        };
+    }
+
     /// One tick: every pipeline looked at, then the turns, the namespace that
     /// has waited longest first (`turns`), until the tick's work is done; the
     /// rest keep their places in line. Pages are asked for last, once those
@@ -2011,7 +2067,10 @@ pub const ProcessingHandler = struct {
         const leads = raft.role == .leader and raft.leaderReady();
         var waiting_ns: usize = 0;
         defer self.noteWaitingNamespace(shard, waiting_ns);
-        if (leads) self.reconcileAt(shard.raft_node.current_term);
+        if (leads) {
+            self.reconcileAt(raft.current_term);
+            self.forgetGroups(raft.current_term);
+        }
         self.tick_work = 0;
         // Short of memory for a few dozen bytes a pipeline: the next tick.
         self.clearDue() catch return false;
@@ -4150,7 +4209,11 @@ fn TestLookup(comptime len: usize) type {
             return &value;
         }
         fn wire(c: *TestChain) void {
-            for (c.made[0..c.n]) |*m| if (m.backing == .kv_lookup) m.backing.kv_lookup.setLookupFn(get, @ptrCast(@constCast(&value)));
+            for (c.made[0..c.n]) |*m| if (m.backing == .kv_lookup) wireOne(m.backing.kv_lookup);
+        }
+        /// `get` reads no context, but the operator refuses to run without one.
+        fn wireOne(op: anytype) void {
+            op.setLookupFn(get, @ptrCast(@constCast(&value)));
         }
     };
 }
@@ -4397,7 +4460,7 @@ test "ProcessingHandler: many small records that each cost little are too much f
         const made = try native_registry.create(std.testing.allocator, &c.spec, &tags);
         defer made.deinit(std.testing.allocator);
         if (made.backing == .kv_lookup) {
-            if (c.value) made.backing.kv_lookup.setLookupFn(TestLookup(8_000).get, undefined) else made.backing.kv_lookup.setLookupFn(TestLookup(1).get, undefined);
+            if (c.value) TestLookup(8_000).wireOne(made.backing.kv_lookup) else TestLookup(1).wireOne(made.backing.kv_lookup);
         }
         var ops = [_]Operator{ flat.op, made.op };
         var mem: RecordMemory = undefined;
@@ -4454,7 +4517,7 @@ test "ProcessingHandler: every operator counts at least what it is given and wha
     for (specs) |spec| {
         const made = try native_registry.create(std.testing.allocator, &spec, &tags);
         defer made.deinit(std.testing.allocator);
-        if (made.backing == .kv_lookup) made.backing.kv_lookup.setLookupFn(TestLookup(1_000).get, undefined);
+        if (made.backing == .kv_lookup) TestLookup(1_000).wireOne(made.backing.kv_lookup);
         var ops = [_]Operator{made.op};
         var mem: RecordMemory = undefined;
         mem.init(std.testing.allocator, .{});

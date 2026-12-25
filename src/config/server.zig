@@ -149,6 +149,8 @@ pub const ServerConfig = struct {
     /// this long, counted while its connection is read, is closed. Raising it
     /// lets one connection hold its slot longer.
     request_receive_timeout_ms: u32 = REQUEST_RECEIVE_TIMEOUT_MS_DEFAULT,
+    /// `[processing] aggregate_memory_mb`; null = by the node's memory.
+    aggregate_memory_mb: ?u32 = null,
     max_connections_per_address: ?u32 = null, // null = a share of max_connections; 0 = no per-address cap
     // With async_flush, a write is acked before it reaches disk. If the disk
     // stops keeping up, refuse new writes rather than acknowledge more that
@@ -274,6 +276,7 @@ pub const ServerConfig = struct {
             .missing_action_wait_ms = self.workflows.missing_action_wait_ms,
             .max_lap_rate = self.workflows.max_lap_rate,
             .start_limits = self.workflows.start_limits,
+            .aggregate_memory_mb = self.aggregate_memory_mb,
             .max_txn_ops = self.kv.max_txn_ops,
             .max_txn_bytes = self.kv.max_txn_bytes,
             .queue_caps = .{ .max_messages = self.queues.max_messages, .max_bytes = self.queues.max_bytes, .shard_held_bytes = self.queues.shard_held_bytes },
@@ -298,6 +301,10 @@ const Key = struct {
 const Section = struct { name: []const u8, keys: []const Key };
 
 const PORT_MAX: i64 = std.math.maxInt(u16);
+
+/// 1 TiB a shard: more than any node holds, and its sum over the shards
+/// can't overflow.
+const AGGREGATE_MEMORY_MB_MAX: i64 = 1 << 20;
 
 /// Every section and key flo.toml may hold. Anything else is refused at
 /// start, not ignored: a line that parses clean and changes nothing is the
@@ -375,6 +382,9 @@ const sections = [_]Section{
         .{ .name = "start_burst", .kind = .integer, .min = 1, .max = start_rate.MAX_SETTING },
         .{ .name = "shard_start_rate", .kind = .integer, .min = 1, .max = start_rate.MAX_SETTING },
         .{ .name = "shard_start_burst", .kind = .integer, .min = 1, .max = start_rate.MAX_SETTING },
+    } },
+    .{ .name = "processing", .keys = &.{
+        .{ .name = "aggregate_memory_mb", .kind = .integer, .min = 1, .max = AGGREGATE_MEMORY_MB_MAX },
     } },
 };
 
@@ -659,6 +669,10 @@ pub fn load(allocator: Allocator, path: []const u8) !ServerConfig {
         // burst would not be reached by a client that backs off.
         l.burst = if (w.getInt("start_burst")) |r| @intCast(r) else l.rate;
         l.shard_burst = if (w.getInt("shard_start_burst")) |r| @intCast(r) else start_rate.shardBurst(l.shard_rate);
+    }
+
+    if (table.getTable("processing")) |p| {
+        if (p.getInt("aggregate_memory_mb")) |mb| config.aggregate_memory_mb = @intCast(mb);
     }
 
     if (table.getTable("admin")) |a| {
@@ -973,6 +987,15 @@ pub fn generateDefaultConfig() []const u8 {
     \\# queues, a live run's input, signals and outputs) can still fill a
     \\# shard's memory, and other namespaces' writes there are refused.
     \\
+    \\[processing]
+    \\# What each shard may keep in memory for its jobs' aggregates, in MiB:
+    \\# their running values, one for each key. One namespace's jobs may use
+    \\# half of it. Past it a record with a new key is skipped, counted and
+    \\# shown in the job's status; the keys already there go on. All of it is
+    \\# held back from the node's data. Unset, it is a 32nd of the shard's
+    \\# share of the node's memory, from 8 to 64.
+    \\# aggregate_memory_mb = 64
+    \\
     \\[kv]
     \\# What one transaction may hold: ops, 1 to 256, and key and value bytes,
     \\# up to 1 MiB. Set the same values on every node: the leader's decide.
@@ -1278,6 +1301,36 @@ test "config: [workflows] a start burst left unset follows its rate; one set sta
         defer set.deinit();
         try std.testing.expectEqual(c[1], set.toRuntimeConfig().start_limits);
     }
+}
+
+test "config: [processing] aggregate_memory_mb reaches the runtime config in bytes, unset stays unset, and 0 or past 1 TiB is refused" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/flo.toml", .{dir});
+    defer allocator.free(path);
+    for ([_]struct { []const u8, ?u64 }{
+        .{ "[processing]\naggregate_memory_mb = 1\n", 1 << 20 },
+        .{ "[processing]\naggregate_memory_mb = 1048576\n", 1 << 40 },
+        .{ "[processing]\naggregate_memory_mb = 0\n", null },
+        .{ "[processing]\naggregate_memory_mb = 1048577\n", null },
+    }) |c| {
+        const f = try @import("stdx").fs.createFileAbsolute(path, .{ .truncate = true });
+        try @import("stdx").fs.writeAll(f, c[0]);
+        @import("stdx").fs.closeFile(f);
+        const want = c[1] orelse {
+            try std.testing.expectError(error.InvalidSetting, load(allocator, path));
+            continue;
+        };
+        var set = try load(allocator, path);
+        defer set.deinit();
+        try std.testing.expectEqual(@as(?u64, want), set.toRuntimeConfig().aggregateBytes());
+    }
+    var defaults = ServerConfig.init(allocator);
+    defer defaults.deinit();
+    try std.testing.expectEqual(@as(?u64, null), defaults.toRuntimeConfig().aggregateBytes());
 }
 
 test "config: [workflows] a start-rate setting of 0 or past 1000000 is refused" {

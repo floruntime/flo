@@ -46,6 +46,10 @@ const path_segments = @import("path_segments.zig");
 const json_out = @import("json_out.zig");
 const Operator = @import("../operator.zig").Operator;
 const OperatorContext = @import("../context.zig").OperatorContext;
+const text_map = @import("../../util/text_map.zig");
+const TextMap = text_map.TextMap;
+const group_memory = @import("../group_memory.zig");
+const Groups = group_memory.Groups;
 const record_mod = @import("../record.zig");
 const ProcessingRecord = record_mod.ProcessingRecord;
 
@@ -62,31 +66,10 @@ pub const JsonAggregateOperator = struct {
 
     // -- Per-key state --
 
-    groups: std.ArrayHashMapUnmanaged([]const u8, Group, KeyContext, true),
-    keys: KeyContext,
-
-    /// Keys come from records, so where one lands mustn't be known outside:
-    /// a keyed hash, with a key of the table's own. The table's order is
-    /// never used, so the key changes nothing that is answered.
-    const KeyContext = struct {
-        key: [16]u8,
-
-        const SipHash = std.crypto.auth.siphash.SipHash64(1, 3);
-
-        fn random() KeyContext {
-            var c: KeyContext = undefined;
-            @import("stdx").io.instance().random(&c.key);
-            return c;
-        }
-
-        pub fn hash(c: KeyContext, key: []const u8) u32 {
-            return @truncate(SipHash.toInt(key, &c.key));
-        }
-
-        pub fn eql(_: KeyContext, a: []const u8, b: []const u8, _: usize) bool {
-            return std.mem.eql(u8, a, b);
-        }
-    };
+    groups: TextMap(Group) = .empty,
+    keys: text_map.Context,
+    /// What the groups are allocated through: their keys and their table.
+    memory: Groups,
 
     // =========================================================================
     // Types
@@ -180,17 +163,14 @@ pub const JsonAggregateOperator = struct {
             .function = function,
             .field_segments = segments,
             .window = window,
-            .groups = .empty,
             .keys = .random(),
+            .memory = .{ .backing = allocator },
         };
     }
 
     pub fn deinit(self: *Self) void {
-        // Free duped key strings
-        for (self.groups.keys()) |k| {
-            self.allocator.free(k);
-        }
-        self.groups.deinit(self.allocator);
+        self.forget();
+        if (self.memory.share) |s| s.of.leave(self.allocator, s);
 
         // Free field segments
         if (self.field_segments) |segs| {
@@ -198,6 +178,19 @@ pub const JsonAggregateOperator = struct {
             self.allocator.free(segs);
         }
         self.allocator.free(self.name);
+    }
+
+    /// Drops every key it keeps, and its table.
+    pub fn forget(self: *Self) void {
+        const kept = self.memory.allocator();
+        for (self.groups.keys()) |k| kept.free(k);
+        self.freeTable();
+    }
+
+    /// The next one starts small, whatever size this was refused.
+    fn freeTable(self: *Self) void {
+        self.groups.clearAndFree(self.memory.allocator());
+        self.memory.refused = 0;
     }
 
     /// Return an Operator interface backed by this aggregate operator
@@ -253,10 +246,17 @@ pub const JsonAggregateOperator = struct {
             // Counted by its size, not as the map grows: one record would
             // otherwise pay for the whole table.
             try ctx.hold(rec.key.len + ENTRY_BYTES);
-            try self.groups.ensureUnusedCapacityContext(self.allocator, 1, self.keys);
         }
-        const new_key: ?[]u8 = if (new) try self.allocator.dupe(u8, rec.key) else null;
-        errdefer if (new_key) |k| self.allocator.free(k);
+        const kept = self.memory.allocator();
+        // Full, only a new key's record goes: the groups there are go on.
+        const new_key: ?[]u8 = if (!new) null else self.roomFor(rec.key) catch |err| {
+            const past = self.memory.past orelse return err;
+            return ctx.skip(switch (past) {
+                .namespace => "aggregate: no room for a new key: its namespace's jobs keep as many as they may on this shard",
+                .shard => "aggregate: no room for a new key: this shard's jobs keep as many as they may",
+            });
+        };
+        errdefer if (new_key) |k| kept.free(k);
         // `rec.key` is the input's, which lives as long as the outputs do.
         if (output) |value| try ctx.emit(.{
             .key = rec.key,
@@ -272,7 +272,10 @@ pub const JsonAggregateOperator = struct {
         } else if (keeps) {
             found.?.* = next;
         } else if (self.groups.fetchSwapRemoveContext(rec.key, self.keys)) |kv| {
-            self.allocator.free(kv.key);
+            kept.free(kv.key);
+            // The table never shrinks by itself: emptied, one that grew
+            // large is given back to the namespace's other jobs.
+            if (self.groups.count() == 0 and self.groups.capacity() > 1024) self.freeTable();
         } else return; // a window of one record: nothing was kept, nothing goes
         ctx.changed_state = true;
     }
@@ -290,6 +293,35 @@ pub const JsonAggregateOperator = struct {
     // =========================================================================
     // Helpers
     // =========================================================================
+
+    /// Its own copy of `key`, and a place in the table for it.
+    fn roomFor(self: *Self, key: []const u8) error{OutOfMemory}![]u8 {
+        const kept = self.memory.allocator();
+        try self.groups.ensureUnusedCapacityContext(kept, 1, self.keys);
+        return kept.dupe(u8, key);
+    }
+
+    /// How many keys it keeps.
+    pub fn groupCount(self: *const Self) usize {
+        return self.groups.count();
+    }
+
+    pub const Room = enum(u8) { plenty, little, none };
+
+    /// Whether a new key finds room now. None: not for the shortest, or its
+    /// table is full and what was refused as it last grew still doesn't fit.
+    /// Little: a fifth or less of what it may use is left, or its table is
+    /// four fifths full and hasn't the room to grow, which takes the old
+    /// table and a new one at once.
+    pub fn roomLeft(self: *const Self) Room {
+        const share = self.memory.share orelse return .plenty;
+        const left = share.room();
+        const table = self.groups.capacity();
+        if (left < Groups.cost(1) or (self.groups.count() >= table and left < self.memory.refused)) return .none;
+        const grown = (table + table / 2) * ENTRY_BYTES;
+        const tight = left <= share.of.limit / 10 or (self.groups.count() * 5 >= table * 4 and left < grown);
+        return if (tight) .little else .plenty;
+    }
 
     /// What a group takes beside its key's bytes: its entry, its hash, and
     /// its place in the map's index.
@@ -340,11 +372,6 @@ pub const JsonAggregateOperator = struct {
     /// Get the current group state for a key (for testing)
     pub fn getGroup(self: *const Self, key: []const u8) ?Group {
         return self.groups.getContext(key, self.keys);
-    }
-
-    /// Get the number of active groups (for testing)
-    pub fn groupCount(self: *const Self) usize {
-        return self.groups.count();
     }
 };
 
@@ -735,15 +762,233 @@ test "JsonAggregateOperator — a record that runs out of memory anywhere and is
     }
 }
 
-test "JsonAggregateOperator: two tables hash the same key apart" {
-    var a = try JsonAggregateOperator.init(std.testing.allocator, "a", .count, null, .none);
-    defer a.deinit();
-    var b = try JsonAggregateOperator.init(std.testing.allocator, "b", .count, null, .none);
-    defer b.deinit();
-    // Any one key may collide by chance; eight don't.
-    var same: usize = 0;
-    for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" }) |k| {
-        if (a.keys.hash(k) == b.keys.hash(k)) same += 1;
+/// A `count` over its key's records, whose groups share `memory`.
+const CountInShare = struct {
+    agg: JsonAggregateOperator,
+    arena: std.heap.ArenaAllocator,
+    collector: OutputCollector,
+    metrics: OperatorMetrics = .{},
+    why: []const u8 = "",
+
+    fn init(c: *CountInShare, memory: *group_memory.GroupMemory, ns: u32, window: JsonAggregateOperator.WindowConfig) !void {
+        c.* = .{
+            .agg = try JsonAggregateOperator.init(std.testing.allocator, "n", .count, null, window),
+            .arena = .init(std.testing.allocator),
+            .collector = .init(std.testing.allocator),
+        };
+        c.agg.memory.share = try memory.join(std.testing.allocator, .of(ns));
     }
-    try std.testing.expect(same < 8);
+
+    fn deinit(c: *CountInShare) void {
+        c.agg.deinit();
+        c.collector.deinit();
+        c.arena.deinit();
+    }
+
+    /// Whether the record was taken; not when it was skipped, `why` saying
+    /// why.
+    fn take(c: *CountInShare, key: []const u8) !bool {
+        defer _ = c.arena.reset(.retain_capacity);
+        defer c.collector.clear();
+        var ctx: OperatorContext = .{ .collector = &c.collector, .metrics = &c.metrics, .allocator = c.arena.allocator(), .current_processing_time_ms = 0, .operator_name = "n" };
+        c.agg.operator().processElement(.init(key, "x", 0), &ctx) catch |err| {
+            try std.testing.expectEqual(error.RecordSkipped, err);
+            try std.testing.expectEqual(@as(usize, 0), c.collector.count());
+            try std.testing.expect(!ctx.changed_state);
+            c.why = ctx.skipped.?;
+            return false;
+        };
+        return true;
+    }
+
+    /// New keys, numbered from `from`, until one is skipped: how many.
+    fn fill(c: *CountInShare, from: usize) !usize {
+        var kb: [32]u8 = undefined;
+        var n: usize = 0;
+        while (try c.take(try std.fmt.bufPrint(&kb, "key-{d}", .{from + n}))) n += 1;
+        return n;
+    }
+};
+
+test "JsonAggregateOperator: full, a new key's record is skipped with a reason, the keys it has go on, and another namespace still has room" {
+    var memory: group_memory.GroupMemory = .{ .limit = 256 << 10 };
+    defer memory.deinit(std.testing.allocator);
+    var a: CountInShare = undefined;
+    try a.init(&memory, 1, .none);
+    defer a.deinit();
+    // It is said before it is so.
+    var early: usize = 0;
+    var kb: [32]u8 = undefined;
+    while (a.agg.roomLeft() == .plenty) : (early += 1) try std.testing.expect(try a.take(try std.fmt.bufPrint(&kb, "key-{d}", .{early})));
+    try std.testing.expectEqual(JsonAggregateOperator.Room.little, a.agg.roomLeft());
+    const n = early + try a.fill(early);
+    try std.testing.expect(n > early);
+    // Of about 100 bytes each, in a table that must fit beside its next self.
+    try std.testing.expect(n > 400);
+    try std.testing.expect(memory.held <= memory.limit / 2);
+    try std.testing.expectEqualStrings("aggregate: no room for a new key: its namespace's jobs keep as many as they may on this shard", a.why);
+    try std.testing.expectEqual(n, a.agg.groupCount());
+    try std.testing.expectEqual(JsonAggregateOperator.Room.none, a.agg.roomLeft());
+    try std.testing.expect(try a.take("key-0"));
+    try std.testing.expectEqual(@as(u64, 2), a.agg.getGroup("key-0").?.count);
+
+    // Its namespace's second job shares its half.
+    var b: CountInShare = undefined;
+    try b.init(&memory, 1, .none);
+    _ = try b.fill(0);
+    try std.testing.expectEqualStrings(a.why, b.why);
+    try std.testing.expect(memory.held <= memory.limit / 2);
+    // Another namespace has a half of its own.
+    var c: CountInShare = undefined;
+    try c.init(&memory, 2, .none);
+    defer c.deinit();
+    try std.testing.expect(try c.fill(0) >= n);
+    try std.testing.expect(memory.held <= memory.limit);
+    // A job that ends gives back what it held.
+    const before = memory.held;
+    const its = b.agg.memory.held;
+    b.deinit();
+    try std.testing.expectEqual(before - its, memory.held);
+}
+
+test "JsonAggregateOperator: it says there's no room only while there is none: filled by a neighbour, and no longer once that ends or windows close" {
+    var memory: group_memory.GroupMemory = .{ .limit = 256 << 10 };
+    defer memory.deinit(std.testing.allocator);
+    var a: CountInShare = undefined;
+    try a.init(&memory, 1, .{ .tumbling_count = 2 });
+    defer a.deinit();
+    try std.testing.expect(try a.take("mine"));
+    // One key longer than all it may use is refused; a short one isn't.
+    const long = try std.testing.allocator.alloc(u8, 200 << 10);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'k');
+    try std.testing.expect(!try a.take(long));
+    try std.testing.expectEqual(JsonAggregateOperator.Room.plenty, a.agg.roomLeft());
+
+    // Its neighbour takes the last byte there is. It was refused nothing
+    // itself, and says so all the same.
+    var b: CountInShare = undefined;
+    try b.init(&memory, 1, .none);
+    const rest = try b.agg.memory.allocator().alloc(u8, memory.limit / 2 - memory.held);
+    try std.testing.expectEqual(JsonAggregateOperator.Room.none, a.agg.roomLeft());
+    b.agg.memory.allocator().free(rest);
+    b.deinit();
+    try std.testing.expectEqual(JsonAggregateOperator.Room.plenty, a.agg.roomLeft());
+
+    const n = try a.fill(0);
+    try std.testing.expectEqual(JsonAggregateOperator.Room.none, a.agg.roomLeft());
+    // A place in the table, and its key's bytes, are free again.
+    try std.testing.expect(try a.take("key-0"));
+    try std.testing.expect(a.agg.roomLeft() != .none);
+    var kb: [32]u8 = undefined;
+    for (1..n) |i| try std.testing.expect(try a.take(try std.fmt.bufPrint(&kb, "key-{d}", .{i})));
+    try std.testing.expect(try a.take("mine"));
+    try std.testing.expectEqual(JsonAggregateOperator.Room.plenty, a.agg.roomLeft());
+}
+
+test "JsonAggregateOperator: a window that closes gives back its key, and the last one a table that grew" {
+    var memory: group_memory.GroupMemory = .{ .limit = 1 << 20 };
+    defer memory.deinit(std.testing.allocator);
+    var a: CountInShare = undefined;
+    try a.init(&memory, 1, .{ .tumbling_count = 2 });
+    defer a.deinit();
+    const n = try a.fill(0);
+    try std.testing.expect(a.agg.groups.capacity() > 1024);
+    const full = memory.held;
+    try std.testing.expect(try a.take("key-0"));
+    // 32 bytes: the least a key counts for.
+    try std.testing.expectEqual(full - 32, memory.held);
+    try std.testing.expect(try a.take("another"));
+    try std.testing.expect(try a.take("another"));
+    var kb: [32]u8 = undefined;
+    for (1..n) |i| try std.testing.expect(try a.take(try std.fmt.bufPrint(&kb, "key-{d}", .{i})));
+    try std.testing.expectEqual(@as(usize, 0), a.agg.groupCount());
+    try std.testing.expectEqual(@as(u64, 0), memory.held);
+    try std.testing.expect(try a.take("key-0"));
+}
+
+test "JsonAggregateOperator: once its table is freed, the size that one was refused no longer says there's no room" {
+    var memory: group_memory.GroupMemory = .{ .limit = 1 << 20 };
+    defer memory.deinit(std.testing.allocator);
+    var a: CountInShare = undefined;
+    try a.init(&memory, 1, .none);
+    defer a.deinit();
+    _ = try a.fill(0);
+    const refused = a.agg.memory.refused;
+    try std.testing.expect(refused > 4096);
+    a.agg.forget();
+    // A neighbour leaves less than what was refused, and plenty for a small table.
+    var b: CountInShare = undefined;
+    try b.init(&memory, 1, .none);
+    defer b.deinit();
+    const rest = try b.agg.memory.allocator().alloc(u8, memory.limit / 2 - 4096);
+    defer b.agg.memory.allocator().free(rest);
+    try std.testing.expectEqual(JsonAggregateOperator.Room.little, a.agg.roomLeft());
+    try std.testing.expect(try a.take("key"));
+}
+
+test "JsonAggregateOperator: a node short of memory for a new key is that, not a full table, and the key counts once after" {
+    var memory: group_memory.GroupMemory = .{};
+    defer memory.deinit(std.testing.allocator);
+    // The table, then the key.
+    for (0..2) |i| {
+        var a: CountInShare = undefined;
+        try a.init(&memory, 1, .none);
+        defer a.deinit();
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
+        a.agg.memory.backing = failing.allocator();
+        var ctx: OperatorContext = .{ .collector = &a.collector, .metrics = &a.metrics, .allocator = a.arena.allocator(), .current_processing_time_ms = 0, .operator_name = "n" };
+        try std.testing.expectError(error.OutOfMemory, a.agg.operator().processElement(.init("k", "x", 0), &ctx));
+        try std.testing.expectEqual(@as(usize, 0), a.agg.groupCount());
+        a.agg.memory.backing = std.testing.allocator;
+        try std.testing.expect(try a.take("k"));
+        try std.testing.expectEqual(@as(u64, 1), a.agg.getGroup("k").?.count);
+    }
+}
+
+test "JsonAggregateOperator: an output that can't be kept gives a new key's room back, and leaves a full table's keys as they were" {
+    var memory: group_memory.GroupMemory = .{ .limit = 64 << 10 };
+    defer memory.deinit(std.testing.allocator);
+    var a: CountInShare = undefined;
+    try a.init(&memory, 1, .none);
+    defer a.deinit();
+    const Failed = struct {
+        fn take(c: *CountInShare, key: []const u8) !void {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+            var collector = OutputCollector.init(failing.allocator());
+            defer collector.deinit();
+            defer _ = c.arena.reset(.retain_capacity);
+            var ctx: OperatorContext = .{ .collector = &collector, .metrics = &c.metrics, .allocator = c.arena.allocator(), .current_processing_time_ms = 0, .operator_name = "n" };
+            try std.testing.expectError(error.OutOfMemory, c.agg.operator().processElement(.init(key, "x", 0), &ctx));
+            try std.testing.expect(!ctx.changed_state);
+        }
+    };
+    try std.testing.expect(try a.take("first"));
+    const held = memory.held;
+    try Failed.take(&a, "second");
+    try std.testing.expectEqual(held, memory.held);
+    try std.testing.expectEqual(@as(usize, 1), a.agg.groupCount());
+
+    // One whose table must grow for it: only the growth stays.
+    var kb: [32]u8 = undefined;
+    var more: usize = 0;
+    while (a.agg.groupCount() < a.agg.groups.capacity()) : (more += 1) try std.testing.expect(try a.take(try std.fmt.bufPrint(&kb, "more-{d}", .{more})));
+    const before = memory.held;
+    try Failed.take(&a, "grows");
+    try std.testing.expectEqual(more + 1, a.agg.groupCount());
+    const grown = memory.held;
+    try std.testing.expect(grown > before);
+    try std.testing.expect(try a.take("grows"));
+    try std.testing.expectEqual(grown + 32, memory.held);
+    try std.testing.expectEqual(@as(u64, 1), a.agg.getGroup("grows").?.count);
+
+    _ = try a.fill(0);
+    const full = memory.held;
+    const n = a.agg.groupCount();
+    try Failed.take(&a, "key-0");
+    try std.testing.expectEqual(full, memory.held);
+    try std.testing.expectEqual(n, a.agg.groupCount());
+    try std.testing.expectEqual(@as(u64, 1), a.agg.getGroup("key-0").?.count);
+    try std.testing.expect(try a.take("key-0"));
+    try std.testing.expectEqual(@as(u64, 2), a.agg.getGroup("key-0").?.count);
 }

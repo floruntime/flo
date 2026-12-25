@@ -25,6 +25,7 @@ const action_machine = @import("../actions/machine.zig");
 const runs_machine = @import("../workflow/runs_machine.zig");
 const WorkflowHandler = @import("../workflow/handler.zig").WorkflowHandler;
 const record_memory = @import("../processing/record_memory.zig");
+const group_memory = @import("../processing/group_memory.zig");
 const schema = @import("../protocol/schema.zig");
 
 /// The fixed overhead a shard holds before client data, measured ~5 MiB after
@@ -155,27 +156,34 @@ pub fn pagePlaces(ram_per_shard: u64) u8 {
     return @intCast(pageBytes(ram_per_shard) / PAGE_BYTES);
 }
 
+/// What a shard keeps for its aggregates' groups: `set`, when the operator
+/// has set it, else a part of its share of the node's memory.
+pub fn aggregateBytes(ram_per_shard: u64, set: ?u64) u64 {
+    return set orelse std.math.clamp(ram_per_shard / 32, group_memory.MIN_BYTES, group_memory.MAX_BYTES);
+}
+
 /// A node's reserve: per shard, its floor, its configured ring sizes, its
 /// cache of histories read from disk, the one inbound it may take past its
 /// share, one start's sends, the wake slack, one processing record's
-/// memory, as a shard runs one at a time, and its jobs' pages from other
-/// shards; plus a margin. Held back before
+/// memory, as a shard runs one at a time, its jobs' pages from other
+/// shards, and its aggregates' groups; plus a margin. Held back before
 /// the pool's share of RAM is taken, so a shard's overshoot fits whatever
 /// share an admin sets, up to all of it. A node computes this from its own
 /// config and reports it in its settings row; the cluster takes it as given.
 /// The margin covers the ~10 MiB a node carries once at low shard counts, so
 /// the linear `floor × shards` holds there too.
-pub fn reserve(ram: u64, shard_count: u32, ring_bytes_per_shard: u64, margin: u64) u64 {
-    return @as(u64, shard_count) * (PER_SHARD_FLOOR_BYTES +| ring_bytes_per_shard +| HISTORY_CACHE_BYTES +| INBOUND_OVERSHOOT_BYTES +| OWN_SENDS_BYTES +| start_verdict.WAKE_SLACK_BYTES +| record_memory.MAX_BYTES +| pageBytes(ram / @max(shard_count, 1))) +| margin;
+pub fn reserve(ram: u64, shard_count: u32, ring_bytes_per_shard: u64, margin: u64, aggregates: ?u64) u64 {
+    const ram_per_shard = ram / @max(shard_count, 1);
+    return @as(u64, shard_count) * (PER_SHARD_FLOOR_BYTES +| ring_bytes_per_shard +| HISTORY_CACHE_BYTES +| INBOUND_OVERSHOOT_BYTES +| OWN_SENDS_BYTES +| start_verdict.WAKE_SLACK_BYTES +| record_memory.MAX_BYTES +| pageBytes(ram_per_shard) +| aggregateBytes(ram_per_shard, aggregates)) +| margin;
 }
 
 /// The most shards a node of `ram` bytes starts with: what an operator whose
 /// node refused to start needs to know. 0 when not even one fits.
-pub fn shardsThatFit(ram: u64, ring_bytes_per_shard: u64, margin: u64) u64 {
+pub fn shardsThatFit(ram: u64, ring_bytes_per_shard: u64, margin: u64, aggregates: ?u64) u64 {
     // One at a time, as what a shard needs goes by its share of `ram`. Each
     // needs over 100 MiB, so this ends soon.
     var n: u32 = 0;
-    while (reserve(ram, n + 1, ring_bytes_per_shard, margin) < ram) n += 1;
+    while (reserve(ram, n + 1, ring_bytes_per_shard, margin, aggregates) < ram) n += 1;
     return n;
 }
 
@@ -356,8 +364,11 @@ test "derive: reserve ≥ ram contributes 0" {
 
 test "reserve: floor + rings over shards + margin" {
     // 4 shards, 80 MiB rings each, 256 MiB margin.
-    const r = reserve(8 << 30, 4, ringBytesPerShard(64 * 1024 * 1024), 256 * 1024 * 1024);
-    try testing.expectEqual(@as(u64, 4) * (PER_SHARD_FLOOR_BYTES + 80 * 1024 * 1024 + HISTORY_CACHE_BYTES + INBOUND_OVERSHOOT_BYTES + OWN_SENDS_BYTES + start_verdict.WAKE_SLACK_BYTES + record_memory.MAX_BYTES + (4 << 20)) + 256 * 1024 * 1024, r);
+    const r = reserve(8 << 30, 4, ringBytesPerShard(64 * 1024 * 1024), 256 * 1024 * 1024, null);
+    try testing.expectEqual(@as(u64, 4) * (PER_SHARD_FLOOR_BYTES + 80 * 1024 * 1024 + HISTORY_CACHE_BYTES + INBOUND_OVERSHOOT_BYTES + OWN_SENDS_BYTES + start_verdict.WAKE_SLACK_BYTES + record_memory.MAX_BYTES + (4 << 20) + (64 << 20)) + 256 * 1024 * 1024, r);
+    // What an operator sets for aggregates is held for each shard, whatever the node's size.
+    const set = reserve(8 << 30, 4, ringBytesPerShard(64 * 1024 * 1024), 256 * 1024 * 1024, 1 << 30);
+    try testing.expectEqual(r + 4 * ((1 << 30) - (64 << 20)), set);
 }
 
 test "reserve: one inbound's overshoot is twice its payload bound, its calls' rows and the history rows beside it, within 768 KiB over that" {
@@ -422,6 +433,15 @@ test "observation: the first clean derive never logs a drop" {
     var o: Observation = .{};
     const one = [_]Holder{.{ .node_id = 1, .mem = .{ .ram_bytes = gib(2), .reserve = 100 * 1024 * 1024 } }};
     try testing.expectEqual(@as(?Observation.Drop, null), o.showClean(derive(700, &one)));
+}
+
+test "aggregateBytes: a 32nd of a shard's share of the node's memory, from 8 to 64 MiB, or what is set" {
+    const MiB = 1 << 20;
+    try testing.expectEqual(@as(u64, 8 * MiB), aggregateBytes(170 * MiB, null));
+    try testing.expectEqual(@as(u64, 16 * MiB), aggregateBytes(512 * MiB, null));
+    try testing.expectEqual(@as(u64, 64 * MiB), aggregateBytes(4096 * MiB, null));
+    try testing.expectEqual(@as(u64, 64 * MiB), aggregateBytes(64 << 30, null));
+    try testing.expectEqual(@as(u64, 1 * MiB), aggregateBytes(64 << 30, 1 * MiB));
 }
 
 test "pagePlaces: 2 to 8, by a shard's share of the node's memory" {

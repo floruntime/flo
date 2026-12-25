@@ -154,6 +154,13 @@ pub const RuntimeConfig = struct {
     max_lap_rate: u32 = @import("../workflow/pacing.zig").DEFAULT_MAX_RATE,
     /// How fast namespaces may start runs on a shard.
     start_limits: @import("../workflow/start_rate.zig").Limits = .{},
+    /// What each shard keeps for its jobs' aggregates; null = not set: by the
+    /// node's memory.
+    aggregate_memory_mb: ?u32 = null,
+
+    pub fn aggregateBytes(self: RuntimeConfig) ?u64 {
+        return if (self.aggregate_memory_mb) |mb| @as(u64, mb) << 20 else null;
+    }
 
     // =========================================================================
     // Port Derivation Methods
@@ -1153,7 +1160,7 @@ pub const Runtime = struct {
         const memory = @import("host_memory.zig").detect();
         const room: acceptor_mod.Room = .{
             .ram_bytes = memory.bytes,
-            .reserve = memory_budget.reserve(memory.bytes, self.shard_count, memory_budget.ringBytesPerShard(self.config.tiered_log.hot_buffer_capacity), memory_budget.DEFAULT_MARGIN_BYTES),
+            .reserve = memory_budget.reserve(memory.bytes, self.shard_count, memory_budget.ringBytesPerShard(self.config.tiered_log.hot_buffer_capacity), memory_budget.DEFAULT_MARGIN_BYTES, self.config.aggregateBytes()),
         };
         const cap = acceptor_mod.connectionCap(self.config.max_connections, soft_limit, self.shard_count, room);
         // No shard looks at it before the acceptor hands over a connection.
@@ -1538,6 +1545,7 @@ const ShardBoot = struct {
                     .access = self.access,
                     .async_flush_bound_ms = @as(u64, rt.config.async_flush_bound_seconds) * 1000,
                     .async_flush_bound_bytes = @as(u64, rt.config.async_flush_bound_mb) * 1024 * 1024,
+                    .aggregate_bytes = rt.config.aggregateBytes(),
                     .snapshots = rt.config.snapshots,
                     .request_receive_timeout_ms = rt.config.request_receive_timeout_ms,
                     .mint = .{ .allowed = i == 0 and self.shard0_role != .join, .node_id = self.cluster_node_id, .seed = if (i == 0) rt.config.admin_seed else null },
