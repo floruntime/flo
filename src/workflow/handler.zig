@@ -185,6 +185,9 @@ pub const WorkflowHandler = struct {
     call_dirty: std.StringHashMapUnmanaged(void) = .empty,
     /// Where the last pass over `call_dirty` stopped.
     call_dirty_cursor: u32 = 0,
+    /// Where each of `to_step`'s and `call_dirty`'s looks past its cursor
+    /// stopped (`toLook`).
+    aside: std.EnumArray(StepPath, u32) = .initFill(0),
     /// The earliest timer armed for each parked run's call, by key, owned:
     /// a run looked at again arms none it already has.
     call_timer: std.StringHashMapUnmanaged(i64) = .empty,
@@ -375,6 +378,29 @@ pub const WorkflowHandler = struct {
     own_store: Store,
     /// What a definition applied here directly (`replayEntry`) stages in.
     def_scratch: std.heap.ArenaAllocator,
+    /// Definitions parsed for this tick's runs (`openDef`).
+    parsed: std.ArrayListUnmanaged(*ParsedDef) = .empty,
+    /// Stored definitions parsed to step a run, ever: what sharing saves.
+    def_parses: u64 = 0,
+    /// What this tick's stepping has read, and what it leaves waiting.
+    reading: Reading = .{},
+    /// The path whose run may go past this tick's limit: of those that
+    /// passed a run over in the last tick, the one that has waited longest.
+    /// Null when none did: whichever asks first.
+    turn: ?StepPath = null,
+    /// For how many ticks each path has passed runs over since it last had
+    /// the turn, used or not.
+    waited: std.EnumArray(StepPath, u32) = .initFill(0),
+    /// Ticks in a row that passed runs over and logged none.
+    stalled: u8 = 0,
+    /// Builds of steps' inputs and runs' outputs begun, and the namespaces
+    /// whose runs last were decided with one.
+    builds: u64 = 0,
+    ns_turns: [16]NsTurn = @splat(.{}),
+    turns_noted: u64 = 0,
+    /// Bytes of definitions parsed to build schedules and triggers: a
+    /// walk's chunk counts its own.
+    producers_read: usize = 0,
     /// The create index each definition's schedule and trigger were last
     /// built from (`syncProducers`), by definition key. A leader's cache.
     producers_built: std.StringHashMapUnmanaged(u64) = .empty,
@@ -568,6 +594,11 @@ pub const WorkflowHandler = struct {
         /// counted once it is logged.
         steps_executed: u32 = 0,
         timer_fired: bool = false,
+        /// Bytes its mappings read in this decision, against `PASS_READ`.
+        pass_read: usize = 0,
+        /// This decision's first build has no room in the tick: it is
+        /// dropped whole, and the run waits for a later tick.
+        passed_over: bool = false,
         /// Steps the run took over its life, against `max_steps`.
         steps_taken: u64 = 0,
         /// Steps taken since it last waited or took a signal, against
@@ -932,7 +963,13 @@ pub const WorkflowHandler = struct {
         waiting_ms: i64 = 0,
     };
 
-    const Timer = struct { at_ms: i64, ns_key: []const u8 };
+    const Timer = struct {
+        at_ms: i64,
+        ns_key: []const u8,
+        /// When it was first due, for one passed over since: what it is
+        /// served by, as the heap doesn't order equal times.
+        first_ms: ?i64 = null,
+    };
     /// What holds a run's step: its namespace's share of this shard's
     /// history lane (`lane`), its parent's outbox (`parent`, at
     /// `parent_shard`), or its namespace's run-history quota (`quota`).
@@ -1034,6 +1071,8 @@ pub const WorkflowHandler = struct {
         self.child_starting.deinit(self.allocator);
         self.own_store.deinit();
         self.def_scratch.deinit();
+        self.dropParsed();
+        self.parsed.deinit(self.allocator);
         var pk = self.producers_built.keyIterator();
         while (pk.next()) |k| self.allocator.free(k.*);
         self.producers_built.deinit(self.allocator);
@@ -1467,6 +1506,315 @@ pub const WorkflowHandler = struct {
         };
     }
 
+    /// A stored definition, parsed. `key` and `created_index` say which: a
+    /// replaced one has a new create entry, so an old parse never answers
+    /// for it, though a tick applies entries between its passes.
+    const ParsedDef = struct {
+        key: []const u8,
+        created_index: u64,
+        /// The text it was parsed from, in bytes.
+        text: usize,
+        def: parser.WorkflowDefinition,
+        /// Callers reading it: it isn't freed until each has closed it.
+        open: u32 = 0,
+    };
+
+    /// The most text whose parses are kept, four of the longest definitions,
+    /// and any still open: past it, the oldest closed one goes.
+    const PARSED_KEPT: usize = 4 * 65_536;
+
+    /// The most text a tick's stepping reads, definitions it parses and what
+    /// steps' inputs are built from, before it passes over the runs that need
+    /// more read: about 5 ms, at the 12.5 ns a byte measured on x86-64. One
+    /// run a tick goes past it (`mayRead`), and reads at most the longest
+    /// definition, `PASS_READ` for its inputs and as much for its output: at
+    /// worst about 2.4 MiB in all, or 31 ms.
+    const TICK_READ: usize = 6 * 65_536;
+
+    /// The most one pass reads to build its steps' inputs: each mapping's
+    /// own text, and each document it reads once. A run's output has the
+    /// same to itself, so that a pass never ends on a step it can't log.
+    const PASS_READ: usize = 1024 * 1024;
+
+    /// The three ways a tick comes to step a run.
+    const StepPath = enum { started, call, timer };
+
+    /// The most each path copies in a tick of runs it then passes over:
+    /// their copy is made before what they read is known, and dropped. Past
+    /// it the path takes no more runs this tick. Copying this much takes
+    /// well under a tenth of what reading `TICK_READ` does.
+    const DROPPED_BYTES: usize = 4 * 65_536;
+    /// What a small copy counts for: its allocations, not its bytes.
+    const DROPPED_LEAST: usize = 4096;
+    const DROPPED_RUNS = DROPPED_BYTES / DROPPED_LEAST;
+
+    const Reading = struct {
+        /// Whose run is being stepped: what it parses is this path's.
+        path: StepPath = .started,
+        read: std.EnumArray(StepPath, usize) = .initFill(0),
+        /// A run was taken past the limit this tick, by this path. What it
+        /// reads isn't in `read`: the others keep their share.
+        went: ?StepPath = null,
+        /// The paths that passed a run over this tick, and the last: a third
+        /// of a tick is left to each that did, whichever is asked first.
+        passed: std.EnumSet(StepPath) = .empty,
+        owed: std.EnumSet(StepPath) = .empty,
+        /// A run was logged, or left the index a pass finds it in: the runs
+        /// passed over can go on at once without the loop spinning.
+        moved: bool = false,
+        /// The log refused a run's step for now, and has taken none since:
+        /// another's build would most likely be refused too, and made again.
+        refused: bool = false,
+        /// The run being stepped is the one taken past the limit.
+        allowed: bool = false,
+        /// The runs copied and then passed over, by their keys' hashes, and
+        /// each path's bytes of them: none is copied twice in a tick.
+        dropped: [3 * DROPPED_RUNS]u64 = undefined,
+        dropped_runs: usize = 0,
+        dropped_bytes: std.EnumArray(StepPath, usize) = .initFill(0),
+
+        /// Whether the path may read `bytes` more within the tick's limit
+        /// and what is left to the others.
+        fn fits(self: *const Reading, bytes: usize) bool {
+            var all: usize = bytes;
+            for (self.read.values) |n| all +|= n;
+            var others = self.owed;
+            others.remove(self.path);
+            return all <= TICK_READ and self.read.get(self.path) +| bytes <= TICK_READ - others.count() * (TICK_READ / 3);
+        }
+
+        /// The path copies no more runs to pass over this tick.
+        fn copiedEnough(self: *const Reading) bool {
+            return self.dropped_bytes.get(self.path) >= DROPPED_BYTES;
+        }
+
+        fn wasDropped(self: *const Reading, run_key: []const u8) bool {
+            return std.mem.indexOfScalar(u64, self.dropped[0..self.dropped_runs], std.hash.Wyhash.hash(0, run_key)) != null;
+        }
+    };
+
+    /// Whether run `run_key`, not yet copied, waits for a later tick: it was
+    /// passed over in this one, or its definition isn't parsed and doesn't
+    /// fit in what this one may still read. The caller leaves it where the
+    /// next tick finds it first.
+    fn passOver(self: *WorkflowHandler, path: StepPath, run_key: []const u8) bool {
+        self.reading.path = path;
+        self.reading.allowed = false;
+        if (self.reading.copiedEnough() or self.reading.wasDropped(run_key)) {
+            self.reading.passed.insert(path);
+            return true;
+        }
+        const run = self.appliedRun(run_key) orelse return false;
+        const def_key = self.nsKey(keyNamespace(run_key), run.workflow) orelse return false;
+        defer self.allocator.free(def_key);
+        const rec = self.defOf(def_key) orelse return false;
+        if (self.parsedAt(def_key, rec.created_index) != null) return false;
+        return !self.mayRead(rec.yaml.len);
+    }
+
+    /// Whether the run being stepped may read `bytes` more: they fit in the
+    /// tick's limit, or it is the one run a tick takes past it. That one is
+    /// the first not to fit on the path whose turn it is, and everything its
+    /// decision reads is let through. Any other is passed over. Asked before
+    /// the read, or the first path asked would go past the limit every tick.
+    fn mayRead(self: *WorkflowHandler, bytes: usize) bool {
+        const now = &self.reading;
+        if (now.allowed) return true;
+        if (!now.refused) {
+            if (now.fits(bytes)) return true;
+            if (self.mayGoPast(now.path)) {
+                now.went = now.path;
+                now.allowed = true;
+                return true;
+            }
+        }
+        now.passed.insert(now.path);
+        return false;
+    }
+
+    fn mayGoPast(self: *const WorkflowHandler, path: StepPath) bool {
+        return self.reading.went == null and (self.turn == null or self.turn == path);
+    }
+
+    /// The run being stepped read `bytes`.
+    fn countRead(self: *WorkflowHandler, bytes: usize) void {
+        if (!self.reading.allowed) self.reading.read.getPtr(self.reading.path).* +|= bytes;
+    }
+
+    /// `run`'s copy goes, its run passed over.
+    fn noteDropped(self: *WorkflowHandler, run: *const RunRecord) void {
+        const now = &self.reading;
+        var bytes = run.input_owned.len + if (run.output_owned) |o| o.len else 0;
+        if (run.step_outputs) |so| for (so.entries) |e| {
+            bytes +|= e.output.len;
+        };
+        now.dropped_bytes.getPtr(now.path).* +|= @max(bytes, DROPPED_LEAST);
+        if (now.dropped_runs == now.dropped.len) return;
+        now.dropped[now.dropped_runs] = std.hash.Wyhash.hash(0, run.ns_key);
+        now.dropped_runs += 1;
+    }
+
+    /// Whether `run`'s decision waits for a later tick, about to read `bytes`
+    /// of a build. Dropped whole, unless it has built already: that much is
+    /// logged, and the run goes on from there.
+    fn passOverBuild(self: *WorkflowHandler, run: *RunRecord, bytes: usize) bool {
+        if (self.mayRead(bytes)) return false;
+        run.passed_over = run.pass_read == 0;
+        return true;
+    }
+
+    /// `run` reads `bytes` to build from, `counted` of them counted for the
+    /// tick when its mapping was opened: before the build, so one that fails
+    /// for memory counts.
+    fn countBuild(self: *WorkflowHandler, run: *RunRecord, bytes: usize, counted: usize) void {
+        run.pass_read +|= bytes;
+        self.countRead(bytes - counted);
+        self.builds += 1;
+    }
+
+    /// `ns`'s run was decided, whatever came of it: if it was the one taken
+    /// past the limit, its namespace's turn comes after the others'. One
+    /// that fitted takes no turn, or a namespace with a small run each tick
+    /// would go last for ever, and its large one with it. Nor does one
+    /// passed over: it isn't let past the limit.
+    fn noteTurn(self: *WorkflowHandler, ns: NamespaceId) void {
+        if (!self.reading.allowed) return;
+        self.turns_noted += 1;
+        var at: *NsTurn = &self.ns_turns[0];
+        for (&self.ns_turns) |*b| {
+            if (b.at != 0 and b.ns == ns) {
+                at = b;
+                break;
+            }
+            if (b.at < at.at) at = b;
+        }
+        at.* = .{ .ns = ns, .at = self.turns_noted };
+    }
+
+    /// A namespace's last turn, counted in turns: 0 for one that hasn't had
+    /// one, or not lately.
+    const NsTurn = struct { ns: NamespaceId = .default, at: u64 = 0 };
+
+    fn lastTurn(self: *const WorkflowHandler, ns: NamespaceId) u64 {
+        for (self.ns_turns) |b| if (b.at != 0 and b.ns == ns) return b.at;
+        return 0;
+    }
+
+    /// The order to step `keys` in: the namespace whose turn was longest
+    /// ago first, or one with many large inputs would take every tick. Within a
+    /// namespace, as they came.
+    fn turns(self: *const WorkflowHandler, keys: []const []const u8, out: *[STEPS_PER_PASS]u8) []const u8 {
+        var last: [STEPS_PER_PASS]u64 = undefined;
+        for (keys, 0..) |k, i| {
+            out[i] = @intCast(i);
+            last[i] = self.lastTurn(keyNamespace(k));
+        }
+        std.sort.insertion(u8, out[0..keys.len], @as([]const u64, last[0..keys.len]), struct {
+            fn less(l: []const u64, a: u8, b: u8) bool {
+                return l[a] < l[b];
+            }
+        }.less);
+        return out[0..keys.len];
+    }
+
+    /// Whether the next tick should follow at once: this one passed runs
+    /// over, and got somewhere, or some path hasn't had a turn since one did.
+    /// The path whose turn it was may have had nothing left to take past.
+    pub fn moreToRead(self: *const WorkflowHandler) bool {
+        return self.reading.passed.count() > 0 and (self.reading.moved or self.stalled < STALLED_TICKS);
+    }
+
+    const STALLED_TICKS = std.enums.values(StepPath).len;
+
+    /// The key names the namespace too: another's workflow of the same name
+    /// is another definition.
+    fn parsedAt(self: *const WorkflowHandler, def_key: []const u8, created_index: u64) ?*ParsedDef {
+        for (self.parsed.items) |p| if (p.created_index == created_index and std.mem.eql(u8, p.key, def_key)) return p;
+        return null;
+    }
+
+    /// `rec`, the definition at `def_key`, parsed: once a tick for all the
+    /// runs stepped by it, while it is kept. Closed with `closeDef`.
+    fn openDef(self: *WorkflowHandler, rec: DefinitionRecord, def_key: []const u8) parser.ParseError!*const ParsedDef {
+        if (self.parsedAt(def_key, rec.created_index)) |p| {
+            p.open += 1;
+            return p;
+        }
+        self.makeRoom(rec.yaml.len);
+        const a = self.passAllocator();
+        const p = try a.create(ParsedDef);
+        errdefer a.destroy(p);
+        const key = try a.dupe(u8, def_key);
+        errdefer a.free(key);
+        try self.parsed.ensureUnusedCapacity(a, 1);
+        // One that fails to parse is tried again for each run: it counts.
+        self.def_parses += 1;
+        self.countRead(rec.yaml.len);
+        p.* = .{ .key = key, .created_index = rec.created_index, .text = rec.yaml.len, .def = try self.parseStored(rec.yaml, def_key), .open = 1 };
+        self.parsed.appendAssumeCapacity(p);
+        return p;
+    }
+
+    fn closeDef(self: *WorkflowHandler, p: *const ParsedDef) void {
+        _ = self;
+        @constCast(p).open -= 1;
+    }
+
+    /// Frees closed parses, the oldest first, until `text` more fits.
+    fn makeRoom(self: *WorkflowHandler, text: usize) void {
+        var kept: usize = text;
+        for (self.parsed.items) |p| kept += p.text;
+        var i: usize = 0;
+        while (kept > PARSED_KEPT and i < self.parsed.items.len) {
+            const p = self.parsed.items[i];
+            if (p.open != 0) {
+                i += 1;
+                continue;
+            }
+            kept -= p.text;
+            _ = self.parsed.orderedRemove(i);
+            self.freeParsed(p);
+        }
+    }
+
+    fn freeParsed(self: *WorkflowHandler, p: *ParsedDef) void {
+        p.def.deinit(self.allocator);
+        self.allocator.free(p.key);
+        self.allocator.destroy(p);
+    }
+
+    /// Every closed parse goes; one a caller up the stack still reads goes
+    /// the next time.
+    fn dropParsed(self: *WorkflowHandler) void {
+        var kept: usize = 0;
+        for (self.parsed.items) |p| {
+            if (p.open == 0) {
+                self.freeParsed(p);
+                continue;
+            }
+            self.parsed.items[kept] = p;
+            kept += 1;
+        }
+        self.parsed.shrinkRetainingCapacity(kept);
+    }
+
+    /// The tick's stepping is over, whether or not it stepped anything: its
+    /// parses go, and its count starts again.
+    pub fn endTick(self: *WorkflowHandler) void {
+        self.dropParsed();
+        const passed = self.reading.passed;
+        self.stalled = if (passed.count() == 0 or self.reading.moved) 0 else self.stalled +| 1;
+        const had = self.turn;
+        self.turn = null;
+        for (std.enums.values(StepPath)) |path| {
+            const w = self.waited.getPtr(path);
+            w.* = if (passed.contains(path) and self.reading.went != path and had != path) w.* +| 1 else 0;
+            if (!passed.contains(path)) continue;
+            if (self.turn == null or w.* > self.waited.get(self.turn.?)) self.turn = path;
+        }
+        self.reading = .{ .owed = passed };
+    }
+
     // ── CREATE ──────────────────────────────────────────────────────────
 
     fn handleCreate(self: *WorkflowHandler, shard: *Shard, conn: *Connection, req: Request) ?persistence_mod.ProposeResult {
@@ -1827,6 +2175,7 @@ pub const WorkflowHandler = struct {
     /// timer or an ended call it is in no index already, and the walk of the
     /// runs finds it. Never a lap.
     fn notePaced(self: *WorkflowHandler, run_key: []const u8, at_ms: i64) void {
+        self.reading.moved = true;
         const e = self.putOff(run_key, at_ms) catch return self.lostIndex(run_key);
         // Empty after a wait for memory too: a child on its parent's bucket
         // refills only from here.
@@ -1851,6 +2200,7 @@ pub const WorkflowHandler = struct {
     /// kept takes the run out of its index all the same, or it would be
     /// decided every tick: the next walk of the runs finds it.
     fn waitForMemory(self: *WorkflowHandler, run_key: []const u8) i64 {
+        self.reading.moved = true;
         defer self.sayNoMemory(run_key);
         self.unindexToStep(run_key);
         unindexKey(self, &self.call_dirty, run_key);
@@ -1997,34 +2347,17 @@ pub const WorkflowHandler = struct {
         if (shard.raft_node.role != .leader) return;
         if (self.to_step.count() == 0) return;
         var keys: [STEPS_PER_PASS][]const u8 = undefined;
-        var n: usize = 0;
-        var visited: usize = 0;
-        var it = self.to_step.iterator();
-        // A cursor past the end (the map grew or shrank) starts over.
-        const start: u32 = if (self.to_step_cursor <= self.to_step.capacity()) self.to_step_cursor else 0;
-        it.index = start;
-        var wrapped = start == 0;
-        defer self.to_step_cursor = it.index;
-        while (n < STEPS_PER_PASS and visited < VISITS_PER_PASS) {
-            if (wrapped and start != 0 and it.index >= start) break;
-            const entry = it.next() orelse {
-                // At the end: once more from the top, up to where it began.
-                if (wrapped) break;
-                wrapped = true;
-                it = self.to_step.iterator();
-                continue;
-            };
-            visited += 1;
-            if (self.steppingAt(shard, entry.key_ptr.*) != null) continue;
-            if (self.endingInFlight(shard, entry.key_ptr.*)) continue;
-            keys[n] = self.allocator.dupe(u8, entry.key_ptr.*) catch break;
-            n += 1;
-        }
+        var at: [STEPS_PER_PASS]u32 = undefined;
         // Stepping one changes the index: keys are taken first.
-        for (keys[0..n]) |k| {
-            defer self.allocator.free(k);
-            self.advanceWorkflow(shard, k);
+        const looked = self.toLook(shard, .started, &self.to_step, &self.to_step_cursor, &keys, &at);
+        const n = looked.n;
+        defer for (keys[0..n]) |k| self.allocator.free(k);
+        var order: [STEPS_PER_PASS]u8 = undefined;
+        var passed: std.StaticBitSet(STEPS_PER_PASS) = .empty;
+        for (self.turns(keys[0..n], &order)) |i| {
+            if (self.stepListed(shard, keys[i]) == .passed_over) passed.set(i);
         }
+        self.keepPlaces(.started, &self.to_step_cursor, &at, looked, passed);
     }
 
     /// This node stopped leading: what it proposed and is yet to apply is
@@ -2037,6 +2370,13 @@ pub const WorkflowHandler = struct {
         while (it.next()) |k| self.allocator.free(k.*);
         self.ending.clearRetainingCapacity();
         self.clearCaches();
+        self.dropParsed();
+        // Or the tick this happens in says there is more to read, and no
+        // later one steps anything to clear it.
+        self.reading = .{};
+        self.turn = null;
+        self.waited = .initFill(0);
+        self.stalled = 0;
     }
 
     /// A leader's caches of applied state: the runs it steps (`to_step`,
@@ -2079,7 +2419,8 @@ pub const WorkflowHandler = struct {
         return self.walk != .idle;
     }
 
-    /// Most definitions a tick's walk reads: each is parsed.
+    /// Most definitions a tick's walk reads: each is parsed, and it stops
+    /// at `TICK_READ` bytes of them too.
     const DEFS_PER_TICK: usize = 64;
     /// Most runs a tick's walk reads.
     const RUNS_PER_TICK: usize = 1024;
@@ -2139,6 +2480,7 @@ pub const WorkflowHandler = struct {
         const read = self.defsRead();
         var it = if (self.walk_after_len == 0) read.range(F, "") else read.rangeAfter(F, "", self.walk_after_buf[0..self.walk_after_len]);
         var n: usize = 0;
+        self.producers_read = 0;
         while (true) {
             const item = (it.next() catch {
                 log.err("a stored workflow {s} could not be read; this leader goes on without it", .{if (F == defs_machine.DefFam) "definition" else "run"});
@@ -2148,7 +2490,8 @@ pub const WorkflowHandler = struct {
             n += 1;
             // No create or start makes a longer key than the place holds; if
             // one were there, the chunk would end at the next.
-            if (n < max or item.key.len > self.walk_after_buf.len) continue;
+            const full = n >= max or (F == defs_machine.DefFam and self.producers_read >= TICK_READ);
+            if (!full or item.key.len > self.walk_after_buf.len) continue;
             @memcpy(self.walk_after_buf[0..item.key.len], item.key);
             self.walk_after_len = item.key.len;
             return false;
@@ -3130,19 +3473,36 @@ pub const WorkflowHandler = struct {
     /// end resumes it, say), they join that decision.
     fn advanceWorkflow(self: *WorkflowHandler, shard: *Shard, run_ns_key: []const u8) void {
         if (self.runs.getPtr(run_ns_key)) |run| return self.advanceCopy(shard, run_ns_key, run);
-        if (self.waitsForMemory(run_ns_key)) return;
+        _ = self.stepListed(shard, run_ns_key);
+    }
+
+    /// Takes run `run_ns_key`'s next steps, no decision on it taken yet, and
+    /// logs them. What came of it, for a run it took.
+    fn stepListed(self: *WorkflowHandler, shard: *Shard, run_ns_key: []const u8) Committed {
+        if (self.waitsForMemory(run_ns_key)) return .unchanged;
         // At its namespace's quota: held without a copy, and out of
         // `to_step` until its hold clears, so no pass looks at it again.
-        if (stepsHeld(shard, keyNamespace(run_ns_key))) return self.holdQuota(run_ns_key);
+        if (stepsHeld(shard, keyNamespace(run_ns_key))) {
+            self.holdQuota(run_ns_key);
+            return .unchanged;
+        }
+        // Its step would be refused for its history share.
+        if (shard.historyWait(keyNamespace(run_ns_key)) != null) {
+            self.holdLane(run_ns_key);
+            return .unchanged;
+        }
+        if (self.passOver(.started, run_ns_key)) return .passed_over;
         const run = (self.tryTakeRun(shard, run_ns_key) catch {
             _ = self.waitForMemory(run_ns_key);
-            return;
-        }) orelse return;
+            return .unchanged;
+        }) orelse return .unchanged;
         if (run.ending == null and !self.endingInFlight(shard, run_ns_key)) self.advanceCopy(shard, run_ns_key, run);
-        switch (self.commitRun(shard, run_ns_key)) {
+        const came = self.commitRun(shard, run_ns_key);
+        switch (came) {
             .held => |h| if (h.kind == .quota) self.holdQuota(run_ns_key),
             else => {},
         }
+        return came;
     }
 
     /// Whether `ns`'s runs' steps are held at its quota, as committed.
@@ -3154,9 +3514,19 @@ pub const WorkflowHandler = struct {
     /// `call_dirty`, kept on its hold's list. Its release indexes it again
     /// from its wait as applied (`reindexReleased`).
     fn holdQuota(self: *WorkflowHandler, run_key: []const u8) void {
+        self.reading.moved = true;
         self.unindexToStep(run_key);
         unindexKey(self, &self.call_dirty, run_key);
         self.holdTimer(.{ .ns = keyNamespace(run_key), .kind = .quota }, run_key);
+    }
+
+    /// Run `run_key` held by its namespace's share of the history lane: out
+    /// of its index until that eases, logging and reading nothing meanwhile.
+    fn holdLane(self: *WorkflowHandler, run_key: []const u8) void {
+        self.reading.moved = true;
+        self.unindexToStep(run_key);
+        unindexKey(self, &self.call_dirty, run_key);
+        self.holdTimer(.{ .ns = keyNamespace(run_key) }, run_key);
     }
 
     fn advanceCopy(self: *WorkflowHandler, shard: *Shard, run_ns_key: []const u8, run: *RunRecord) void {
@@ -3173,9 +3543,10 @@ pub const WorkflowHandler = struct {
             return self.completeRun(shard, run_ns_key, run, .failed, "workflow definition not found", 0);
 
         // Parse the definition to access the step graph
-        var def = self.parseStored(def_record.yaml, def_ns_key) catch
+        const parsed = self.openDef(def_record, def_ns_key) catch
             return self.completeRun(shard, run_ns_key, run, .failed, "workflow definition doesn't parse", 0);
-        defer def.deinit(self.allocator);
+        defer self.closeDef(parsed);
+        const def = &parsed.def;
 
         const now_ms: i64 = self.nowMs();
 
@@ -3197,29 +3568,35 @@ pub const WorkflowHandler = struct {
             // The step, and its input as it would call with it: they say how
             // much the pass may hold before it.
             const next: ?definition.Step = if (run.current_step_name_owned) |step_name| def.getStep(step_name) else def.start;
-            var resolved_input: ?[]u8 = null;
-            defer if (resolved_input) |ri| self.allocator.free(ri);
-            var input_too_deep = false;
+            var input: StepInput = .{ .arena = .init(self.passAllocator()), .now_ms = now_ms };
+            defer input.arena.deinit();
             if (next) |s| if (s == .run) if (s.run.input_mapping) |mapping| {
-                resolved_input = jsonpath.resolveInput(
-                    self.passAllocator(),
-                    mapping,
-                    run.input_owned,
-                    if (run.step_outputs) |*so| so else null,
-                    run.run_id_owned,
-                    now_ms,
-                ) catch |err| failed: {
-                    input_too_deep = err == error.JsonTooDeep;
-                    break :failed null;
-                };
+                input.mapping = mapping;
+                // One whose call has no room isn't built, so it reads nothing.
+                if (jsonpath.reads(mapping) and (s.run.isPlan() or !callWaits(shard, ns, childOf(s.run).name))) {
+                    if (self.passOverBuild(run, mapping.len)) return;
+                    self.openInput(run, &input);
+                    const all = if (input.opened) |*m| m.read_bytes else mapping.len;
+                    // Its second build, after a step that called nothing:
+                    // the next pass's, if this one has read too much.
+                    if (run.pass_read > 0 and run.pass_read + all > PASS_READ) return;
+                    // Over a pass's limit alone, it is refused unread.
+                    if (all <= PASS_READ and self.passOverBuild(run, all - mapping.len)) return;
+                }
+                // Built now if its call could go: its length then says how
+                // much the pass may hold. A plan's is built once its
+                // executor is chosen.
+                if (!s.run.isPlan() and !callWaits(shard, ns, childOf(s.run).name)) {
+                    const target = childOf(s.run);
+                    self.buildInput(run, &input, target.name.len + target.version.len);
+                }
             };
             // This step's name, or its input, may be the one that was lost.
             if (self.ranOut(run)) return;
-            const step_input: []const u8 = resolved_input orelse run.input_owned;
 
             // Logged as it stands: the run, waiting for nothing, goes on in
             // its next pass, this step not counted.
-            const room = stepRoom(run, &def, next, step_input.len) orelse if (holds_step) return else STEP_ROOM;
+            const room = stepRoom(run, def, next, input.most(run)) orelse if (holds_step) return else STEP_ROOM;
             if (passFull(run, room)) return;
             holds_step = true;
             const mid_plan = run.mid_plan;
@@ -3242,11 +3619,13 @@ pub const WorkflowHandler = struct {
                     const step_label = run.current_step_name_owned orelse "start";
                     if (!mid_plan) self.addHistoryEvent(run, "step_started", step_label, now_ms);
 
-                    if (input_too_deep)
-                        return self.completeRun(shard, run_ns_key, run, .failed, "step input: " ++ json_depth.TOO_DEEP_MESSAGE, now_ms);
-
                     // Execute the step and determine outcome
-                    const outcome_or_park = self.executeRunStep(shard, run, &def, run_step, step_input, room, step_label, ns, now_ms);
+                    const outcome_or_park = self.executeRunStep(shard, run, def, run_step, &input, room, step_label, ns, now_ms);
+                    // Read and not built (refused, or no executor could
+                    // run): it counts all the same, or a loop of such steps
+                    // would read on. Now, and not as it was read: what a
+                    // decision has read says that it has logged a step.
+                    if (input.read and !input.counted) run.pass_read +|= input.mapping.?.len;
 
                     // null outcome means run is parked (async action), or its
                     // pass is full inside a plan
@@ -3262,7 +3641,8 @@ pub const WorkflowHandler = struct {
 
                     // Check retry on failure. A plan's executors retry by
                     // their own policies (the parser refuses a plan step's).
-                    if (!run_step.isPlan() and
+                    // An input that can't be built can't be on a retry.
+                    if (!run_step.isPlan() and !input.failed and
                         (std.mem.eql(u8, outcome, definition.StepOutcome.failure) or
                             std.mem.eql(u8, outcome, definition.StepOutcome.execution_failure)))
                     {
@@ -3379,8 +3759,9 @@ pub const WorkflowHandler = struct {
         const def_ns_key = self.nsKey(keyNamespace(run_ns_key), run.workflow_name_owned) orelse return null;
         defer self.allocator.free(def_ns_key);
         const rec = self.defOf(def_ns_key) orelse return null;
-        var def = self.parseStored(rec.yaml, def_ns_key) catch return null;
-        defer def.deinit(self.allocator);
+        const parsed = self.openDef(rec, def_ns_key) catch return null;
+        defer self.closeDef(parsed);
+        const def = &parsed.def;
         return def.lap_rate;
     }
 
@@ -3430,7 +3811,7 @@ pub const WorkflowHandler = struct {
         run: *RunRecord,
         def: *const definition.WorkflowDefinition,
         run_step: definition.RunStep,
-        step_input: []const u8,
+        step_input: *StepInput,
         room: usize,
         step_label: []const u8,
         ns: NamespaceId,
@@ -3455,17 +3836,116 @@ pub const WorkflowHandler = struct {
         shard: *Shard,
         run: *RunRecord,
         run_step: definition.RunStep,
-        step_input: []const u8,
+        step_input: *StepInput,
         step_label: []const u8,
         ns: NamespaceId,
         now_ms: i64,
     ) ?[]const u8 {
         // `@workflow/<name>` or `@workflow/<name>:<version>`: a pinned version
         // starts only if it is the one the child's shard holds.
+        const child = childOf(run_step);
+        return self.callStep(shard, run, .workflow, child.name, child.version, step_input, step_label, ns, false, now_ms);
+    }
+
+    /// What a step that is no plan calls: an action, or a child workflow
+    /// and the version it pins, if any.
+    fn childOf(run_step: definition.RunStep) struct { name: []const u8, version: []const u8 } {
         const raw = run_step.targetName();
-        const version = definition.childVersion(run_step.target);
-        const child_name = if (version) |v| raw[0 .. raw.len - v.len - 1] else raw;
-        return self.callStep(shard, run, .workflow, child_name, version orelse "", step_input, step_label, ns, false, now_ms);
+        if (!run_step.isChildWorkflow()) return .{ .name = raw, .version = "" };
+        const version = definition.childVersion(run_step.target) orelse return .{ .name = raw, .version = "" };
+        return .{ .name = raw[0 .. raw.len - version.len - 1], .version = version };
+    }
+
+    /// Whether a call of `target` waits for room on its way there.
+    fn callWaits(shard: *Shard, ns: NamespaceId, target: []const u8) bool {
+        return shard.sendWait(shard.router.slotToShard(router.nsKeySlot(ns, target)), .main, ns) != null;
+    }
+
+    /// What a step calls with: the run's own input, or what its mapping
+    /// builds, built at most once and only for a call that can go.
+    const StepInput = struct {
+        /// The mapping's parts, and what it built.
+        arena: std.heap.ArenaAllocator,
+        now_ms: i64,
+        mapping: ?[]const u8 = null,
+        opened: ?jsonpath.Mapping = null,
+        /// Its text was read, and a build counted it for its pass.
+        read: bool = false,
+        counted: bool = false,
+        built: ?[]const u8 = null,
+        /// It can't be built, and why, for the step's event.
+        failed: bool = false,
+        why: []const u8 = "",
+
+        /// The most bytes it comes to.
+        fn most(in: *const StepInput, run: *const RunRecord) usize {
+            if (in.failed) return 0;
+            if (in.built) |b| return b.len;
+            return if (in.mapping == null) run.input_owned.len else ae.MAX_INPUT;
+        }
+
+        fn refuse(in: *StepInput, bad: jsonpath.Refused, limit: usize) void {
+            in.failed = true;
+            in.why = refusedText(in.arena.allocator(), "the input its mapping builds", bad, limit) catch "";
+        }
+    };
+
+    /// Why `what` can't be built, as a run's history says it.
+    fn refusedText(a: Allocator, what: []const u8, bad: jsonpath.Refused, limit: usize) error{OutOfMemory}![]const u8 {
+        var w = std.Io.Writer.fixed(try a.alloc(u8, MAX_CANCEL_REASON));
+        // One too long to say whole is said as far as there is room.
+        w.print("{s}: ", .{what}) catch {};
+        bad.say(&w, limit) catch {};
+        return w.buffered();
+    }
+
+    /// Reads `in`'s mapping, and builds nothing.
+    fn openInput(self: *WorkflowHandler, run: *RunRecord, in: *StepInput) void {
+        if (in.opened != null or in.built != null or in.failed) return;
+        const text = in.mapping orelse return;
+        if (jsonpath.reads(text)) {
+            in.read = true;
+            self.countRead(text.len);
+        }
+        switch (jsonpath.Mapping.open(in.arena.allocator(), text, docsOf(run, in.now_ms)) catch return) {
+            .as_is => in.built = text,
+            .mapping => |m| in.opened = m,
+            .refused => |bad| in.refuse(bad, 0),
+        }
+    }
+
+    /// Builds `in`, for a call whose target and version come to `named`
+    /// bytes. Out of memory, nothing of it is logged (`ranOut`).
+    fn buildInput(self: *WorkflowHandler, run: *RunRecord, in: *StepInput, named: usize) void {
+        if (in.mapping == null or in.built != null or in.failed) return;
+        self.openInput(run, in);
+        const m = if (in.opened) |*m| m else return;
+        in.counted = true;
+        if (m.read_bytes > PASS_READ) {
+            self.countBuild(run, in.mapping.?.len, in.mapping.?.len);
+            in.failed = true;
+            in.why = std.fmt.allocPrint(in.arena.allocator(), "the input its mapping builds: " ++ READS_TOO_MUCH, .{ m.read_bytes, PASS_READ }) catch return;
+            return;
+        }
+        self.countBuild(run, m.read_bytes, in.mapping.?.len);
+        const step = run.current_step_name_owned orelse "start";
+        const rest = ae.Call.min_size + run.run_id_owned.len + run.workflow_name_owned.len + step.len + named + ae.MAX_RUN_ID;
+        const limit = @min(ae.MAX_INPUT, MAX_LOGGED_CALL -| rest);
+        switch (m.build(in.arena.allocator(), self.passAllocator(), limit) catch return) {
+            .text => |t| in.built = t,
+            .refused => |bad| in.refuse(bad, limit),
+        }
+    }
+
+    const READS_TOO_MUCH = "it reads {d} bytes, and at most {d} may be read; have it read fewer steps' outputs, or have those steps pass on only what is needed";
+
+    fn docsOf(run: *const RunRecord, now_ms: i64) jsonpath.Docs {
+        return .{
+            .input = run.input_owned,
+            .outputs = if (run.step_outputs) |so| so.entries else &.{},
+            .run_id = run.run_id_owned,
+            .timestamp_ms = now_ms,
+        };
     }
 
     /// How long a step whose start the log was too full to take waits
@@ -3499,7 +3979,7 @@ pub const WorkflowHandler = struct {
         run: *RunRecord,
         def: *const definition.WorkflowDefinition,
         plan_name: []const u8,
-        step_input: []const u8,
+        step_input: *StepInput,
         room: usize,
         step_label: []const u8,
         ns: NamespaceId,
@@ -3565,6 +4045,13 @@ pub const WorkflowHandler = struct {
             const can_wait = !self.anotherExecutorCanRun(run, plan, exec_order[run.plan_executor_idx + 1 ..], ns, plan_name);
             const outcome = self.invokeAction(shard, run, resolved_action, step_input, step_label, ns, can_wait, now_ms);
 
+            // No executor's doing, and the same for each: none is tried
+            // again, and none's health counts it.
+            if (step_input.failed) {
+                resetPlanPass(run);
+                return definition.StepOutcome.execution_failure;
+            }
+
             // The probe is the call made: one held for room is no call.
             if (admit == .probe and !(outcome == null and run.waiting_for_room))
                 self.stagePlanEffect(run, ns, plan_name, executor.name, .probe);
@@ -3623,7 +4110,7 @@ pub const WorkflowHandler = struct {
         shard: *Shard,
         run: *RunRecord,
         action_name: []const u8,
-        input: []const u8,
+        input: *StepInput,
         step_label: []const u8,
         ns: NamespaceId,
         can_wait: bool,
@@ -3638,12 +4125,8 @@ pub const WorkflowHandler = struct {
     /// Its run id is chosen here, from this shard's own generator, in the
     /// callee's slot: the generator's ids carry the shard that drew them, so
     /// no other shard's draw names the same run. Asking again names it too.
-    fn callStep(self: *WorkflowHandler, shard: *Shard, run: *RunRecord, kind: ae.CallKind, target: []const u8, version: []const u8, input: []const u8, step_label: []const u8, ns: NamespaceId, can_wait: bool, now_ms: i64) ?[]const u8 {
+    fn callStep(self: *WorkflowHandler, shard: *Shard, run: *RunRecord, kind: ae.CallKind, target: []const u8, version: []const u8, in: *StepInput, step_label: []const u8, ns: NamespaceId, can_wait: bool, now_ms: i64) ?[]const u8 {
         const slot = router.nsKeySlot(ns, target);
-        if (input.len > ae.MAX_INPUT) {
-            self.addHistoryEvent(run, "step_call_too_large", "input too large to log", now_ms);
-            return definition.StepOutcome.execution_failure;
-        }
         // A child's runs' history names its workflow: one named longer is
         // none that could exist. An action's name is bounded too.
         if (kind == .workflow and target.len > MAX_WORKFLOW_NAME_LEN) {
@@ -3657,7 +4140,22 @@ pub const WorkflowHandler = struct {
         // Its start goes to the callee's shard: held, as for a full log,
         // while that outbox, this shard's, or the namespace's share of
         // either has no room, so one tenant's calls can't fill them.
-        if (shard.sendWait(shard.router.slotToShard(slot), .main, ns) != null) return self.holdStepForRoom(run, step_label, now_ms);
+        // Asked before its input is built, or it would be built each time.
+        if (!in.failed and callWaits(shard, ns, target)) return self.holdStepForRoom(run, step_label, now_ms);
+        self.buildInput(run, in, target.len + version.len);
+        if (self.ranOut(run)) return null; // not logged
+        // Never the run's own input in place of one that wasn't built.
+        if (in.failed or (in.mapping != null and in.built == null)) {
+            in.failed = true;
+            run.waiting_for_room = false;
+            self.addHistoryEvent(run, "step_input_failed", in.why, now_ms);
+            return definition.StepOutcome.execution_failure;
+        }
+        const input = in.built orelse run.input_owned;
+        if (input.len > ae.MAX_INPUT) {
+            self.addHistoryEvent(run, "step_call_too_large", "input too large to log", now_ms);
+            return definition.StepOutcome.execution_failure;
+        }
         var run_id_buf: [run_id_mod.MAX_ID_LEN]u8 = undefined;
         const run_id = shard.run_id_gen.next(if (kind == .action) .action else .workflow, slot, shard.raft_node.current_term, &run_id_buf);
         const buf = self.passAllocator().alloc(u8, ae.Call.max_size) catch return null; // not logged (`ranOut`)
@@ -4184,14 +4682,21 @@ pub const WorkflowHandler = struct {
         self.releaseHeld(shard, now_ms);
 
         // What's due and can't be taken this pass stays for the next.
+        var due: [64]Timer = undefined;
         var due_keys: [64][]const u8 = undefined;
         var due_count: usize = 0;
         while (self.timers.peek()) |top| {
-            if (top.at_ms > now_ms or due_count == due_keys.len) break;
-            const t = self.timers.popIndex(0);
-            due_keys[due_count] = t.ns_key;
+            if (top.at_ms > now_ms or due_count == due.len) break;
+            due[due_count] = self.timers.popIndex(0);
             due_count += 1;
         }
+        // Within a namespace, the first due first (`turns`).
+        std.sort.insertion(Timer, due[0..due_count], {}, struct {
+            fn less(_: void, a: Timer, b: Timer) bool {
+                return (a.first_ms orelse a.at_ms) < (b.first_ms orelse b.at_ms);
+            }
+        }.less);
+        for (due[0..due_count], due_keys[0..due_count]) |t, *k| k.* = t.ns_key;
         defer for (due_keys[0..due_count]) |k| self.allocator.free(k);
 
         // Parked runs whose call may need a step, decided from what applied
@@ -4199,11 +4704,17 @@ pub const WorkflowHandler = struct {
         // due yet gets a timer; one that can't move leaves the set until
         // its call changes.
         var look_keys: [STEPS_PER_PASS][]const u8 = undefined;
-        const look_count = self.dirtyToLook(shard, &look_keys);
+        var look_at: [STEPS_PER_PASS]u32 = undefined;
+        const looked = self.toLook(shard, .call, &self.call_dirty, &self.call_dirty_cursor, &look_keys, &look_at);
+        const look_count = looked.n;
         defer for (look_keys[0..look_count]) |k| self.allocator.free(k);
-        for (look_keys[0..look_count]) |ns_key| {
-            unindexKey(self, &self.call_dirty, ns_key);
-            switch (self.callWork(shard, ns_key, now_ms)) {
+        var order: [STEPS_PER_PASS]u8 = undefined;
+        var passed: std.StaticBitSet(STEPS_PER_PASS) = .empty;
+        for (self.turns(look_keys[0..look_count], &order)) |i| {
+            const ns_key = look_keys[i];
+            const work = self.callWork(shard, ns_key, now_ms);
+            if (work != .step) unindexKey(self, &self.call_dirty, ns_key);
+            switch (work) {
                 .none => {},
                 .later => |at| self.armCallTimer(ns_key, at),
                 .step => {
@@ -4215,15 +4726,24 @@ pub const WorkflowHandler = struct {
                     // Its step would be refused for its history share: held
                     // until that eases, logging nothing meanwhile.
                     if (shard.historyWait(keyNamespace(ns_key)) != null) {
-                        self.holdTimer(.{ .ns = keyNamespace(ns_key) }, ns_key);
+                        self.holdLane(ns_key);
+                        continue;
+                    }
+                    // Still in the set, and the next pass begins with it.
+                    if (self.passOver(.call, ns_key)) {
+                        passed.set(i);
                         continue;
                     }
                     const run = (self.tryTakeRun(shard, ns_key) catch {
                         _ = self.waitForMemory(ns_key);
                         continue;
-                    }) orelse continue;
+                    }) orelse {
+                        unindexKey(self, &self.call_dirty, ns_key);
+                        continue;
+                    };
                     const rid = run.pending_action_run_id_owned orelse {
                         self.dropRun(ns_key);
+                        unindexKey(self, &self.call_dirty, ns_key);
                         continue;
                     };
                     // Out of memory, `commitRun` logs nothing of it.
@@ -4235,17 +4755,31 @@ pub const WorkflowHandler = struct {
                         },
                         // Out of `call_dirty` until it is due.
                         .paced => continue,
+                        .passed_over => passed.set(i),
                         else => {},
                     }
                     // Not logged (the log was full): looked at again.
-                    if (self.steppingAt(shard, ns_key) == null) self.indexKey(&self.call_dirty, ns_key);
+                    if (self.steppingAt(shard, ns_key) != null) unindexKey(self, &self.call_dirty, ns_key);
                 },
             }
         }
+        self.keepPlaces(.call, &self.call_dirty_cursor, &look_at, looked, passed);
 
+        // While a run of this path may still go past the limit, the due it
+        // passes over go behind the others due, or a pass would see no more
+        // than the first of them. Once none may, they keep their places: a
+        // pass that takes none would only turn them round, and the oldest
+        // could miss every tick that takes one.
+        const turn_round = self.mayGoPast(.timer);
+        // Each namespace's first keeps its place even so. With as many due
+        // as a pass takes twice over, the oldest could otherwise come up
+        // only when the turn is another namespace's.
+        var kept: [due.len]NamespaceId = undefined;
+        var kept_count: usize = 0;
         // A run can have two entries due at once, and what ran before this
         // may have moved it on: each is asked again as it fires.
-        for (due_keys[0..due_count]) |ns_key| {
+        for (self.turns(due_keys[0..due_count], &order)) |i| {
+            const ns_key = due_keys[i];
             const rec = self.appliedRun(ns_key) orelse continue;
             // A call's retry or its wait running out comes due.
             if (rec.wait == .call) {
@@ -4271,16 +4805,20 @@ pub const WorkflowHandler = struct {
                 continue;
             }
             if (shard.historyWait(keyNamespace(ns_key)) != null) {
-                self.holdTimer(.{ .ns = keyNamespace(ns_key) }, ns_key);
+                self.holdLane(ns_key);
+                continue;
+            }
+            if (self.passOver(.timer, ns_key)) {
+                self.putBack(due[i], turn_round, now_ms, &kept, &kept_count);
                 continue;
             }
             const r = (self.tryTakeRun(shard, ns_key) catch {
                 _ = self.waitForMemory(ns_key);
                 continue;
             }) orelse continue;
-            const due = timerDue(r, now_ms);
-            r.timer_fired = due != .none;
-            switch (due) {
+            const fired = timerDue(r, now_ms);
+            r.timer_fired = fired != .none;
+            switch (fired) {
                 .none => {},
                 // Re-invoke the current step's action.
                 .poll => {
@@ -4297,38 +4835,105 @@ pub const WorkflowHandler = struct {
             // The popped entry is replaced, so a run keeps one.
             switch (self.commitRun(shard, ns_key)) {
                 .held => |hold| self.holdTimer(hold, ns_key),
-                .retry => self.armTimer(ns_key, now_ms +| UNLOGGED_RECHECK_MS),
+                .retry => self.armTimerSince(ns_key, now_ms +| UNLOGGED_RECHECK_MS, due[i].first_ms orelse due[i].at_ms),
+                .passed_over => self.putBack(due[i], turn_round, now_ms, &kept, &kept_count),
                 .logged, .unchanged, .failed, .paced => {},
             }
         }
     }
 
-    /// Up to `out.len` dirty runs that may be looked at now (none with a
-    /// step or cancel in flight), owned, picking up where the last pass
-    /// stopped: runs held there (a step in flight, a full log) can't keep
-    /// the rest waiting.
-    fn dirtyToLook(self: *WorkflowHandler, shard: *Shard, out: [][]const u8) usize {
+    /// Timer `t`, its run passed over, due again: now if `turn_round` and its
+    /// namespace is one of `kept`, else when it was, and served by when it
+    /// was first due. Where the log takes nothing now it waits as the one
+    /// refused does, or each tick would read again for nothing.
+    fn putBack(self: *WorkflowHandler, t: Timer, turn_round: bool, now_ms: i64, kept: []NamespaceId, kept_count: *usize) void {
+        const ns = keyNamespace(t.ns_key);
+        const first = std.mem.indexOfScalar(NamespaceId, kept[0..kept_count.*], ns) == null;
+        if (first) {
+            kept[kept_count.*] = ns;
+            kept_count.* += 1;
+        }
+        const at = if (self.reading.refused) now_ms +| UNLOGGED_RECHECK_MS else if (turn_round and !first) now_ms else t.at_ms;
+        self.armTimerSince(t.ns_key, at, t.first_ms orelse t.at_ms);
+    }
+
+    /// What `toLook` found: `n` runs, those from `own` on past its cursor's
+    /// window. `went`: a run had gone past the limit before them.
+    const Looked = struct { n: usize, own: usize, went: bool };
+
+    /// The next pass begins with the first run this one passed over. Past
+    /// the cursor's window, only if this pass took none past the limit: one
+    /// that did has served the namespace that waited longest of those there,
+    /// and the looks go on to others.
+    fn keepPlaces(self: *WorkflowHandler, path: StepPath, cursor: *u32, at: *const [STEPS_PER_PASS]u32, looked: Looked, passed: std.StaticBitSet(STEPS_PER_PASS)) void {
+        for (0..looked.own) |i| if (passed.isSet(i)) {
+            cursor.* = at[i];
+            break;
+        };
+        if (self.reading.went != null and !looked.went) return;
+        for (looked.own..looked.n) |i| if (passed.isSet(i)) {
+            self.aside.set(path, at[i]);
+            break;
+        };
+    }
+
+    /// The places of a pass left to those.
+    const LOOKS_ASIDE: usize = 16;
+
+    /// Up to `STEPS_PER_PASS` runs of `map` that may be looked at now (none
+    /// with a step or cancel in flight), owned, picking up where the last
+    /// pass stopped: runs held there (a step in flight, a full log) can't
+    /// keep the rest waiting. `at`: each one's place, for the cursor.
+    ///
+    /// While runs by this path are being passed over the cursor hardly
+    /// moves, so some of the places go to runs further on, of namespaces
+    /// that have none in its window: they come last.
+    fn toLook(
+        self: *WorkflowHandler,
+        shard: *Shard,
+        path: StepPath,
+        map: *const std.StringHashMapUnmanaged(void),
+        cursor: *u32,
+        out: *[STEPS_PER_PASS][]const u8,
+        at: *[STEPS_PER_PASS]u32,
+    ) Looked {
+        const aside = self.reading.passed.contains(path) or self.reading.owed.contains(path);
+        const went = self.reading.went != null;
+        const most = if (aside) STEPS_PER_PASS - LOOKS_ASIDE else STEPS_PER_PASS;
+        const n = self.scanOnce(shard, map, cursor, out[0..most], at[0..most], &.{});
+        if (!aside or n < most) return .{ .n = n, .own = n, .went = went };
+        return .{ .n = n + self.scanOnce(shard, map, self.aside.getPtr(path), out[n..], at[n..], out[0..n]), .own = n, .went = went };
+    }
+
+    /// `toLook`'s one scan: no run of a namespace that has one in `not`.
+    fn scanOnce(self: *WorkflowHandler, shard: *Shard, map: *const std.StringHashMapUnmanaged(void), cursor: *u32, out: [][]const u8, at: []u32, not: []const []const u8) usize {
         var n: usize = 0;
         var visited: usize = 0;
-        var it = self.call_dirty.iterator();
+        var it = map.iterator();
         // A cursor past the end (the map grew or shrank) starts over.
-        const start: u32 = if (self.call_dirty_cursor <= self.call_dirty.capacity()) self.call_dirty_cursor else 0;
+        const start: u32 = if (cursor.* <= map.capacity()) cursor.* else 0;
         it.index = start;
         var wrapped = start == 0;
-        defer self.call_dirty_cursor = it.index;
-        while (n < out.len and visited < VISITS_PER_PASS) {
+        defer cursor.* = it.index;
+        scan: while (n < out.len and visited < VISITS_PER_PASS) {
             if (wrapped and start != 0 and it.index >= start) break;
             const entry = it.next() orelse {
                 // At the end: once more from the top, up to where it began.
                 if (wrapped) break;
                 wrapped = true;
-                it = self.call_dirty.iterator();
+                it = map.iterator();
                 continue;
             };
+            // Past empty places to where it began: that one is taken.
+            if (wrapped and start != 0 and it.index > start) break;
             visited += 1;
             const k = entry.key_ptr.*;
+            if (not.len > 0) {
+                for (not) |x| if (keyNamespace(x) == keyNamespace(k)) continue :scan;
+            }
             if (self.steppingAt(shard, k) != null or self.endingInFlight(shard, k)) continue;
             out[n] = self.allocator.dupe(u8, k) catch break;
+            at[n] = it.index - 1;
             n += 1;
         }
         return n;
@@ -4581,8 +5186,9 @@ pub const WorkflowHandler = struct {
         defer self.allocator.free(def_ns_key);
         const def_record = self.defOf(def_ns_key) orelse return;
 
-        var def = self.parseStored(def_record.yaml, def_ns_key) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
-        defer def.deinit(self.allocator);
+        const parsed = self.openDef(def_record, def_ns_key) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+        defer self.closeDef(parsed);
+        const def = &parsed.def;
 
         const step: definition.Step = if (run.current_step_name_owned) |sn|
             def.getStep(sn) orelse return
@@ -4717,8 +5323,9 @@ pub const WorkflowHandler = struct {
             defer self.allocator.free(def_ns_key);
             const def_record = self.defOf(def_ns_key) orelse return;
 
-            var def = self.parseStored(def_record.yaml, def_ns_key) catch return;
-            defer def.deinit(self.allocator);
+            const parsed = self.openDef(def_record, def_ns_key) catch return;
+            defer self.closeDef(parsed);
+            const def = &parsed.def;
 
             // Check if timeout target is a terminal (builtin or custom)
             if (resolveTerminalStatus(target, def.terminals)) |status| {
@@ -4824,7 +5431,9 @@ pub const WorkflowHandler = struct {
     /// (`retry`); or not logged, and won't be (`failed`, said once).
     /// `paced`: put off for its pace or for memory, nothing logged, and
     /// indexed nowhere until then (`notePaced`, `waitForMemory`).
-    pub const Committed = union(enum) { logged, unchanged, held: Hold, retry, failed, paced: i64 };
+    /// `passed_over`: this tick has read its limit, nothing logged; the
+    /// caller leaves the run where the next tick finds it.
+    pub const Committed = union(enum) { logged, unchanged, held: Hold, retry, failed, paced: i64, passed_over };
 
     fn commitRun(self: *WorkflowHandler, shard: *Shard, run_key: []const u8) Committed {
         var kv = self.runs.fetchRemove(run_key) orelse return .unchanged;
@@ -4833,6 +5442,11 @@ pub const WorkflowHandler = struct {
             self.allocator.free(kv.key);
         }
         const run = &kv.value;
+        // Before its lap: it spends none.
+        if (run.passed_over and !self.ranOut(run)) {
+            self.noteDropped(run);
+            return .passed_over;
+        }
         // The one place a workflow step is logged (`proposeStep` has no other
         // caller): a lap not yet decided is decided here, so no step, an end
         // on a resume or a call's note included, carries a bucket its pace
@@ -4840,18 +5454,30 @@ pub const WorkflowHandler = struct {
         // A decision that ran out of memory is dropped whole, before it
         // spends a lap, and asked after too: the lap may read the definition.
         if (!run.lap_decided and !self.ranOut(run)) _ = self.takeLap(shard, run_key, run, self.lapRateOf(run_key, run), self.nowMs());
-        if (self.ranOut(run)) return .{ .paced = self.waitForMemory(run_key) };
+        if (self.ranOut(run)) {
+            self.noteTurn(keyNamespace(run_key));
+            return .{ .paced = self.waitForMemory(run_key) };
+        }
         if (run.paced_until) |at| {
+            self.noteTurn(keyNamespace(run_key));
             self.notePaced(run_key, at);
             return .{ .paced = at };
         }
-        const index = self.proposeStep(shard, run) catch |err| {
+        const proposed = self.proposeStep(shard, run);
+        // Whatever came of it: a step that always fails must not keep its
+        // namespace's place.
+        self.noteTurn(keyNamespace(run_key));
+        const index = proposed catch |err| {
             // An error that can pass belongs in `.retry`: one left to the
             // last arm is said once and its timer's run waits until the
             // next term. Classify each new error `proposeStep` can return.
             switch (err) {
                 error.OutOfMemory => return .{ .paced = self.waitForMemory(run_key) },
                 error.Unchanged => return .unchanged,
+                error.PassedOver => {
+                    self.noteDropped(run);
+                    return .passed_over;
+                },
                 error.HeldForHistory => return .{ .held = .{ .ns = keyNamespace(run_key) } },
                 error.HeldForQuota => return .{ .held = .{ .ns = keyNamespace(run_key), .kind = .quota } },
                 error.HeldForParent => {
@@ -4864,6 +5490,7 @@ pub const WorkflowHandler = struct {
                 error.Overloaded, error.NotLeader, error.WritesStopped, error.Halted => {
                     // Counted on the halted shard's line of refused writes.
                     _ = shard.quietHalted(err);
+                    self.reading.refused = true;
                     return .retry;
                 },
                 else => {
@@ -4873,6 +5500,8 @@ pub const WorkflowHandler = struct {
             }
         };
         _ = index;
+        self.reading.moved = true;
+        self.reading.refused = false;
         if (shard.metrics_registry) |m| {
             for (0..run.steps_executed) |_| m.workflow.recordStepExecuted();
             if (run.timer_fired) m.workflow.recordTimerFired();
@@ -4989,9 +5618,7 @@ pub const WorkflowHandler = struct {
                 (std.mem.eql(u8, rec.progress, now_progress) or (rec.progress.len == 0 and std.mem.eql(u8, now_progress, (progress_mod.Progress{}).encode(&pbuf)))))
                 return error.Unchanged;
         }
-        const output: RunOutput = if (run.ending == .completed) try self.workflowOutput(a, run, ns, now_ms) else .none;
-
-        const value: Step.Value = .{
+        var value: Step.Value = .{
             .created_ns = run.created_ns,
             .rev = run.rev,
             .step = run.current_step_name_owned orelse "",
@@ -5009,11 +5636,8 @@ pub const WorkflowHandler = struct {
             .workflow = run.workflow_name_owned,
             .ends = if (run.ending) |status| @backingInt(status) else 0,
             .takes_result = run.result_step_owned != null,
-            .output_of = output,
-            .output = switch (output) {
-                .value, .step => |o| o,
-                .none, .input => "",
-            },
+            .output_of = .none,
+            .output = "",
             .call = if (wait == .call) run.call_payload orelse "" else "",
             .takes = .{ .bytes = takes.written(), .count = @intCast(run.takes.items.len) },
             // Its pace as it ends, for its caller: its progress isn't logged
@@ -5024,21 +5648,20 @@ pub const WorkflowHandler = struct {
             .end_tokens_milli = if (run.ending != null) run.pace.tokens_milli else 0,
         };
         const buf = try a.alloc(u8, limit);
-        const bytes = Step.encodeInto(buf, value) catch |err| switch (err) {
-            error.NoSpaceLeft, error.TooLong => {
-                // Its output alone is too much: say by how much.
-                if (output == .value) {
-                    var bare = value;
-                    bare.output = "";
-                    if (Step.encodeInto(buf, bare)) |rest| {
-                        const why = try std.fmt.allocPrint(a, "the run's output is {d} bytes; this step has room for {d}", .{ output.value.len, limit - rest.len });
-                        return self.proposeTooLarge(shard, run, a, limit, now_ms, why);
-                    } else |_| {}
-                }
-                return self.proposeTooLarge(shard, run, a, limit, now_ms, STEP_TOO_LARGE);
-            },
-            else => return err,
-        };
+        if (run.ending == .completed) {
+            // It has the room the rest of its step leaves.
+            const rest = Step.encodeInto(buf, value) catch |err| return self.tooLargeOr(err, shard, run, a, limit, now_ms);
+            const output: RunOutput = switch (try self.workflowOutput(a, run, ns, limit - rest.len, now_ms)) {
+                .output => |o| o,
+                .refused => |why| return self.proposeTooLarge(shard, run, a, limit, now_ms, why),
+            };
+            value.output_of = output;
+            value.output = switch (output) {
+                .value, .step => |o| o,
+                .none, .input => "",
+            };
+        }
+        const bytes = Step.encodeInto(buf, value) catch |err| return self.tooLargeOr(err, shard, run, a, limit, now_ms);
         // Asked last: nothing above that made do without memory is logged.
         if (self.ranOut(run)) return error.OutOfMemory;
         return (try persistence_mod.proposeEntryIn(shard, .workflow_step, entry_mod.Flags.NONE, ns, run.ns_key, bytes)).index;
@@ -5059,7 +5682,7 @@ pub const WorkflowHandler = struct {
     /// fits.
     fn proposeTooLarge(self: *WorkflowHandler, shard: *Shard, run: *RunRecord, a: Allocator, limit: usize, now_ms: i64, why: []const u8) !u64 {
         const ns = keyNamespace(run.ns_key);
-        var events: wire_schema.Writer = .{ .buf = try a.alloc(u8, 512) };
+        var events: wire_schema.Writer = .{ .buf = try a.alloc(u8, EVENT_REST + MAX_CANCEL_REASON) };
         try runs_machine.Event.encode(&events, .{ .event = terminalEventType(.failed), .detail = why, .at_ms = now_ms });
         const value: runs_machine.Step.Value = .{
             .created_ns = run.created_ns,
@@ -5121,74 +5744,75 @@ pub const WorkflowHandler = struct {
     /// A completed run's output, as its step logs it (`runs_machine.OutputOf`).
     const RunOutput = union(runs_machine.OutputOf) { none, value: []const u8, input, step: []const u8 };
 
-    /// Resolve the workflow's `output` mapping (same format as a step's input_mapping).
-    /// Looks up the definition, parses the YAML, and if `output:` is declared,
-    /// resolves the JSON mapping via PathResolver and stores it on the run.
-    ///
-    /// Two modes:
-    ///  1. `output: "$.steps.ship.output"` → direct path passthrough (raw bytes).
-    ///  2. `output: '{"key": "$.path"}'` → JSON mapping with interpolation.
-    /// If `output` is not declared, the run has none.
     /// A completed run's output, for the step its leader logs: the whole input
-    /// or a step's whole output is named, and any other is built here, in `a`
-    /// (`$.flo.timestamp` reads the leader's `now_ms`, logged with it).
-    fn workflowOutput(self: *WorkflowHandler, a: Allocator, run: *RunRecord, ns: NamespaceId, now_ms: i64) error{OutOfMemory}!RunOutput {
+    /// or a step's whole output is named, and any other is built here, in `a`,
+    /// in at most `limit` bytes (`$.flo.timestamp` reads the leader's `now_ms`,
+    /// logged with it). `output: "$.steps.ship.output"` is that value itself;
+    /// any other text is a mapping, as a step's is. One that can't be built
+    /// ends the run failed, saying why.
+    fn workflowOutput(self: *WorkflowHandler, a: Allocator, run: *RunRecord, ns: NamespaceId, limit: usize, now_ms: i64) error{ OutOfMemory, PassedOver }!union(enum) { output: RunOutput, refused: []const u8 } {
         // Look up the workflow definition
         const def_ns_key = self.nsKey(ns, run.workflow_name_owned) orelse return error.OutOfMemory;
         defer self.allocator.free(def_ns_key);
-        const def_record = self.defOf(def_ns_key) orelse return .none;
+        const def_record = self.defOf(def_ns_key) orelse return .{ .output = .none };
 
         // Parse definition to access the output mapping
-        var def = self.parseStored(def_record.yaml, def_ns_key) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .none;
-        defer def.deinit(self.allocator);
+        const parsed = self.openDef(def_record, def_ns_key) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{ .output = .none };
+        defer self.closeDef(parsed);
+        const text = parsed.def.output orelse return .{ .output = .none };
+        const trimmed = std.mem.trim(u8, text, " \t");
+        if (trimmed.len < 2) return .{ .output = .none };
 
-        const output_expr = def.output orelse return .none;
-
-        const trimmed = std.mem.trim(u8, output_expr, " \t");
-        if (trimmed.len < 2) return .none;
-
-        // Mode 1: Direct path passthrough ("$.steps.ship.output" or "$.input")
-        if (trimmed[0] == '$' and trimmed[1] == '.') {
-            if (std.mem.eql(u8, trimmed, "$.input")) return .input;
-            const STEPS = "$.steps.";
-            if (std.mem.startsWith(u8, trimmed, STEPS)) {
-                // Its name ends at the first dot, as the resolver reads it.
-                const name, const what = std.mem.cutScalar(u8, trimmed[STEPS.len..], '.') orelse .{ "", "" };
-                if (std.mem.eql(u8, what, "output")) {
-                    const so = run.step_outputs orelse return .none;
-                    return if (so.get(name) != null) .{ .step = try a.dupe(u8, name) } else .none;
-                }
-            }
-            var resolver = jsonpath.PathResolver.init(
-                a,
-                run.input_owned,
-                if (run.step_outputs) |*so| so else null,
-                run.run_id_owned,
-                now_ms,
-            );
-            const got = resolver.resolve(trimmed) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                log.warn("Workflow output path resolution failed for '{f}': {}", .{ client_names.escaped(trimmed), err });
-                return .none;
-            };
-            return if (got) |o| .{ .value = o } else .none;
-        }
-
-        // Mode 2: JSON mapping — resolve all $.path references within the object
-        const got = jsonpath.resolveInput(
-            a,
-            output_expr,
-            run.input_owned,
-            if (run.step_outputs) |*so| so else null,
-            run.run_id_owned,
-            now_ms,
-        ) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            log.warn("Workflow output mapping resolution failed: {}", .{err});
-            return .none;
+        const docs = docsOf(run, now_ms);
+        const alone = std.mem.startsWith(u8, trimmed, "$.");
+        if (alone) if (jsonpath.Path.parse(trimmed)) |p| switch (p) {
+            .input => |field| if (field == null) return .{ .output = .input },
+            .output => |o| if (o.field == null) {
+                const so = run.step_outputs orelse return .{ .output = .none };
+                return .{ .output = if (so.get(o.step) != null) .{ .step = try a.dupe(u8, o.step) } else .none };
+            },
+            else => {},
         };
-        return .{ .value = got };
+        if (!jsonpath.reads(text)) {
+            if (!json_depth.within(text)) return .{ .refused = try refusedText(a, OUTPUT, .{ .why = .{ .mapping = .too_deep } }, limit) };
+            if (text.len > limit) return .{ .refused = try refusedText(a, OUTPUT, .{ .why = .too_large }, limit) };
+            // A copy: the definition's parse may go before the step is logged.
+            return .{ .output = .{ .value = try a.dupe(u8, text) } };
+        }
+        // Dropped whole, builds before it too: its step can't be logged
+        // without how the run ended.
+        const first = if (alone) jsonpath.reading(trimmed, docs) else text.len;
+        if (!self.mayRead(first)) return error.PassedOver;
+        if (alone) {
+            self.countBuild(run, first, 0);
+            return switch (try jsonpath.alone(a, trimmed, docs, limit)) {
+                .nothing => .{ .output = .none },
+                .text => |t| .{ .output = .{ .value = t } },
+                .refused => |bad| .{ .refused = try refusedText(a, OUTPUT, bad, limit) },
+            };
+        }
+        self.countRead(text.len);
+        var m = switch (try jsonpath.Mapping.open(a, text, docs)) {
+            .as_is => unreachable, // it reads something
+            .mapping => |m| m,
+            .refused => |bad| {
+                self.countBuild(run, text.len, text.len);
+                return .{ .refused = try refusedText(a, OUTPUT, bad, limit) };
+            },
+        };
+        if (m.read_bytes > PASS_READ) {
+            self.countBuild(run, text.len, text.len);
+            return .{ .refused = try std.fmt.allocPrint(a, OUTPUT ++ ": " ++ READS_TOO_MUCH, .{ m.read_bytes, PASS_READ }) };
+        }
+        if (!self.mayRead(m.read_bytes - text.len)) return error.PassedOver;
+        self.countBuild(run, m.read_bytes, text.len);
+        return switch (try m.build(a, self.passAllocator(), limit)) {
+            .text => |t| .{ .output = .{ .value = t } },
+            .refused => |bad| .{ .refused = try refusedText(a, OUTPUT, bad, limit) },
+        };
     }
+
+    const OUTPUT = "the run's output";
 
     /// Start the next pass through a plan from its first executor.
     fn resetPlanPass(run: *RunRecord) void {
@@ -7493,8 +8117,12 @@ pub const WorkflowHandler = struct {
     /// A timer for run `run_key` at `at_ms`: when it comes due, the run's
     /// wait as applied says whether it still stands.
     fn armTimer(self: *WorkflowHandler, run_key: []const u8, at_ms: i64) void {
+        self.armTimerSince(run_key, at_ms, null);
+    }
+
+    fn armTimerSince(self: *WorkflowHandler, run_key: []const u8, at_ms: i64, first_ms: ?i64) void {
         const owned = self.allocator.dupe(u8, run_key) catch return self.lostIndex(run_key);
-        self.timers.push(self.allocator, .{ .at_ms = at_ms, .ns_key = owned }) catch {
+        self.timers.push(self.allocator, .{ .at_ms = at_ms, .ns_key = owned, .first_ms = first_ms }) catch {
             self.allocator.free(owned);
             self.lostIndex(run_key);
         };
@@ -7627,10 +8255,11 @@ pub const WorkflowHandler = struct {
                 self.unlist(self.held.get(k).?);
                 const kv = self.held.fetchRemove(k).?;
                 // A quota hold took runs from every path: each goes back to
-                // what its wait as applied needs. A lane's took timers and
-                // calls: each gets a timer due now, whose pass decides it
-                // from its wait as applied.
-                if (c.kind == .quota) {
+                // what its wait as applied needs, and so does a listed run a
+                // lane's took. Its timers and calls each get a timer due now,
+                // whose pass decides it from its wait as applied.
+                const listed = if (runs_machine.runOf(self.defsRead(), kv.key)) |rec| rec.wait == .none else false;
+                if (c.kind == .quota or listed) {
                     self.reindexReleased(kv.key);
                     self.allocator.free(kv.key);
                     continue;
@@ -8053,6 +8682,7 @@ pub const WorkflowHandler = struct {
     fn buildProducers(self: *WorkflowHandler, def_key: []const u8, d: DefinitionRecord) parser.ParseError!void {
         const ns = keyNamespace(def_key);
         const name = keyName(def_key);
+        self.producers_read +|= d.yaml.len;
         var def = try self.parseStored(d.yaml, def_key);
         defer def.deinit(self.allocator);
         if (def.trigger) |named| {
@@ -8434,14 +9064,22 @@ fn deliverToSelf(shard: *Shard) bool {
 /// Register a test action, with one attempt: a run whose lease runs out
 /// times out.
 fn registerTestAction(shard: *Shard, name: []const u8) void {
-    applyTestActionEntry(shard, .action_register, test_action_entries.Register.Value{ .ns = NamespaceId.default.int(), .name = name, .owner = "", .lease_ms = 300_000, .max_attempts = 1 }, 1);
+    registerTestActionIn(shard, .default, name);
+}
+
+fn registerTestActionIn(shard: *Shard, ns: NamespaceId, name: []const u8) void {
+    applyTestActionEntry(shard, .action_register, test_action_entries.Register.Value{ .ns = ns.int(), .name = name, .owner = "", .lease_ms = 300_000, .max_attempts = 1 }, 1);
 }
 
 /// A run a worker took: its deliver applied.
 fn deliverTestAction(shard: *Shard, run_id: []const u8) ?test_action_machine.Run.Value {
-    const run = ActionsHandler.for_tests.run(shard, .default, run_id) orelse return null;
-    applyTestActionEntry(shard, .action_deliver, test_action_entries.Deliver.Value{ .ns = NamespaceId.default.int(), .action = run.action, .run = run_id, .due_ns = run.due_ns, .holder = "w", .request_key = null, .lease_ms = 300_000 }, run.due_ns);
-    return ActionsHandler.for_tests.run(shard, .default, run_id);
+    return deliverTestActionIn(shard, .default, run_id);
+}
+
+fn deliverTestActionIn(shard: *Shard, ns: NamespaceId, run_id: []const u8) ?test_action_machine.Run.Value {
+    const run = ActionsHandler.for_tests.run(shard, ns, run_id) orelse return null;
+    applyTestActionEntry(shard, .action_deliver, test_action_entries.Deliver.Value{ .ns = ns.int(), .action = run.action, .run = run_id, .due_ns = run.due_ns, .holder = "w", .request_key = null, .lease_ms = 300_000 }, run.due_ns);
+    return ActionsHandler.for_tests.run(shard, ns, run_id);
 }
 
 /// Complete a test action run with outcome "success".
@@ -8458,8 +9096,12 @@ fn completeTestActionWith(shard: *Shard, run_id: []const u8, outcome: []const u8
 
 /// `completeTestActionWith`, its run returning `result`.
 fn completeTestActionReturning(shard: *Shard, run_id: []const u8, outcome: []const u8, result: []const u8) void {
-    const run = deliverTestAction(shard, run_id) orelse return;
-    applyTestActionEntry(shard, .action_settle, test_action_entries.Settle.Value{ .ns = NamespaceId.default.int(), .action = run.action, .run = run_id, .holder = "w", .request_key = null, .deliveries = run.deliveries, .token = run.token, .expiry_ns = run.expiry_ns, .outcome = outcome, .result = result }, run.delivered_ns + 1);
+    completeTestActionIn(shard, .default, run_id, outcome, result);
+}
+
+fn completeTestActionIn(shard: *Shard, ns: NamespaceId, run_id: []const u8, outcome: []const u8, result: []const u8) void {
+    const run = deliverTestActionIn(shard, ns, run_id) orelse return;
+    applyTestActionEntry(shard, .action_settle, test_action_entries.Settle.Value{ .ns = ns.int(), .action = run.action, .run = run_id, .holder = "w", .request_key = null, .deliveries = run.deliveries, .token = run.token, .expiry_ns = run.expiry_ns, .outcome = outcome, .result = result }, run.delivered_ns + 1);
     settleTest(shard);
 }
 
@@ -8616,6 +9258,7 @@ fn createTestRunWithInput(handler: *WorkflowHandler, ns_key: []const u8, run_id:
     const value = (runs_machine.Start{ .workflow = wf_name, .version = "1.0.0", .status = .running, .event = "", .idem = null, .input = input }).encode(buf).?;
     var out: Result = .{};
     handler.replayStart(ns_key, value, 0, &out) catch |err| std.debug.panic("test run not started: {s}", .{@errorName(err)});
+    if (out.refused()) |why| std.debug.panic("test run not started: {any}", .{why});
     _ = handler.inspect(ns_key) orelse std.debug.panic("test run not started", .{});
 }
 
@@ -8781,7 +9424,9 @@ test "a step whose call can't be made fails with its reason in the run's history
         const before = run.history.items.len;
         var none: NoLarge = .{ .child = allocator, .most = ae.Call.max_size };
         if (c.short) handler.allocator = none.allocator();
-        const outcome = handler.callStep(&shard, run, .workflow, "kid-wf", text[c.input..], text[0..c.input], "start", .default, false, 0);
+        var in: WorkflowHandler.StepInput = .{ .arena = .init(allocator), .now_ms = 0, .built = text[0..c.input] };
+        defer in.arena.deinit();
+        const outcome = handler.callStep(&shard, run, .workflow, "kid-wf", text[c.input..], &in, "start", .default, false, 0);
         handler.allocator = allocator;
         // What ran out isn't logged, and its run waits.
         try testing.expectEqual(c.event == null, handler.ranOut(run));
@@ -10001,8 +10646,9 @@ test "workflow duty: a timer's run not copied (out of memory) waits, and then fi
     const now = @import("stdx").time.milliTimestamp();
     handler.test_now_ms = now;
     testSetWait(&handler, &shard, key, .{ .signal = "go", .due = now - 1 });
-    // The pass's first allocation is the run's copy.
+    // The pass's first allocation is its definition's key, then its copy.
     const taken = handler.taken;
+    fail.skip = 1;
     fail.fail_next = true;
     handler.checkPendingActionsAt(&shard, now);
     try testing.expect(fail.failed);
@@ -11096,7 +11742,7 @@ test "step too large: a run's whole input is its output, an empty one too" {
     }
 }
 
-test "step too large: a built output that fits is kept; one that doesn't fails the run, with both sizes" {
+test "step too large: a built output that fits is kept; one that doesn't fails the run, with the room there was" {
     for ([_]struct { len: usize, fits: bool }{ .{ .len = 40_000, .fits = true }, .{ .len = 65_400, .fits = false } }) |c| {
         var t: BigStepTest = .{};
         try t.init("{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"output\":\"{\\\"r\\\":\\\"$.steps.start.output\\\"}\"," ++
@@ -11113,8 +11759,7 @@ test "step too large: a built output that fits is kept; one that doesn't fails t
         const items = t.handler.inspect(BigStepTest.KEY).?.history.items;
         const why = items[items.len - 1].detail_owned;
         errdefer std.debug.print("said: {s}\n", .{why});
-        var wb: [64]u8 = undefined;
-        try testing.expect(std.mem.startsWith(u8, why, try std.fmt.bufPrint(&wb, "the run's output is {d} bytes; this step has room for ", .{c.len + "{\"r\":}".len})));
+        try testing.expect(std.mem.startsWith(u8, why, "the run's output: it is over "));
     }
 }
 
@@ -11929,10 +12574,10 @@ test "plan selection: a result is counted once, by the step that logs it, howeve
 
 test "plan selection: a synchronous failure counts on its executor's breaker under any selection" {
     var f: SelectionFixture = undefined;
-    try f.init("static-order", 2, .{ .doubled_input = true });
+    try f.init("static-order", 2, .{});
     defer f.deinit();
     // A step input no call may carry fails each executor without a call.
-    const big = try testing.allocator.alloc(u8, ae.MAX_INPUT / 2 + 16);
+    const big = try testing.allocator.alloc(u8, ae.MAX_INPUT);
     defer testing.allocator.free(big);
     @memset(big, 'x');
     @memcpy(big[0..6], "{\"s\":\"");
@@ -13852,6 +14497,7 @@ const MemoryFixture = struct {
         settleTest(&self.f.shard);
         self.f.handler.checkPendingActions(&self.f.shard);
         settleTest(&self.f.shard);
+        self.f.handler.endTick();
     }
 
     fn pass(self: *MemoryFixture, ms: i64) void {
@@ -14139,6 +14785,8 @@ test "workflow memory: a run woken while it waits isn't copied or queued again, 
     const h = &m.f.handler;
     const key = MemoryFixture.KEY;
     const due = h.waitForMemory(key);
+    // Out of its index: the runs a full tick passed over can go on.
+    try testing.expect(h.reading.moved);
     try testing.expectEqual(@as(usize, 1), h.memoryWaiting());
     const taken = h.taken;
     // As a signal's apply does, then as a walk does.
@@ -16624,6 +17272,1491 @@ const PacingFixture = struct {
         return !std.mem.eql(u8, now, was[0..p.len]);
     }
 };
+
+/// A definition of one call to `action`, `pad` bytes of description long.
+fn testCallDef(a: Allocator, action: []const u8, pad: usize) ![]u8 {
+    const text = try a.alloc(u8, pad);
+    defer a.free(text);
+    @memset(text, 'x');
+    return std.fmt.allocPrint(a,
+        \\{{"kind":"Workflow","name":"w","version":"1.0.0","description":"{s}","start":{{"run":"@actions/{s}","transitions":{{"success":"flo.Completed"}}}}}}
+    , .{ text, action });
+}
+
+test "workflow definitions: a tick parses one once for all its runs, and the next tick again" {
+    var f: PacingFixture = undefined;
+    const def = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(def);
+    try f.init(def, "w");
+    defer f.deinit();
+    const keys = [_][]const u8{ testKey(.default, "r1"), testKey(.default, "r2"), testKey(.default, "r3") };
+    for (keys, [_][]const u8{ "r1", "r2", "r3" }) |k, id| createTestRun(&f.handler, k, id, "w");
+    f.handler.def_parses = 0;
+    f.handler.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    try testing.expectEqual(@as(u64, 1), f.handler.def_parses);
+    for (keys) |k| completeTestAction(&f.shard, f.pending(k).?);
+    // Each call's end reads it too, its lap and its output with it.
+    f.handler.checkPendingActions(&f.shard);
+    settleTest(&f.shard);
+    for (keys) |k| try testing.expectEqual(WorkflowHandler.RunStatus.completed, f.handler.inspect(k).?.status);
+    try testing.expectEqual(@as(u64, 1), f.handler.def_parses);
+    f.handler.endTick();
+    try testing.expectEqual(@as(usize, 0), f.handler.parsed.items.len);
+    createTestRun(&f.handler, testKey(.default, "r4"), "r4", "w");
+    f.handler.advanceStartedRuns(&f.shard);
+    try testing.expectEqual(@as(u64, 2), f.handler.def_parses);
+}
+
+test "workflow definitions: one replaced within a tick is parsed again, and the runs stepped after it take the new one" {
+    var f: PacingFixture = undefined;
+    const old = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(old);
+    const new = try testCallDef(testing.allocator, "b", 0);
+    defer testing.allocator.free(new);
+    try f.init(old, "w");
+    defer f.deinit();
+    registerTestAction(&f.shard, "b");
+    const names = [_][]const u8{ "a", "b" };
+    const keys = [_][]const u8{ testKey(.default, "r1"), testKey(.default, "r2") };
+    f.handler.def_parses = 0;
+    for (keys, [_][]const u8{ "r1", "r2" }, names, 0..) |k, id, want, i| {
+        if (i == 1) createTestDef(&f.handler, testKey(.default, "w"), "w", new);
+        createTestRun(&f.handler, k, id, "w");
+        f.handler.advanceStartedRuns(&f.shard);
+        settleTest(&f.shard);
+        const c = calls_mod.callOf(f.handler.defsRead(), .default, calls_mod.callerSlot(.default, "w"), f.pending(k).?).?;
+        try testing.expectEqualStrings(want, c.target);
+    }
+    try testing.expectEqual(@as(u64, 2), f.handler.def_parses);
+}
+
+test "workflow definitions: another namespace's workflow of the same name is never answered for" {
+    var f: PacingFixture = undefined;
+    const mine = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(mine);
+    const theirs = try testCallDef(testing.allocator, "b", 0);
+    defer testing.allocator.free(theirs);
+    try f.init(mine, "w");
+    defer f.deinit();
+    const a = testKey(.default, "w");
+    const b = testKey(.of(7), "w");
+    createTestDef(&f.handler, b, "w", theirs);
+    const ra = f.handler.defOf(a).?;
+    var rb = f.handler.defOf(b).?;
+    // The key alone tells them apart.
+    rb.created_index = ra.created_index;
+    const pa = try f.handler.openDef(ra, a);
+    defer f.handler.closeDef(pa);
+    const pb = try f.handler.openDef(rb, b);
+    defer f.handler.closeDef(pb);
+    try testing.expectEqualStrings("@actions/a", pa.def.start.run.target);
+    try testing.expectEqualStrings("@actions/b", pb.def.start.run.target);
+}
+
+test "workflow definitions: with more to read than a tick takes, every run is stepped, once each and none waiting behind the same ones, by each path" {
+    // Two to three times what a tick reads.
+    const N = 16;
+    const text: [60_000]u8 = @splat('x');
+    var f: PacingFixture = undefined;
+    const DEF =
+        \\{{"kind":"Workflow","name":"w","version":"1.0.0","description":"{s}",
+        \\"start":{{"run":"@actions/a","transitions":{{"success":"hold"}}}},
+        \\"steps":{{"hold":{{"wait_for_signal":{{"type":"go","timeout_ms":5000,"on_timeout":"flo.Completed"}},"transitions":{{"success":"flo.Completed"}}}}}}}}
+    ;
+    const def = try std.fmt.allocPrint(testing.allocator, DEF, .{text});
+    defer testing.allocator.free(def);
+    try f.init(def, "w");
+    defer f.deinit();
+    var bufs: [N][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [N][]const u8 = undefined;
+    for (0..N) |i| {
+        var nb: [8]u8 = undefined;
+        const name = std.fmt.bufPrint(&nb, "w{d}", .{i}) catch unreachable;
+        keys[i] = writeKey(&bufs[i], .default, name);
+        createTestDef(&f.handler, keys[i], name, def);
+        createTestRun(&f.handler, keys[i], name, name);
+    }
+    f.handler.endTick();
+    const most = WorkflowHandler.TICK_READ / def.len + 2;
+    for ([_]runs_machine.Wait{ .call, .signal, .none }) |want| {
+        const at = f.handler.taken;
+        if (want == .signal) for (keys) |k| completeTestAction(&f.shard, f.pending(k).?);
+        if (want == .none) f.handler.test_now_ms.? += 6_000;
+        var ticks: usize = 0;
+        while (f.handler.taken - at < N) : (ticks += 1) {
+            const before = f.handler.taken;
+            // The passes of one tick: the later ones take none past its limit.
+            for (0..3) |_| {
+                f.handler.advanceStartedRuns(&f.shard);
+                f.handler.checkPendingActions(&f.shard);
+                settleTest(&f.shard);
+            }
+            try testing.expect(f.handler.taken > before);
+            try testing.expectEqual(f.handler.taken - at < N, f.handler.moreToRead());
+            try testing.expect(f.handler.taken - before <= most);
+            f.handler.endTick();
+        }
+        try testing.expect(ticks > 1);
+        try testing.expectEqual(@as(u64, N), f.handler.taken - at);
+        for (keys) |k| try testing.expectEqual(want, f.handler.appliedRun(k).?.wait);
+    }
+    for (keys) |k| try testing.expectEqual(WorkflowHandler.RunStatus.completed, f.handler.inspect(k).?.status);
+}
+
+test "workflow definitions: a tick that has read its limit still takes one run, the paths in turn, and any whose definition is parsed" {
+    var f: PacingFixture = undefined;
+    const def = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(def);
+    try f.init(def, "w1");
+    defer f.deinit();
+    const h = &f.handler;
+    const names = .{ "w1", "w2", "w3", "w4" };
+    inline for (names) |n| {
+        createTestDef(h, testKey(.default, n), n, def);
+        createTestRun(h, testKey(.default, n), n, n);
+    }
+    // Two wait on calls that have ended, and two are new.
+    h.advanceWorkflow(&f.shard, testKey(.default, "w1"));
+    h.advanceWorkflow(&f.shard, testKey(.default, "w2"));
+    settleTest(&f.shard);
+    inline for (.{ "w1", "w2" }) |n| completeTestAction(&f.shard, f.pending(testKey(.default, n)).?);
+    h.endTick();
+    // Whichever path read it.
+    h.reading.read.set(.timer, WorkflowHandler.TICK_READ);
+    const taken = h.taken;
+    h.advanceStartedRuns(&f.shard);
+    try testing.expectEqual(taken + 1, h.taken);
+    h.checkPendingActions(&f.shard);
+    try testing.expectEqual(taken + 1, h.taken);
+    settleTest(&f.shard);
+    // Two more runs of a definition this tick has parsed.
+    const known = keyName(h.parsed.items[0].key);
+    createTestRun(h, testKey(.default, "x1"), "x1", known);
+    createTestRun(h, testKey(.default, "x2"), "x2", known);
+    h.advanceStartedRuns(&f.shard);
+    try testing.expectEqual(taken + 3, h.taken);
+    try testing.expect(h.moreToRead());
+    settleTest(&f.shard);
+    h.endTick();
+    // The ended calls' turn.
+    h.reading.read.set(.timer, WorkflowHandler.TICK_READ);
+    h.advanceStartedRuns(&f.shard);
+    try testing.expectEqual(taken + 3, h.taken);
+    h.checkPendingActions(&f.shard);
+    try testing.expectEqual(taken + 4, h.taken);
+}
+
+test "workflow definitions: one that doesn't parse is counted and not kept, and a path passed over is left a third of the next tick only" {
+    var f: PacingFixture = undefined;
+    const def = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(def);
+    try f.init(def, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const key = testKey(.default, "w");
+    var bad = h.defOf(key).?;
+    bad.yaml = "{\"kind\":\"Workflow\"}";
+    try testing.expect(std.meta.isError(h.openDef(bad, key)));
+    try testing.expectEqual(bad.yaml.len, h.reading.read.get(.started));
+    try testing.expectEqual(@as(usize, 0), h.parsed.items.len);
+
+    const T = WorkflowHandler.TICK_READ;
+    h.reading.passed.insert(.call);
+    h.endTick();
+    h.reading.read.set(.started, T / 3 * 2 - 1);
+    try testing.expect(h.reading.fits(1));
+    try testing.expect(!h.reading.fits(2));
+    h.reading.path = .call;
+    try testing.expect(h.reading.fits(T / 3));
+    try testing.expect(!h.reading.fits(T / 3 + 2));
+    // Nothing of it waited: the whole tick is the others' again.
+    h.endTick();
+    try testing.expect(h.reading.fits(T));
+    try testing.expect(!h.reading.fits(T + 1));
+}
+
+/// `n` definitions, `w0` on, in `f`: `def` by each name.
+/// `{"n":1,"pad":"xx..."}`, `len` bytes long.
+fn paddedForTest(a: Allocator, len: usize) ![]u8 {
+    const text = try a.alloc(u8, len);
+    @memset(text, 'x');
+    const head = "{\"n\":1,\"pad\":\"";
+    @memcpy(text[0..head.len], head);
+    @memcpy(text[len - 2 ..], "\"}");
+    return text;
+}
+
+/// How many of run `key`'s events are `event`s.
+fn eventsForTest(h: *WorkflowHandler, key: []const u8, event: []const u8) usize {
+    var n: usize = 0;
+    for (h.inspect(key).?.history.items) |e| n += @intFromBool(std.mem.eql(u8, e.event_type_owned, event));
+    return n;
+}
+
+test "workflow inputs: one that can't be built fails its step, untried again, and nothing is called with another" {
+    var f: PacingFixture = undefined;
+    try f.init(
+        \\{"kind":"Workflow","name":"w","version":"1.0.0",
+        \\"start":{"run":"@actions/a","input_mapping":"{\"x\":\"$.input.v\"}","retry":{"max_attempts":3},"transitions":{"success":"flo.Completed","execution_failure":"other"}},
+        \\"steps":{"other":{"run":"@actions/a","transitions":{"success":"flo.Completed"}}}}
+    , "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const key = testKey(.default, "r");
+    createTestRunWithInput(h, key, "r", "w", "secret, not JSON");
+    h.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    // It went on by its transition: the call is the next step's.
+    try testing.expectEqualStrings("other", h.inspect(key).?.current_step_name_owned.?);
+    try testing.expect(f.pending(key) != null);
+    try testing.expectEqual(@as(usize, 1), eventsForTest(h, key, "step_input_failed"));
+    try testing.expectEqual(@as(usize, 0), eventsForTest(h, key, "step_retry"));
+    for (h.inspect(key).?.history.items) |e| {
+        try testing.expect(std.mem.indexOf(u8, e.detail_owned, "secret") == null);
+        if (std.mem.eql(u8, e.event_type_owned, "step_input_failed")) try testing.expectEqualStrings("the input its mapping builds: what a path reads isn't JSON: $.input.v", e.detail_owned);
+    }
+}
+
+test "workflow inputs: one that can't be built fails a plan's step at its first executor, whose health doesn't count it" {
+    var f: SelectionFixture = undefined;
+    try f.init("static-order", 2, .{ .doubled_input = true });
+    defer f.deinit();
+    // Twice in what it builds: over what a call carries.
+    const big = try paddedForTest(testing.allocator, ae.MAX_INPUT / 2 + 16);
+    defer testing.allocator.free(big);
+    @memcpy(big[0..14], "{\"s\":\"xxxxxxxx");
+    const key = testKey(.default, "big");
+    createTestRunWithInput(&f.handler, key, "big", "sel-wf", big);
+    f.handler.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    try testing.expectEqual(WorkflowHandler.RunStatus.failed, f.handler.inspect(key).?.status);
+    try testing.expectEqual(@as(usize, 1), eventsForTest(&f.handler, key, "plan_executor_start"));
+    try testing.expectEqual(@as(usize, 1), eventsForTest(&f.handler, key, "step_input_failed"));
+    try testing.expect(f.health(0) == null);
+}
+
+test "workflow inputs: none is built while its call has no room, and once when it has" {
+    for ([_][]const u8{
+        \\{"kind":"Workflow","name":"w","version":"1.0.0",
+        \\"start":{"run":"@actions/a","input_mapping":"[\"$.input\"]","transitions":{"success":"flo.Completed"}}}
+        ,
+        \\{"kind":"Workflow","name":"w","version":"1.0.0",
+        \\"plans":{"p":{"selection":"static-order","executors":[{"name":"x","run":"@actions/a"}]}},
+        \\"start":{"run":"@plan/p","input_mapping":"[\"$.input\"]","transitions":{"success":"flo.Completed","failure":"flo.Failed"}}}
+    }) |def| {
+        var f: PacingFixture = undefined;
+        try f.init(def, "w");
+        defer f.deinit();
+        const h = &f.handler;
+        const key = testKey(.default, "r");
+        // A first run's call fills the channel.
+        createTestRun(h, testKey(.default, "r0"), "r0", "w");
+        h.advanceWorkflow(&f.shard, testKey(.default, "r0"));
+        settleTest(&f.shard);
+        const before = h.builds;
+        createTestRun(h, key, "r", "w");
+        f.shard.outbox_caps = .{ .other = .{ .shard = 1 << 30, .channel = 1 } };
+        for (0..5) |_| {
+            h.advanceWorkflow(&f.shard, key);
+            settleTest(&f.shard);
+        }
+        try testing.expect(h.inspect(key).?.waiting_for_room);
+        try testing.expectEqual(before, h.builds);
+        f.shard.outbox_caps = .{};
+        h.advanceWorkflow(&f.shard, key);
+        settleTest(&f.shard);
+        try testing.expect(f.pending(key) != null);
+        try testing.expectEqual(before + 1, h.builds);
+    }
+}
+
+test "workflow inputs: with more to build than a tick reads, each is built once, by each path, and an output too" {
+    const N = 16;
+    var f: PacingFixture = undefined;
+    try f.init(
+        \\{"kind":"Workflow","name":"w","version":"1.0.0","output":"[\"$.input.n\"]",
+        \\"start":{"run":"@actions/a","input_mapping":"[\"$.input.n\"]","transitions":{"success":"two"}},
+        \\"steps":{"two":{"run":"@actions/a","input_mapping":"[\"$.input.n\"]","transitions":{"success":"hold"}},
+        \\"hold":{"wait_for_signal":{"type":"go","timeout_ms":5000,"on_timeout":"last"},"transitions":{"success":"last"}},
+        \\"last":{"run":"@actions/a","input_mapping":"[\"$.input.n\"]","transitions":{"success":"flo.Completed"}}}}
+    , "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const input = try paddedForTest(testing.allocator, 60_000);
+    defer testing.allocator.free(input);
+    var bufs: [N][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [N][]const u8 = undefined;
+    for (0..N) |i| {
+        var nb: [8]u8 = undefined;
+        const name = std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable;
+        keys[i] = writeKey(&bufs[i], .default, name);
+        createTestRunWithInput(h, keys[i], name, "w", input);
+    }
+    const most = WorkflowHandler.TICK_READ / input.len + 3;
+    const Phase = enum { started, call, timer, output };
+    for ([_]Phase{ .started, .call, .timer, .output }) |phase| {
+        if (phase == .timer) {
+            // Up to the wait, which builds nothing.
+            for (keys) |k| completeTestAction(&f.shard, f.pending(k).?);
+            h.checkPendingActions(&f.shard);
+            settleTest(&f.shard);
+            h.endTick();
+            h.test_now_ms.? += 6_000;
+        } else if (phase != .started) for (keys) |k| completeTestAction(&f.shard, f.pending(k).?);
+        const at = h.builds;
+        var laps: [N]i64 = undefined;
+        for (keys, &laps) |k, *l| l.* = h.inspect(k).?.pace.tokens_milli;
+        var ticks: usize = 0;
+        while (h.builds - at < N) : (ticks += 1) {
+            const before = h.builds;
+            for (0..3) |_| {
+                h.advanceStartedRuns(&f.shard);
+                h.checkPendingActions(&f.shard);
+                settleTest(&f.shard);
+            }
+            try testing.expect(h.builds > before and h.builds - before <= most);
+            try testing.expectEqual(h.builds - at < N, h.moreToRead());
+            h.endTick();
+        }
+        try testing.expect(ticks > 1);
+        try testing.expectEqual(@as(u64, N), h.builds - at);
+        for (keys) |k| switch (phase) {
+            .started, .call, .timer => try testing.expect(f.pending(k) != null),
+            .output => {
+                try testing.expectEqual(WorkflowHandler.RunStatus.completed, h.inspect(k).?.status);
+                try testing.expectEqualStrings("[1]", h.inspect(k).?.output_owned.?);
+            },
+        };
+    }
+    // Each passed over was so whole: no lap or step of it was logged.
+    for (keys) |k| {
+        try testing.expectEqual(@as(usize, 4), eventsForTest(h, k, "step_started") + eventsForTest(h, k, "waiting_for_signal"));
+        try testing.expectEqual(@as(usize, 0), eventsForTest(h, k, "steps_paced"));
+    }
+}
+
+test "workflow inputs: a decision that needs two builds makes both, in a tick that has read its limit" {
+    var f: PacingFixture = undefined;
+    try f.init(
+        \\{"kind":"Workflow","name":"w","version":"1.0.0",
+        \\"start":{"run":"@actions/a","input_mapping":"[\"$.input\",\"$.input\"]","transitions":{"success":"flo.Completed","execution_failure":"small"}},
+        \\"steps":{"small":{"run":"@actions/a","input_mapping":"[\"$.input.n\"]","transitions":{"success":"flo.Completed"}}}}
+    , "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const input = try paddedForTest(testing.allocator, 40_000);
+    defer testing.allocator.free(input);
+    const key = testKey(.default, "r");
+    createTestRunWithInput(h, key, "r", "w", input);
+    h.reading.read.set(.timer, WorkflowHandler.TICK_READ);
+    h.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    try testing.expectEqual(@as(u64, 2), h.builds);
+    try testing.expectEqualStrings("small", h.inspect(key).?.current_step_name_owned.?);
+    try testing.expect(f.pending(key) != null);
+}
+
+test "workflow inputs: a decision whose second build must wait for a later tick keeps its first" {
+    var f: PacingFixture = undefined;
+    try f.init(
+        \\{"kind":"Workflow","name":"w","version":"1.0.0",
+        \\"start":{"run":"@actions/a","input_mapping":"[\"$.input\",\"$.input\"]","transitions":{"success":"flo.Completed","execution_failure":"small"}},
+        \\"steps":{"small":{"run":"@actions/a","input_mapping":"[\"$.input.n\"]","transitions":{"success":"flo.Completed"}}}}
+    , "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const input = try paddedForTest(testing.allocator, 40_000);
+    defer testing.allocator.free(input);
+    const key = testKey(.default, "r");
+    createTestRunWithInput(h, key, "r", "w", input);
+    // Room for one of the two, and the run past the limit is another path's.
+    h.turn = .call;
+    h.reading.read.set(.timer, WorkflowHandler.TICK_READ - 60_000);
+    h.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    try testing.expectEqual(@as(u64, 1), h.builds);
+    try testing.expectEqualStrings("small", h.inspect(key).?.current_step_name_owned.?);
+    try testing.expectEqual(@as(usize, 1), eventsForTest(h, key, "step_started"));
+    try testing.expect(f.pending(key) == null);
+    h.endTick();
+    h.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    try testing.expectEqual(@as(u64, 2), h.builds);
+    try testing.expect(f.pending(key) != null);
+}
+
+test "workflow inputs: a pass that has read its limit is logged as it stands, and the run goes on" {
+    // A mapping that reads nothing but itself and fails, round and round.
+    var def: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer def.deinit();
+    const w = &def.writer;
+    try w.writeAll("{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@actions/a\",\"input_mapping\":\"[\\\"$.input.v\\\"]\",\"transitions\":{\"success\":\"flo.Completed\",\"execution_failure\":\"again\"}},\"steps\":{\"again\":{\"run\":\"@actions/a\",\"input_mapping\":\"[");
+    for (0..3_000) |_| try w.writeAll("\\\"$.flo.run_id\\\",");
+    try w.writeAll("\\\"$.input.v\\\"]\",\"transitions\":{\"success\":\"flo.Completed\",\"execution_failure\":\"again\"}}}}");
+    var f: PacingFixture = undefined;
+    try f.init(def.written(), "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const key = testKey(.default, "r");
+    createTestRunWithInput(h, key, "r", "w", "no");
+    const each = 3_000 * "\"$.flo.run_id\",".len;
+    const rev = h.appliedRun(key).?.rev;
+    h.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    try testing.expectEqual(rev + 1, h.appliedRun(key).?.rev);
+    try testing.expectEqual(WorkflowHandler.RunStatus.running, h.inspect(key).?.status);
+    try testing.expectEqual(@as(u64, 1 + WorkflowHandler.PASS_READ / each), h.builds);
+    // The step it stopped before wasn't begun.
+    try testing.expectEqual(h.builds, eventsForTest(h, key, "step_started"));
+    h.endTick();
+    h.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    try testing.expectEqual(@as(u64, 1 + 2 * (WorkflowHandler.PASS_READ / each)), h.builds);
+}
+
+test "workflow inputs: a mapping read and never built counts for its pass, one refused and one of a plan none of whose executors may run" {
+    const map_len = 60_000;
+    for ([_]bool{ false, true }) |plan| {
+        errdefer std.debug.print("plan {}\n", .{plan});
+        // The refused one's path is one that create refuses today.
+        const map = try testing.allocator.alloc(u8, map_len);
+        defer testing.allocator.free(map);
+        @memset(map, 'x');
+        const head = if (plan) "[\"$.flo.run_id\",\"" else "[\"$.gone.\",\"";
+        @memcpy(map[0..head.len], head);
+        @memcpy(map[map_len - 2 ..], "\"]");
+        var def: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer def.deinit();
+        const w = &def.writer;
+        try w.writeAll("{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\",");
+        if (plan) try w.writeAll("\"plans\":{\"p\":{\"selection\":\"static-order\",\"executors\":[{\"name\":\"e\",\"run\":\"@actions/a\",\"breaker\":{\"failure_threshold\":1,\"cooldown_ms\":3600000}}]}},");
+        // The first step fails for a mapping of a few bytes.
+        const next = "\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"again\",\"execution_failure\":\"again\"}}";
+        try w.writeAll("\"start\":{\"run\":\"@actions/a\",\"input_mapping\":\"[\\\"$.gone.\\\"]\"," ++ next ++ ",");
+        try w.print("\"steps\":{{\"again\":{{\"run\":\"{s}\",\"input_mapping\":", .{if (plan) "@plan/p" else "@actions/a"});
+        try std.json.Stringify.value(map, .{}, w);
+        try w.writeAll("," ++ next ++ "}}");
+        var f: PacingFixture = undefined;
+        try f.init(def.written(), "w");
+        defer f.deinit();
+        const h = &f.handler;
+        if (plan) {
+            const health = testHealth(h, &f.shard, "w", "p", "e");
+            health.breaker_state = .open;
+            health.breaker_opened_at_ms = @as(i64, @intCast(@import("stdx").time.monotonicMs()));
+        }
+        const key = testKey(.default, "r");
+        createTestRun(h, key, "r", "w");
+        const each = WorkflowHandler.PASS_READ / map_len;
+        for (1..3) |pass| {
+            h.advanceWorkflow(&f.shard, key);
+            settleTest(&f.shard);
+            h.endTick();
+            try testing.expectEqual(WorkflowHandler.RunStatus.running, h.inspect(key).?.status);
+            try testing.expectEqual(1 + pass * each, eventsForTest(h, key, "step_started"));
+        }
+        // A plan's isn't built before an executor is found to run it.
+        try testing.expectEqual(@as(u64, 0), h.builds);
+    }
+}
+
+test "workflow inputs: one that alone reads over a pass's limit fails its step, and as an output its run, saying what to do" {
+    const long = try paddedForTest(testing.allocator, 62_000);
+    defer testing.allocator.free(long);
+    for ([_]bool{ false, true }) |as_output| for ([_]usize{ 16, 17 }) |n| {
+        var map: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer map.deinit();
+        try map.writer.writeAll("[0");
+        for (0..n) |i| try map.writer.print(",\\\"$.steps.s{d}.output.n\\\"", .{i});
+        try map.writer.writeAll("]");
+        var def: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer def.deinit();
+        const w = &def.writer;
+        try w.writeAll("{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\",");
+        if (as_output) try w.print("\"output\":\"{s}\",", .{map.written()});
+        try w.writeAll("\"start\":{\"run\":\"@actions/a\",\"transitions\":{\"success\":\"s0\"}},\"steps\":{");
+        for (0..n) |i| try w.print("\"s{d}\":{{\"run\":\"@actions/a\",\"transitions\":{{\"success\":\"s{d}\"}}}},", .{ i, i + 1 });
+        try w.print("\"s{d}\":{{\"run\":\"@actions/a\",", .{n});
+        if (!as_output) try w.print("\"input_mapping\":\"{s}\",", .{map.written()});
+        try w.writeAll("\"transitions\":{\"success\":\"flo.Completed\",\"execution_failure\":\"flo.Failed\"}}}}");
+        var f: PacingFixture = undefined;
+        try f.init(def.written(), "w");
+        defer f.deinit();
+        const h = &f.handler;
+        const key = testKey(.default, "r");
+        createTestRun(h, key, "r", "w");
+        h.advanceWorkflow(&f.shard, key);
+        settleTest(&f.shard);
+        for (0..n + @as(usize, if (as_output) 2 else 1)) |_| {
+            h.test_now_ms.? += 1_000;
+            completeTestActionReturning(&f.shard, f.pending(key).?, "success", long);
+            h.checkPendingActions(&f.shard);
+            settleTest(&f.shard);
+            h.endTick();
+        }
+        const run = h.inspect(key).?;
+        const over = n == 17;
+        try testing.expectEqual(@as(WorkflowHandler.RunStatus, if (over) .failed else if (as_output) .completed else .waiting), run.status);
+        if (!over) continue;
+        var said = false;
+        for (run.history.items) |e| said = said or std.mem.indexOf(u8, e.detail_owned, " may be read; have it read fewer steps' outputs") != null;
+        try testing.expect(said);
+    };
+}
+
+test "workflow inputs: a namespace's many large ones hold up neither another's nor a run that builds nothing, by each path" {
+    const N = 100;
+    const input = try paddedForTest(testing.allocator, 60_000);
+    defer testing.allocator.free(input);
+    for ([_]WorkflowHandler.StepPath{ .started, .call, .timer }) |path| {
+        const built = "{\"run\":\"@actions/a\",\"input_mapping\":\"[\\\"$.input.n\\\"]\",\"transitions\":{\"success\":\"flo.Completed\"}}";
+        const head = "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\",\"start\":";
+        const def = switch (path) {
+            .started => head ++ built ++ "}",
+            .call => head ++ "{\"run\":\"@actions/a\",\"input_mapping\":\"{}\",\"transitions\":{\"success\":\"b\"}},\"steps\":{\"b\":" ++ built ++ "}}",
+            .timer => head ++ "{\"wait_for_signal\":{\"type\":\"go\",\"timeout_ms\":5000,\"on_timeout\":\"b\"},\"transitions\":{\"success\":\"b\"}},\"steps\":{\"b\":" ++ built ++ "}}",
+        };
+        var f: PacingFixture = undefined;
+        try f.init(def, "w");
+        defer f.deinit();
+        const h = &f.handler;
+        createTestDef(h, testKey(.of(7), "w"), "w", def);
+        registerTestActionIn(&f.shard, .of(7), "a");
+        const plain = try testCallDef(testing.allocator, "a", 0);
+        defer testing.allocator.free(plain);
+        createTestDef(h, testKey(.default, "p"), "p", plain);
+        var bufs: [N][KEY_PREFIX + 8]u8 = undefined;
+        var keys: [N + 1][]const u8 = undefined;
+        for (0..N) |i| {
+            var nb: [8]u8 = undefined;
+            const name = std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable;
+            keys[i] = writeKey(&bufs[i], .default, name);
+            createTestRunWithInput(h, keys[i], name, "w", input);
+        }
+        const other = testKey(.of(7), "o");
+        keys[N] = other;
+        createTestRunWithInput(h, other, "o", "w", input);
+        if (path != .started) {
+            for (0..4) |_| {
+                h.advanceStartedRuns(&f.shard);
+                settleTest(&f.shard);
+            }
+            h.endTick();
+            if (path == .timer) h.test_now_ms.? += 6_000 else for (keys) |k| completeTestActionIn(&f.shard, keyNamespace(k), f.pending(k).?, "success", "");
+        }
+        createTestRun(h, testKey(.default, "p1"), "p1", "p");
+        // Each path's first ticks, its last pass's place at the top.
+        for (0..3) |_| {
+            for (0..4) |_| {
+                h.advanceStartedRuns(&f.shard);
+                h.checkPendingActions(&f.shard);
+                settleTest(&f.shard);
+            }
+            h.endTick();
+        }
+        const rec = h.inspect(other).?;
+        try testing.expectEqualStrings(if (path == .started) "start" else "b", rec.current_step_name_owned orelse "start");
+        try testing.expect(f.pending(other) != null);
+        try testing.expect(f.pending(testKey(.default, "p1")) != null);
+        // The large ones are far from done, and none was left out for good.
+        try testing.expect(h.builds < N);
+        var ticks: usize = 0;
+        while (h.builds < N + 1 and ticks < 200) : (ticks += 1) {
+            h.advanceStartedRuns(&f.shard);
+            h.checkPendingActions(&f.shard);
+            settleTest(&f.shard);
+            h.endTick();
+        }
+        try testing.expectEqual(@as(u64, N + 1), h.builds);
+        for (keys) |k| try testing.expect(f.pending(k) != null);
+    }
+}
+
+/// `b` builds from the run's input; `head` is the rest of the workflow.
+fn buildsAtB(comptime head: []const u8) []const u8 {
+    return "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\"," ++ head ++ "\"b\":{\"run\":\"@actions/a\",\"input_mapping\":\"[\\\"$.input.n\\\"]\",\"transitions\":{\"success\":\"flo.Completed\"}}}}";
+}
+
+/// Starts at a build.
+const test_build_json = "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@actions/a\",\"input_mapping\":\"[\\\"$.input.n\\\"]\",\"transitions\":{\"success\":\"flo.Completed\"}}}";
+
+/// Definition `w` of `ns` read already this tick: its runs are copied before
+/// anything they read is weighed.
+fn parsedForTest(h: *WorkflowHandler, ns: NamespaceId) void {
+    var kb: [KEY_PREFIX + 8]u8 = undefined;
+    const key = writeKey(&kb, ns, "w");
+    h.closeDef(h.openDef(h.defOf(key).?, key) catch unreachable);
+}
+
+/// A tick of `passes` passes that has read its limit already.
+fn fullTick(f: *PacingFixture, passes: usize) void {
+    f.handler.reading.read.set(.started, WorkflowHandler.TICK_READ);
+    for (0..passes) |_| {
+        f.handler.advanceStartedRuns(&f.shard);
+        f.handler.checkPendingActions(&f.shard);
+        settleTest(&f.shard);
+    }
+}
+
+test "workflow inputs: one that reads more than a whole tick is built in its path's turn, however busy the others are" {
+    const N = 7;
+    const long = try paddedForTest(testing.allocator, 62_000);
+    defer testing.allocator.free(long);
+    var map: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer map.deinit();
+    try map.writer.writeAll("[0");
+    for (0..N) |i| try map.writer.print(",\\\"$.steps.s{d}.output.n\\\"", .{i});
+    try map.writer.writeAll("]");
+    const Case = enum { started, call, timer, output };
+    for (std.enums.values(Case)) |c| {
+        errdefer std.debug.print("case {t}\n", .{c});
+        var def: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer def.deinit();
+        const w = &def.writer;
+        try w.writeAll("{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\",");
+        if (c == .output) try w.print("\"output\":\"{s}\",", .{map.written()});
+        try w.writeAll("\"start\":{\"run\":\"@actions/a\",\"transitions\":{\"success\":\"s0\"}},\"steps\":{");
+        for (0..N) |i| {
+            var nb: [8]u8 = undefined;
+            const next = if (i + 1 < N) std.fmt.bufPrint(&nb, "s{d}", .{i + 1}) catch unreachable else switch (c) {
+                .started, .timer => "hold",
+                .call => "b",
+                .output => "flo.Completed",
+            };
+            try w.print("\"s{d}\":{{\"run\":\"@actions/a\",\"transitions\":{{\"success\":\"{s}\"}}}},", .{ i, next });
+        }
+        try w.writeAll("\"hold\":{\"wait_for_signal\":{\"type\":\"aa\",\"timeout_ms\":5000,\"on_timeout\":\"b\"},\"transitions\":{\"success\":\"b\"}},");
+        try w.print("\"b\":{{\"run\":\"@actions/a\",\"input_mapping\":\"{s}\",\"transitions\":{{\"success\":\"flo.Completed\"}}}}}}}}", .{map.written()});
+        var f: PacingFixture = undefined;
+        try f.init(def.written(), "w");
+        defer f.deinit();
+        const h = &f.handler;
+        const key = testKey(.default, "r");
+        createTestRun(h, key, "r", "w");
+        h.advanceWorkflow(&f.shard, key);
+        settleTest(&f.shard);
+        const last_calls: usize = if (c == .started or c == .timer) N + 1 else N;
+        for (0..last_calls) |_| {
+            completeTestActionReturning(&f.shard, f.pending(key).?, "success", long);
+            h.checkPendingActions(&f.shard);
+            settleTest(&f.shard);
+            h.endTick();
+        }
+        switch (c) {
+            .started => signalTestRun(h, key, 1, 2),
+            .timer => h.test_now_ms.? += 6_000,
+            .call, .output => completeTestActionReturning(&f.shard, f.pending(key).?, "success", long),
+        }
+        const path: WorkflowHandler.StepPath = switch (c) {
+            .started => .started,
+            .call, .output => .call,
+            .timer => .timer,
+        };
+        // It has just had a turn.
+        h.turn = path;
+        h.reading.passed = .full;
+        h.endTick();
+        const rev = h.appliedRun(key).?.rev;
+        const builds = h.builds;
+        var ticks: usize = 0;
+        while (h.builds == builds) : (ticks += 1) {
+            try testing.expect(ticks < 3);
+            try testing.expectEqual(rev, h.appliedRun(key).?.rev);
+            fullTick(&f, 4);
+            h.reading.passed = .full;
+            h.endTick();
+        }
+        // Built once, and its step logged once: whole, though put off.
+        try testing.expectEqual(builds + 1, h.builds);
+        try testing.expectEqual(rev + 1, h.appliedRun(key).?.rev);
+        if (c == .output) try testing.expectEqual(WorkflowHandler.RunStatus.completed, h.inspect(key).?.status) else try testing.expect(f.pending(key) != null);
+    }
+}
+
+test "workflow inputs: a build that would go past the limit waits for its path's turn, and a turn with nothing to take passes on" {
+    var f: PacingFixture = undefined;
+    try f.init(test_build_json, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const key = testKey(.default, "r");
+    createTestRunWithInput(h, key, "r", "w", "{\"n\":1}");
+    // Almost full, and the turn is for ended calls: there are none.
+    h.turn = .call;
+    h.reading.read.set(.timer, WorkflowHandler.TICK_READ - WorkflowHandler.TICK_READ / 3);
+    // Room for its definition and its mapping, not for its input.
+    h.reading.read.set(.started, WorkflowHandler.TICK_READ / 3 - test_build_json.len - 15);
+    h.advanceStartedRuns(&f.shard);
+    try testing.expectEqual(@as(u64, 0), h.builds);
+    try testing.expect(!h.reading.moved);
+    try testing.expect(h.moreToRead());
+    h.endTick();
+    try testing.expectEqual(WorkflowHandler.StepPath.started, h.turn.?);
+    // The log refuses it: a few ticks at once, then the loop may sleep.
+    f.shard.raft_node.writes_stopped = true;
+    createTestRunWithInput(h, testKey(.default, "r2"), "r2", "w", "{\"n\":1}");
+    for (0..5) |i| {
+        fullTick(&f, 4);
+        try testing.expectEqual(i < 2, h.moreToRead());
+        h.endTick();
+    }
+    f.shard.raft_node.writes_stopped = false;
+    for (0..2) |_| {
+        fullTick(&f, 4);
+        h.endTick();
+    }
+    try testing.expect(f.pending(key) != null);
+    try testing.expect(f.pending(testKey(.default, "r2")) != null);
+}
+
+test "workflow inputs: timers that come due as fast as one is built keep none waiting, in one namespace or two" {
+    const def = comptime buildsAtB("\"start\":{\"wait_for_signal\":{\"type\":\"go\",\"timeout_ms\":5000,\"on_timeout\":\"b\"},\"transitions\":{\"success\":\"b\"}},\"steps\":{");
+    // Twice what a pass takes, and as many more four times over: the order
+    // of two namespaces must not fall in with the passes.
+    const N = 128;
+    for ([_]usize{ 1, 4 }) |passes| for ([_]usize{ 1, 2 }) |spaces| {
+        errdefer std.debug.print("{d} passes, {d} namespaces\n", .{ passes, spaces });
+        var f: PacingFixture = undefined;
+        try f.init(def, "w");
+        defer f.deinit();
+        const h = &f.handler;
+        noQuotaForTest(h.store.?);
+        try hq.setForTest(h.store.?, TEST_NS_A, @import("../settings/machine.zig").NO_QUOTA, 0);
+        const nss = [_]NamespaceId{ .default, TEST_NS_A };
+        createTestDef(h, testKey(TEST_NS_A, "w"), "w", def);
+        registerTestActionIn(&f.shard, TEST_NS_A, "a");
+        var bufs: [5 * N][KEY_PREFIX + 8]u8 = undefined;
+        var keys: [5 * N][]const u8 = undefined;
+        for (&keys, 0..) |*k, i| {
+            var nb: [8]u8 = undefined;
+            k.* = writeKey(&bufs[i], nss[i % spaces], std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable);
+        }
+        const Due = struct {
+            fn add(fx: *PacingFixture, k: []const u8) void {
+                createTestRunWithInput(&fx.handler, k, keyName(k), "w", "{\"n\":1}");
+                testSetWait(&fx.handler, &fx.shard, k, .{ .signal = "go", .to = "b", .due = fx.handler.nowMs() });
+                settleTest(&fx.shard);
+            }
+        };
+        for (keys[0..N]) |k| Due.add(&f, k);
+        h.endTick();
+        for (keys[N..], 0..) |k, i| {
+            h.test_now_ms.? += 1;
+            fullTick(&f, passes);
+            h.endTick();
+            try testing.expectEqual(@as(u64, i + 1), h.builds);
+            Due.add(&f, k);
+            // None waits longer than there were before it. Those there
+            // first were all due at once.
+            if (i >= N) try testing.expect(f.pending(keys[i]) != null);
+            if (i == N - 1) for (keys[0..N]) |first| try testing.expect(f.pending(first) != null);
+        }
+    };
+}
+
+test "workflow inputs: a listed run whose namespace's history lane is full builds nothing until it eases" {
+    var f: PacingFixture = undefined;
+    try f.init(test_build_json, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    createTestDef(h, testKey(.default, "p"), "p", "{\"kind\":\"Workflow\",\"name\":\"p\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@actions/a\",\"transitions\":{\"success\":\"flo.Completed\"}}}");
+    const noisy = testKey(.default, "noisy");
+    createTestRun(h, noisy, "noisy", "p");
+    h.advanceWorkflow(&f.shard, noisy);
+    settleTest(&f.shard);
+    f.shard.outbox_caps.other.channel = 64;
+    signalTestRun(h, noisy, SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
+    try testing.expect(f.shard.historyWait(.default) != null);
+    const key = testKey(.default, "r");
+    createTestRunWithInput(h, key, "r", "w", "{\"n\":1}");
+    const taken = h.taken;
+    for (0..3) |_| {
+        h.advanceStartedRuns(&f.shard);
+        h.checkPendingActions(&f.shard);
+        h.endTick();
+    }
+    try testing.expectEqual(@as(u64, 0), h.builds);
+    try testing.expectEqual(taken, h.taken);
+    try testing.expect(h.held.contains(key));
+    try testing.expect(!h.to_step.contains(key));
+    f.shard.outbox_caps = .{};
+    settleTest(&f.shard);
+    for (0..2) |_| {
+        h.checkPendingActions(&f.shard);
+        h.advanceStartedRuns(&f.shard);
+        settleTest(&f.shard);
+        h.endTick();
+    }
+    try testing.expect(f.pending(key) != null);
+    try testing.expectEqual(@as(u64, 1), h.builds);
+}
+
+test "workflow inputs: while the log takes nothing a tick builds one, by listed runs and by ended calls" {
+    const def = comptime buildsAtB("\"start\":{\"run\":\"@actions/a\",\"input_mapping\":\"{}\",\"transitions\":{\"success\":\"b\"}},\"steps\":{");
+    const N = 6;
+    for ([_]WorkflowHandler.StepPath{ .started, .call }) |path| {
+        var f: PacingFixture = undefined;
+        try f.init(if (path == .started) test_build_json else def, "w");
+        defer f.deinit();
+        const h = &f.handler;
+        var bufs: [N][KEY_PREFIX + 8]u8 = undefined;
+        var keys: [N][]const u8 = undefined;
+        for (&keys, 0..) |*k, i| {
+            var nb: [8]u8 = undefined;
+            k.* = writeKey(&bufs[i], .default, std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable);
+            createTestRunWithInput(h, k.*, keyName(k.*), "w", "{\"n\":1}");
+        }
+        if (path == .call) {
+            h.advanceStartedRuns(&f.shard);
+            settleTest(&f.shard);
+            for (keys) |k| completeTestAction(&f.shard, f.pending(k).?);
+        }
+        h.endTick();
+        f.shard.raft_node.writes_stopped = true;
+        for (0..3) |i| {
+            for (0..4) |_| {
+                h.advanceStartedRuns(&f.shard);
+                h.checkPendingActions(&f.shard);
+            }
+            try testing.expectEqual(@as(u64, i + 1), h.builds);
+            h.endTick();
+        }
+        f.shard.raft_node.writes_stopped = false;
+        h.advanceStartedRuns(&f.shard);
+        h.checkPendingActions(&f.shard);
+        settleTest(&f.shard);
+        try testing.expectEqual(@as(u64, 3 + N), h.builds);
+        for (keys) |k| try testing.expect(f.pending(k) != null);
+    }
+}
+
+test "workflow inputs: once the log takes a step again, a tick builds more" {
+    var f: PacingFixture = undefined;
+    try f.init(test_build_json, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const plain = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(plain);
+    createTestDef(h, testKey(.default, "p"), "p", plain);
+    // Read already: the run that builds nothing reads nothing.
+    h.closeDef(try h.openDef(h.defOf(testKey(.default, "p")).?, testKey(.default, "p")));
+    createTestRunWithInput(h, testKey(.default, "r1"), "r1", "w", "{\"n\":1}");
+    f.shard.raft_node.writes_stopped = true;
+    h.advanceWorkflow(&f.shard, testKey(.default, "r1"));
+    try testing.expectEqual(@as(u64, 1), h.builds);
+    try testing.expect(h.reading.refused);
+    f.shard.raft_node.writes_stopped = false;
+    createTestRun(h, testKey(.default, "p1"), "p1", "p");
+    createTestRunWithInput(h, testKey(.default, "r2"), "r2", "w", "{\"n\":1}");
+    for ([_][]const u8{ "p1", "r2" }) |id| {
+        var kb: [KEY_PREFIX + 8]u8 = undefined;
+        const k = writeKey(&kb, .default, id);
+        h.advanceWorkflow(&f.shard, k);
+        settleTest(&f.shard);
+        try testing.expect(f.pending(k) != null);
+    }
+    try testing.expectEqual(@as(u64, 2), h.builds);
+}
+
+test "workflow inputs: an output that would go past the tick's limit waits for a later one, its run with it" {
+    const head = "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@actions/a\",\"transitions\":{\"success\":\"flo.Completed\"}},\"output\":";
+    const input = try paddedForTest(testing.allocator, 40_000);
+    defer testing.allocator.free(input);
+    inline for (.{ .{ "\"[\\\"$.input.n\\\"]\"}", "[1]" }, .{ "\"$.input.n\"}", "1" } }) |c| {
+        var f: PacingFixture = undefined;
+        try f.init(head ++ c[0], "w");
+        defer f.deinit();
+        const h = &f.handler;
+        const key = testKey(.default, "r");
+        createTestRunWithInput(h, key, "r", "w", input);
+        h.advanceWorkflow(&f.shard, key);
+        settleTest(&f.shard);
+        completeTestAction(&f.shard, f.pending(key).?);
+        h.endTick();
+        // Room for the mapping and not for what it reads, and the run past
+        // the limit is another path's.
+        h.turn = .timer;
+        h.reading.read.set(.started, WorkflowHandler.TICK_READ - 30_000);
+        h.checkPendingActions(&f.shard);
+        settleTest(&f.shard);
+        try testing.expectEqual(@as(u64, 0), h.builds);
+        try testing.expect(h.inspect(key).?.status != .completed);
+        try testing.expect(h.moreToRead());
+        h.endTick();
+        h.checkPendingActions(&f.shard);
+        settleTest(&f.shard);
+        try testing.expectEqual(WorkflowHandler.RunStatus.completed, h.inspect(key).?.status);
+        try testing.expectEqualStrings(c[1], h.inspect(key).?.output_owned.?);
+    }
+}
+
+test "workflow inputs: one passed over beyond the cursor's window is there in the next tick" {
+    const N = 3 * WorkflowHandler.VISITS_PER_PASS;
+    var f: PacingFixture = undefined;
+    try f.init(test_build_json, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    noQuotaForTest(h.store.?);
+    createTestDef(h, testKey(TEST_NS_A, "w"), "w", test_build_json);
+    registerTestActionIn(&f.shard, TEST_NS_A, "a");
+    for (0..N) |i| {
+        var kb: [KEY_PREFIX + 8]u8 = undefined;
+        var nb: [8]u8 = undefined;
+        const k = writeKey(&kb, .default, std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable);
+        createTestRunWithInput(h, k, keyName(k), "w", "{\"n\":1}");
+    }
+    const other = testKey(TEST_NS_A, "o");
+    createTestRunWithInput(h, other, "o", "w", "{\"n\":1}");
+    // The cursor begins right after it: every other run comes first.
+    var it = h.to_step.iterator();
+    while (it.next()) |e| if (std.mem.eql(u8, e.key_ptr.*, other)) break;
+    h.to_step_cursor = it.index;
+    // The large namespace has one built, and is behind the other from here.
+    fullTick(&f, 1);
+    h.endTick();
+    try testing.expectEqual(@as(u64, 1), h.builds);
+    // The turn is another path's until it has been passed over.
+    var ticks: usize = 0;
+    while (true) : (ticks += 1) {
+        try testing.expect(ticks < 10);
+        h.turn = .call;
+        parsedForTest(h, .default);
+        parsedForTest(h, TEST_NS_A);
+        fullTick(&f, 1);
+        const seen = h.reading.wasDropped(other);
+        h.endTick();
+        if (seen) break;
+    }
+    h.turn = .started;
+    fullTick(&f, 1);
+    try testing.expect(f.pending(other) != null);
+}
+
+test "workflow inputs: each namespace has one built before any has two, and with more than are remembered all are served" {
+    for ([_]usize{ 16, 20 }) |n| {
+        var f: PacingFixture = undefined;
+        try f.init(test_build_json, "w");
+        defer f.deinit();
+        const h = &f.handler;
+        try testing.expectEqual(@as(usize, 16), h.ns_turns.len);
+        for (0..n) |i| {
+            const ns: NamespaceId = .of(@intCast(100 + i));
+            var wb: [KEY_PREFIX + 8]u8 = undefined;
+            createTestDef(h, writeKey(&wb, ns, "w"), "w", test_build_json);
+            registerTestActionIn(&f.shard, ns, "a");
+            for ([_][]const u8{ "r0", "r1", "r2" }) |id| {
+                var kb: [KEY_PREFIX + 8]u8 = undefined;
+                createTestRunWithInput(h, writeKey(&kb, ns, id), id, "w", "{\"n\":1}");
+            }
+        }
+        for (0..3 * n) |t| {
+            fullTick(&f, 4);
+            h.endTick();
+            try testing.expectEqual(@as(u64, t + 1), h.builds);
+            if (n > 16 or t + 1 != n) continue;
+            for (0..n) |i| {
+                var built: usize = 0;
+                for ([_][]const u8{ "r0", "r1", "r2" }) |id| {
+                    var kb: [KEY_PREFIX + 8]u8 = undefined;
+                    built += @intFromBool(f.pending(writeKey(&kb, .of(@intCast(100 + i)), id)) != null);
+                }
+                try testing.expectEqual(@as(usize, 1), built);
+            }
+        }
+    }
+}
+
+test "workflow inputs: a run alone in its namespace isn't kept waiting by several small namespaces beside a large one" {
+    var f: PacingFixture = undefined;
+    try f.init(test_build_json, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const Add = struct {
+        fn run(fx: *PacingFixture, ns: NamespaceId, i: usize) void {
+            var kb: [KEY_PREFIX + 8]u8 = undefined;
+            var nb: [8]u8 = undefined;
+            const k = writeKey(&kb, ns, std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable);
+            createTestRunWithInput(&fx.handler, k, keyName(k), "w", "{\"n\":1}");
+        }
+    };
+    const SMALL = 8;
+    noQuotaForTest(h.store.?);
+    for (0..3 * WorkflowHandler.VISITS_PER_PASS) |i| Add.run(&f, .default, i);
+    for (0..SMALL + 1) |n| {
+        const ns: NamespaceId = .of(@intCast(100 + n));
+        var wb: [KEY_PREFIX + 8]u8 = undefined;
+        createTestDef(h, writeKey(&wb, ns, "w"), "w", test_build_json);
+        registerTestActionIn(&f.shard, ns, "a");
+        for (0..if (n < SMALL) 20 else 1) |i| Add.run(&f, ns, i);
+    }
+    const other = writeKey(&(struct {
+        var b: [KEY_PREFIX + 8]u8 = undefined;
+    }).b, .of(100 + SMALL), "r0");
+    // One is built every third tick, the turn being the others' between.
+    var ticks: usize = 0;
+    while (f.pending(other) == null) : (ticks += 1) {
+        try testing.expect(ticks < 90);
+        h.turn = if (ticks % 3 == 2) .started else .call;
+        for (0..SMALL + 1) |n| parsedForTest(h, .of(@intCast(100 + n)));
+        parsedForTest(h, .default);
+        fullTick(&f, 1);
+        h.endTick();
+    }
+}
+
+test "workflow inputs: a namespace that only reads definitions takes its turn after one that builds" {
+    var f: PacingFixture = undefined;
+    try f.init(test_build_json, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    registerTestActionIn(&f.shard, TEST_NS_A, "a");
+    const def = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(def);
+    const N = 6;
+    var bufs: [2][N][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [2][N][]const u8 = undefined;
+    for (0..N) |i| {
+        var nb: [8]u8 = undefined;
+        const name = std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable;
+        keys[0][i] = writeKey(&bufs[0][i], .default, name);
+        createTestRunWithInput(h, keys[0][i], name, "w", "{\"n\":1}");
+        // Each its own definition, so each is read.
+        var wb: [KEY_PREFIX + 8]u8 = undefined;
+        createTestDef(h, writeKey(&wb, TEST_NS_A, name), name, def);
+        keys[1][i] = writeKey(&bufs[1][i], TEST_NS_A, name);
+        createTestRun(h, keys[1][i], name, name);
+    }
+    // One a tick, each namespace's in turn.
+    for (0..2 * N) |t| {
+        h.turn = .started;
+        fullTick(&f, 2);
+        h.endTick();
+        var gone: [2]usize = @splat(0);
+        for (keys, &gone) |of_ns, *g| for (of_ns) |k| {
+            g.* += @intFromBool(f.pending(k) != null);
+        };
+        try testing.expectEqual(t + 1, gone[0] + gone[1]);
+        try testing.expect(@max(gone[0], gone[1]) - @min(gone[0], gone[1]) <= 1);
+    }
+}
+
+test "workflow inputs: a namespace with a small run each tick has its large one built in its turn" {
+    var f: PacingFixture = undefined;
+    try f.init(test_build_json, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    const def = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(def);
+    createTestDef(h, testKey(TEST_NS_A, "w"), "w", test_build_json);
+    createTestDef(h, testKey(TEST_NS_A, "p"), "p", def);
+    registerTestActionIn(&f.shard, TEST_NS_A, "a");
+    const input = try paddedForTest(testing.allocator, 40_000);
+    defer testing.allocator.free(input);
+    // Fewer than a tick copies to pass over, or the small one would wait too.
+    for (0..6) |i| {
+        var kb: [KEY_PREFIX + 8]u8 = undefined;
+        var nb: [8]u8 = undefined;
+        const k = writeKey(&kb, .default, std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable);
+        createTestRunWithInput(h, k, keyName(k), "w", input);
+    }
+    const large = testKey(TEST_NS_A, "large");
+    for (0..6) |t| {
+        // The small one was stepped last before the large one comes.
+        if (t == 2) createTestRunWithInput(h, large, "large", "w", input);
+        if (t == 1) h.turn = .call;
+        var kb: [KEY_PREFIX + 8]u8 = undefined;
+        var nb: [8]u8 = undefined;
+        const small = writeKey(&kb, TEST_NS_A, std.fmt.bufPrint(&nb, "s{d}", .{t}) catch unreachable);
+        if (t > 0) createTestRun(h, small, keyName(small), "p");
+        // Room for the definitions and the small run, not for a large one.
+        h.reading.read.set(.timer, WorkflowHandler.TICK_READ - 5_000);
+        h.advanceStartedRuns(&f.shard);
+        settleTest(&f.shard);
+        h.endTick();
+        if (t > 0) try testing.expect(f.pending(small) != null);
+        // One large one a tick, but in the tick whose turn was another path's.
+        try testing.expectEqual(@as(u64, if (t == 0) 1 else t), h.builds);
+    }
+    try testing.expect(f.pending(large) != null);
+}
+
+test "workflow inputs: a listed child whose end is held for its parent takes its namespace's turn each time it is read" {
+    var f: PacingFixture = undefined;
+    try f.init(test_build_json, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    // Its one step fails at once, and that ends it.
+    createTestDef(h, testKey(TEST_NS_A, "k"), "k", "{\"kind\":\"Workflow\",\"name\":\"k\",\"version\":\"1.0.0\",\"start\":{\"run\":\"@actions/" ++ @as([600]u8, @splat('x')) ++ "\",\"transitions\":{\"success\":\"flo.Completed\",\"execution_failure\":\"flo.Failed\"}}}");
+    const kid = testKey(TEST_NS_A, "kid");
+    createTestRun(h, kid, "kid", "k");
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var ks = contract_view.KeySet.init(arena.allocator());
+        var view = contract_view.View.init(&f.shard.defaultPartition().store, arena.allocator(), &ks);
+        view.strict = false;
+        var kb: [64]u8 = undefined;
+        const k = try contract_view.idKey(&kb, TEST_NS_A, "kid");
+        try view.put(children_mod.Parents, k, .{ .v = .{ .parent_slot = 0, .parent_run = "par", .parent_workflow = "par-wf", .workflow = "k", .version = "", .input = "", .state = .started, .pace_tokens = pacing.CAP, .pace_paced_ms = 0, .pace_unpaced_ms = 0, .pace_in_stretch = false } });
+        try view.commit();
+    }
+    // The parent's outbox at its cap: a call of the child's namespace in it.
+    registerTestActionIn(&f.shard, TEST_NS_A, "a");
+    createTestDef(h, testKey(TEST_NS_A, "w"), "w", test_build_json);
+    const caller = testKey(TEST_NS_A, "caller");
+    createTestRun(h, caller, "caller", "w");
+    h.advanceWorkflow(&f.shard, caller);
+    settleTest(&f.shard);
+    f.shard.outbox_caps = .{ .other = .{ .shard = 1 << 30, .channel = 1 } };
+    try testing.expect(f.shard.sendWait(0, .main, TEST_NS_A) != null);
+    for (0..3) |_| {
+        const before = f.shard.raft_node.log.lastIndex();
+        const turn = h.lastTurn(TEST_NS_A);
+        fullTick(&f, 1);
+        h.endTick();
+        try testing.expectEqual(before, f.shard.raft_node.log.lastIndex());
+        try testing.expect(h.to_step.contains(kid));
+        try testing.expect(h.lastTurn(TEST_NS_A) > turn);
+    }
+}
+
+test "workflow inputs: a tick copies few runs to pass them over, and none twice" {
+    const N = 100;
+    for ([_]usize{ 16, 40_000 }) |size| {
+        var f: PacingFixture = undefined;
+        try f.init(test_build_json, "w");
+        defer f.deinit();
+        const h = &f.handler;
+        const input = try paddedForTest(testing.allocator, size);
+        defer testing.allocator.free(input);
+        const n: usize = if (size < 100) 10 else N;
+        for (0..n) |i| {
+            var kb: [KEY_PREFIX + 8]u8 = undefined;
+            var nb: [8]u8 = undefined;
+            const k = writeKey(&kb, .default, std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable);
+            createTestRunWithInput(h, k, keyName(k), "w", input);
+        }
+        const taken = h.taken;
+        h.turn = .call;
+        parsedForTest(h, .default);
+        fullTick(&f, 4);
+        try testing.expectEqual(@as(u64, 0), h.builds);
+        try testing.expectEqual(taken + @min(n, WorkflowHandler.DROPPED_BYTES / size + 1), h.taken);
+        try testing.expectEqual(@as(u32, @intCast(n)), h.to_step.count());
+    }
+}
+
+test "workflow inputs: an output that can't be built ends its run failed, saying why" {
+    for ([_][2][]const u8{
+        .{ "[\\\"$.steps.start.output\\\"]", "the run's output: what a path reads isn't JSON: $.steps.start.output" },
+        .{ "$.steps.start.output.v", "the run's output: what a path reads isn't JSON: $.steps.start.output.v" },
+        // From a definition made before these were refused.
+        .{ "$.steps.start.foo", "the run's output: a string that starts with \\\"$.\\\" is read as a path, and no run has this one: $.steps.start.foo" },
+        .{ "{$.input", "the run's output: the mapping isn't JSON" },
+    }) |c| {
+        var t: BigStepTest = .{};
+        const def = try std.fmt.allocPrint(testing.allocator, "{{\"kind\":\"Workflow\",\"name\":\"big-wf\",\"version\":\"1.0.0\",\"output\":\"{s}\",\"start\":{{\"run\":\"@actions/step-a\",\"transitions\":{{\"success\":\"flo.Completed\"}}}}}}", .{c[0]});
+        defer testing.allocator.free(def);
+        try t.init(def, "{}");
+        defer t.deinit();
+        t.pass();
+        try t.complete("plain text");
+        try t.expectStatus(.failed);
+        const items = t.handler.inspect(BigStepTest.KEY).?.history.items;
+        var want: [256]u8 = undefined;
+        const n = std.mem.replace(u8, c[1], "\\\"", "\"", &want);
+        try testing.expectEqualStrings(want[0 .. c[1].len - n], items[items.len - 1].detail_owned);
+    }
+}
+
+fn createTestDefs(f: *PacingFixture, def: []const u8, n: usize, bufs: [][KEY_PREFIX + 8]u8, keys: [][]const u8) void {
+    for (0..n) |i| {
+        var nb: [8]u8 = undefined;
+        keys[i] = writeKey(&bufs[i], .default, std.fmt.bufPrint(&nb, "w{d}", .{i}) catch unreachable);
+        createTestDef(&f.handler, keys[i], "w", def);
+    }
+}
+
+test "workflow definitions: with more runs than a pass collects, the next begins with the first one passed over" {
+    const N = WorkflowHandler.STEPS_PER_PASS + 6;
+    var f: PacingFixture = undefined;
+    const def = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(def);
+    try f.init(def, "w0");
+    defer f.deinit();
+    const h = &f.handler;
+    var bufs: [N][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [N][]const u8 = undefined;
+    createTestDefs(&f, def, N, &bufs, &keys);
+    for (keys) |k| createTestRun(h, k, keyName(k), keyName(k));
+    for ([_]WorkflowHandler.StepPath{ .started, .call }) |path| {
+        if (path == .call) {
+            while (h.to_step.count() > 0) {
+                h.advanceStartedRuns(&f.shard);
+                settleTest(&f.shard);
+                h.endTick();
+            }
+            for (keys) |k| completeTestAction(&f.shard, f.pending(k).?);
+        }
+        h.to_step_cursor = 0;
+        h.call_dirty_cursor = 0;
+        const index = if (path == .started) &h.to_step else &h.call_dirty;
+        try testing.expectEqual(@as(u32, N), index.count());
+        // The places of a map stay put while its keys only leave it.
+        var order: [4][]const u8 = undefined;
+        var it = index.keyIterator();
+        for (&order) |*o| {
+            const k = it.next().?.*;
+            for (keys) |key| if (std.mem.eql(u8, key, k)) {
+                o.* = key;
+            };
+        }
+        for (order) |k| {
+            // Full already: a tick takes one.
+            h.reading.read.set(.timer, WorkflowHandler.TICK_READ);
+            if (path == .started) h.advanceStartedRuns(&f.shard) else h.checkPendingActions(&f.shard);
+            try testing.expect(h.steppingAt(&f.shard, k) != null);
+            settleTest(&f.shard);
+            h.endTick();
+        }
+    }
+}
+
+test "workflow definitions: the parses kept are of a bounded length of text, the oldest closed one going first, and never one that is open" {
+    var f: PacingFixture = undefined;
+    const def = try testCallDef(testing.allocator, "a", 60_000);
+    defer testing.allocator.free(def);
+    try f.init(def, "w0");
+    defer f.deinit();
+    const h = &f.handler;
+    const fit = WorkflowHandler.PARSED_KEPT / def.len;
+    var bufs: [8][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [8][]const u8 = undefined;
+    createTestDefs(&f, def, fit + 3, &bufs, &keys);
+    const first = try h.openDef(h.defOf(keys[0]).?, keys[0]);
+    for (keys[1 .. fit + 2], 1..) |k, i| {
+        h.closeDef(try h.openDef(h.defOf(k).?, k));
+        try testing.expectEqual(@min(i + 1, fit), h.parsed.items.len);
+        // Open, it outlives them all, and a tick's end.
+        try testing.expectEqual(first, @as(*const WorkflowHandler.ParsedDef, h.parsed.items[0]));
+    }
+    h.endTick();
+    try testing.expectEqual(@as(usize, 1), h.parsed.items.len);
+    try testing.expectEqualStrings("w", first.def.name);
+    h.closeDef(first);
+
+    // Full of others' parses, 64 runs of one more definition share one.
+    for (keys[0..fit]) |k| h.closeDef(try h.openDef(h.defOf(k).?, k));
+    h.endTick();
+    for (keys[0..fit]) |k| h.closeDef(try h.openDef(h.defOf(k).?, k));
+    const name = keyName(keys[fit + 2]);
+    for (0..64) |i| {
+        var nb: [8]u8 = undefined;
+        var kb: [KEY_PREFIX + 8]u8 = undefined;
+        const id = std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable;
+        createTestRun(h, writeKey(&kb, .default, id), id, name);
+    }
+    const parses = h.def_parses;
+    const taken = h.taken;
+    h.advanceStartedRuns(&f.shard);
+    try testing.expectEqual(taken + 64, h.taken);
+    try testing.expectEqual(parses + 1, h.def_parses);
+}
+
+test "workflow definitions: new runs of long definitions that keep coming hold up no ended call and no timer" {
+    const DEF =
+        \\{{"kind":"Workflow","name":"w","version":"1.0.0","description":"{s}",
+        \\"start":{{"run":"@actions/a","transitions":{{"success":"hold"}}}},
+        \\"steps":{{"hold":{{"wait_for_signal":{{"type":"go","timeout_ms":5000,"on_timeout":"flo.Completed"}},"transitions":{{"success":"flo.Completed"}}}}}}}}
+    ;
+    const text: [60_000]u8 = @splat('x');
+    const def = try std.fmt.allocPrint(testing.allocator, DEF, .{text});
+    defer testing.allocator.free(def);
+    var f: PacingFixture = undefined;
+    try f.init(def, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    var bufs: [16][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [16][]const u8 = undefined;
+    createTestDefs(&f, def, 16, &bufs, &keys);
+    // Three timers due and three calls ended, each of its own definition.
+    for (keys[10..16], 10..) |k, i| {
+        createTestRun(h, k, keyName(k), keyName(k));
+        h.advanceWorkflow(&f.shard, k);
+        settleTest(&f.shard);
+        if (i < 13) {
+            completeTestAction(&f.shard, f.pending(k).?);
+            h.checkPendingActions(&f.shard);
+            settleTest(&f.shard);
+            try testing.expectEqual(runs_machine.Wait.signal, h.appliedRun(k).?.wait);
+        }
+        h.endTick();
+    }
+    h.test_now_ms.? += 6_000;
+    for (keys[13..16]) |k| completeTestAction(&f.shard, f.pending(k).?);
+    var id: usize = 0;
+    // The ticks that left new runs waiting: every one.
+    var pressed: usize = 0;
+    for (0..4) |_| {
+        for (keys[0..10]) |k| {
+            var nb: [8]u8 = undefined;
+            var kb: [KEY_PREFIX + 8]u8 = undefined;
+            const name = std.fmt.bufPrint(&nb, "n{d}", .{id}) catch unreachable;
+            id += 1;
+            createTestRun(h, writeKey(&kb, .default, name), name, keyName(k));
+        }
+        h.advanceStartedRuns(&f.shard);
+        h.checkPendingActions(&f.shard);
+        settleTest(&f.shard);
+        if (h.reading.passed.contains(.started)) pressed += 1;
+        h.endTick();
+    }
+    for (keys[10..13]) |k| try testing.expectEqual(WorkflowHandler.RunStatus.completed, h.inspect(k).?.status);
+    for (keys[13..16]) |k| try testing.expectEqual(runs_machine.Wait.signal, h.appliedRun(k).?.wait);
+    try testing.expect(pressed == 4);
+}
+
+test "workflow definitions: a walk of more definitions than a chunk takes goes on from its place" {
+    const N = 150;
+    const def =
+        \\{"kind":"Workflow","name":"w","version":"1.0.0","schedule":{"interval":3600000},
+        \\"start":{"run":"@actions/a","transitions":{"success":"flo.Completed"}}}
+    ;
+    var f: PacingFixture = undefined;
+    try f.init(def, "w0");
+    defer f.deinit();
+    const h = &f.handler;
+    var bufs: [N][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [N][]const u8 = undefined;
+    createTestDefs(&f, def, N, &bufs, &keys);
+    h.dropStartedRuns(&f.shard);
+    var ticks: usize = 0;
+    while (!h.caches_built and ticks < 20) : (ticks += 1) h.leadCaches(f.shard.raft_node.current_term);
+    try testing.expect(h.caches_built);
+    try testing.expect(ticks > 1);
+    try testing.expectEqual(@as(usize, N), h.schedules.count());
+}
+
+test "workflow definitions: a run put off by its pace lets the runs passed over go on" {
+    var f: PacingFixture = undefined;
+    try f.init(test_loop_json, "loop");
+    defer f.deinit();
+    const h = &f.handler;
+    const key = testKey(.default, "r");
+    createTestRun(h, key, "r", "loop");
+    h.advanceWorkflow(&f.shard, key);
+    settleTest(&f.shard);
+    for (0..100) |_| {
+        h.endTick();
+        if (!f.lap(key)) break;
+    } else return error.NeverPaced;
+    try testing.expect(h.paced_runs.contains(key));
+    try testing.expect(h.reading.moved);
+}
+
+test "workflow definitions: ended calls held for their namespace's history take no turn of a tick that has read its limit" {
+    var f: PacingFixture = undefined;
+    const def = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(def);
+    try f.init(def, "w");
+    defer f.deinit();
+    const h = &f.handler;
+    createTestDef(h, testKey(TEST_NS_A, "w"), "w", def);
+    registerTestActionIn(&f.shard, TEST_NS_A, "a");
+    const N = 8;
+    var bufs: [N][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [N + 1][]const u8 = undefined;
+    for (0..N) |i| {
+        var nb: [8]u8 = undefined;
+        const name = std.fmt.bufPrint(&nb, "r{d}", .{i}) catch unreachable;
+        keys[i] = writeKey(&bufs[i], .default, name);
+        createTestRun(h, keys[i], name, "w");
+    }
+    const quiet = testKey(TEST_NS_A, "quiet");
+    keys[N] = quiet;
+    createTestRun(h, quiet, "quiet", "w");
+    createTestRun(h, testKey(.default, "noisy"), "noisy", "w");
+    h.advanceStartedRuns(&f.shard);
+    settleTest(&f.shard);
+    for (keys) |k| completeTestActionIn(&f.shard, keyNamespace(k), f.pending(k).?, "success", "");
+    f.shard.outbox_caps.other.channel = 64;
+    signalTestRun(h, testKey(.default, "noisy"), SIGNALS_PAST_CHUNK, runs_machine.MAX_SIGNAL_TYPE);
+    try testing.expect(f.shard.historyWait(.default) != null);
+    try testing.expect(f.shard.historyWait(TEST_NS_A) == null);
+    h.endTick();
+    h.reading.read.set(.timer, WorkflowHandler.TICK_READ);
+    h.checkPendingActions(&f.shard);
+    try testing.expect(h.steppingAt(&f.shard, quiet) != null);
+    try testing.expectEqual(@as(usize, N), h.held.count());
+    try testing.expectEqual(@as(usize, 0), h.reading.passed.count());
+    // A hold alone takes its run out of the index: that is getting on.
+    h.reading.moved = false;
+    h.indexKey(&h.call_dirty, keys[0]);
+    h.checkPendingActions(&f.shard);
+    try testing.expect(h.reading.moved);
+}
+
+test "workflow definitions: timers passed over while the log takes nothing wait a second, as the one it refused does" {
+    const N = 4;
+    var f: PacingFixture = undefined;
+    const def = try testCallDef(testing.allocator, "a", 0);
+    defer testing.allocator.free(def);
+    try f.init(def, "w0");
+    defer f.deinit();
+    const h = &f.handler;
+    var bufs: [N][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [N][]const u8 = undefined;
+    createTestDefs(&f, def, N, &bufs, &keys);
+    const now = h.nowMs();
+    for (keys) |k| {
+        createTestRun(h, k, keyName(k), keyName(k));
+        testSetWait(h, &f.shard, k, .{ .signal = "go", .due = now - 1 });
+    }
+    h.endTick();
+    for ([_]bool{ true, false }) |stopped| {
+        const at = if (stopped) now else now + WorkflowHandler.UNLOGGED_RECHECK_MS + 5;
+        f.shard.raft_node.writes_stopped = stopped;
+        h.reading.read.set(.started, WorkflowHandler.TICK_READ);
+        h.checkPendingActionsAt(&f.shard, at);
+        try testing.expectEqual(@as(usize, if (stopped) N else N - 1), h.timers.count());
+        // Once the log takes one the others are due at once, the first of
+        // them where it was.
+        try testing.expectEqual(now + WorkflowHandler.UNLOGGED_RECHECK_MS, h.timers.peek().?.at_ms);
+        var latest: i64 = 0;
+        for (h.timers.items) |t| latest = @max(latest, t.at_ms);
+        try testing.expectEqual(if (stopped) now + WorkflowHandler.UNLOGGED_RECHECK_MS else at, latest);
+        // Each is served by when it was first due all the same.
+        for (h.timers.items) |t| try testing.expectEqual(now - 1, t.first_ms.?);
+        h.endTick();
+    }
+}
+
+test "workflow definitions: a new leader's walk over more than a tick reads takes several ticks, and finishes" {
+    const DEF =
+        \\{{"kind":"Workflow","name":"w","version":"1.0.0","description":"{s}","schedule":{{"interval":3600000}},
+        \\"start":{{"run":"@actions/a","transitions":{{"success":"flo.Completed"}}}}}}
+    ;
+    const text: [60_000]u8 = @splat('x');
+    const def = try std.fmt.allocPrint(testing.allocator, DEF, .{text});
+    defer testing.allocator.free(def);
+    var f: PacingFixture = undefined;
+    try f.init(def, "w0");
+    defer f.deinit();
+    const h = &f.handler;
+    var bufs: [16][KEY_PREFIX + 8]u8 = undefined;
+    var keys: [16][]const u8 = undefined;
+    createTestDefs(&f, def, 16, &bufs, &keys);
+    h.dropStartedRuns(&f.shard);
+    var ticks: usize = 0;
+    while (!h.caches_built) : (ticks += 1) {
+        const built = h.schedules.count();
+        h.leadCaches(f.shard.raft_node.current_term);
+        try testing.expect(h.schedules.count() - built <= WorkflowHandler.TICK_READ / def.len + 1);
+        try testing.expect(h.caches_built or h.schedules.count() > built);
+    }
+    try testing.expect(ticks > 1);
+    try testing.expectEqual(@as(usize, 16), h.schedules.count());
+}
 
 test "workflow pacing: a run's 17th lap inside a second waits for its token, through apply, and nothing is logged while it waits" {
     var f: PacingFixture = undefined;

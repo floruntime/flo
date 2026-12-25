@@ -9093,6 +9093,8 @@ pub const Shard = struct {
     /// The leader's stepping duty: first steps of runs whose start has
     /// applied, and runs whose action or child finished.
     pub fn runStepping(self: *Shard) void {
+        // However it returns: a tick that steps nothing ends too.
+        defer self.workflow_handler.endTick();
         if (self.heldIfHalted(.workflow_steps, self.workflow_handler.hasDutyWork())) {
             // Nothing will step while halted: the loop needn't poll again
             // at once for it.
@@ -9127,6 +9129,8 @@ pub const Shard = struct {
                 break;
             }
         }
+        // Runs wait only for the next tick to read their definitions.
+        if (self.workflow_handler.moreToRead()) self.more_work = true;
         // Its timers are armed as the walk reaches each run.
         if (self.workflow_handler.walking()) self.more_work = true;
         // What the tick proposed goes to the followers now, not at the
@@ -24599,8 +24603,39 @@ test "Shard: a run whose leader stepped down before its first step takes it when
     try std.testing.expect(!shard.workflow_handler.to_step.contains(key));
     shard.workflow_handler.leadCaches(r.current_term);
     shard.runStepping();
+    // What the tick parsed for its runs went with it.
+    try std.testing.expectEqual(@as(usize, 0), shard.workflow_handler.parsed.items.len);
+    try std.testing.expect(shard.workflow_handler.def_parses > 0);
     try std.testing.expectEqual(WorkflowHandler.RunStatus.waiting, shard.workflow_handler.inspect(key).?.status);
     try std.testing.expect(!shard.workflow_handler.to_step.contains(key));
+
+    // Runs passed over for what the tick had read: the next one follows at
+    // once, though no pass had more to apply. Its count starts again, on a
+    // tick that steps nothing too.
+    const reading = &shard.workflow_handler.reading;
+    reading.passed.insert(.call);
+    reading.moved = true;
+    shard.runStepping();
+    try std.testing.expect(shard.more_work);
+    try std.testing.expect(!shard.workflow_handler.moreToRead());
+    shard.runStepping();
+    try std.testing.expect(!shard.more_work);
+    shard.workflow_handler.caches_built = false;
+    reading.read.set(.started, 1);
+    shard.runStepping();
+    try std.testing.expectEqual(@as(usize, 0), reading.read.get(.started));
+
+    // The step a tick logs can't be applied here, and the shard stops
+    // leading within it: the runs that tick passed over keep no loop awake,
+    // as no later tick would clear them.
+    shard.workflow_handler.caches_built = true;
+    try ParkTest.send(&shard, conn, .workflow_start, 3, "wf", "");
+    reading.passed.insert(.call);
+    test_no_memory_at = r.log.lastIndex() + 1;
+    defer test_no_memory_at = 0;
+    shard.runStepping();
+    try std.testing.expect(shard.offline != null);
+    try std.testing.expect(!shard.more_work);
 }
 
 test "Shard: a new leader asks no held call again before it has applied an earlier leader's cancel of its run" {
