@@ -123,6 +123,9 @@ pub const RuntimeConfig = struct {
     cluster_failover_timeout_ms: u32 = 1500,
     /// Where the admin socket listens; null for admin.sock in the data dir.
     admin_socket: ?[]const u8 = null,
+    /// `server start --dev`: a node for one person on one machine, which
+    /// needs no key and so no admin socket.
+    dev: bool = false,
     /// The key the operator set for the first admin. Not this node's to
     /// keep: wiped once the first admin exists, or can't be made here.
     admin_seed: ?*@import("../access/key_text.zig").Held = null,
@@ -913,6 +916,7 @@ pub const Runtime = struct {
         };
         node_health.data_dir_tightened.store(self.data_dir_tightened.made, .monotonic);
         node_health.data_dir_left_open.store(self.data_dir_tightened.failed, .monotonic);
+        node_health.dev = self.config.dev;
         self.health = node_health;
         try self.startHttp(bind_ip);
         if (self.on_listening) |l| l.f(l.ctx, self.ports());
@@ -1246,27 +1250,20 @@ pub const Runtime = struct {
         log.debug("Runtime.start: all components started, node is ready", .{});
     }
 
-    /// Bind and check the admin socket: its fd, or null when the node
-    /// starts without one. It starts without one rather than not at all
-    /// when the path can't hold one safely: the socket serves only admin
-    /// commands, and the warning says how to place it. One whose path
-    /// another server answers on, or someone else's file holds, is
-    /// refused: `[admin] socket` names it outside the data dir's lock, so
-    /// two nodes could be configured onto one path.
+    /// Bind and check the admin socket: its fd, or null when a node on
+    /// `--dev` starts without one. Any other doesn't start: only over that
+    /// socket can a key be made, revoked or denied. One whose path another
+    /// server answers on, or someone else's file holds, is always refused:
+    /// `[admin] socket` names it outside the data dir's lock, so two nodes
+    /// could be configured onto one path.
     fn listenAdmin(self: *Runtime, data_dir: []const u8) !?i32 {
-        const configured = if (self.config.admin_socket) |c| stdx.fs.expandTilde(self.allocator, c) catch {
-            log.warn("admin socket: cannot expand [admin] socket \"{s}\"; starting without one, so admin commands (flo cluster repair skip) can't reach this node", .{c});
-            return null;
-        } else null;
+        const configured = if (self.config.admin_socket) |c| stdx.fs.expandTilde(self.allocator, c) catch
+            return self.noAdminSocket("cannot expand [admin] socket \"{s}\"", .{c}) else null;
         defer if (configured) |c| self.allocator.free(c);
-        const path = adminSocketPath(&self.admin_path_buf, data_dir, configured) catch {
-            log.warn("admin socket: the path is too long; starting without one, so admin commands (flo cluster repair skip) can't reach this node. Set [admin] socket to a shorter path", .{});
-            return null;
-        };
-        if (path.len > stdx.net.UNIX_PATH_MAX) {
-            log.warn("admin socket: {s} is {d} bytes, past the {d} a Unix socket path may hold; starting without one, so admin commands (flo cluster repair skip) can't reach this node. Set [admin] socket to a shorter path", .{ path, path.len, stdx.net.UNIX_PATH_MAX });
-            return null;
-        }
+        const len = if (configured) |c| c.len else data_dir.len + 1 + ADMIN_SOCKET_FILENAME.len;
+        if (len > stdx.net.UNIX_PATH_MAX)
+            return self.noAdminSocket("its path is {d} bytes, past the {d} a Unix socket path may hold ({s})", .{ len, stdx.net.UNIX_PATH_MAX, configured orelse data_dir });
+        const path = try adminSocketPath(&self.admin_path_buf, data_dir, configured);
         const l = stdx.net.unixListen(path) catch |err| switch (err) {
             error.PathInUse => {
                 log.err("admin socket: a server already answers on {s}; give each node its own [admin] socket, or leave it unset for admin.sock in the data directory", .{path});
@@ -1276,16 +1273,10 @@ pub const Runtime = struct {
                 log.err("admin socket: {s} is held by a file that isn't this user's socket; remove it, or set [admin] socket to a path only this user can write", .{path});
                 return error.AdminSocketInUse;
             },
-            error.UnsafeDirectory => {
-                log.warn("admin socket: the directory of {s} can be written by other users and isn't sticky; starting without one, so admin commands (flo cluster repair skip) can't reach this node. Set [admin] socket in a directory only this user can write", .{path});
-                return null;
-            },
+            error.UnsafeDirectory => return self.noAdminSocket("the directory of {s} can be written by other users and isn't sticky", .{path}),
             // A failed chmod leaves no socket: `unixListen` unlinks the
             // path and closes it before returning, and it never listened.
-            else => {
-                log.warn("admin socket: cannot listen at {s}: {s}; starting without one, so admin commands (flo cluster repair skip) can't reach this node", .{ path, @errorName(err) });
-                return null;
-            },
+            else => return self.noAdminSocket("cannot listen at {s}: {s}", .{ path, @errorName(err) }),
         };
         const seen = if (builtin.is_test) self.test_admin_file orelse l.file else l.file;
         if (adminSocketUnsafe(seen, std.c.geteuid())) |why| {
@@ -1297,6 +1288,16 @@ pub const Runtime = struct {
         self.admin_file = l.file;
         self.admin_path_len = path.len;
         return l.fd;
+    }
+
+    fn noAdminSocket(self: *const Runtime, comptime why: []const u8, args: anytype) error{NoAdminSocket}!?i32 {
+        const way = std.fmt.comptimePrint("Set [admin] socket to a full path of at most {d} bytes, in a directory only this user can write", .{stdx.net.UNIX_PATH_MAX});
+        if (self.config.dev) {
+            log.warn("admin socket: " ++ why ++ "; starting without one, so admin commands (flo auth, flo cluster repair skip) can't reach this node. " ++ way, args);
+            return null;
+        }
+        log.err("admin socket: " ++ why ++ ", so the server won't start: without that socket no key can be made or revoked. " ++ way, args);
+        return error.NoAdminSocket;
     }
 
     /// Remove the admin socket's path, if it is still the one this node bound.
@@ -1806,6 +1807,7 @@ test "Runtime: init and deinit" {
     var runtime = try Runtime.init(std.testing.allocator, .{
         .num_shards = 2,
         .listen_port = 0,
+        .dev = true,
     });
     defer runtime.deinit();
 
@@ -1824,6 +1826,7 @@ test "Runtime: boot 2 shards and shutdown" {
     var runtime = try Runtime.init(std.testing.allocator, .{
         .num_shards = 2,
         .listen_port = 0, // ephemeral port
+        .dev = true,
         .data_dir = data_dir,
         .request_receive_timeout_ms = 2_500,
     });
@@ -1876,7 +1879,7 @@ test "Runtime: a first start leaves the first admin's key in the data directory,
     defer std.testing.allocator.free(data_dir);
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&pb, "{s}/{s}", .{ data_dir, mint_mod.FILENAME });
-    const config: RuntimeConfig = .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .metrics_enabled = false, .dashboard_enabled = false };
+    const config: RuntimeConfig = .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .dev = true, .metrics_enabled = false, .dashboard_enabled = false };
 
     try writeFormatFile(data_dir);
     try stdx.fs.createOwnerNoReplace(path, "dev\n");
@@ -2002,6 +2005,7 @@ test "Runtime: a shard that cannot boot fails the start with its own error, and 
     var runtime = try Runtime.init(std.testing.allocator, .{
         .num_shards = 4,
         .listen_port = 0,
+        .dev = true,
         .data_dir = data_dir,
         .metrics_enabled = false,
         .dashboard_enabled = false,
@@ -2037,7 +2041,7 @@ test "Runtime: each shard says it is done replaying as soon as it is, not when e
     defer std.testing.allocator.free(data_dir);
     for (0..2) |i| try writeShardLog(data_dir, @intCast(i), 2, 100);
 
-    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .metrics_enabled = false, .dashboard_enabled = false });
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .dev = true, .metrics_enabled = false, .dashboard_enabled = false });
     defer runtime.deinit();
     var health = try NodeHealth.init(std.testing.allocator, 1, 2);
     defer health.deinit(std.testing.allocator);
@@ -2088,7 +2092,7 @@ test "Runtime: a shard that cannot boot stops the others' replays before they fi
         stdx.fs.closeFile(f);
     }
 
-    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 4, .listen_port = 0, .data_dir = data_dir, .metrics_enabled = false, .dashboard_enabled = false });
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 4, .listen_port = 0, .data_dir = data_dir, .dev = true, .metrics_enabled = false, .dashboard_enabled = false });
     defer runtime.deinit();
     try std.testing.expectError(error.NotDir, runtime.start());
     // However many ran at once, one of the others never reached its last
@@ -2254,7 +2258,7 @@ test "Runtime: a cluster start that fails after the bulk thread began stops it b
         stdx.fs.deleteFileAbsolute(path) catch {};
     }
 
-    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .cluster_enabled = true, .cluster_node_id = 1, .cluster_secret = "flo-secret-" ++ stdx.repeat("8", 64), .admin_socket = path });
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dev = true, .dashboard_enabled = false, .metrics_enabled = false, .cluster_enabled = true, .cluster_node_id = 1, .cluster_secret = "flo-secret-" ++ stdx.repeat("8", 64), .admin_socket = path });
     defer runtime.deinit();
     try std.testing.expectError(error.AdminSocketInUse, runtime.start());
     // The start's own cleanup took the bulk thread down, before the shards
@@ -2297,7 +2301,7 @@ test "Runtime: a data directory another user owns or may enter refuses the start
     defer tmp.cleanup();
     const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
     defer std.testing.allocator.free(dir);
-    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false });
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dev = true, .dashboard_enabled = false, .metrics_enabled = false });
     defer runtime.deinit();
     // As a file system that ignored the chmod would leave it.
     runtime.test_data_dir = .{ .dev = 0, .ino = 0, .mode = 0o040755, .uid = std.c.geteuid(), .ctime_ns = 0 };
@@ -2314,7 +2318,7 @@ test "Runtime: a server whose user others could pass for refuses the start, make
     const key_text = @import("../access/key_text.zig");
     var seed: key_text.Held = .{ .set = true };
     try key_text.generate(&seed.text);
-    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .admin_seed = &seed });
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dev = true, .dashboard_enabled = false, .metrics_enabled = false, .admin_seed = &seed });
     defer runtime.deinit();
     for ([_]stdx.net.UidShared{ .unknown, .shared }) |shared| {
         runtime.test_uid_shared = shared;
@@ -2339,6 +2343,40 @@ fn openSockets() std.StaticBitSet(1024) {
     return set;
 }
 
+test "Runtime: a node that can't have its admin socket doesn't start, whatever keeps it from one, and does on --dev" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+    var shared_buf: [64]u8 = undefined;
+    const shared = try std.fmt.bufPrintSentinel(&shared_buf, "/tmp/flo-shared-admin-{d}", .{std.c.getpid()}, 0);
+    try stdx.fs.makePath(shared);
+    defer _ = std.c.rmdir(shared);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(shared, 0o777));
+    var in_shared_buf: [80]u8 = undefined;
+    const in_shared = try std.fmt.bufPrint(&in_shared_buf, "{s}/admin.sock", .{shared});
+
+    for ([_][]const u8{
+        // A test is refused the home directory, as a user without one is.
+        "~/admin.sock",
+        "/tmp/" ++ stdx.repeat("a", stdx.net.UNIX_PATH_MAX) ++ ".sock",
+        "/" ++ stdx.repeat("a", 2 * std.fs.max_path_bytes),
+        in_shared,
+        "/tmp/flo-no-such-directory/admin.sock",
+    }) |path| for ([_]bool{ false, true }) |dev| {
+        errdefer std.debug.print("{s}, dev {}\n", .{ path[0..@min(path.len, 80)], dev });
+        var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dev = dev, .dashboard_enabled = false, .metrics_enabled = false, .admin_socket = path });
+        defer runtime.deinit();
+        if (dev) {
+            try runtime.start();
+            runtime.stop();
+        } else {
+            try std.testing.expectError(error.NoAdminSocket, runtime.start());
+            try std.testing.expect(runtime.shards == null);
+        }
+    };
+}
+
 test "Runtime: a node whose admin socket other users could open refuses to start and leaves no socket or descriptor behind" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2350,7 +2388,7 @@ test "Runtime: a node whose admin socket other users could open refuses to start
     defer stdx.fs.deleteFileAbsolute(path) catch {};
 
     const before = openSockets();
-    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .admin_socket = path });
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dev = true, .dashboard_enabled = false, .metrics_enabled = false, .admin_socket = path });
     var live = true;
     defer if (live) runtime.deinit();
     // As a file system that ignored the server's chmod would leave it.
@@ -2384,7 +2422,7 @@ test "Runtime: a cluster member's shutdown writes nothing to its metrics after f
     const dir_b = try stdx.fs.dirRealpathAlloc(tmp_b.dir, std.testing.allocator, ".");
     defer std.testing.allocator.free(dir_b);
 
-    var a = try Runtime.init(gpa, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir_a, .dashboard_enabled = false, .cluster_enabled = true, .cluster_node_id = 1, .cluster_secret = secret });
+    var a = try Runtime.init(gpa, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir_a, .dev = true, .dashboard_enabled = false, .cluster_enabled = true, .cluster_node_id = 1, .cluster_secret = secret });
     var a_up = false;
     defer if (a_up) a.deinit();
     try a.start();
@@ -2393,7 +2431,7 @@ test "Runtime: a cluster member's shutdown writes nothing to its metrics after f
 
     var seed_buf: [32]u8 = undefined;
     const seed = try std.fmt.bufPrint(&seed_buf, "127.0.0.1:{d}", .{a.raft_network.?.listen_port});
-    var b = try Runtime.init(gpa, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir_b, .dashboard_enabled = false, .cluster_node_id = 2, .cluster_seeds = &.{seed}, .cluster_secret = secret });
+    var b = try Runtime.init(gpa, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir_b, .dev = true, .dashboard_enabled = false, .cluster_node_id = 2, .cluster_seeds = &.{seed}, .cluster_secret = secret });
     var b_up = false;
     defer if (b_up) b.deinit();
     try b.start();
@@ -2424,7 +2462,7 @@ test "runtime: the per-address connection cap reaches the shared table, 0 leaves
     const data_dir = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
     defer std.testing.allocator.free(data_dir);
     // Eight connections, so two an address.
-    var defaults = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = data_dir, .max_connections = 8 });
+    var defaults = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = data_dir, .dev = true, .max_connections = 8 });
     defer defaults.deinit();
     try defaults.start();
     defer defaults.stop();

@@ -240,6 +240,10 @@ pub const ShardSlot = struct {
     /// Whether the stored keys, principals or grants can't be read, so no
     /// shard has the newest of them. Written on shard 0's slot.
     keys_damaged: Atomic(bool) = .init(false),
+    /// Whether the last build of the keys failed with a removal waiting, so
+    /// every key is refused until one succeeds. Without one, the copy built
+    /// before still serves the keys it holds. Written on shard 0's slot.
+    keys_refused: Atomic(bool) = .init(false),
     state: Atomic(u8) = .init(@backingInt(ShardState.loading)),
     role: Atomic(u8) = .init(@backingInt(Role.follower)),
     last_applied: Atomic(u64) = .init(0),
@@ -397,6 +401,9 @@ pub const NodeHealth = struct {
     /// Directories this start found open to other users and could not make
     /// owner-only.
     data_dir_left_open: Atomic(u32) = .init(0),
+    /// `server start --dev`, whose clients need no key: damaged keys don't
+    /// keep it from being ready.
+    dev: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, node_id: u32, shard_count: usize) !NodeHealth {
         const shards = try allocator.alloc(ShardSlot, shard_count);
@@ -420,7 +427,15 @@ pub const NodeHealth = struct {
         }
         if (worst) |w| return .{ .ready = false, .word = @tagName(w) };
         if (!self.accepting.load(.acquire)) return .{ .ready = false, .word = @tagName(ShardState.loading) };
+        // Every key is refused, and stays so until a repair. While only a new
+        // key or grant waits on the damage, those from before still work. A
+        // table of them that waits for memory isn't this.
+        if (!self.dev and self.keysDamaged() and self.shards[0].keys_refused.load(.monotonic)) return .{ .ready = false, .word = "keys_damaged" };
         return .{ .ready = true, .word = "ready" };
+    }
+
+    fn keysDamaged(self: *const NodeHealth) bool {
+        return self.shards.len > 0 and self.shards[0].keys_damaged.load(.monotonic);
     }
 
     /// `/status`: the node, then each shard with what it has lost.
@@ -443,7 +458,7 @@ pub const NodeHealth = struct {
         if (tightened > 0) try w.print(",\"data_dir_tightened\":{d}", .{tightened});
         const left_open = self.data_dir_left_open.load(.monotonic);
         if (left_open > 0) try w.print(",\"data_dir_left_open\":{d}", .{left_open});
-        if (self.shards.len > 0 and self.shards[0].keys_damaged.load(.monotonic)) try w.writeAll(",\"keys\":\"damaged\"");
+        if (self.keysDamaged()) try w.writeAll(",\"keys\":\"damaged\"");
         // The client port has no TLS, on any address.
         try w.writeAll(",\"clients\":\"unencrypted\",\"shards\":[");
         for (self.shards, 0..) |*s, i| {
@@ -953,19 +968,32 @@ test "health: /status shows a shard's snapshots when it writes them, the last ba
     try testing.expect(again.value.object.get("shards").?.array.items[1].object.get("snapshots") == null);
 }
 
-test "health: /status says the stored keys are damaged only while they are, and the node stays ready" {
+test "health: damaged keys are named while they are, and stop a node being ready only if every key is refused and it isn't on --dev" {
     var h = try NodeHealth.init(testing.allocator, 1, 2);
     defer h.deinit(testing.allocator);
     h.accepting.store(true, .release);
     for (h.shards) |*s| s.publish(.ok, .leader, 1, 1);
-    for ([_]bool{ false, true, false }) |damaged| {
+    for (0..8) |i| {
+        const damaged = i & 1 != 0;
+        const refused = i & 2 != 0;
+        const dev = i & 4 != 0;
+        h.dev = dev;
         h.shards[0].keys_damaged.store(damaged, .monotonic);
+        h.shards[0].keys_refused.store(refused, .monotonic);
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
         try h.writeStatus(&out.writer, null);
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
         defer parsed.deinit();
         try testing.expectEqual(damaged, parsed.value.object.get("keys") != null);
-        try testing.expect(h.readiness().ready);
+        const r = h.readiness();
+        try testing.expectEqual(!(damaged and refused) or dev, r.ready);
+        try testing.expectEqualStrings(if (r.ready) "ready" else "keys_damaged", r.word);
+        try testing.expectEqualStrings(r.word, parsed.value.object.get("state").?.string);
     }
+    // A shard that serves no one is the worse news.
+    h.dev = false;
+    try testing.expectEqualStrings("keys_damaged", h.readiness().word);
+    h.shards[1].set(.diverged);
+    try testing.expectEqualStrings("diverged", h.readiness().word);
 }

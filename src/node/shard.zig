@@ -8739,7 +8739,11 @@ pub const Shard = struct {
             // Said until a build succeeds: one that ran out of memory
             // didn't find the rows good.
             const unreadable = err == error.Malformed;
-            if (unreadable) self.noteKeysDamaged(true);
+            if (self.node_health.len > 0) {
+                const slot = &self.node_health[0];
+                if (unreadable) slot.keys_damaged.store(true, .monotonic);
+                slot.keys_refused.store(fenced, .monotonic);
+            }
             if (now - self.access_build_warn_ms >= 30_000) {
                 self.access_build_warn_ms = now;
                 const until: []const u8 = if (fenced) "no shard accepts a key until it is rebuilt" else "changes to keys and grants wait";
@@ -8750,12 +8754,11 @@ pub const Shard = struct {
             }
             return;
         };
-        self.noteKeysDamaged(false);
+        if (self.node_health.len > 0) {
+            self.node_health[0].keys_damaged.store(false, .monotonic);
+            self.node_health[0].keys_refused.store(false, .monotonic);
+        }
         self.wakeAccessPeers();
-    }
-
-    fn noteKeysDamaged(self: *Shard, unreadable: bool) void {
-        if (self.node_health.len > 0) self.node_health[0].keys_damaged.store(unreadable, .monotonic);
     }
 
     const KEYS_REPAIR = "Stop it and restore its data directory from another node or a backup, but keep the file denied_keys in it: it names the keys denied on this node";
@@ -16775,6 +16778,15 @@ const AccessTest = struct {
         _ = try s0.tick(0);
     }
 
+    /// Builds without the wait after a failed one.
+    fn rebuild(t: *AccessTest) !void {
+        for (0..4) |_| {
+            t.two.shards[0].access_builder.retry_at_ms = 0;
+            try t.build();
+            try t.install();
+        }
+    }
+
     /// Shard 1 installs, then shard 0 looks again.
     fn install(t: *AccessTest) !void {
         _ = try t.two.shards[1].tick(0);
@@ -20196,36 +20208,66 @@ test "Shard: auth ops that can't succeed are refused before the log, and every o
     try t.refuses("auth.ungrant", "ci", .{ .pattern = "*" }, why);
 }
 
-test "Shard: keys damaged on disk are named in /status while a revoke waits on them, refused on every shard, and stop the next start" {
+test "Shard: a node with damaged keys stays ready while only a new key waits on them, isn't once a revoke does, is again when they're whole, and can't start on them" {
     var t: AccessTest = undefined;
     try t.init();
     defer t.deinit();
     const s0 = &t.two.shards[0];
     var health = try health_mod.NodeHealth.init(std.testing.allocator, 1, 2);
     defer health.deinit(std.testing.allocator);
+    health.accepting.store(true, .release);
+    for (health.shards) |*s| s.publish(.ok, .leader, 1, 1);
     s0.node_health = health.shards;
     const sha: [32]u8 = @splat(7);
     var gb: [64]u8 = undefined;
     _ = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "orders" }}) });
     const k = try t.ok("auth.key.create", "ci", .{ .sha256 = &sha });
-    try std.testing.expect(!health.shards[0].keys_damaged.load(.monotonic));
-
-    try access_machine.Fixture.damage(&s0.defaultPartition().store, access_machine.GrantFam.ID);
-    try t.ask("auth.key.revoke", "", .{ .id = k.id });
-    for (0..4) |_| {
-        s0.access_builder.retry_at_ms = 0;
-        try t.build();
-        try t.install();
-    }
-    try std.testing.expect(health.shards[0].keys_damaged.load(.monotonic));
-    // A build that runs out of memory hasn't found them good.
+    // A removal on its way to the other shards says nothing of the rows, nor
+    // does a build of them without the memory.
+    const other = try t.ok("auth.key.create", "ci", .{ .sha256 = &@as([32]u8, @splat(9)) });
     t.hub.gpa = std.testing.failing_allocator;
+    try t.ask("auth.key.revoke", "", .{ .id = other.id });
     s0.access_builder.retry_at_ms = 0;
     try t.build();
+    try std.testing.expectEqual(access_hub_mod.Verdict.fenced, t.check(0, k.id, &sha, "orders", .reader));
+    try std.testing.expect(!health.shards[0].keys_damaged.load(.monotonic));
     t.hub.gpa = std.testing.allocator;
+    s0.access_builder.retry_at_ms = 0;
+    try t.build();
+    try t.install();
+    try std.testing.expectEqual(access_hub_mod.Verdict.ok, t.check(0, k.id, &sha, "orders", .reader));
+
+    const store = &s0.defaultPartition().store;
+    var rows = store.range(access_machine.GrantFam.ID, "\x00");
+    const row = rows.next().?;
+    const whole = try store.allocator.dupe(u8, row.value);
+    const at = store.find(access_machine.GrantFam.ID, row.key()).?;
+    try access_machine.Fixture.damage(store, access_machine.GrantFam.ID);
+    // A new key waits: those from before still work.
+    try t.ask("auth.key.create", "ci", .{ .sha256 = &@as([32]u8, @splat(8)) });
+    try t.rebuild();
     try std.testing.expect(health.shards[0].keys_damaged.load(.monotonic));
+    try std.testing.expect(!s0.access_builder.removalPending(t.hub));
+    try std.testing.expect(health.readiness().ready);
+    for (0..2) |i| try std.testing.expectEqual(access_hub_mod.Verdict.ok, t.check(i, k.id, &sha, "orders", .reader));
+    // Then a revoke waits too, and no key works. A build that runs out of
+    // memory says so as well, and hasn't found the rows good.
+    try t.ask("auth.key.revoke", "", .{ .id = k.id });
+    for ([_]std.mem.Allocator{ std.testing.failing_allocator, std.testing.allocator, std.testing.failing_allocator }) |gpa| {
+        t.hub.gpa = gpa;
+        try t.rebuild();
+        try std.testing.expectEqualStrings("keys_damaged", health.readiness().word);
+    }
+    t.hub.gpa = std.testing.allocator;
     for (0..2) |i| try std.testing.expectEqual(access_hub_mod.Verdict.fenced, t.check(i, k.id, &sha, "orders", .reader));
     try std.testing.expectError(error.KeysDamaged, installAccessAtBoot(&t.two.shards));
+
+    store.replace(access_machine.GrantFam.ID, at, whole);
+    try t.rebuild();
+    try std.testing.expect(health.readiness().ready);
+    try std.testing.expect(!health.shards[0].keys_damaged.load(.monotonic));
+    try std.testing.expect(!health.shards[0].keys_refused.load(.monotonic));
+    for (0..2) |i| try std.testing.expectEqual(access_hub_mod.Verdict.revoked, t.check(i, k.id, &sha, "orders", .reader));
 }
 
 test "Shard: auth.would_deny gives a client one row for what every shard counted of it" {
