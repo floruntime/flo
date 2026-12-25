@@ -7,6 +7,8 @@ const Atomic = std.atomic.Value;
 const Reason = @import("../protocol/reason.zig").Reason;
 const StreamMetrics = @import("../stream/metrics.zig").Metrics;
 const StartHeldBy = @import("../workflow/start_rate.zig").By;
+/// Why a trigger waits to read its events again.
+pub const TriggerHeldBy = enum { memory, other };
 const MAX_SHARDS = @import("../config/server.zig").MAX_SHARDS;
 /// The lateness edges `flo_ts_late_points_total` labels, fixed: a shard's
 /// late points are summed over its fields, never one series per field.
@@ -223,6 +225,9 @@ pub const WorkflowMetrics = struct {
     /// A schedule's slots that came due while an earlier one waited to
     /// start: the schedule fires once, for the latest.
     schedule_slots_lost_total: Atomic(u64) = Atomic(u64).init(0),
+    /// Times a trigger held its reads after a start that failed, by cause
+    /// only: every namespace's metrics are read together.
+    trigger_reads_held: [std.enums.values(TriggerHeldBy).len]Atomic(u64) = @splat(.init(0)),
     /// Client starts the start rate refused, by what held each.
     starts_rate_refused: [std.enums.values(StartHeldBy).len]Atomic(u64) = @splat(.init(0)),
 
@@ -232,6 +237,10 @@ pub const WorkflowMetrics = struct {
 
     pub fn recordSlotsLost(self: *WorkflowMetrics, n: u64) void {
         _ = self.schedule_slots_lost_total.fetchAdd(n, .monotonic);
+    }
+
+    pub fn recordTriggerHeld(self: *WorkflowMetrics, by: TriggerHeldBy) void {
+        _ = self.trigger_reads_held[@backingInt(by)].fetchAdd(1, .monotonic);
     }
 
     pub fn recordRateRefused(self: *WorkflowMetrics, by: StartHeldBy) void {
@@ -327,6 +336,7 @@ pub const WorkflowMetrics = struct {
         duties_share_held: u64,
         starts_rate_held: u64,
         schedule_slots_lost_total: u64,
+        trigger_reads_held: [std.enums.values(TriggerHeldBy).len]u64,
         starts_rate_refused: [std.enums.values(StartHeldBy).len]u64,
     };
 
@@ -353,6 +363,11 @@ pub const WorkflowMetrics = struct {
             .duties_share_held = self.duties_share_held.load(.monotonic),
             .starts_rate_held = self.starts_rate_held.load(.monotonic),
             .schedule_slots_lost_total = self.schedule_slots_lost_total.load(.monotonic),
+            .trigger_reads_held = held: {
+                var n: [std.enums.values(TriggerHeldBy).len]u64 = undefined;
+                for (&n, &self.trigger_reads_held) |*to, *from| to.* = from.load(.monotonic);
+                break :held n;
+            },
             .starts_rate_refused = refused: {
                 var n: [std.enums.values(StartHeldBy).len]u64 = undefined;
                 for (&n, &self.starts_rate_refused) |*to, *from| to.* = from.load(.monotonic);
@@ -2266,6 +2281,9 @@ fn writeWorkflowMetrics(writer: anytype, snapshot: WorkflowMetrics.Snapshot) !vo
     try writer.print("# HELP flo_workflow_schedule_slots_lost_total Schedule slots that came due while an earlier one waited to start: the schedule fires once, for the latest\n", .{});
     try writer.print("# TYPE flo_workflow_schedule_slots_lost_total counter\n", .{});
     try writer.print("flo_workflow_schedule_slots_lost_total {d}\n", .{snapshot.schedule_slots_lost_total});
+    try writer.print("# HELP flo_workflow_trigger_reads_held_total Times a trigger waited to read its events again after a start that failed: no memory, or a fault of the server's\n", .{});
+    try writer.print("# TYPE flo_workflow_trigger_reads_held_total counter\n", .{});
+    for (std.enums.values(TriggerHeldBy), snapshot.trigger_reads_held) |by, n| try writer.print("flo_workflow_trigger_reads_held_total{{cause=\"{t}\"}} {d}\n", .{ by, n });
     try writer.print("# HELP flo_workflow_starts_rate_refused_total Client starts the start rate refused, by what held each: its namespace's rate, the shard's, or the namespace's share of the shard's\n", .{});
     try writer.print("# TYPE flo_workflow_starts_rate_refused_total counter\n", .{});
     for (std.enums.values(StartHeldBy), snapshot.starts_rate_refused) |by, n| try writer.print("flo_workflow_starts_rate_refused_total{{by=\"{t}\"}} {d}\n", .{ by, n });

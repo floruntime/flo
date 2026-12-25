@@ -34,17 +34,13 @@ pub const TS_PAGE_POINTS: usize = 512;
 
 /// Where a trigger's page ends, past its first record: the asker keeps it
 /// while it waits its turns, so many must fit. No page passes it: an event
-/// longer than any run's start may hold is sent cut to `TRIGGER_EVENT_MAX`,
-/// still too long to start a run, and is passed over as the whole would be.
+/// longer than `TRIGGER_EVENT_MAX` would be sent cut to it, and one that long
+/// starts no run. No append of a stream's is.
 pub const TRIGGER_PAGE_BYTES: usize = 64 << 10;
-pub const TRIGGER_EVENT_MAX: usize = @import("../workflow/runs_machine.zig").MAX_START_VALUE + 1;
+pub const TRIGGER_EVENT_MAX: usize = TRIGGER_PAGE_BYTES - RECORD_HEAD;
 
 /// What a stream record takes besides its payload.
 pub const RECORD_HEAD: usize = 8 + 8 + 4;
-
-comptime {
-    std.debug.assert(RECORD_HEAD + TRIGGER_EVENT_MAX <= TRIGGER_PAGE_BYTES);
-}
 
 /// What the asker wants: `limit` records of `source` after `from`.
 ///
