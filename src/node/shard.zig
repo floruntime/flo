@@ -30703,8 +30703,9 @@ const LineTest = struct {
             for (pair) |fd| {
                 try @import("stdx").net.sysFcntlSetNonblocking(fd);
                 // Room for a pass's answers to one client.
-                try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 256 * 1024)));
-                try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 256 * 1024)));
+                const room: c_int = 256 * 1024;
+                try std.testing.expectEqual(@as(c_int, 0), std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, @ptrCast(&room), @sizeOf(c_int)));
+                try std.testing.expectEqual(@as(c_int, 0), std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, @ptrCast(&room), @sizeOf(c_int)));
             }
             (try t.shard.addConnection(pair[0])).counts_refusals = true;
             try t.shard.reactor.addSource(.{ .fd = pair[0], .tag = .client_read, .interests = .{ .readable = true } });
