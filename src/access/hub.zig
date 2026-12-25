@@ -23,6 +23,11 @@
 //! thread releases the last frees it, with the allocator inbox payloads
 //! use (built on one shard, freed on another).
 //!
+//! The metrics listener may have a slot of its own, after the shards'. It
+//! has no installed build: nothing waits for it, so a slow scrape can't
+//! hold up a revoke. The fence, read at each request, keeps an older copy
+//! safe.
+//!
 //! A slot holds at most one copy, so nothing queues behind requests the
 //! way an inbox message would, and with one builder each copy is newer
 //! than the last.
@@ -56,7 +61,9 @@ pub const Hub = struct {
     gpa: Allocator,
     /// The node's, so its shards can't differ. Fixed once made.
     client_keys: ClientKeys,
+    /// One a shard, then the metrics listener's if it has one.
     slots: []Atomic(?*Copy),
+    /// One a shard.
     installed_seq: []Atomic(u64),
     /// The highest index of an applied removal. A shard whose copy was
     /// built before it answers `fenced` until it installs a newer one.
@@ -83,11 +90,15 @@ pub const Hub = struct {
     replaced: Atomic(u64) = .init(0),
 
     pub fn create(gpa: Allocator, shards: usize, client_keys: ClientKeys) error{OutOfMemory}!*Hub {
+        return createWith(gpa, shards, client_keys, false);
+    }
+
+    pub fn createWith(gpa: Allocator, shards: usize, client_keys: ClientKeys, listener: bool) error{OutOfMemory}!*Hub {
         const h = try gpa.create(Hub);
         errdefer gpa.destroy(h);
         const denied_out = try gpa.create(DeniedOut);
         errdefer gpa.destroy(denied_out);
-        const slots = try gpa.alloc(Atomic(?*Copy), shards);
+        const slots = try gpa.alloc(Atomic(?*Copy), shards + @intFromBool(listener));
         errdefer gpa.free(slots);
         const seqs = try gpa.alloc(Atomic(u64), shards);
         errdefer gpa.free(seqs);
@@ -103,7 +114,8 @@ pub const Hub = struct {
     pub fn destroy(h: *Hub) void {
         std.debug.assert(h.install_waiters.load(.monotonic) == 0);
         for (h.slots) |*s| if (s.swap(null, .acquire)) |c| h.release(c);
-        // Every shard released its own before this (`Local.deinit`).
+        // Every shard and the metrics listener released its own before this
+        // (`Local.deinit`).
         std.debug.assert(h.live_copies.load(.acquire) == 0);
         h.gpa.free(h.slots);
         h.gpa.free(h.installed_seq);
@@ -111,6 +123,11 @@ pub const Hub = struct {
         h.denied.deinit(h.gpa);
         h.gpa.destroy(h.denied_out);
         h.gpa.destroy(h);
+    }
+
+    /// The metrics listener's slot, if it has one.
+    pub fn listenerSlot(h: *const Hub) ?usize {
+        return if (h.slots.len > h.installed_seq.len) h.installed_seq.len else null;
     }
 
     /// The builder hands shard `i` copy `c`; one it never took is freed.
@@ -178,12 +195,17 @@ pub const Local = struct {
     /// Replaces this shard's copy with `c` and frees the old one. Between
     /// requests only: no borrow may be in flight.
     pub fn install(l: *Local, hub: *Hub, shard_id: usize, c: *Copy) void {
-        std.debug.assert(l.borrows == 0);
-        if (l.copy) |old| hub.release(old);
-        l.copy = c;
+        l.adopt(hub, c);
         // Before the read of `install_waiters` that follows an install, as a
         // waiter counts itself before reading this: one sees the other.
         hub.installed_seq[shard_id].store(c.stamp.build_seq, .seq_cst);
+    }
+
+    /// `install` for a holder no one waits for: the metrics listener.
+    pub fn adopt(l: *Local, hub: *Hub, c: *Copy) void {
+        std.debug.assert(l.borrows == 0);
+        if (l.copy) |old| hub.release(old);
+        l.copy = c;
     }
 
     pub fn deinit(l: *Local, hub: *Hub) void {
@@ -199,21 +221,46 @@ pub const Local = struct {
     pub fn check(l: *Local, hub: *const Hub, admin_origin: bool, key_id: u64, sha256: *const [32]u8, ns: []const u8, need: ?table.Role) Verdict {
         l.borrows += 1;
         defer l.borrows -= 1;
+        return switch (l.holderOf(hub, admin_origin, key_id, sha256)) {
+            .is => |who| roleVerdict(l.copy.?, who, ns, need),
+            .no => |v| v,
+        };
+    }
+
+    /// `check` for what shows something of every namespace, those still to
+    /// be made among them: a grant on `*` itself, at any role.
+    pub fn checkAll(l: *Local, hub: *const Hub, key_id: u64, sha256: *const [32]u8) Verdict {
+        l.borrows += 1;
+        defer l.borrows -= 1;
+        return switch (l.holderOf(hub, false, key_id, sha256)) {
+            .is => |who| if (l.copy.?.grantRole(who, "*") != null) .ok else .no_namespace,
+            .no => |v| v,
+        };
+    }
+
+    /// Whether a key this copy doesn't show may be the first admin's, which
+    /// this node hasn't made yet.
+    pub fn maybeFirstAdmin(l: *const Local, key_id: u64) bool {
+        const c = l.copy orelse return false;
+        return c.stamp.makes_admin and c.admin_key_id == 0 and machine.offServer(key_id);
+    }
+
+    /// The principal of an accepted key, or why it isn't one.
+    fn holderOf(l: *const Local, hub: *const Hub, admin_origin: bool, key_id: u64, sha256: *const [32]u8) union(enum) { is: u64, no: Verdict } {
         // Before the fence, though used after it: a shard that misses a denial
         // taken back sees the fence, if the key's revoke raised it before that.
         const denied = hub.denied.has(key_id, sha256);
-        const c: *const Copy = l.copy orelse return .not_ready;
-        if (!admin_origin and c.stamp.removed_through < hub.fence()) return .fenced;
+        const c: *const Copy = l.copy orelse return .{ .no = .not_ready };
+        if (!admin_origin and c.stamp.removed_through < hub.fence()) return .{ .no = .fenced };
         const who = switch (c.authenticate(key_id, sha256)) {
             .ok => |p| p,
-            .not_visible => return .not_visible,
-            .unknown_key => return .unknown_key,
-            .revoked => return .revoked,
-            .disabled => return .disabled,
+            .not_visible => return .{ .no = .not_visible },
+            .unknown_key => return .{ .no = .unknown_key },
+            .revoked => return .{ .no = .revoked },
+            .disabled => return .{ .no = .disabled },
         };
         // Before the role: a denied key learns nothing of its grants.
-        if (denied) return .denied;
-        return roleVerdict(c, who, ns, need);
+        return if (denied) .{ .no = .denied } else .{ .is = who };
     }
 
     fn roleVerdict(c: *const Copy, principal: u64, ns: []const u8, need: ?table.Role) Verdict {
@@ -405,7 +452,7 @@ pub const Builder = struct {
         return if (at <= now_ms) 0 else @intCast(at - now_ms);
     }
 
-    /// Builds one copy from `read` and publishes it to every shard, or on
+    /// Builds one copy from `read` and publishes it to every slot, or on
     /// failure publishes nothing and stays dirty: built and filled whole,
     /// then counted, then offered. Shard 0's reference is installed in
     /// `local0` directly; the rest go to their slots. `applied_index` is

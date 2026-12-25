@@ -5,11 +5,18 @@
 //! `/health` answers while it waits. A request read whole is handed to the
 //! handler, one at a time, on the loop's thread; one past the limits, or
 //! whose body is not delimited by one plain Content-Length, is refused and
-//! never handed on. When every slot is taken, the connection that has
-//! waited longest for its request is dropped to make room: a newcomer
-//! always gets in. Each response is written within one deadline; responses
-//! are written one after another, so clients that read slowly each hold
-//! the loop up to that long.
+//! never handed on. When every slot is taken, one is dropped to make room,
+//! so a connection once accepted always gets a slot: of the address that
+//! holds the most, the one that has waited longest for its request. Until it
+//! is accepted it waits in the kernel's queue, which a caller connecting
+//! without pause can fill; it then connects again. So one address can't
+//! push the others out by connecting; callers behind one address still can
+//! each other. Each response is written within one deadline; responses are
+//! written one after another, so clients that read slowly each hold the loop
+//! up to that long.
+//!
+//! A request may carry a key: its bytes are wiped once it is answered or
+//! dropped, and no copy of them is left behind as it grows.
 
 const std = @import("std");
 const posix = std.posix;
@@ -23,6 +30,10 @@ pub const READ_TIMEOUT_MS: i64 = 5_000;
 pub const WRITE_TIMEOUT_MS: i64 = 5_000;
 /// Connections being read at once.
 pub const MAX_CONNECTIONS: usize = 64;
+/// Connections accepted before those already here are looked at again.
+const ACCEPTS_PER_PASS: usize = 16;
+/// Connections the kernel holds until they are accepted.
+pub const BACKLOG: u31 = 128;
 /// The largest request line and headers; past it, 431.
 pub const MAX_HEAD: usize = 8192;
 /// The largest request, headers and body, a listener that takes bodies
@@ -37,6 +48,8 @@ fn nowMs() i64 {
 
 const Conn = struct {
     fd: posix.socket_t = -1,
+    /// The caller's address, or 0 if the kernel didn't say.
+    addr: u32 = 0,
     deadline_ms: i64 = 0,
     buf: std.ArrayListUnmanaged(u8) = .empty,
 };
@@ -54,7 +67,14 @@ pub fn serve(allocator: std.mem.Allocator, listener: posix.socket_t, running: *c
     defer allocator.free(conns);
     for (conns) |*c| c.* = .{};
     defer for (conns) |*c| if (c.fd >= 0) close(allocator, c);
-    stdx.net.sysFcntlSetNonblocking(listener) catch {};
+    // An accept that waits would keep the loop from its connections, and a
+    // stop from ever ending it.
+    stdx.net.sysFcntlSetNonblocking(listener) catch |err| {
+        std.log.err("http: cannot make the listener non-blocking: {s}; it is not served", .{@errorName(err)});
+        return;
+    };
+    serving = running;
+    defer serving = null;
 
     var fds: [1 + MAX_CONNECTIONS]posix.pollfd = undefined;
     var slot_of: [1 + MAX_CONNECTIONS]usize = undefined;
@@ -74,29 +94,38 @@ pub fn serve(allocator: std.mem.Allocator, listener: posix.socket_t, running: *c
             continue;
         };
         if (!running.load(.acquire)) break;
+        // Not after the answers below: a request that arrives during one is
+        // read in the next pass, however long that answer took.
+        const now = nowMs();
 
         for (fds[1..n], slot_of[1..n]) |pf, i| {
             if (pf.revents == 0) continue;
+            // Each answer may take its whole deadline: a stop waits for one
+            // at most, not for all that are due.
+            if (!running.load(.acquire)) return;
             readInto(allocator, &conns[i], handler, max_request);
         }
-        if (fds[0].revents != 0 and !acceptAll(allocator, listener, conns)) {
+        if (fds[0].revents != 0 and !acceptSome(allocator, listener, conns)) {
             // Out of descriptors (or another accept error): the connection
             // stays queued and the listener stays readable, so without a
             // pause every poll returns at once and the thread spins.
             stdx.time.sleep(10 * std.time.ns_per_ms);
         }
 
-        const now = nowMs();
         for (conns) |*c| {
             if (c.fd >= 0 and now > c.deadline_ms) close(allocator, c);
         }
     }
 }
 
-/// Accept everything queued; false on an error other than "none left".
-fn acceptAll(allocator: std.mem.Allocator, listener: posix.socket_t, conns: []Conn) bool {
-    while (true) {
-        const rc = std.c.accept(listener, null, null);
+/// Accept what is queued, a pass's worth at most: a caller that connects
+/// without pause would otherwise keep the loop here, or push out others
+/// before their requests are read. False on an error other than "none left".
+fn acceptSome(allocator: std.mem.Allocator, listener: posix.socket_t, conns: []Conn) bool {
+    for (0..ACCEPTS_PER_PASS) |_| {
+        var from: posix.sockaddr.in = undefined;
+        var from_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+        const rc = std.c.accept(listener, @ptrCast(&from), &from_len);
         if (rc < 0) switch (posix.errno(rc)) {
             .AGAIN => return true,
             .INTR, .CONNABORTED => continue,
@@ -107,10 +136,15 @@ fn acceptAll(allocator: std.mem.Allocator, listener: posix.socket_t, conns: []Co
             _ = std.c.close(fd);
             continue;
         };
-        const slot = freeSlot(conns) orelse oldest(conns);
+        const slot = freeSlot(conns) orelse toDrop(conns);
         if (slot.fd >= 0) close(allocator, slot);
-        slot.* = .{ .fd = fd, .deadline_ms = nowMs() + READ_TIMEOUT_MS };
+        slot.* = .{
+            .fd = fd,
+            .addr = if (from_len >= @sizeOf(posix.sockaddr.in) and from.family == posix.AF.INET) from.addr else 0,
+            .deadline_ms = nowMs() + READ_TIMEOUT_MS,
+        };
     }
+    return true;
 }
 
 fn freeSlot(conns: []Conn) ?*Conn {
@@ -118,18 +152,35 @@ fn freeSlot(conns: []Conn) ?*Conn {
     return null;
 }
 
-fn oldest(conns: []Conn) *Conn {
-    var o = &conns[0];
+/// Of the address with the most connections, the one that has waited
+/// longest; of all, if no address has more than another.
+fn toDrop(conns: []Conn) *Conn {
+    var drop = &conns[0];
+    var most: usize = 0;
     for (conns) |*c| {
-        if (c.deadline_ms < o.deadline_ms) o = c;
+        var held: usize = 0;
+        for (conns) |*o| held += @intFromBool(o.addr == c.addr);
+        if (held > most or (held == most and c.deadline_ms < drop.deadline_ms)) {
+            drop = c;
+            most = held;
+        }
     }
-    return o;
+    return drop;
 }
 
+/// Room for the longest head and what may be read along with it.
+const HEAD_ROOM: usize = 2 * MAX_HEAD;
+
+/// Reads into the connection's own buffer, and makes room there only through
+/// `grow`: a copy on the stack or in memory given back would keep a key.
 fn readInto(allocator: std.mem.Allocator, c: *Conn, handler: anytype, max_request: usize) void {
-    var chunk: [8192]u8 = undefined;
+    if (c.buf.capacity == 0) c.buf.ensureTotalCapacityPrecise(allocator, HEAD_ROOM) catch return close(allocator, c);
     while (true) {
-        const rc = std.c.read(c.fd, &chunk, chunk.len);
+        // Never empty: a head past its limit was refused with room left, and
+        // a request whose length is known has room for all of it.
+        const room = c.buf.unusedCapacitySlice();
+        std.debug.assert(room.len > 0);
+        const rc = std.c.read(c.fd, room.ptr, room.len);
         if (rc < 0) switch (posix.errno(rc)) {
             .AGAIN => return,
             .INTR => continue,
@@ -137,7 +188,7 @@ fn readInto(allocator: std.mem.Allocator, c: *Conn, handler: anytype, max_reques
         };
         // The client stopped sending before its request was whole.
         if (rc == 0) return close(allocator, c);
-        c.buf.appendSlice(allocator, chunk[0..@intCast(rc)]) catch return close(allocator, c);
+        c.buf.items.len += @intCast(rc);
 
         const data = c.buf.items;
         const head_end = std.mem.indexOf(u8, data, "\r\n\r\n") orelse {
@@ -156,8 +207,21 @@ fn readInto(allocator: std.mem.Allocator, c: *Conn, handler: anytype, max_reques
         // applied as if whole.
         if (expected > max_request) return refuse(allocator, c, "413 Content Too Large");
         if (data.len >= expected) return dispatch(allocator, c, handler, data[0..expected]);
-        c.buf.ensureTotalCapacity(allocator, expected) catch return close(allocator, c);
+        if (expected > c.buf.capacity) grow(allocator, c, expected) catch return close(allocator, c);
     }
+}
+
+/// Room for `size` bytes, what was read moved there and wiped where it was.
+fn grow(allocator: std.mem.Allocator, c: *Conn, size: usize) error{OutOfMemory}!void {
+    var larger: std.ArrayListUnmanaged(u8) = try .initCapacity(allocator, size);
+    larger.appendSliceAssumeCapacity(c.buf.items);
+    wipe(allocator, c);
+    c.buf = larger;
+}
+
+fn wipe(allocator: std.mem.Allocator, c: *Conn) void {
+    std.crypto.secureZero(u8, c.buf.allocatedSlice());
+    c.buf.deinit(allocator);
 }
 
 /// Answer `status` without the handler, and close.
@@ -173,6 +237,10 @@ fn refuse(allocator: std.mem.Allocator, c: *Conn, status: []const u8) void {
 /// The deadline `writeAll` keeps while a handler runs: one for the whole
 /// response, however many writes it takes.
 threadlocal var write_deadline_ms: i64 = 0;
+
+/// What the loop on this thread runs by, for a write that waits: a stop
+/// doesn't wait for a client that reads slowly.
+threadlocal var serving: ?*const std.atomic.Value(bool) = null;
 
 /// Milliseconds left before the response being handled must be written,
 /// for a handler that waits on others to keep inside it; null outside one.
@@ -210,8 +278,9 @@ pub fn writeAll(fd: posix.socket_t, bytes: []const u8) error{WriteFailed}!void {
             .AGAIN => {
                 const left = deadline - nowMs();
                 if (left <= 0) return error.WriteFailed;
+                if (serving) |running| if (!running.load(.acquire)) return error.WriteFailed;
                 var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-                _ = posix.poll(&pfd, @intCast(@min(left, 1000))) catch {};
+                _ = posix.poll(&pfd, @intCast(@min(left, 100))) catch {};
             },
             else => return error.WriteFailed,
         }
@@ -222,7 +291,7 @@ pub fn writeAll(fd: posix.socket_t, bytes: []const u8) error{WriteFailed}!void {
 /// read whole first, so no unread input turns the close into a reset.
 fn close(allocator: std.mem.Allocator, c: *Conn) void {
     _ = std.c.close(c.fd);
-    c.buf.deinit(allocator);
+    wipe(allocator, c);
     c.* = .{};
 }
 
@@ -502,4 +571,137 @@ test "serve: a listener that takes no body is limited to its head" {
     const body = "POST / HTTP/1.1\r\nContent-Length: 8192\r\n\r\n";
     try testing.expect(std.mem.startsWith(u8, try exchange(srv.l.port, body, &out), "HTTP/1.1 413"));
     try testing.expect(std.mem.startsWith(u8, try exchange(srv.l.port, "GET / HTTP/1.1\r\n\r\n", &out), "HTTP/1.1 200"));
+}
+
+test "serve: with every slot taken, the address that holds the most gives one up, its oldest" {
+    var conns: [MAX_CONNECTIONS]Conn = undefined;
+    for (&conns, 0..) |*c, i| c.* = .{ .fd = 1, .addr = 1, .deadline_ms = 100 - @as(i64, @intCast(i)) };
+    // The oldest of all, and of an address with only two.
+    conns[3] = .{ .fd = 1, .addr = 2, .deadline_ms = 1 };
+    conns[4] = .{ .fd = 1, .addr = 2, .deadline_ms = 2 };
+    try testing.expectEqual(&conns[MAX_CONNECTIONS - 1], toDrop(&conns));
+    // One each: the oldest.
+    for (&conns, 0..) |*c, i| c.addr = @intCast(i);
+    try testing.expectEqual(&conns[3], toDrop(&conns));
+}
+
+test "serve: a pass accepts no more than its share of those waiting" {
+    const l = try listenLocal();
+    defer _ = std.c.close(l.fd);
+    try stdx.net.sysFcntlSetNonblocking(l.fd);
+    var fds: [ACCEPTS_PER_PASS + 4]posix.socket_t = undefined;
+    var n: usize = 0;
+    defer for (fds[0..n]) |fd| {
+        _ = std.c.close(fd);
+    };
+    for (&fds) |*fd| {
+        fd.* = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, l.port, 1000);
+        n += 1;
+    }
+    var conns: [MAX_CONNECTIONS]Conn = @splat(.{});
+    defer for (&conns) |*c| if (c.fd >= 0) close(testing.allocator, c);
+    for ([_]usize{ ACCEPTS_PER_PASS, fds.len, fds.len }) |want| {
+        try testing.expect(acceptSome(testing.allocator, l.fd, &conns));
+        var held: usize = 0;
+        for (&conns) |*c| held += @intFromBool(c.fd >= 0);
+        try testing.expectEqual(want, held);
+    }
+}
+
+test "serve: one address connecting without pause doesn't keep another from its answer" {
+    // Only Linux takes 127.0.0.2 as a second address of this machine.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var srv = Served{ .l = undefined };
+    try srv.start();
+    defer srv.stop();
+    const Flood = struct {
+        fn run(port: u16, stop: *const std.atomic.Value(bool), made: *std.atomic.Value(u32)) void {
+            // Held open, sending nothing, the oldest closed for the next.
+            var held: [2 * MAX_CONNECTIONS]posix.socket_t = @splat(-1);
+            defer for (held) |fd| {
+                if (fd >= 0) _ = std.c.close(fd);
+            };
+            const from = stdx.net.SocketAddrV4.initIp4(.{ 127, 0, 0, 2 }, 0);
+            const to = stdx.net.SocketAddrV4.initIp4(.{ 127, 0, 0, 1 }, port);
+            var i: usize = 0;
+            while (!stop.load(.acquire)) : (i += 1) {
+                // Faster than the loop accepts, but not so much that the
+                // kernel's queue is always full: no one would get in then.
+                if (i % 16 == 15) stdx.time.sleep(std.time.ns_per_ms);
+                const slot = &held[i % held.len];
+                if (slot.* >= 0) _ = std.c.close(slot.*);
+                slot.* = stdx.net.sysSocket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0) catch -1;
+                if (slot.* < 0) continue;
+                stdx.net.sysBind(slot.*, from.anyPtr(), from.anyLen()) catch continue;
+                _ = std.c.connect(slot.*, to.anyPtr(), to.anyLen());
+                _ = made.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    var made = std.atomic.Value(u32).init(0);
+    const t = try std.Thread.spawn(.{}, Flood.run, .{ srv.l.port, &stop, &made });
+    defer t.join();
+    defer stop.store(true, .release);
+    while (made.load(.monotonic) < 4 * MAX_CONNECTIONS) stdx.time.sleep(std.time.ns_per_ms);
+    for (0..10) |_| {
+        const begun = nowMs();
+        // The flood may fill the kernel's queue as we connect, and a SYN
+        // dropped for it is sent again only after a second.
+        const answer = while (true) break get(srv.l.port) catch |err| {
+            if (nowMs() - begun > 5_000) return err;
+            continue;
+        };
+        try testing.expectEqualStrings("200", answer);
+        try testing.expect(nowMs() - begun < 6_000);
+    }
+}
+
+test "serve: a request that arrives during another's slow answer is read, though its deadline passes meanwhile" {
+    var srv = Served{ .l = undefined };
+    srv.echo.body_len = 64 << 20;
+    try srv.start();
+    defer srv.stop();
+    // Accepted first, so its deadline is the earlier; it asks only once the
+    // loop is held by an answer nobody reads.
+    const waiting = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, srv.l.port, 1000);
+    defer _ = std.c.close(waiting);
+    stdx.time.sleep(300 * std.time.ns_per_ms);
+    const slow = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, srv.l.port, 1000);
+    defer _ = std.c.close(slow);
+    const req = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    _ = std.c.write(slow, req, req.len);
+    const begun = nowMs();
+    while (srv.echo.begun_ms.load(.acquire) == 0 and nowMs() - begun < 3_000) stdx.time.sleep(std.time.ns_per_ms);
+    _ = std.c.write(waiting, req, req.len);
+    var pfd = [_]posix.pollfd{.{ .fd = waiting, .events = posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try posix.poll(&pfd, 2 * WRITE_TIMEOUT_MS));
+    var buf: [12]u8 = undefined;
+    try testing.expectEqual(@as(isize, buf.len), std.c.read(waiting, &buf, buf.len));
+    try testing.expectEqualStrings("HTTP/1.1 200", &buf);
+}
+
+test "serve: a stop waits for no client that reads slowly, however many are owed an answer" {
+    var srv = Served{ .l = undefined };
+    srv.echo.body_len = 64 << 20;
+    try srv.start();
+    var stopped = false;
+    defer if (!stopped) srv.stop();
+    var fds: [8]posix.socket_t = undefined;
+    for (&fds) |*fd| {
+        fd.* = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, srv.l.port, 1000);
+        const req = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        _ = std.c.write(fd.*, req, req.len);
+    }
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    const begun = nowMs();
+    while (srv.echo.begun_ms.load(.acquire) == 0 and nowMs() - begun < 3_000) stdx.time.sleep(std.time.ns_per_ms);
+    const start = nowMs();
+    srv.stop();
+    stopped = true;
+    // The first answer alone could have held it for its whole deadline.
+    try testing.expect(nowMs() - start < WRITE_TIMEOUT_MS - 2_000);
+    try testing.expect(srv.echo.served.load(.monotonic) < fds.len);
 }

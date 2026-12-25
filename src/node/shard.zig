@@ -10614,8 +10614,7 @@ pub const Shard = struct {
     /// Whether a key this shard's copy doesn't show may be the first admin's,
     /// which this node hasn't made yet.
     fn maybeFirstAdmin(self: *const Shard, key_id: u64) bool {
-        const c = self.access_local.copy orelse return false;
-        return c.stamp.makes_admin and c.admin_key_id == 0 and access_machine.offServer(key_id);
+        return self.access_local.maybeFirstAdmin(key_id);
     }
 
     /// `op`'s class if a client needs a key for it. None for ops any client
@@ -16741,8 +16740,13 @@ const AccessTest = struct {
     }
 
     fn initBoot(t: *AccessTest, data_dir: ?[]const u8, snapshots: @import("../config/server.zig").Snapshots) !void {
+        return t.initWith(data_dir, snapshots, false);
+    }
+
+    /// With `listener`, the hub has a slot for the metrics listener.
+    fn initWith(t: *AccessTest, data_dir: ?[]const u8, snapshots: @import("../config/server.zig").Snapshots, listener: bool) !void {
         t.id = 0;
-        t.hub = try access_hub_mod.Hub.create(std.testing.allocator, 2, .count);
+        t.hub = try access_hub_mod.Hub.createWith(std.testing.allocator, 2, .count, listener);
         try t.two.initFrom(data_dir, t.hub, snapshots);
         for (&t.two.shards) |*s| s.wireHandlerShardPtrs();
         try installAccessAtBoot(&t.two.shards);
@@ -19574,6 +19578,40 @@ test "Shard: until a start has made its first admin, that admin's key may still 
     try StartTest.settle(&m.t);
     try StartTest.expect(&m.t, admin, .ok);
     try StartTest.expect(&m.t, other, .bad);
+}
+
+test "Shard: a key revoked in the part of the log a start hasn't applied never reads /metrics" {
+    var t: AccessTest = undefined;
+    try t.initWith(null, .off, true);
+    defer t.deinit();
+    const s0 = &t.two.shards[0];
+    var text: [key_text.LEN]u8 = undefined;
+    key_text.format(&text, 1, &@as([32]u8, @splat(3)));
+    const known = key_text.parse(&text).?;
+    var gb: [64]u8 = undefined;
+    _ = try t.ok("auth.principal.create", "scraper", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "*" }}) });
+    const k = try t.ok("auth.key.create", "scraper", .{ .sha256 = &known.sha256 });
+    key_text.format(&text, k.id, &@as([32]u8, @splat(3)));
+    var hb: [128]u8 = undefined;
+    const header = try std.fmt.bufPrint(&hb, "Authorization: Bearer {s}", .{&text});
+
+    const Gate = @import("../metrics/gate.zig").Gate;
+    var running: Gate = .{ .on_loopback = false, .asks_keys = true };
+    running.open(t.hub);
+    try std.testing.expectEqual(.ok, running.judge(header));
+    running.letGo();
+
+    const principal = s0.access_local.copy.?.key(k.id).?.principal_id;
+    // The next start: the revoke is in the log, not applied.
+    try StartTest.log(&t, StartTest.ae.KeyRevoke, .access_key_revoke, .{ .key_id = k.id, .principal_id = principal });
+    var g: Gate = .{ .on_loopback = false, .asks_keys = true };
+    defer g.letGo();
+    try std.testing.expectEqual(.not_ready, g.judge(header));
+    try StartTest.again(&t);
+    g.open(t.hub);
+    try std.testing.expectEqual(.not_ready, g.judge(header));
+    try StartTest.settle(&t);
+    try std.testing.expectEqual(.bad_key, g.judge(header));
 }
 
 test "Shard: a start whose log holds a change to keys it hasn't applied accepts no key until it has, and calls none bad" {
