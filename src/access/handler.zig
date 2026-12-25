@@ -578,6 +578,7 @@ pub const AccessHandler = struct {
         if (list.path == null) return .{ .refused = refused(.conflict, .condition_failed, "this node keeps nothing on disk, so a restart would accept the key again; nothing was changed") };
         const slot = list.deny(.{ .id = id, .sha256 = hashFor(shard, id, sha256) orelse return .{ .refused = refused(.not_found, .not_found, "this node doesn't know the key, so it accepts none by that id now; to deny it anyway, give the key itself (--key-file)") } }) catch
             return .{ .refused = refused(.limit, .out_of_range, "256 keys were denied since the node started, the most it can; those taken back make room at its next start") };
+        shard.denialsMoved();
         // A revoke made just before has raised the fence, and the syncs below
         // would keep every shard refusing every key until its build.
         shard.buildRemoval();
@@ -604,6 +605,7 @@ pub const AccessHandler = struct {
             log.err("key {d} stays denied on this node: {s} couldn't be written ({s}), and it may be accepted again after a restart", .{ id, denied_mod.FILENAME, @errorName(err) });
             return .{ .refused = .{ .status = .unavailable, .refusal = .{ .reason = .unsaved, .ran = .unknown, .message = "the key is still denied: the list couldn't be written, as the server's log says, and a restart may accept the key" } } };
         };
+        shard.denialsMoved();
         const state = stateOf(shard, slot.key);
         log.warn("key {d} is no longer denied on this node; the key itself: {t}", .{ id, state });
         return deniedKeys(shard, list, state);

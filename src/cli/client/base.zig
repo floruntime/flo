@@ -7,7 +7,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
-const stdx_net = @import("stdx").net;
+const stdx = @import("stdx");
+const stdx_net = stdx.net;
 const proto = @import("../../protocol/proto.zig");
 const ops = @import("../../protocol/ops.zig");
 const RequestBuilder = @import("../../protocol/request_builder.zig").RequestBuilder;
@@ -280,8 +281,52 @@ pub const Client = struct {
         self.key.wipe();
     }
 
-    /// Send a request with options and receive response
+    /// How long a request is sent again for that the server didn't run and
+    /// says to try again soon.
+    const RETRY_MS: u64 = 5_000;
+    const RETRY_FIRST_MS: u64 = 50;
+    const RETRY_MOST_MS: u64 = 1_000;
+
+    /// Whether `resp` says that the request wasn't run, for a reason that
+    /// passes within moments.
+    fn passesSoon(resp: Response) bool {
+        const r = resp.refused() orelse return false;
+        if (r.ran != .no) return false;
+        return switch (r.reason) {
+            .keys_behind, .starts_busy, .start_rate => true,
+            else => false,
+        };
+    }
+
+    /// Send a request with options and receive response. One refused for a
+    /// reason that passes soon is sent again for a while; then its refusal is
+    /// the answer.
     pub fn sendRequestWithOptions(
+        self: *Self,
+        op_code: proto.OpCode,
+        namespace: []const u8,
+        key: []const u8,
+        value: []const u8,
+        options: []const u8,
+    ) !Response {
+        const began = stdx.time.monotonicMs();
+        // Two processes started in one millisecond still differ by their pid.
+        var prng = std.Random.DefaultPrng.init(began ^ (@as(u64, @intCast(std.c.getpid())) << 32));
+        var most = RETRY_FIRST_MS;
+        while (true) {
+            var resp = try self.sendOnce(op_code, namespace, key, value, options);
+            if (!passesSoon(resp)) return resp;
+            // At random, so that clients refused together don't come back
+            // together.
+            const wait = prng.random().intRangeAtMost(u64, most / 2, most);
+            if (stdx.time.monotonicMs() + wait -| began >= RETRY_MS) return resp;
+            resp.deinit();
+            stdx.time.sleep(wait * std.time.ns_per_ms);
+            most = @min(most * 2, RETRY_MOST_MS);
+        }
+    }
+
+    fn sendOnce(
         self: *Self,
         op_code: proto.OpCode,
         namespace: []const u8,
@@ -538,4 +583,24 @@ test "Client: each connect asks for the key of the address it dials, and dials n
     c.stream = null;
     try std.testing.expectError(error.KeyOffLoopback, c.connect());
     try std.testing.expect(c.stream == null and !c.key.set);
+}
+
+test "client: a request is sent again only when it wasn't run and the reason passes soon" {
+    const Case = struct { proto.StatusCode, proto.Reason, proto.Ran, bool };
+    for ([_]Case{
+        .{ .unavailable, .keys_behind, .no, true },
+        .{ .limit, .starts_busy, .no, true },
+        .{ .limit, .start_rate, .no, true },
+        .{ .unavailable, .keys_behind, .unknown, false },
+        .{ .unavailable, .shard_halted, .no, false },
+        .{ .unavailable, .key_not_visible, .no, false },
+        .{ .unauthorized, .no_key, .no, false },
+        .{ .unauthorized, .bad_key, .no, false },
+    }) |c| {
+        var buf: [256]u8 = undefined;
+        const frame = proto.Response.serializeRefusal(c[0], 1, .{ .reason = c[1], .ran = c[2], .message = "m" }, &buf);
+        const resp: Response = .{ .status = c[0], .data = frame[@sizeOf(proto.ResponseHeader)..], .allocator = std.testing.allocator };
+        try std.testing.expectEqual(c[3], Client.passesSoon(resp));
+    }
+    try std.testing.expect(!Client.passesSoon(.{ .status = .ok, .data = "", .allocator = std.testing.allocator }));
 }

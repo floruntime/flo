@@ -37,8 +37,13 @@ pub const Bucket = struct {
     /// One refusal. Refilled first: what it gained before can't pay for it
     /// past the cap.
     pub fn take(b: *Bucket, now: u64) void {
+        b.takeMany(now, 1);
+    }
+
+    /// One refusal that cost the node as much as `n`.
+    pub fn takeMany(b: *Bucket, now: u64, n: u32) void {
         b.refill(now);
-        b.milli -|= ONE;
+        b.milli -|= @as(i64, n) * ONE;
     }
 
     /// Whether another refusal is covered: a whole token.

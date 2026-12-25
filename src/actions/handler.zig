@@ -859,7 +859,7 @@ pub const ActionsHandler = struct {
         var key_buf: [waiter_pool_mod.MAX_WAITER_KEY]u8 = undefined;
         const key = AwaitKey.build(&key_buf, want) orelse
             return .{ .refused = .{ .status = .bad_request, .refusal = proto.notRun("bad request: worker id, request key and action names too long to wait on") } };
-        if (!shard.waiter_pool.register(.{ .kind = .action_await, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .key = key.bytes, .min_version = key.lengths, .timeout_ms = @intCast(@min(want.block_ms, waiter_pool_mod.MAX_BLOCK_MS)) })) {
+        if (!shard.waiter_pool.register(.{ .kind = .action_await, .reply_to = conn.replyTo(), .request_id = req.header.request_id, .op = req.header.op_code, .ns = want.ns, .key = key.bytes, .min_version = key.lengths, .timeout_ms = @intCast(@min(want.block_ms, waiter_pool_mod.MAX_BLOCK_MS)) })) {
             shard.refuseWaitersFull(conn, req.header.request_id);
         }
         return .wait;

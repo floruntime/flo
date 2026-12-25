@@ -41,8 +41,21 @@ const Atomic = std.atomic.Value;
 const Allocator = std.mem.Allocator;
 pub const Copy = table.Copy;
 
+/// What the node does with clients' keys, by its configuration.
+pub const ClientKeys = enum {
+    /// Judges and counts; refuses nobody.
+    count,
+    /// Asks for none, but a key that is sent has to be good: a client that
+    /// shows one never runs as a client without.
+    check,
+    /// Refuses a client that shows no good key.
+    require,
+};
+
 pub const Hub = struct {
     gpa: Allocator,
+    /// The node's, so its shards can't differ. Fixed once made.
+    client_keys: ClientKeys,
     slots: []Atomic(?*Copy),
     installed_seq: []Atomic(u64),
     /// The highest index of an applied removal. A shard whose copy was
@@ -69,7 +82,7 @@ pub const Hub = struct {
     /// Offers that released a copy never taken: tests read it.
     replaced: Atomic(u64) = .init(0),
 
-    pub fn create(gpa: Allocator, shards: usize) error{OutOfMemory}!*Hub {
+    pub fn create(gpa: Allocator, shards: usize, client_keys: ClientKeys) error{OutOfMemory}!*Hub {
         const h = try gpa.create(Hub);
         errdefer gpa.destroy(h);
         const denied_out = try gpa.create(DeniedOut);
@@ -82,7 +95,7 @@ pub const Hub = struct {
         for (denied) |*d| d.* = .{};
         for (slots) |*s| s.* = .init(null);
         for (seqs) |*s| s.* = .init(0);
-        h.* = .{ .gpa = gpa, .slots = slots, .installed_seq = seqs, .would_deny = denied, .denied_out = denied_out };
+        h.* = .{ .gpa = gpa, .client_keys = client_keys, .slots = slots, .installed_seq = seqs, .would_deny = denied, .denied_out = denied_out };
         return h;
     }
 
@@ -235,6 +248,37 @@ pub const Local = struct {
         if (!holder.?.enabled) return .{ .verdict = .disabled, .copy = copy };
         if (denied) return .{ .verdict = .denied, .copy = copy };
         return .{ .verdict = roleVerdict(c, known.principal, ns, need), .copy = copy };
+    }
+
+    /// Whether what was let in here and has waited since may still be
+    /// answered: `.ok`, a final no, or `.not_ready` for a no that can't be
+    /// explained. Never one to ask again about, as nothing would. So the
+    /// fence is no reason: a key whose revoke has answered would keep its
+    /// read, for a later wake to serve. `seen` is the build that let it in; a
+    /// no from an older one is not final: the newer one said yes, and judges
+    /// it when it comes here, if it holds a removal. `ns` is null for a
+    /// namespace this shard has no name for.
+    pub fn checkHeld(l: *Local, hub: *const Hub, known: Asker.Known, seen: u64, ns: ?[]const u8, need: ?table.Role) Verdict {
+        l.borrows += 1;
+        defer l.borrows -= 1;
+        const c: *const Copy = l.copy orelse return .not_ready;
+        const older = c.stamp.build_seq < seen;
+        // Denied by the id alone while its row, and so its hash, isn't here.
+        // The key may be another one of that id, given out after a restart
+        // that lost the log's end.
+        const k = c.key(known.key) orelse return if (hub.denied.hasId(known.key)) .not_ready else if (older) .ok else .unknown_key;
+        if (hub.denied.has(known.key, &k.sha256)) return .denied;
+        const verdict: Verdict = no: {
+            if (k.revoked) break :no .revoked;
+            const holder = c.principal(k.principal_id);
+            if (holder == null or k.principal_id != known.principal) break :no .unknown_key;
+            if (!holder.?.enabled) break :no .disabled;
+            break :no roleVerdict(c, known.principal, ns orelse break :no .not_ready, need);
+        };
+        return switch (verdict) {
+            .ok, .not_ready => verdict,
+            else => if (older) .ok else verdict,
+        };
     }
 };
 
@@ -427,7 +471,7 @@ fn entryOf(comptime P: type, t: entry_mod.EntryType, index: u64, v: P.Value, buf
 test "access hub: a copy offered over one never taken frees it; a shard installs what it takes and reports the build" {
     var f = Fixture.init(0);
     defer f.deinit();
-    const hub = try Hub.create(testing.allocator, 2);
+    const hub = try Hub.create(testing.allocator, 2, .count);
     defer hub.destroy();
     var l0: Local = .{};
     defer l0.deinit(hub);
@@ -456,7 +500,7 @@ test "access hub: a failed build publishes nothing, stays dirty and backs off, e
     var fail_at: usize = 0;
     while (true) : (fail_at += 1) {
         var failing: table.OneShotFailing = .{ .inner = testing.allocator, .fail_at = fail_at };
-        const hub = try Hub.create(testing.allocator, 3);
+        const hub = try Hub.create(testing.allocator, 3, .count);
         defer hub.destroy();
         hub.gpa = failing.allocator();
         var l0: Local = .{};
@@ -491,7 +535,7 @@ test "access hub: a revoke moves the fence and builds; a no-op revoke moves noth
     defer f.deinit();
     _ = try f.principalCreate(1, 1, "ci", &.{.{ .role = .writer, .pattern = "orders" }});
     _ = try f.keyCreate(2, 10, 1);
-    const hub = try Hub.create(testing.allocator, 2);
+    const hub = try Hub.create(testing.allocator, 2, .count);
     defer hub.destroy();
     var l0: Local = .{};
     defer l0.deinit(hub);
@@ -535,7 +579,7 @@ test "access hub: a store restored above its log tip counts as flushed through t
 test "access hub: an addition waits for its flush, then builds no sooner than 50 ms after the last build" {
     var f = Fixture.init(0);
     defer f.deinit();
-    const hub = try Hub.create(testing.allocator, 1);
+    const hub = try Hub.create(testing.allocator, 1, .count);
     defer hub.destroy();
     var l0: Local = .{};
     defer l0.deinit(hub);
@@ -560,6 +604,58 @@ test "access hub: an addition waits for its flush, then builds no sooner than 50
     try testing.expectEqual(@as(u64, 0), b.oldest_unflushed);
 }
 
+test "access hub: what waits is judged by the copy and the denials alone: a no is final unless a newer copy let it in, and a removal not built is no reason" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    _ = try f.principalCreate(1, 1, "ci", &.{.{ .role = .reader, .pattern = "team-a" }});
+    for (0..2) |i| _ = try f.keyCreate(2 + i, 100 + i, 1);
+    const hub = try Hub.create(testing.allocator, 1, .require);
+    defer hub.destroy();
+    var l: Local = .{};
+    defer l.deinit(hub);
+    var b: Builder = .{ .dirty = true };
+    const known: Asker.Known = .{ .principal = 1, .key = 100 };
+    try testing.expectEqual(Verdict.not_ready, l.checkHeld(hub, known, 1, "team-a", .reader));
+    try b.buildAll(hub, &l, f.read(), 3, 3, 0);
+
+    const Case = struct { who: Asker.Known = .{ .principal = 1, .key = 100 }, ns: ?[]const u8 = "team-a", need: Role = .reader, want: Verdict, older: Verdict };
+    const cases = [_]Case{
+        .{ .want = .ok, .older = .ok },
+        .{ .need = .writer, .want = .forbidden, .older = .ok },
+        .{ .ns = "team-b", .want = .no_namespace, .older = .ok },
+        .{ .ns = null, .want = .not_ready, .older = .not_ready },
+        .{ .who = .{ .principal = 2, .key = 100 }, .want = .unknown_key, .older = .ok },
+        .{ .who = .{ .principal = 1, .key = 300 }, .want = .unknown_key, .older = .ok },
+    };
+    // Another key's removal applied and isn't built yet.
+    for ([_]u64{ 0, 50 }) |fence| {
+        hub.removed_through.store(fence, .release);
+        for (cases) |c| {
+            try testing.expectEqual(c.want, l.checkHeld(hub, c.who, 1, c.ns, c.need));
+            try testing.expectEqual(c.older, l.checkHeld(hub, c.who, 2, c.ns, c.need));
+        }
+    }
+    hub.removed_through.store(0, .release);
+
+    // A denied key, and one whose row isn't here yet.
+    _ = try hub.denied.deny(.{ .id = 101, .sha256 = Fixture.hashOf(101) });
+    _ = try hub.denied.deny(.{ .id = 300, .sha256 = Fixture.hashOf(300) });
+    // Another key of a good one's id.
+    _ = try hub.denied.deny(.{ .id = 100, .sha256 = Fixture.hashOf(300) });
+    for ([_]u64{ 1, 2 }) |seen| {
+        try testing.expectEqual(Verdict.denied, l.checkHeld(hub, .{ .principal = 1, .key = 101 }, seen, "team-a", .reader));
+        try testing.expectEqual(Verdict.not_ready, l.checkHeld(hub, .{ .principal = 1, .key = 300 }, seen, "team-a", .reader));
+        try testing.expectEqual(Verdict.ok, l.checkHeld(hub, known, seen, "team-a", .reader));
+    }
+
+    _ = try f.run(ae.KeyRevoke, .access_key_revoke, 4, .{ .key_id = 100, .principal_id = 1 });
+    b.dirty = true;
+    try b.buildAll(hub, &l, f.read(), 4, 4, 100);
+    try testing.expectEqual(Verdict.revoked, l.checkHeld(hub, known, 1, "team-a", .reader));
+    try testing.expectEqual(Verdict.revoked, l.checkHeld(hub, known, 2, "team-a", .reader));
+    try testing.expectEqual(Verdict.ok, l.checkHeld(hub, known, 3, "team-a", .reader));
+}
+
 test "access hub: threaded stress, copies hand off and free under load, and no shard allows a key once it is denied, nor as its revoke takes over" {
     const KEYS = 24;
     const READERS = 3;
@@ -576,7 +672,7 @@ test "access hub: threaded stress, copies hand off and free under load, and no s
     // One shard more than readers, never taking: every build replaces its
     // slot's copy while the readers race, and the stop finds it untaken.
     const IDLE = READERS + 1;
-    const hub = try Hub.create(gpa, IDLE + 1);
+    const hub = try Hub.create(gpa, IDLE + 1, .count);
     var locals: [IDLE + 1]Local = @splat(.{});
     var b: Builder = .{ .dirty = true };
     try b.buildAll(hub, &locals[0], f.read(), flushed, flushed, 0);
@@ -653,7 +749,7 @@ test "access hub: threaded stress, copies hand off and free under load, and no s
 test "access hub: an unflushed upgrade, then a downgrade back to what the copy holds, moves no fence, and the copy keeps the lower role" {
     var f = Fixture.init(0);
     defer f.deinit();
-    const hub = try Hub.create(testing.allocator, 1);
+    const hub = try Hub.create(testing.allocator, 1, .count);
     defer hub.destroy();
     var l0: Local = .{};
     defer l0.deinit(hub);
@@ -677,7 +773,7 @@ test "access hub: an unflushed upgrade, then a downgrade back to what the copy h
 test "access hub: at boot the copy is built before the deferred tail applies; a removal in the tail moves the fence against it, and the first tick builds" {
     var f = Fixture.init(0);
     defer f.deinit();
-    const hub = try Hub.create(testing.allocator, 2);
+    const hub = try Hub.create(testing.allocator, 2, .count);
     defer hub.destroy();
     var l0: Local = .{};
     defer l0.deinit(hub);
@@ -710,7 +806,7 @@ test "access hub: at boot the copy is built before the deferred tail applies; a 
 test "access hub: a removal built inside the 50 ms window carries an addition already flushed" {
     var f = Fixture.init(0);
     defer f.deinit();
-    const hub = try Hub.create(testing.allocator, 1);
+    const hub = try Hub.create(testing.allocator, 1, .count);
     defer hub.destroy();
     var l0: Local = .{};
     defer l0.deinit(hub);
@@ -739,7 +835,7 @@ test "access hub: a removal built inside the 50 ms window carries an addition al
 test "access hub: a log cut below the change to keys a start waits for lowers the fence to its end, and a removal after it fences again" {
     var f = Fixture.init(0);
     defer f.deinit();
-    const hub = try Hub.create(testing.allocator, 1);
+    const hub = try Hub.create(testing.allocator, 1, .count);
     defer hub.destroy();
     var l0: Local = .{};
     defer l0.deinit(hub);

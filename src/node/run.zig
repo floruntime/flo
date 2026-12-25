@@ -8,7 +8,7 @@ const proto = @import("../protocol/proto.zig");
 const table = @import("../protocol/table.zig");
 const op_class = @import("../protocol/op_class.zig");
 
-/// Who is asking. Carried and counted; nothing is refused for it yet.
+/// Who is asking, as the shard its client is on judged its key.
 pub const Principal = @import("../access/asker.zig").Asker;
 
 /// Where a request came from, which decides the checks it has already had.
@@ -67,13 +67,66 @@ pub const Refused = struct {
     refusal: proto.Refusal,
 };
 
-/// Whether `principal` may run `req`, by its op's capability. The
-/// namespace catalog, the node's own state and membership, and who may use
-/// the node run only for a request that first came in on an admin socket,
-/// this node's or the one that forwarded it here. Everyone may run every
-/// other op, until clients authenticate; then this is the one function that
-/// changes.
-pub fn authorize(principal: Principal, origin: Origin, req: proto.Request) union(enum) { ok: Authorized, refused: Refused } {
+/// What a shard makes of a request's key, for that request.
+pub const KeySays = union(enum) {
+    /// Its key lets it in, or it needs none.
+    yes,
+    /// One is asked for and none was sent.
+    no_key: struct {
+        /// The client is on this machine, so `--dev` may be what it wants.
+        loopback: bool = false,
+    },
+    /// Not known, revoked, disabled, denied, or another key's secret: the
+    /// client isn't told which. Its id, 0 where that isn't known.
+    bad_key: u64,
+    /// No grant covers the namespace.
+    no_namespace,
+    /// One does, at too low a role.
+    role_too_low,
+    /// This shard can't judge keys just now. The key may be good.
+    behind,
+    /// This node doesn't know the key, but another of its cluster may have
+    /// just made it.
+    not_visible,
+};
+
+/// The refusal `says` is, for an op that acts on a namespace; null when it
+/// lets the request in. Its message is valid until the thread's next call.
+pub fn keyRefusal(says: KeySays) ?Refused {
+    const S = struct {
+        threadlocal var buf: [96]u8 = undefined;
+    };
+    const status: proto.StatusCode, const reason: proto.Reason, const message: []const u8 = switch (says) {
+        .yes => return null,
+        .no_key => |of| .{ .unauthorized, .no_key, if (of.loopback) NO_KEY_MESSAGE ++ NO_KEY_LOOPBACK else NO_KEY_MESSAGE },
+        .bad_key => |id| .{ .unauthorized, .bad_key, if (id == 0) "this key isn't accepted by this server: ask an admin for a new key" else std.fmt.bufPrint(&S.buf, "key {d} isn't accepted by this server: ask an admin for a new key", .{id}) catch unreachable },
+        // Never whether the namespace exists: the key may not know that.
+        .no_namespace => .{ .no_namespace, .not_found, "namespace not found, or this key has no role on it" },
+        .role_too_low => .{ .forbidden, .role_too_low, "this key's role on the namespace is too low for this op: ask an admin for a higher one" },
+        .behind => .{ .unavailable, .keys_behind, "unavailable: the server can't check keys just now, as it just started or one was just taken away; this request was not run — retry" },
+        .not_visible => .{ .unavailable, .key_not_visible, "unavailable: this node doesn't know the key; one made a moment ago through another node can take a moment to be seen here — retry, and check the key if that goes on" },
+    };
+    return .{ .status = status, .refusal = .{ .reason = reason, .ran = .no, .message = message } };
+}
+
+const NO_KEY_MESSAGE = "this server needs an API key (CLI: flo auth login --key-file <file>; programs: set FLO_API_KEY)";
+const NO_KEY_LOOPBACK = " (local development? restart with flo server start --dev)";
+
+/// Whether op `op` from `origin` runs only for a key that lets it in. Not
+/// one that any client may run, one served on the admin socket alone or
+/// between shards alone, nor one no handler serves: those are answered the
+/// same with a key or without.
+pub fn needsKey(op: u16, origin: Origin) bool {
+    const info = op_class.of(op) orelse return false;
+    return info.capability == null and !internalFromClient(op, origin);
+}
+
+/// Whether `principal` may run `req`, by its op's capability and by what
+/// this shard says of its key. The namespace catalog, the node's own state
+/// and membership, and who may use the node run only for a request that
+/// first came in on an admin socket, this node's or the one that forwarded
+/// it here, whatever the key.
+pub fn authorize(principal: Principal, origin: Origin, says: KeySays, req: proto.Request) union(enum) { ok: Authorized, refused: Refused } {
     // A code with no class has no handler either (a test over the shard's
     // registrations holds that), so it is answered as an unknown op, which
     // is what a newer client needs from an older node.
@@ -85,6 +138,7 @@ pub fn authorize(principal: Principal, origin: Origin, req: proto.Request) union
         .operator, .node_admin, .access => if (!origin.isAdmin())
             return .{ .refused = .{ .status = .unauthorized, .refusal = .{ .reason = .admin_only, .ran = .no, .message = ADMIN_ONLY_MESSAGE } } },
     };
+    if (needsKey(req.header.op_code, origin)) if (keyRefusal(says)) |r| return .{ .refused = r };
     return .{ .ok = .{ .op = req.header.op_code, .principal = principal, .origin = origin, .seal = .{} } };
 }
 
@@ -218,7 +272,7 @@ test "run: each way of forging an Authorized or skipping dispatch is caught" {
 
     try std.testing.expectEqual(@as(?usize, null), try forgery(a, "self.handlers[idx] = handler; const h = @field(self, \"handlers\");", dispatcher));
     try std.testing.expect((try forgery(a, "const h = d.handlers;", shard)) != null);
-    try std.testing.expectEqual(@as(?usize, null), try forgery(a, "const auth = run.authorize(.nobody, .client, req).ok; d.handlers_count += 1;", nobody));
+    try std.testing.expectEqual(@as(?usize, null), try forgery(a, "const auth = run.authorize(.nobody, .client, .yes, req).ok; d.handlers_count += 1;", nobody));
     try std.testing.expectEqual(@as(?usize, null), try forgery(a, "fn dispatchLocal(auth: run_mod.Authorized) void {\n    return x;\n}\nw.commit_index_at_seal = 1;", shard));
     try std.testing.expectEqual(@as(?usize, 3), try forgery(a, "a\nb\nx.seal = y;", nobody));
 }
@@ -265,9 +319,9 @@ test "run: the namespace catalog and the node's state run only for a request tha
     for ([_]proto.OpCode{ .namespace_create, .namespace_delete, .namespace_list, .namespace_info, .namespace_alter, .cluster_status, .cluster_members, .cluster_promote, .cluster_remove, .cluster_repair_skip }) |op| {
         errdefer std.debug.print("op {s}\n", .{@tagName(op)});
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "orders", .value = "" };
-        inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o| try std.testing.expect(authorize(.nobody, o, req) == .ok);
+        inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o| try std.testing.expect(authorize(.nobody, o, .yes, req) == .ok);
         inline for (.{ Origin.client, Origin.shard, Origin.peer, Origin.held }) |o| {
-            const r = authorize(.nobody, o, req).refused;
+            const r = authorize(.nobody, o, .yes, req).refused;
             try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
             try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
             try std.testing.expectEqualStrings(ADMIN_ONLY_MESSAGE, r.refusal.message);
@@ -276,7 +330,7 @@ test "run: the namespace catalog and the node's state run only for a request tha
     // Liveness, and what a shard asks shard 0 for, aren't the catalog.
     for ([_]proto.OpCode{ .ping, .namespace_ensure, .namespace_published }) |op| {
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "", .value = "" };
-        inline for (@typeInfo(Origin).@"enum".field_names) |name| try std.testing.expect(authorize(.nobody, @field(Origin, name), req) == .ok);
+        inline for (@typeInfo(Origin).@"enum".field_names) |name| try std.testing.expect(authorize(.nobody, @field(Origin, name), .yes, req) == .ok);
     }
 }
 
@@ -300,12 +354,12 @@ test "run: who may use the node is managed only by a request that came in on an 
         try std.testing.expectEqual(op_class.Capability.access, op_class.of(@backingInt(op)).?.capability.?);
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "ci", .value = "" };
         for (every_principal) |p| {
-            inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o| try std.testing.expect(authorize(p, o, req) == .ok);
+            inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o| try std.testing.expect(authorize(p, o, .yes, req) == .ok);
             // A grant is authority over namespaces' data: no principal, an
             // admin of every namespace included, holds this on a client's
             // socket, or by way of another shard, another node or a hold.
             inline for (.{ Origin.client, Origin.shard, Origin.peer, Origin.held }) |o| {
-                const r = authorize(p, o, req).refused;
+                const r = authorize(p, o, .yes, req).refused;
                 try std.testing.expectEqual(proto.StatusCode.unauthorized, r.status);
                 try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
             }
@@ -333,17 +387,52 @@ test "run: across the whole cluster page, nothing is open to a client" {
             // The cluster's state, membership or the repair: refused from a
             // client, carried from an admin socket.
             try std.testing.expectEqual(op_class.Capability.node_admin, op_class.of(op).?.capability.?);
-            const r = authorize(.nobody, .client, req).refused;
+            const r = authorize(.nobody, .client, .yes, req).refused;
             try std.testing.expectEqual(proto.Reason.admin_only, r.refusal.reason);
             inline for (.{ Origin.admin, Origin.peer_admin, Origin.held_admin }) |o|
-                try std.testing.expect(authorize(.nobody, o, req) == .ok);
+                try std.testing.expect(authorize(.nobody, o, .yes, req) == .ok);
         } else {
             // No class, so it must be an *unused* code: OpCode is
             // non-exhaustive, so `tagName` (not `fromInt`) tells a declared op
             // from a bare value. The gate passes an unused code; dispatch
             // answers it as unknown.
             try std.testing.expect(std.enums.tagName(proto.OpCode, @fromBackingInt(op)) == null);
-            try std.testing.expect(authorize(.nobody, .client, req) == .ok);
+            try std.testing.expect(authorize(.nobody, .client, .yes, req) == .ok);
         }
     }
+}
+
+test "run: a namespace's op runs only for a key that lets it in; any other op is answered alike whatever the key" {
+    const no = [_]struct { KeySays, proto.StatusCode, proto.Reason }{
+        .{ .{ .no_key = .{} }, .unauthorized, .no_key },
+        .{ .{ .no_key = .{ .loopback = true } }, .unauthorized, .no_key },
+        .{ .{ .bad_key = 0 }, .unauthorized, .bad_key },
+        .{ .{ .bad_key = std.math.maxInt(u64) }, .unauthorized, .bad_key },
+        .{ .no_namespace, .no_namespace, .not_found },
+        .{ .role_too_low, .forbidden, .role_too_low },
+        .{ .behind, .unavailable, .keys_behind },
+        .{ .not_visible, .unavailable, .key_not_visible },
+    };
+    for (0..proto.MAX_OPCODES) |c| inline for (.{ Origin.client, Origin.shard, Origin.held, Origin.peer }) |o| {
+        errdefer std.debug.print("op 0x{x} from {t}\n", .{ c, o });
+        var h = proto.RequestHeader.init(.ping, 1);
+        h.op_code = @intCast(c);
+        const req: proto.Request = .{ .header = h, .namespace = "orders", .key = "k", .value = "" };
+        const with = authorize(.nobody, o, .yes, req);
+        for (no) |n| {
+            const got = authorize(.nobody, o, n[0], req);
+            if (needsKey(h.op_code, o)) {
+                try std.testing.expect(with == .ok);
+                try std.testing.expectEqual(n[1], got.refused.status);
+                try std.testing.expectEqual(n[2], got.refused.refusal.reason);
+                try std.testing.expectEqual(proto.Ran.no, got.refused.refusal.ran);
+            } else {
+                try std.testing.expectEqual(with == .ok, got == .ok);
+                if (with == .refused) try std.testing.expectEqual(with.refused.refusal.reason, got.refused.refusal.reason);
+            }
+        }
+    };
+    // The way out on a developer's machine is named only there.
+    try std.testing.expect(std.mem.indexOf(u8, keyRefusal(.{ .no_key = .{ .loopback = true } }).?.refusal.message, "--dev") != null);
+    try std.testing.expect(std.mem.indexOf(u8, keyRefusal(.{ .no_key = .{} }).?.refusal.message, "--dev") == null);
 }

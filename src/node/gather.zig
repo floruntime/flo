@@ -22,6 +22,7 @@ const ReplyPool = @import("reply_pool.zig").ReplyPool;
 const Shard = @import("shard.zig").Shard;
 const Connection = @import("connection.zig").Connection;
 const ReplyTo = @import("reply_to.zig").ReplyTo;
+const MAX_NAMESPACE_NAME = @import("../protocol/limits.zig").MAX_NAMESPACE_NAME;
 
 /// Gathers one shard may have under way: the room it keeps for fan-out.
 pub const GATHER_SLOTS: u16 = 256;
@@ -94,6 +95,10 @@ pub fn GatherTable(comptime Context: type) type {
             request_id: u64 = 0,
             /// The client's op, for a report naming it.
             op_code: u16 = 0,
+            /// Its namespace, by which its client's key is judged again
+            /// before the merge.
+            ns_buf: [MAX_NAMESPACE_NAME]u8 = undefined,
+            ns_len: u8 = 0,
             /// Each part's answer body, owned; null until it arrives.
             answers: []?[]u8 = &.{},
             arrived: u16 = 0,
@@ -103,6 +108,17 @@ pub fn GatherTable(comptime Context: type) type {
             /// its answer waits counting from then.
             since_ms: u64 = 0,
             context: Context = undefined,
+
+            /// One too long to be a namespace's is kept as none: no key has
+            /// a role on it.
+            pub fn setNamespace(e: *Entry, name: []const u8) void {
+                e.ns_len = if (name.len > e.ns_buf.len) 0 else @intCast(name.len);
+                @memcpy(e.ns_buf[0..e.ns_len], name[0..e.ns_len]);
+            }
+
+            pub fn namespace(e: *const Entry) []const u8 {
+                return e.ns_buf[0..e.ns_len];
+            }
         };
 
         pub const Ticket = struct { index: u16, gen: u32 };

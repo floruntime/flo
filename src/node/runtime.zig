@@ -932,7 +932,7 @@ pub const Runtime = struct {
         self.namespaces = try ns_table.Table.create(self.allocator);
         if (self.access) |h| h.destroy();
         self.access = null;
-        self.access = try access_hub.Hub.create(self.allocator, self.shard_count);
+        self.access = try access_hub.Hub.create(self.allocator, self.shard_count, .count);
         // Before the shards replay, which can take long.
         try self.access.?.denied.load(self.allocator, data_dir);
         var boot: ShardBoot = .{
@@ -1974,7 +1974,7 @@ test "Runtime: each shard says it is done replaying as soon as it is, not when e
     const namespaces = try ns_table.Table.create(std.testing.allocator);
     defer namespaces.destroy();
     // Destroyed after the shards' deinit below, which releases into it.
-    const access = try access_hub.Hub.create(std.testing.allocator, shards.len);
+    const access = try access_hub.Hub.create(std.testing.allocator, shards.len, .count);
     defer access.destroy();
     var boot: ShardBoot = .{
         .runtime = &runtime,

@@ -175,7 +175,7 @@ const Rig = struct {
     disk: u64 = 0,
 
     fn init() !Rig {
-        return .{ .hub = try Hub.create(testing.allocator, 2) };
+        return .{ .hub = try Hub.create(testing.allocator, 2, .count) };
     }
 
     fn deinit(t: *Rig) void {
