@@ -1196,7 +1196,14 @@ pub const Runtime = struct {
         self.acceptor = acceptor;
         log.debug("Runtime.start: acceptor listening on {s}:{d}", .{ self.config.listen_addr, self.client_port });
 
-        // 5. Spawn acceptor thread
+        // 5. Spawn acceptor thread. `running` is set before it, not by it: a
+        // `stop` before the thread's first step would be undone.
+        self.acceptor.?.running.store(true, .release);
+        errdefer {
+            self.acceptor.?.close();
+            self.acceptor = null;
+            self.unlinkAdmin();
+        }
         self.acceptor_thread = try std.Thread.spawn(.{}, acceptorThread, .{&self.acceptor.?});
         log.debug("Runtime.start: acceptor thread spawned", .{});
         node_health.accepting.store(true, .release);
@@ -1583,7 +1590,6 @@ fn shardThread(shard: *Shard) void {
 }
 
 fn acceptorThread(acc: *Acceptor) void {
-    acc.running.store(true, .release);
     while (acc.running.load(.acquire)) {
         // An error (not a no-op "nothing pending") means accept itself failed —
         // the open-file limit reached, say. Without a longer pause it would
@@ -1630,6 +1636,31 @@ fn seedUsability(bind: [4]u8, seed_ip: [4]u8, seed_port: u16, our_raft_port: u16
     if (seed_is_us and seed_port == our_raft_port) return .self;
     if (stdx.net.isLoopback(bind) and !stdx.net.isLoopback(seed_ip)) return .unreachable_from_loopback;
     return .usable;
+}
+
+test "Runtime: an acceptor stopped before its thread's first step doesn't run" {
+    const Late = struct {
+        acc: Acceptor,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            acceptorThread(&self.acc);
+            self.returned.store(true, .release);
+        }
+    };
+    var pipes: [1]i32 = .{-1};
+    var late: Late = .{ .acc = Acceptor.init(&pipes, @import("layout.zig").Layout.forTest(1).router(0)) };
+    late.acc.running.store(true, .release);
+    late.acc.stop();
+    const t = try std.Thread.spawn(.{}, Late.run, .{&late});
+    const deadline = stdx.time.monotonicMs() + 5_000;
+    while (!late.returned.load(.acquire) and stdx.time.monotonicMs() < deadline) stdx.time.sleep(std.time.ns_per_ms);
+    const returned = late.returned.load(.acquire);
+    // One that runs all the same ends here, so that this fails and doesn't
+    // hang.
+    late.acc.stop();
+    t.join();
+    try std.testing.expect(returned);
 }
 
 test "runtime: the dashboard binds where the config file's default does, loopback" {
