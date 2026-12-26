@@ -121,6 +121,7 @@ const TSHandler = @import("../ts/handler.zig").TSHandler;
 const handler_mod = @import("../namespace/handler.zig");
 const ns_table = @import("../namespace/table.zig");
 const access_hub_mod = @import("../access/hub.zig");
+const denied_mod = @import("../access/denied.zig");
 const would_deny = @import("../access/would_deny.zig");
 const key_text = @import("../access/key_text.zig");
 const AccessHandler = @import("../access/handler.zig").AccessHandler;
@@ -8770,7 +8771,7 @@ pub const Shard = struct {
                 self.access_build_warn_ms = now;
                 const until: []const u8 = if (fenced) "no shard accepts a key until it is rebuilt" else "changes to keys and grants wait";
                 if (unreadable)
-                    log.err("the stored keys are damaged on this node; {s}. " ++ KEYS_REPAIR, .{until})
+                    log.err("the stored keys are damaged on this node; {s}. " ++ denied_mod.REPAIR_RUNNING, .{until})
                 else
                     log.err("the table of keys couldn't be built ({s}), and is tried again; {s}", .{ @errorName(err), until });
             }
@@ -8782,8 +8783,6 @@ pub const Shard = struct {
         }
         self.wakeAccessPeers();
     }
-
-    const KEYS_REPAIR = "Stop it and restore its data directory from another node or a backup, but keep the file denied_keys in it: it names the keys denied on this node";
 
     fn wakeAccessPeers(self: *Shard) void {
         const all = self.peer_mailboxes orelse return;
@@ -13451,7 +13450,7 @@ pub fn installAccessAtBoot(shards: []Shard) error{ OutOfMemory, KeysDamaged }!vo
     s0.access_builder.buildAll(hub, &s0.access_local, .{ .store = &s0.defaultPartition().store }, s0.raft_node.last_applied, s0.accessWatermark(), @intCast(Shard.nowMs())) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Malformed => {
-            log.err("the stored keys are damaged on this node. " ++ Shard.KEYS_REPAIR, .{});
+            log.err("the stored keys are damaged on this node. " ++ denied_mod.REPAIR_STOPPED, .{});
             return error.KeysDamaged;
         },
     };

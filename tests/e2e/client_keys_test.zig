@@ -163,6 +163,13 @@ test "e2e/keys: a server off loopback whose stored keys are damaged isn't ready 
     try expectExit(ctx, .good, &.{ "kv", "get", "k" }, 4);
     try expectExit(ctx, .none, &.{ "kv", "get", "k" }, 7);
     try testing.expect(try ctx.serverLogsContain("the stored keys are damaged on this node; no shard accepts a key until it is rebuilt"));
+    // What to do about it is long, and is told whole.
+    var told = try ctx.cli.run(&.{ "auth", "list" });
+    defer told.deinit();
+    try stdx.testing.assertFailed(told);
+    try testing.expect(told.contains("the stored keys are damaged on this node. "));
+    try testing.expect(told.contains("--join <a live member>"));
+    try testing.expect(try ctx.serverLogsContain("--join <a live member>"));
 
     ctx.server.extra_env = &.{.{ test_faults.OFF_ENV, "1" }};
     try ctx.restartServer();

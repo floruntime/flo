@@ -92,7 +92,8 @@ pub const RuntimeConfig = struct {
     trusted_network: bool = false,
 
     durability: Durability = .async_flush,
-    /// Whether each shard writes a snapshot at its bars: a lone server only.
+    /// Whether each shard writes a snapshot at its bars and, with `on`,
+    /// starts from one: a lone server only.
     snapshots: server_config.Snapshots = .off,
     tiered_log: TieredLogConfig = .{},
 

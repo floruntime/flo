@@ -393,7 +393,7 @@ const sections = [_]Section{
 /// Sections and keys that are refused with a reason rather than the list of
 /// what is valid: they were removed, or nothing reads them yet.
 const removed = [_]struct { name: []const u8, why: []const u8 }{
-    .{ .name = "auth", .why = "[auth] was removed: keys and grants are managed with `flo auth`, and no request needs a key yet. Remove the section, and keep the client port on a private interface." },
+    .{ .name = "auth", .why = "[auth] was removed: keys and grants are managed with `flo auth`, and a server that runs alone asks every client for a key unless it runs with --dev. Remove the section." },
     .{ .name = "websocket", .why = "[websocket] was removed along with the WebSocket endpoint. Remove the section." },
     .{ .name = "background_tasks", .why = "[background_tasks] was removed: namespace delete is refused, so there is no deletion task to tune. Remove the section." },
     .{ .name = "kv.expose_internal_keys", .why = "[kv] expose_internal_keys was never read: internal keys stay hidden. Remove the line." },
@@ -820,8 +820,10 @@ pub fn generateDefaultConfig() []const u8 {
     \\bind = "127.0.0.1"
     \\
     \\# "trusted-network" says only trusted hosts can reach this node. Without
-    \\# it no listener (clients, metrics, dashboard) binds off loopback: nothing
-    \\# is encrypted, and whoever reaches a port can use it.
+    \\# it no listener (clients, metrics) binds off loopback: nothing is
+    \\# encrypted, and whoever is on the way can read what is sent, clients'
+    \\# keys included. A cluster asks no client for a key, so there whoever
+    \\# reaches the client port can use it.
     \\# plaintext_clients = "trusted-network"
     \\
     \\# Data directory for WAL and storage files
@@ -871,12 +873,20 @@ pub fn generateDefaultConfig() []const u8 {
     \\durability = "async_flush"
     \\
     \\# --- Snapshots ---
-    \\# write: at each 64 MiB or more of log, write the shard's state under
-    \\#   <data dir>/<shard>/snapshots/. Writes wait while it is written, at
-    \\#   most 2.5 s; a state too large for that is passed over. A restart
-    \\#   still replays the whole log: nothing reads a snapshot yet.
-    \\#   For a server that runs alone; a cluster member refuses it.
-    \\# off: none (default)
+    \\# A snapshot is a shard's state on disk, so that a restart needn't replay
+    \\# the whole log.
+    \\# off: write none, and replay the whole log at a restart (default)
+    \\# write: write them, and still replay the whole log at a restart
+    \\# on: write them, and at a restart load the newest that can be used and
+    \\#   replay only the log after it. With none, replay the whole log.
+    \\# What write and on cost: a snapshot is taken each time the log has grown
+    \\# by the state's size, 64 MiB at least. The shard's writes wait for it, up
+    \\# to 2.5 s; a state too large for that gets none. It takes up to 64 MiB of
+    \\# memory a shard while it is written, and the newest two are kept on disk
+    \\# beside the log, which is kept whole. After a start from a snapshot, damage
+    \\# to the older log shows only when something reads it.
+    \\# Only a server that runs alone takes write or on: a cluster member with
+    \\# either doesn't start.
     \\# snapshots = "off"
     \\
     \\# --- Hot Tier (RAM Ring Buffer) ---
@@ -1085,6 +1095,13 @@ test "[storage] snapshots is off unless the file says write or on, and the runti
         defer config.deinit();
         try std.testing.expectEqual(want, config.snapshots);
         try std.testing.expectEqual(want, config.toRuntimeConfig().snapshots);
+    }
+}
+
+test "the sample config says what each snapshots setting does" {
+    inline for (@typeInfo(Snapshots).@"enum".field_names) |name| {
+        errdefer std.debug.print("the sample has no line for snapshots = \"{s}\"\n", .{name});
+        try std.testing.expect(std.mem.find(u8, generateDefaultConfig(), "\n# " ++ name ++ ": ") != null);
     }
 }
 

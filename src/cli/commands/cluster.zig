@@ -8,7 +8,8 @@
 //!   flo cluster repair skip --index I [--yes]       Skip the entry the group halted at
 //!
 //! promote, remove and repair administer the node: they go to its admin
-//! socket (--config/--data-dir locate it), which carries them to the leader.
+//! socket (--config/--data-dir locate it). A voter carries them to the leader;
+//! a replica refuses them and names it.
 //! status and members describe the node and its group, so they go to its
 //! admin socket too; where exactly is `admin.WHERE_HELP`.
 
@@ -43,8 +44,8 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
             \\Manage and monitor the Flo cluster.
             \\
             \\These commands go to a member's own admin socket, run on its
-            \\host. A membership change is carried to the leader and answered
-            \\once it commits.
+            \\host. A membership change or a repair needs a voter's: it is
+            \\carried to the leader and answered once it commits.
         ++ admin.WHERE_HELP)
         .subcommand(
             commander.newBuilder(allocator)
@@ -81,9 +82,10 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
                     \\leader makes up to three voters on its own; past that, promote a
                     \\replica here. Odd numbers of voters tolerate more failures.
                     \\
-                    \\Run it on any member: it goes to the node's admin socket, then to
-                    \\the leader. If it reports losing leadership before the change
-                    \\committed, retrying is safe.
+                    \\Run it on any voter: it goes to the node's admin socket, then to
+                    \\the leader. A replica refuses it and names the leader. If it
+                    \\reports losing leadership before the change committed, retrying is
+                    \\safe.
                 )
                 .variadicArg("ids", "Ids of the replicas to promote")
                 .stringFlag("config", 'c', "", "The node's config, naming its data directory or [admin] socket")
@@ -103,9 +105,10 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
                     \\the leader works: it hands over after the change commits. A
                     \\removal that leaves an even number of voters, or two, needs --yes.
                     \\
-                    \\Run it on any member: it goes to the node's admin socket, then to
-                    \\the leader. If it reports losing leadership before the change
-                    \\committed, retrying is safe.
+                    \\Run it on any voter: it goes to the node's admin socket, then to
+                    \\the leader. A replica refuses it and names the leader. If it
+                    \\reports losing leadership before the change committed, retrying is
+                    \\safe.
                 )
                 .arg("id", "Id of the member to remove")
                 .boolFlag("yes", 0, "Remove even when it leaves an even number of voters, or two")
@@ -130,10 +133,11 @@ pub fn createClusterCommand(allocator: Allocator) !*commander.Command {
                         \\halts at it and takes no more writes. This skips that write: it
                         \\never runs, on this build or a later one, and the cluster goes on.
                         \\
-                        \\Run it on any member: it goes to the node's admin socket, then to the
-                        \\leader. The leader skips only the entry it is halted at itself, and
-                        \\only once a majority of voters say they are halted there too. Without
-                        \\--yes it shows the entry and who is halted at it, and changes nothing.
+                        \\Run it on any voter: it goes to the node's admin socket, then to the
+                        \\leader. A replica refuses it and names the leader. The leader skips
+                        \\only the entry it is halted at itself, and only once a majority of
+                        \\voters say they are halted there too. Without --yes it shows the entry
+                        \\and who is halted at it, and changes nothing.
                         \\
                         \\A skip settles a client's entry, or one message named with
                         \\--seq. If the server made the entry (a trigger's, a schedule's
@@ -340,8 +344,8 @@ fn runRemove(ctx: *commander.Context) commander.Error!void {
     ctx.print("node {d} removed; it cannot rejoin under that id\n", .{id});
 }
 
-/// Send a membership change to the node's admin socket; it carries it to the
-/// leader and answers once it commits. A membership change is admin-only —
+/// Send a membership change to the node's admin socket; a voter carries it to
+/// the leader and answers once it commits. A membership change is admin-only —
 /// the client port refuses it — so it goes over the socket, like a repair.
 fn sendChange(ctx: *commander.Context, op: proto.OpCode, value: []const u8) commander.Error!void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;

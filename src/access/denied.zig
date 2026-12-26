@@ -17,6 +17,15 @@ const Allocator = std.mem.Allocator;
 pub const Known = key_text.Known;
 
 pub const FILENAME = "denied_keys";
+
+/// What to do about stored keys that are damaged. While the server runs, a key
+/// can be denied before a backup from before its revoke brings it back. One
+/// that won't start on them has no admin socket to ask: there it is taken away
+/// again after.
+pub const REPAIR_RUNNING = "A server that runs alone: a backup brings back what was taken away since it was made. So first deny each key revoked since, and each key of a principal disabled since, with `flo server deny-key`; then stop the server and restore its data directory, but keep the file denied_keys it has now. Before clients can reach it, take away again any grant withdrawn or lowered since. " ++ REPAIR_MEMBER;
+pub const REPAIR_STOPPED = "A server that runs alone: restore its data directory from a backup, but keep the file denied_keys it has now. A key revoked, a principal disabled or a grant withdrawn or lowered since that backup works again: take it away again before clients can reach the server. " ++ REPAIR_MEMBER;
+const REPAIR_MEMBER = "A cluster member: with the server stopped, move its data directory aside, and start it again with --join <a live member>";
+
 /// The most keys denied in one run, those taken back included.
 pub const MAX = 256;
 

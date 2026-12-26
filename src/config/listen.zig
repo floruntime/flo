@@ -11,7 +11,7 @@ pub const BindRule = union(enum) {
     invalid,
     /// Off loopback without the operator's word that only trusted hosts
     /// reach this node (`[server] plaintext_clients = "trusted-network"`):
-    /// none of the listeners encrypts or asks who is calling.
+    /// none of the listeners encrypts.
     untrusted,
 };
 

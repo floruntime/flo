@@ -187,7 +187,6 @@ pub fn read(
 }
 
 /// Get stream information (length, first/last sequence, etc.)
-/// NOTE: stream_info is not yet implemented on the server
 pub fn info(
     client: *Client,
     namespace: []const u8,

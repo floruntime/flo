@@ -830,7 +830,7 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
             return outcome.localRetryable(ctx, "cannot start: a shard could not read its log at boot (a resource failure; the log names the file). Nothing says the log is damaged; a restart may succeed", .{});
         }
         // Starting it again reads the same rows.
-        if (err == error.KeysDamaged) return outcome.unusable(ctx, "cannot start: the stored keys in the data directory are damaged. Restore it from another node or a backup, but keep the file denied_keys in it: it names the keys denied on this node", .{});
+        if (err == error.KeysDamaged) return outcome.unusable(ctx, "cannot start: the stored keys in the data directory are damaged. " ++ @import("../../access/denied.zig").REPAIR_STOPPED, .{});
         if (err == error.DeniedKeysUnusable) return outcome.unusable(ctx, "cannot start: the list of denied keys in the data directory can't be used, as the log above says", .{});
         return outcome.localRefusal(ctx, "cannot start runtime: {}", .{err});
     };
