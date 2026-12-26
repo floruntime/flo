@@ -163,7 +163,7 @@ pub const AccessHandler = struct {
             error.LeaderUnknown => refused(.unavailable, .leader_unknown, persistence.failureMessage(error.NotLeader, "")),
             error.WritesStopped => refused(.unavailable, .writes_stopped, persistence.failureMessage(error.WritesStopped, "")),
             error.TooManyProposals => refused(.overloaded, .too_many_proposals, persistence.failureMessage(error.Overloaded, "")),
-            error.Malformed => refused(.internal_error, .internal, "the stored keys are damaged on this node; restore its data from another node or a backup"),
+            error.Malformed => refused(.internal_error, .internal, "the stored keys are damaged on this node. " ++ denied_mod.REPAIR_RUNNING),
             error.Internal => refused(.internal_error, .internal, "internal error: the request couldn't be run"),
         };
     }
