@@ -126,7 +126,7 @@ Projections are deterministic state machines that consume UAL entries and mainta
 | **StreamProjection** | Offset index + consumer group state | Append-only reads with groups |
 | **TSProjection** | Columnar write buffers + block index | Time-series aggregation queries |
 
-On recovery, projections are rebuilt by replaying UAL entries from the last snapshot. This means the UAL is the only thing that needs to be durable — projections are ephemeral derived state.
+On recovery, projections are rebuilt by replaying the UAL: all of it, or with `snapshots = "on"` what follows the last snapshot. This means the UAL is the only thing that needs to be durable — projections are ephemeral derived state.
 
 ### Partition
 
