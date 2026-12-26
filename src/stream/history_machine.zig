@@ -666,7 +666,7 @@ fn leftSumsAt(comptime F: type, store: *const @import("../contract/store.zig").S
             completed_ms = item.value.v.completed_ms;
         } else if (tag == @backingInt(Tag.ended) and item.value.v.mode == @backingInt(Mode.live)) {
             const k = item.key[5..];
-            const run_len = std.mem.readInt(u16, k[16..18], .big);
+            const run_len: usize = std.mem.readInt(u16, k[16..18], .big);
             const mark = try std.mem.concat(a, u8, &.{ item.key[0..4], &.{@backingInt(Tag.orphan)}, k[0..8], k[16..][0 .. 2 + run_len + 8] });
             // An orphaned run's rows count once, under its mark.
             if (@constCast(store).get(F.ID, mark) != null) continue;
@@ -679,7 +679,7 @@ fn leftSumsAt(comptime F: type, store: *const @import("../contract/store.zig").S
         while (rows.next() catch null) |r| total +|= run_share.storedCharge(store, F.ID, r.key);
         if (tag == @backingInt(Tag.orphan)) {
             for ([_]Tag{ .marker, .final, .orphan }) |t| total +|= run_share.storedCharge(store, F.ID, try std.mem.concat(a, u8, &.{ item.key[0..4], &.{@backingInt(t)}, inc }));
-            const run_len = std.mem.readInt(u16, inc[8..10], .big);
+            const run_len: usize = std.mem.readInt(u16, inc[8..10], .big);
             var cb: [8]u8 = undefined;
             std.mem.writeInt(u64, &cb, completed_ms, .big);
             total +|= run_share.storedCharge(store, F.ID, try std.mem.concat(a, u8, &.{ item.key[0..4], &.{@backingInt(Tag.ended)}, inc[0..8], &cb, inc[8..][0 .. 2 + run_len + 8] }));
@@ -892,7 +892,7 @@ pub fn orphansOf(read: ReadView, a: std.mem.Allocator, family: he.Family, ns: Na
                 // `4 ‖ 'O' ‖ hash ‖ len ‖ run ‖ created_ns`, as `runKey` wrote it.
                 const k = item.key[prefix.len..];
                 if (k.len < 2 + 8) continue;
-                const len = std.mem.readInt(u16, k[0..2], .big);
+                const len: usize = std.mem.readInt(u16, k[0..2], .big);
                 if (k.len != 2 + len + 8) continue;
                 const o: Orphan = .{ .run = k[2..][0..len], .created_ns = std.mem.readInt(u64, k[2 + len ..][0..8], .big), .completed_ms = item.value.v.completed_ms };
                 if (skip.has(o)) {
@@ -1031,7 +1031,7 @@ pub fn ruleOf(comptime F: type, read: ReadView, a: std.mem.Allocator) error{OutO
         const k = item.key;
         // `ns ‖ E ‖ owner hash ‖ completed_ms ‖ run len ‖ run ‖ created_ns`
         if (k.len < 4 + 1 + 8 + 8 + 2 or k[4] != @backingInt(Tag.ended)) continue;
-        const run_len = std.mem.readInt(u16, k[21..23], .big);
+        const run_len: usize = std.mem.readInt(u16, k[21..23], .big);
         if (k.len != 23 + run_len + 8) return "an ended history row's key is not one";
         // The run's own rows: its tag, then its incarnation.
         for ([_]Tag{ .live, .marker, .final }) |tag| {

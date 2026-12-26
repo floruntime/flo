@@ -71,6 +71,21 @@ test "e2e/ts: write returns timestamp-sequence ID" {
     try testing.expect(std.mem.indexOf(u8, id.?, "-") != null);
 }
 
+test "e2e/ts: tags of 254 and 255 bytes are written and read back" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+
+    const long: [255]u8 = ("host=" ++ @as([250]u8, @splat('x'))).*;
+    for ([_][]const u8{ long[0..254], &long }, [_][]const u8{ "41.625", "42.375" }) |tags, value| {
+        var w = try ctx.cli.run(&.{ "ts", "write", "long_tags", "--tags", tags, "--value", value });
+        defer w.deinit();
+        try stdx.testing.assertContains(w, "OK");
+        var r = try ctx.cli.run(&.{ "ts", "read", "long_tags", "--tags", tags });
+        defer r.deinit();
+        try stdx.testing.assertContains(r, value);
+    }
+}
+
 test "e2e/ts: write with explicit timestamp" {
     var ctx = try stdx.testing.TestContext.init(testing.allocator);
     defer ctx.deinit();

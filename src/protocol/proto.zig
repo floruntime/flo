@@ -558,7 +558,7 @@ pub const OptionsIterator = struct {
         if (self.offset + 2 > self.data.len) return null;
 
         const tag: OptionTag = @fromBackingInt(@intCast(self.data[self.offset]));
-        const len = self.data[self.offset + 1];
+        const len: usize = self.data[self.offset + 1];
 
         if (self.offset + 2 + len > self.data.len) return null;
 
@@ -1309,6 +1309,34 @@ test "TLV OptionsBuilder and Iterator" {
 
     // No more options
     try std.testing.expect(iter.next() == null);
+}
+
+test "TLV options of every length read back, alone and before another; one cut short isn't read" {
+    const bytes: [255]u8 = @splat('v');
+    for ([_]usize{ 0, 1, 253, 254, 255 }) |n| {
+        var buffer: [2 * (2 + 255)]u8 = undefined;
+        var builder = OptionsBuilder.init(&buffer);
+        try builder.addBytes(.ts_tags, bytes[0..n]);
+        const alone = builder.getOptions();
+
+        var iter = OptionsIterator.init(alone);
+        const only = iter.next().?;
+        try std.testing.expectEqual(OptionTag.ts_tags, only.tag);
+        try std.testing.expectEqualStrings(bytes[0..n], only.data);
+        try std.testing.expect(iter.next() == null);
+
+        iter = .init(alone[0 .. alone.len - 1]);
+        try std.testing.expect(iter.next() == null);
+
+        try builder.addU8(.priority, 7);
+        iter = .init(builder.getOptions());
+        try std.testing.expectEqualStrings(bytes[0..n], iter.next().?.data);
+        const second = iter.next().?;
+        try std.testing.expectEqual(OptionTag.priority, second.tag);
+        try std.testing.expectEqual(@as(u8, 7), second.asU8().?);
+        try std.testing.expect(iter.next() == null);
+        try std.testing.expectEqual(@as(u8, 7), iter.find(.priority).?.asU8().?);
+    }
 }
 
 test "TLV OptionsIterator find" {

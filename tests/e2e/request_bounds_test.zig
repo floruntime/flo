@@ -88,6 +88,39 @@ test "e2e/bounds: a stream, series or group name over 4096 bytes is refused, and
     try testing.expect(try kvAlive(ctx));
 }
 
+test "e2e/bounds: a workflow start whose lengths run past its value is refused, and the node keeps serving" {
+    // Several shards: which one a start goes to is read from its value.
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    defer ctx.deinit();
+    const path = try stdx.testing.writeDottedToTempYaml(testing.allocator,
+        \\kind: Workflow
+        \\name: wf
+        \\version: 1.0.0
+        \\start.run: @actions/validate
+        \\start.transitions.success: flo.Completed
+        \\start.transitions.failure: flo.Failed
+    , "wf-lengths.yaml");
+    defer stdx.testing.cleanupTempFile(testing.allocator, path);
+    try ctx.exec(&.{ "workflow", "create", "-f", path });
+
+    var out: [4096]u8 = undefined;
+    // [ver_len:u16][ver][has_idem:u8][key_len:u16][key]: the first length,
+    // then the second.
+    for ([_][]const u8{ "", "\x00\x00\x01" }) |before| for ([_]u16{ 65_533, 65_534, 65_535 }) |n| {
+        var value: [16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&value);
+        try w.writeAll(before);
+        try w.writeInt(u16, n, .little);
+        try w.writeAll("{}");
+        const frame = try request(.workflow_start, "", "wf", w.buffered());
+        defer testing.allocator.free(frame);
+        const r = try send(ctx, frame, &out);
+        try testing.expectEqual(@backingInt(proto.StatusCode.bad_request), r.status);
+        try testing.expectEqualStrings("malformed start request", r.data);
+    };
+    try testing.expect(try kvAlive(ctx));
+}
+
 test "e2e/bounds: a request without the options trailer is answered when it is forwarded to another shard" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
     defer ctx.deinit();

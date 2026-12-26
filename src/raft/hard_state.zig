@@ -89,7 +89,7 @@ pub const HardState = struct {
         if (bytes.len < FIXED + 4) return error.Truncated;
         if (std.mem.readInt(u32, bytes[0..4], .little) != MAGIC) return error.BadMagic;
         if (bytes[4] != VERSION) return error.BadVersion;
-        const cfg_len = std.mem.readInt(u16, bytes[40..42], .little);
+        const cfg_len: usize = std.mem.readInt(u16, bytes[40..42], .little);
         if (bytes.len != FIXED + cfg_len + 4) return error.Truncated;
         const end = FIXED + cfg_len;
         if (std.mem.readInt(u32, bytes[end..][0..4], .little) != checksum.checksum(bytes[0..end])) return error.BadCrc;

@@ -7528,13 +7528,13 @@ pub const WorkflowHandler = struct {
     pub fn startChosenRunId(value: []const u8) ?[]const u8 {
         var off: usize = 0;
         if (value.len < 2) return null;
-        off += 2 + std.mem.readInt(u16, value[0..2], .little);
+        off += @as(usize, 2) + std.mem.readInt(u16, value[0..2], .little);
         if (off >= value.len) return null;
         const has_idem = value[off];
         off += 1;
         if (has_idem == 1) {
             if (off + 2 > value.len) return null;
-            off += 2 + std.mem.readInt(u16, value[off..][0..2], .little);
+            off += @as(usize, 2) + std.mem.readInt(u16, value[off..][0..2], .little);
         }
         if (off >= value.len or value[off] != 1) return null;
         off += 1;
