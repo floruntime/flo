@@ -22,6 +22,7 @@ pub const protocol = struct {
     pub const ops = @import("protocol/ops.zig");
     pub const kv_entries = @import("protocol/kv_entries.zig");
     pub const access_entries = @import("protocol/access_entries.zig");
+    pub const settings_entries = @import("protocol/settings_entries.zig");
     pub const action_entries = @import("protocol/action_entries.zig");
     pub const channel_entries = @import("protocol/channel_entries.zig");
     pub const schema = @import("protocol/schema.zig");

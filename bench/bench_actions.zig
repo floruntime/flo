@@ -15,6 +15,7 @@ const entry_mod = src.storage.ual.entry;
 const persistence = src.storage.persistence;
 const ae = src.protocol.action_entries;
 const machine = src.actions.machine;
+const settings = src.protocol.settings_entries;
 
 /// Runs on the store when timing starts: a shard with a backlog.
 const RUNS = 100_000;
@@ -55,9 +56,19 @@ pub fn main() !void {
     mode.print();
     const allocator = std.heap.c_allocator;
     var b: Bench = .{ .store = contract.store.Store.init(allocator), .scratch = std.heap.ArenaAllocator.init(allocator), .buf = try allocator.alloc(u8, ae.Expire.max_size) };
+    // A run's end sends its history, which only a placed store can.
+    b.store.place = .{ .group = 0, .count = 1 };
     defer b.store.deinit();
     defer b.scratch.deinit();
     std.debug.print("\n=== Actions apply ({d} runs on the store) ===\n\n", .{RUNS});
+
+    // No run-history quota, bound as a shard's leader binds one: a namespace
+    // without a bind is held to less than this many live runs reserve.
+    var qb: [settings.QuotaItem.max_size]u8 = undefined;
+    const none = try settings.QuotaItem.encodeInto(&qb, .{ .ns = DEFAULT_NS, .part_bytes = settings.NO_QUOTA, .published_index = 1 });
+    b.index += 1;
+    const bind = entry_mod.buildEntry(.settings_quota_bind, entry_mod.Flags.NONE, 1, b.index, 1, try settings.QuotaBind.encodeInto(b.buf, .{ .items = .{ .bytes = none, .count = 1 } }));
+    try src.vopr.families.applyQuotaBind(&b.store, &b.scratch, &bind);
 
     try b.apply(.action_register, ae.Register, .{ .ns = DEFAULT_NS, .name = "act", .owner = "", .lease_ms = LEASE_MS, .max_attempts = 3 }, 1);
     var rb: [32]u8 = undefined;
