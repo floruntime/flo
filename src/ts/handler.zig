@@ -50,6 +50,11 @@ pub const MAX_FLOQL_POINTS = 1 << 17;
 /// the shard thread has a bound.
 pub const MAX_QUERY_SCANNED = 1 << 20;
 pub const TOO_MANY_FLOQL_SCANNED = std.fmt.comptimePrint("bad request: more than {d} points match a FloQL query; narrow its range or its tags", .{MAX_FLOQL_POINTS});
+/// Most series a FloQL query reads: each step copies all their names.
+pub const MAX_FLOQL_SERIES = 10_000;
+pub const TOO_MANY_FLOQL_SERIES = std.fmt.comptimePrint("bad request: more than {d} series match a FloQL query; narrow its tags or its range", .{MAX_FLOQL_SERIES});
+const MAX_RESPONSE_BODY = @import("../protocol/ops.zig").MAX_RESPONSE_BODY;
+pub const FLOQL_ANSWER_TOO_LARGE = std.fmt.comptimePrint("bad request: the answer is over {d} KiB; keep fewer series (group_by, topk) or narrow the query", .{MAX_RESPONSE_BODY / 1024});
 pub const TOO_MANY_QUERY_POINTS = std.fmt.comptimePrint("bad request: more than {d} points match a query; narrow its range or its tags", .{MAX_QUERY_SCANNED});
 pub const UNKNOWN_AGGREGATION = "bad request: unknown aggregation; use avg, sum, count, min or max";
 pub const TOO_MANY_QUERY_BUCKETS = std.fmt.comptimePrint("bad request: the matching points span more than {d} windows of this width; widen the window (it is in nanoseconds) or narrow the range", .{MAX_QUERY_BUCKETS});
@@ -65,6 +70,70 @@ const ts_ops = @import("../protocol/ts_ops.zig");
 const InfoResponse = table_run.op("ts.info").response;
 const ReadResponse = table_run.op("ts.read").response;
 pub const ReadOutcome = table_run.Outcome(ReadResponse);
+
+/// The points a FloQL query reads, as the series they are stored in: one for
+/// each tag set, named `measurement,tag=value,...` and holding its tags.
+const FloqlSource = struct {
+    arena: Allocator,
+    max: usize,
+    n: usize = 0,
+    /// By tag hash, as the store tells a field's series apart.
+    series: std.array_hash_map.Auto(u64, One) = .empty,
+    err: ?Error = null,
+
+    const Error = error{ TooManyPoints, TooManySeries, OutOfMemory };
+    /// The tags are the store's own bytes, as are those in the set and in
+    /// every step's result. Good while the query runs in one go to its encoded
+    /// answer, with no entry applied in between; copy them if that changes.
+    const One = struct { tags: []const u8, points: std.ArrayListUnmanaged(ss_mod.DataPoint) = .empty };
+
+    fn take(c: *FloqlSource, p: StoredPoint) bool {
+        c.add(p) catch |err| {
+            c.err = err;
+            return false;
+        };
+        return true;
+    }
+
+    fn add(c: *FloqlSource, p: StoredPoint) Error!void {
+        if (c.n == c.max) return error.TooManyPoints;
+        c.n += 1;
+        const got = try c.series.getOrPut(c.arena, p.tag_hash);
+        if (!got.found_existing) {
+            if (got.index == MAX_FLOQL_SERIES) return error.TooManySeries;
+            got.value_ptr.* = .{ .tags = p.tags };
+        }
+        try got.value_ptr.points.append(c.arena, .{ .timestamp_ns = @intCast(p.timestamp_ns), .value = p.field_value });
+    }
+
+    /// In the order of their tags; one empty series when nothing matched.
+    fn set(c: *FloqlSource, measurement: []const u8, field: []const u8) Error!ss_mod.SeriesSet {
+        if (c.err) |err| return err;
+        if (c.series.count() == 0) try c.series.put(c.arena, 0, .{ .tags = "" });
+        const all = c.series.values();
+        std.mem.sort(One, all, {}, struct {
+            fn before(_: void, a: One, b: One) bool {
+                return std.mem.lessThan(u8, a.tags, b.tags);
+            }
+        }.before);
+        const out = try c.arena.alloc(ss_mod.Series, all.len);
+        for (out, all) |*s, one| {
+            var tags: std.ArrayListUnmanaged(ss_mod.Series.Tag) = .empty;
+            var pairs = std.mem.tokenizeScalar(u8, one.tags, ',');
+            while (pairs.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                try tags.append(c.arena, .{ .key = pair[0..eq], .value = pair[eq + 1 ..] });
+            }
+            s.* = .{
+                .key = if (one.tags.len == 0) measurement else try std.fmt.allocPrint(c.arena, "{s},{s}", .{ measurement, one.tags }),
+                .field = field,
+                .points = one.points.items,
+                .tags = tags.items,
+            };
+        }
+        return .fromOwned(c.arena, out);
+    }
+};
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // TSHandler
@@ -588,8 +657,9 @@ pub const TSHandler = struct {
         };
 
         // 1. Parse the FloQL query
-        var query = floql_parser.Parser.parse(query_str, self.allocator) catch {
-            return .{ .err = .{ .code = .invalid_request, .message = "floql parse error" } };
+        var stopped: usize = 0;
+        var query = floql_parser.Parser.parseTo(query_str, self.allocator, &stopped) catch |err| {
+            return .{ .err = .{ .code = .invalid_request, .message = floql_parser.refusal(err, stopped, &self.why_buf) } };
         };
         defer query.deinit(self.allocator);
 
@@ -620,67 +690,27 @@ pub const TSHandler = struct {
         // `MAX_FLOQL_POINTS`, past which the query is refused, not cut short.
         var pred_buf: [32]ts_mod.TagPredicate = undefined;
         const src_preds = floqlTagPredicates(query.source.filters, &pred_buf);
-        const Collect = struct {
-            list: std.ArrayListUnmanaged(ss_mod.DataPoint) = .empty,
-            allocator: Allocator,
-            failed: bool = false,
-            max: usize,
-
-            fn take(c: *@This(), sp: StoredPoint) bool {
-                if (c.list.items.len > c.max) return false;
-                c.list.append(c.allocator, .{ .timestamp_ns = @intCast(sp.timestamp_ns), .value = sp.field_value }) catch {
-                    c.failed = true;
-                    return false;
-                };
-                return true;
-            }
-        };
-        var collect: Collect = .{ .allocator = self.allocator, .max = self.floql_points_max };
-        self.ts.scanFiltered(req.ns_id, measurement, field_name, src_preds, from_ns, to_ns, &collect, Collect.take) catch {
-            collect.list.deinit(self.allocator);
+        // Freed with the arena, on every way out.
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        var source: FloqlSource = .{ .arena = arena.allocator(), .max = self.floql_points_max };
+        self.ts.scanFiltered(req.ns_id, measurement, field_name, src_preds, from_ns, to_ns, &source, FloqlSource.take) catch {
             return .{ .err = .{ .code = .internal_error, .message = "floql: ts query failed" } };
         };
-        if (collect.failed) {
-            collect.list.deinit(self.allocator);
-            return .{ .err = .{ .code = .internal_error, .message = "floql: out of memory" } };
-        }
-        if (collect.list.items.len > collect.max) {
-            collect.list.deinit(self.allocator);
-            return .{ .err = .{ .code = .invalid_request, .message = TOO_MANY_FLOQL_SCANNED } };
-        }
-
-        // 4. Convert the points → SeriesSet (initial pipeline input)
-        const dp_slice = collect.list.toOwnedSlice(self.allocator) catch {
-            collect.list.deinit(self.allocator);
-            return .{ .err = .{ .code = .internal_error, .message = "floql: out of memory" } };
-        };
-
-        var series_slice = self.allocator.alloc(ss_mod.Series, 1) catch {
-            self.allocator.free(dp_slice);
-            return .{ .err = .{ .code = .internal_error, .message = "floql: out of memory" } };
-        };
-        series_slice[0] = .{
-            .key = measurement,
-            .field = field_name,
-            .points = dp_slice,
-        };
-
-        var initial = ss_mod.SeriesSet.fromOwned(self.allocator, series_slice);
+        // 4. The points → SeriesSet (initial pipeline input)
+        const initial = source.set(measurement, field_name) catch |err| return .{ .err = switch (err) {
+            error.TooManyPoints => .{ .code = .invalid_request, .message = TOO_MANY_FLOQL_SCANNED },
+            error.TooManySeries => .{ .code = .invalid_request, .message = TOO_MANY_FLOQL_SERIES },
+            error.OutOfMemory => .{ .code = .internal_error, .message = "floql: out of memory" },
+        } };
 
         // 5. Execute the pipeline stages
-        // Note: execute() returns the input unchanged (same pointer) when pipeline is empty.
-        // When pipeline has stages, it returns a new SeriesSet and does NOT free initial.
         var result_set = floql_executor.execute(query.stages, initial, self.allocator) catch |err| {
-            initial.deinit();
-            if (err == error.InvalidInput) return .{ .err = .{ .code = .invalid_request, .message = "floql: a stage argument is out of range (percentile 0-100, at most 1000000 buckets per series, a window or rate of at most 106751 days)" } };
+            if (err == error.InvalidInput) return .{ .err = .{ .code = .invalid_request, .message = "floql: a stage argument is out of range (percentile 0-100, at most 1000000 windows in a step over all its series, a window or rate of at most 106751 days)" } };
             return .{ .err = .{ .code = .internal_error, .message = "floql: execution failed" } };
         };
-        defer result_set.deinit();
-
-        // If pipeline had stages, initial is a separate allocation — free it
-        if (query.stages.len > 0) {
-            initial.deinit();
-        }
+        // Without stages it is the input itself, the arena's.
+        defer if (query.stages.len > 0) result_set.deinit();
 
         // An answer of more raw points than a read returns is refused, as a
         // read's is: aggregate them, or narrow the query.
@@ -692,6 +722,11 @@ pub const TSHandler = struct {
         const encoded = result_set.encode(self.allocator) catch {
             return .{ .err = .{ .code = .internal_error, .message = "floql: encoding failed" } };
         };
+
+        if (encoded.len > MAX_RESPONSE_BODY) {
+            self.allocator.free(encoded);
+            return .{ .err = .{ .code = .invalid_request, .message = FLOQL_ANSWER_TOO_LARGE } };
+        }
 
         return .{ .ts_floql_result = .{ .data = encoded } };
     }
@@ -1640,6 +1675,88 @@ test "ts handler: floql basic pipeline" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+/// A FloQL answer as text: each series' name, then its values.
+fn floqlText(handler: *TSHandler, query: []const u8, out: []u8) ![]const u8 {
+    const result = handler.handleCommand(makeRequest(.ts_floql, "", query, ""));
+    if (result == .err) return result.err.message;
+    if (result != .ts_floql_result) return error.TestUnexpectedResult;
+    defer handler.freeResult(result);
+    var r: std.Io.Reader = .fixed(result.ts_floql_result.data);
+    var w: std.Io.Writer = .fixed(out);
+    for (0..try r.takeInt(u32, .little)) |i| {
+        try w.print("{s}{s}:", .{ if (i > 0) "; " else "", try r.take(try r.takeInt(u32, .little)) });
+        _ = try r.take(try r.takeInt(u32, .little));
+        for (0..try r.takeInt(u32, .little)) |_| {
+            _ = try r.takeInt(i64, .little);
+            try w.print(" {d}", .{@as(f64, @bitCast(try r.takeInt(u64, .little)))});
+        }
+    }
+    return w.buffered();
+}
+
+test "ts handler: a floql query has one series for each tag set: group_by groups them, topk and bottomk rank them, a rate is each one's own" {
+    const allocator = testing.allocator;
+    var ts = TSProjection.init(allocator);
+    defer ts.deinit();
+    var handler = TSHandler.init(allocator, &ts);
+    const s = std.time.ns_per_s;
+    // Their points alternate in time.
+    for ([_]struct { []const u8, u64, f64 }{
+        .{ "host=b,dc=x", 1, 100 }, .{ "host=a,dc=x", 2, 1 }, .{ "host=b,dc=x", 3, 104 },
+        .{ "host=a,dc=x", 4, 5 },   .{ "host=a,dc=y", 5, 9 }, .{ "", 6, 7 },
+    }, 1..) |p, i| try ts.insert(.default, "cpu", "value", p[2], p[1] * s, i, p[0]);
+    var buf: [1024]u8 = undefined;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "", "cpu: 7; cpu,dc=x,host=a: 1 5; cpu,dc=x,host=b: 100 104; cpu,dc=y,host=a: 9" },
+        .{ "| group_by(host)", "cpu,host=_untagged_: 7; cpu,host=a: 1 5 9; cpu,host=b: 100 104" },
+        .{ "| group_by(host) | window(1h) | max()", "cpu,host=_untagged_: 7; cpu,host=a: 9; cpu,host=b: 104" },
+        .{ "| window(1h) | avg()", "cpu: 7; cpu,dc=x,host=a: 3; cpu,dc=x,host=b: 102; cpu,dc=y,host=a: 9" },
+        .{ "| group_by()", "cpu: 100 1 104 5 9 7" },
+        .{ "| group_by() | window(1h) | sum()", "cpu: 226" },
+        .{ "| topk(1)", "cpu,dc=x,host=b: 100 104" },
+        .{ "| bottomk(2)", "cpu,dc=x,host=a: 1 5; cpu: 7" },
+        .{ "| rate(1s) | topk(2)", "cpu,dc=x,host=a: 2; cpu,dc=x,host=b: 2" },
+        .{ "| group_by(host) | window(1h) | max() | topk(1) | alias(top)", "top,host=b: 104" },
+    }) |c| {
+        var q: [128]u8 = undefined;
+        try testing.expectEqualStrings(c[1], try floqlText(&handler, try std.fmt.bufPrint(&q, "cpu[0..10000] {s}", .{c[0]}), &buf));
+    }
+    // The filter still picks the series; one with none is one empty series.
+    try testing.expectEqualStrings("cpu,dc=y,host=a: 9", try floqlText(&handler, "cpu{dc=y}[0..10000]", &buf));
+    try testing.expectEqualStrings("cpu:", try floqlText(&handler, "cpu{dc=z}[0..10000]", &buf));
+}
+
+test "ts handler: a floql query with a forgotten '|', or a 17th step, is refused, and told where or how many" {
+    const allocator = testing.allocator;
+    var ts = TSProjection.init(allocator);
+    defer ts.deinit();
+    var handler = TSHandler.init(allocator, &ts);
+    var buf: [512]u8 = undefined;
+    const REST = ", and what follows would be ignored; steps are joined with '|'";
+    try testing.expectEqualStrings("floql: the query is whole before character 9" ++ REST, try floqlText(&handler, "cpu[1h] avg()", &buf));
+    try testing.expectEqualStrings("floql: the query is whole before character 17" ++ REST, try floqlText(&handler, "cpu[1h] | avg() sum()", &buf));
+    try testing.expectEqualStrings("cpu:", try floqlText(&handler, "cpu[1h] | avg()  ", &buf));
+    const steps: [17][8]u8 = @splat(" | abs()".*);
+    const text: [17 * 8]u8 = @bitCast(steps);
+    try testing.expectEqualStrings("cpu:", try floqlText(&handler, "cpu[1h]" ++ text[0 .. 16 * 8], &buf));
+    try testing.expectEqualStrings("floql: a query takes at most 16 steps", try floqlText(&handler, "cpu[1h]" ++ &text, &buf));
+}
+
+test "ts handler: a floql query over too many series, or whose answer doesn't fit, is refused by name" {
+    const allocator = testing.allocator;
+    var ts = TSProjection.init(allocator);
+    defer ts.deinit();
+    var handler = TSHandler.init(allocator, &ts);
+    const long: [200]u8 = @splat('h');
+    var tb: [256]u8 = undefined;
+    for (0..MAX_FLOQL_SERIES) |i| try ts.insert(.default, "cpu", "value", 1, 1000, i + 1, try std.fmt.bufPrint(&tb, "host={s}{d}", .{ &long, i }));
+    var buf: [1024]u8 = undefined;
+    try testing.expectEqualStrings("cpu,dc=_untagged_: 10000", try floqlText(&handler, "cpu[0..10000] | group_by(dc) | window(1h) | count()", &buf));
+    try testing.expectEqualStrings(FLOQL_ANSWER_TOO_LARGE, try floqlText(&handler, "cpu[0..10000] | topk(4000)", &buf));
+    try ts.insert(.default, "cpu", "value", 1, 1000, MAX_FLOQL_SERIES + 1, "host=more");
+    try testing.expectEqualStrings(TOO_MANY_FLOQL_SERIES, try floqlText(&handler, "cpu[0..10000] | group_by(dc) | window(1h) | count()", &buf));
 }
 
 test "ts handler: floql empty query" {

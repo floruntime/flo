@@ -55,6 +55,36 @@ test "e2e/dashboard: floql actually executes pipeline stages" {
     try testing.expect(std.mem.indexOf(u8, resp.body, "\"value\":80") != null);
 }
 
+test "e2e/dashboard: floql's group_by answers each host's series by its full name, again and again, from the CLI and the page" {
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
+        .server = .{ .dashboard_enabled = true },
+    });
+    defer ctx.deinit();
+
+    for ([_][2][]const u8{ .{ "host=web-0a", "70.0" }, .{ "host=web-0b", "20.0" }, .{ "host=web-0a", "70.0" } }) |p|
+        try ctx.exec(&.{ "ts", "write", "dash_group", "--tags", p[0], "--value", p[1] });
+    var http = try ctx.createDashboardHttp();
+    defer http.deinit();
+    for (0..10) |_| {
+        var cli = try ctx.cli.run(&.{ "ts", "floql", "dash_group[1h] | group_by(host) | window(1h) | avg()" });
+        defer cli.deinit();
+        try testing.expect(cli.stdoutContains("--- dash_group,host=web-0a (value) [1 points] ---"));
+        try testing.expect(cli.stdoutContains(": 70.0000"));
+        try testing.expect(cli.stdoutContains("--- dash_group,host=web-0b (value) [1 points] ---"));
+        try testing.expect(cli.stdoutContains(": 20.0000"));
+
+        var page = try http.post("/api/v1/timeseries/floql", "dash_group[1h] | group_by(host) | window(1h) | max()");
+        defer page.deinit();
+        try testing.expectEqual(@as(u16, 200), page.status);
+        try testing.expect(std.mem.indexOf(u8, page.body, "\"key\":\"dash_group,host=web-0a\"") != null);
+        try testing.expect(std.mem.indexOf(u8, page.body, "\"key\":\"dash_group,host=web-0b\"") != null);
+    }
+    var top = try ctx.cli.run(&.{ "ts", "floql", "dash_group[1h] | window(1h) | max() | topk(1)" });
+    defer top.deinit();
+    try testing.expect(top.stdoutContains("host=web-0a"));
+    try testing.expect(!top.stdoutContains("host=web-0b"));
+}
+
 test "e2e/dashboard: floql decodes a percent-encoded ?q= query" {
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{
         .server = .{ .dashboard_enabled = true },
@@ -112,8 +142,13 @@ test "e2e/dashboard: floql source tag filters actually filter (#24 part 2a)" {
     try testing.expect(std.mem.indexOf(u8, one.body, "\"value\":10") != null);
     try testing.expect(std.mem.indexOf(u8, one.body, "\"value\":15") == null);
 
-    // No filter still spans every tag-series → avg is 15.
-    var all = try http.post("/api/v1/timeseries/floql", "dash_tags[1h] | avg()");
+    // No filter spans every tag-series, each with its own average...
+    var each = try http.post("/api/v1/timeseries/floql", "dash_tags[1h] | avg()");
+    defer each.deinit();
+    try testing.expect(std.mem.indexOf(u8, each.body, "\"value\":10") != null);
+    try testing.expect(std.mem.indexOf(u8, each.body, "\"value\":20") != null);
+    // ...and as one series, avg is 15.
+    var all = try http.post("/api/v1/timeseries/floql", "dash_tags[1h] | group_by() | avg()");
     defer all.deinit();
     try testing.expect(std.mem.indexOf(u8, all.body, "\"value\":15") != null);
 }
@@ -139,17 +174,17 @@ test "e2e/dashboard: floql partial and glob tag filters (#24 part 2b)" {
     try testing.expect(std.mem.indexOf(u8, partial.body, "\"value\":10") != null);
 
     // GLOB — web-* selects two series: avg(10,20) = 15.
-    var glob = try http.post("/api/v1/timeseries/floql", "dash_2b{host=~web-*} [1h] | avg()");
+    var glob = try http.post("/api/v1/timeseries/floql", "dash_2b{host=~web-*} [1h] | group_by() | avg()");
     defer glob.deinit();
     try testing.expect(std.mem.indexOf(u8, glob.body, "\"value\":15") != null);
 
     // NEGATED — everything but api-01 is the same two series.
-    var neg = try http.post("/api/v1/timeseries/floql", "dash_2b{host!=api-01} [1h] | avg()");
+    var neg = try http.post("/api/v1/timeseries/floql", "dash_2b{host!=api-01} [1h] | group_by() | avg()");
     defer neg.deinit();
     try testing.expect(std.mem.indexOf(u8, neg.body, "\"value\":15") != null);
 
     // A shared tag selects all three: avg(10,20,60) = 30.
-    var all = try http.post("/api/v1/timeseries/floql", "dash_2b{env=prod} [1h] | avg()");
+    var all = try http.post("/api/v1/timeseries/floql", "dash_2b{env=prod} [1h] | group_by() | avg()");
     defer all.deinit();
     try testing.expect(std.mem.indexOf(u8, all.body, "\"value\":30") != null);
 }

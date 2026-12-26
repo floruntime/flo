@@ -36,8 +36,27 @@ pub const ParseError = error{
     InvalidNumber,
     UnknownFunction,
     InvalidPredicate,
+    TooManySteps,
+    LeftOver,
+    LongAlias,
     OutOfMemory,
 };
+
+/// Most steps after a query's source.
+pub const MAX_STEPS = 16;
+
+/// Longest name `alias` gives: every series' key starts with a copy of it.
+pub const MAX_ALIAS = 255;
+
+/// What a client is told of a query that didn't parse, which stopped at `pos`.
+pub fn refusal(err: ParseError, pos: usize, buf: []u8) []const u8 {
+    return switch (err) {
+        error.TooManySteps => std.fmt.comptimePrint("floql: a query takes at most {d} steps", .{MAX_STEPS}),
+        error.LongAlias => std.fmt.comptimePrint("floql: a name given to alias is at most {d} bytes", .{MAX_ALIAS}),
+        error.LeftOver => std.fmt.bufPrint(buf, "floql: the query is whole before character {d}, and what follows would be ignored; steps are joined with '|'", .{pos + 1}) catch "floql: text left over after the query; steps are joined with '|'",
+        else => "floql parse error",
+    };
+}
 
 pub const Parser = struct {
     source: []const u8,
@@ -52,8 +71,16 @@ pub const Parser = struct {
     }
 
     pub fn parse(source: []const u8, allocator: Allocator) ParseError!Query {
+        var pos: usize = 0;
+        return parseTo(source, allocator, &pos);
+    }
+
+    /// `parse`, telling how far it read.
+    pub fn parseTo(source: []const u8, allocator: Allocator, pos: *usize) ParseError!Query {
         var p = Parser{ .source = source, .pos = 0 };
-        const src = try p.parseSource(allocator);
+        defer pos.* = p.pos;
+        var src = try p.parseSource(allocator);
+        errdefer src.deinit(allocator);
 
         var stages: std.ArrayList(Stage) = .empty;
         errdefer {
@@ -64,9 +91,12 @@ pub const Parser = struct {
         while (true) {
             p.skipWhitespace();
             if (!p.consumeIf('|')) break;
+            if (stages.items.len == MAX_STEPS) return error.TooManySteps;
             const stage = try p.parseStage(allocator);
             stages.append(allocator, stage) catch return error.OutOfMemory;
         }
+
+        if (p.pos < p.source.len) return error.LeftOver;
 
         const owned_stages = allocator.dupe(Stage, stages.items) catch return error.OutOfMemory;
         stages.deinit(allocator);
@@ -92,8 +122,9 @@ pub const Parser = struct {
         var filters: []const TagFilter = &.{};
         if (self.consumeIf('{')) {
             filters = try self.parseFilters(allocator);
-            if (!self.consumeIf('}')) return error.ExpectedCloseBrace;
         }
+        errdefer if (filters.len > 0) allocator.free(filters);
+        if (filters.len > 0 and !self.consumeIf('}')) return error.ExpectedCloseBrace;
 
         // Time range: [duration] or [from..to]
         self.skipWhitespace();
@@ -257,7 +288,8 @@ pub const Parser = struct {
         // Group by: group_by(host)
         if (std.mem.eql(u8, name, "group_by")) {
             self.skipWhitespace();
-            const tag = self.parseIdentifier() orelse return error.UnexpectedEnd;
+            // With no tag: all series as one.
+            const tag = self.parseIdentifier() orelse "";
             return Stage{ .group_by = .{ .tag = tag } };
         }
 
@@ -279,6 +311,7 @@ pub const Parser = struct {
         if (std.mem.eql(u8, name, "alias")) {
             self.skipWhitespace();
             const alias_name = try self.parseArgString();
+            if (alias_name.len > MAX_ALIAS) return error.LongAlias;
             return Stage{ .alias_stage = .{ .name = alias_name } };
         }
 
@@ -658,6 +691,19 @@ test "floql_parse_neq_filter" {
     try std.testing.expectEqualStrings("test", q.source.filters[0].value);
 }
 
+test "parser: an alias of 255 bytes is taken, and a longer one refused by name" {
+    const allocator = std.testing.allocator;
+    const name: [256]u8 = @splat('n');
+    for ([_][]const u8{ "cpu[1h] | alias(\"", "cpu[1h] | alias(" }, [_][]const u8{ "\")", ")" }) |open, close| {
+        var buf: [300]u8 = undefined;
+        var q = try Parser.parse(try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ open, name[0..255], close }), allocator);
+        defer q.deinit(allocator);
+        try std.testing.expectEqualStrings(name[0..255], q.stages[0].alias_stage.name);
+        try std.testing.expectError(error.LongAlias, Parser.parse(try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ open, &name, close }), allocator));
+    }
+    try std.testing.expectEqualStrings("floql: a name given to alias is at most 255 bytes", refusal(error.LongAlias, 0, &.{}));
+}
+
 test "floql_parse_alias" {
     const allocator = std.testing.allocator;
     var q = try Parser.parse("cpu[1h] | avg() | alias(\"busy_cpu\")", allocator);
@@ -760,4 +806,29 @@ test "parser: a query's measurement is read without parsing the rest" {
 
 test "parser: an unknown aggregation stage is refused, not skipped" {
     try std.testing.expectError(error.UnknownFunction, Parser.parse("cpu[1h] | window(5m) | mean()", std.testing.allocator));
+}
+
+test "parser: a query that doesn't parse, or runs out of memory, frees its tag filters" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "m{host=a", "m{host=a,dc", "m{host=a}[", "m{host=a}[1h", "m{host=a}[1h]|avg()|no()" }) |q| {
+        if (Parser.parse(q, allocator)) |_| return error.TestUnexpectedResult else |_| {}
+    }
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn parses(a: Allocator) !void {
+            var q = try Parser.parse("m{host=a,dc=b}[1h] | group_by(host) | avg()", a);
+            q.deinit(a);
+        }
+    }.parses, .{});
+}
+
+test "parser: at most 16 steps, and nothing left over" {
+    const allocator = std.testing.allocator;
+    const steps: [17][6]u8 = @splat("|avg()".*);
+    const text: [17 * 6]u8 = @bitCast(steps);
+    var q = try Parser.parse("m{host=a}[1h]" ++ text[0 .. 16 * 6], allocator);
+    q.deinit(allocator);
+    try std.testing.expectError(error.TooManySteps, Parser.parse("m{host=a}[1h]" ++ &text, allocator));
+    var pos: usize = 0;
+    try std.testing.expectError(error.LeftOver, Parser.parseTo("m{host=a}[1h] avg()", allocator, &pos));
+    try std.testing.expectEqual(14, pos);
 }

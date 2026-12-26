@@ -30,6 +30,26 @@ pub const Series = struct {
         key: []const u8,
         value: []const u8,
     };
+
+    fn free(s: Series, allocator: Allocator) void {
+        if (s.points.len > 0) allocator.free(s.points);
+        if (s.tags.len > 0) allocator.free(s.tags);
+        if (s.key_owned) allocator.free(s.key);
+    }
+
+    /// This series with other points, which it takes over. What a set frees,
+    /// each has its own of: a step's result outlives the set it was made from.
+    pub fn with(s: Series, allocator: Allocator, points: []DataPoint) Allocator.Error!Series {
+        const tags = try allocator.dupe(Tag, s.tags);
+        errdefer allocator.free(tags);
+        return .{
+            .key = if (s.key_owned) try allocator.dupe(u8, s.key) else s.key,
+            .key_owned = s.key_owned,
+            .field = s.field,
+            .points = points,
+            .tags = tags,
+        };
+    }
 };
 
 /// A collection of series flowing through the pipeline.
@@ -47,9 +67,7 @@ pub const SeriesSet = struct {
 
     pub fn deinit(self: *SeriesSet) void {
         for (self.series) |s| {
-            if (s.points.len > 0) self.allocator.free(s.points);
-            if (s.tags.len > 0) self.allocator.free(s.tags);
-            if (s.key_owned) self.allocator.free(s.key);
+            s.free(self.allocator);
         }
         if (self.series.len > 0) self.allocator.free(self.series);
         self.series = &.{};
@@ -61,6 +79,23 @@ pub const SeriesSet = struct {
             .series = series,
             .allocator = allocator,
         };
+    }
+
+    /// A copy that shares nothing it frees with this one.
+    pub fn clone(self: SeriesSet, allocator: Allocator) Allocator.Error!SeriesSet {
+        const series = try allocator.alloc(Series, self.series.len);
+        var out: SeriesSet = .fromOwned(allocator, series[0..0]);
+        errdefer {
+            for (out.series) |s| s.free(allocator);
+            allocator.free(series);
+        }
+        for (self.series) |s| {
+            const points = try allocator.dupe(DataPoint, s.points);
+            errdefer allocator.free(points);
+            series[out.series.len] = try s.with(allocator, points);
+            out.series.len += 1;
+        }
+        return out;
     }
 
     /// Total number of data points across all series.

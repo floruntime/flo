@@ -1494,7 +1494,7 @@ test "e2e/ts: floql glob tag filter =~" {
     // Only web-* hosts: avg(10,20) = 15, not 20 (which would include api-01).
     // The filter was inert before the tag dictionary landed.
     var result = try ctx.cli.run(&.{
-        "ts", "floql", "glob_test{host=~web-*}[1h] | avg()",
+        "ts", "floql", "glob_test{host=~web-*}[1h] | group_by() | avg()",
     });
     defer result.deinit();
 
