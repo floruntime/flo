@@ -416,12 +416,15 @@ jobs:
       - name: Build the simulator (ReleaseSafe)
         run: zig build vopr-build --release=safe
       - name: Swarm with workflow entries
-        run: ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --workflows --seed-timeout=120 --out-dir=/tmp/vopr-workflows
+        # The simulator checks everything after each entry a restarted node
+        # replays, so a seed with workflows can take two minutes on a slow
+        # runner: more time than the other swarms' seeds. A hang still ends.
+        run: ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --workflows --seed-timeout=300 --out-dir=/tmp/vopr-workflows
         timeout-minutes: 20
       - name: Swarm with workflow entries and bulk deletes
         # A share of the runs' entries bulk deletes, each checked against
         # the ledger: a run its own delete would take goes, any other stays.
-        run: ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --workflows --bulk-deletes --seed-timeout=120 --out-dir=/tmp/vopr-workflows-bulk
+        run: ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --workflows --bulk-deletes --seed-timeout=300 --out-dir=/tmp/vopr-workflows-bulk
         timeout-minutes: 20
   # The simulator runs ReleaseSafe (-Drelease selects it) so any UB in the
   # unit under test traps instead of silently corrupting a run. Seeds 1-20
@@ -471,7 +474,7 @@ jobs:
         run: |
           ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-snapshots
           ./zig-out/bin/vopr --iterations=10 --seed=1 --jobs=4 --groups=4 --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-groups-snapshots
-          ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --workflows --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-workflows-snapshots
+          ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --workflows --snapshots --seed-timeout=300 --out-dir=/tmp/vopr-workflows-snapshots
           ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --consumer-groups --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-consumer-groups-snapshots
           # Keys and grants must outlive a start from a snapshot.
           ./zig-out/bin/vopr --iterations=5 --seed=1 --jobs=4 --access --snapshots --seed-timeout=120 --out-dir=/tmp/vopr-access-snapshots
@@ -567,7 +570,7 @@ jobs:
           ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --memory-gate --seed-timeout=120 --out-dir=/tmp/vopr-memory-gate
           ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --memory-gate --consumer-groups --seed-timeout=120 --out-dir=/tmp/vopr-memory-gate-groups
           ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --memory-gate --actions --seed-timeout=120 --out-dir=/tmp/vopr-memory-gate-actions
-          ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --memory-gate --workflows --seed-timeout=120 --out-dir=/tmp/vopr-memory-gate-workflows
+          ./zig-out/bin/vopr --iterations=20 --seed=1 --jobs=4 --memory-gate --workflows --seed-timeout=300 --out-dir=/tmp/vopr-memory-gate-workflows
         timeout-minutes: 20
       - name: Swarm with namespace creates and lagging applies
         # Nodes fall behind on applying and win elections that way; no
@@ -622,17 +625,7 @@ jobs:
       - name: Regression seeds stay green
         # Each seed reaches a bug whose fix landed; it fails if the fix is
         # undone. A seed that fails here is a regression, not a flake.
-        run: |
-          shopt -s nullglob
-          seeds=(src/vopr/seeds/*.json)
-          [ ${#seeds[@]} -gt 0 ] || { echo "::error::no regression seeds found"; exit 1; }
-          for seed in "${seeds[@]}"; do
-            # A scenario doesn't record --groups: the seed's undos row brings
-            # it, and only it. The row's other flags are in the scenario.
-            groups=$(awk -F'\t' -v f="$(basename "$seed")" '$1 == f { n = split($3, t, " "); for (i = 1; i <= n; i++) if (t[i] ~ /^--groups=/) print t[i] }' src/vopr/seeds/undos.tsv)
-            timeout 300 ./zig-out/bin/vopr --scenario-in="$seed" $groups > /tmp/seed.log 2>&1 || {
-              tail -40 /tmp/seed.log; echo "::error::$seed failed"; exit 1; }
-          done
+        run: scripts/vopr-seeds.sh
         timeout-minutes: 15
       - name: Pins still fail by design
         # Each pin is the acceptance test for a product fix; a pin going
