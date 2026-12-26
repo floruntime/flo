@@ -7,6 +7,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const test_faults = @import("src").node.test_faults;
 const CliRunner = stdx.testing.CliRunner;
 
@@ -251,7 +252,7 @@ fn runShows(ctx: *stdx.testing.TestContext, run: []const u8, what: []const u8) !
 /// them together; the caller closes it.
 fn putStartPut(port: u16, before: []const []const u8, workflow: []const u8, run: []const u8, behind: []const []const u8) !std.c.fd_t {
     const proto = @import("src").protocol.proto;
-    var out: [4096]u8 = undefined;
+    var out: [16 * 1024]u8 = undefined;
     var used: usize = 0;
     var id: u64 = 1;
     var body_buf: [16]u8 = undefined;
@@ -265,13 +266,13 @@ fn putStartPut(port: u16, before: []const []const u8, workflow: []const u8, run:
     try w.writeAll(run);
     try w.writeAll("{\"k\":\"private-value\"}");
     for (before) |k| {
-        used += (try (proto.Request{ .header = proto.RequestHeader.init(.kv_put, id), .namespace = "", .key = k, .value = set, .options = "" }).serialize(out[used..])).len;
+        used += (try keyed.frame(proto.Request{ .header = proto.RequestHeader.init(.kv_put, id), .namespace = "", .key = k, .value = set, .options = "" }, out[used..])).len;
         id += 1;
     }
-    used += (try (proto.Request{ .header = proto.RequestHeader.init(.workflow_start, id), .namespace = "", .key = workflow, .value = w.buffered(), .options = "" }).serialize(out[used..])).len;
+    used += (try keyed.frame(proto.Request{ .header = proto.RequestHeader.init(.workflow_start, id), .namespace = "", .key = workflow, .value = w.buffered(), .options = "" }, out[used..])).len;
     id += 1;
     for (behind) |k| {
-        used += (try (proto.Request{ .header = proto.RequestHeader.init(.kv_put, id), .namespace = "", .key = k, .value = set, .options = "" }).serialize(out[used..])).len;
+        used += (try keyed.frame(proto.Request{ .header = proto.RequestHeader.init(.kv_put, id), .namespace = "", .key = k, .value = set, .options = "" }, out[used..])).len;
         id += 1;
     }
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, port, 1000);

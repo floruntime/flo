@@ -81,8 +81,12 @@ pub const RuntimeConfig = struct {
 
     /// TCP port for client connections (default: 9000)
     listen_port: u16 = 9000,
-    /// Loopback unless asked: clients aren't authenticated yet.
+    /// Loopback unless asked: nothing on it is encrypted, keys included.
     listen_addr: []const u8 = "127.0.0.1",
+    /// `--dev`: one node on loopback, for one person, that asks no client
+    /// for a key and so starts without an admin socket if it must. The
+    /// dashboard runs only with it.
+    dev: bool = false,
     /// `[server] plaintext_clients = "trusted-network"`; without it no
     /// listener binds off loopback.
     trusted_network: bool = false,
@@ -100,11 +104,11 @@ pub const RuntimeConfig = struct {
     /// 0.0.0.0 regardless of what the operator configured.
     metrics_bind: []const u8 = "127.0.0.1",
 
-    /// Off unless asked: the dashboard authenticates no one yet.
+    /// Only with `dev`: the dashboard authenticates no one yet.
     dashboard_enabled: bool = false,
     /// Port for dashboard HTTP server (0 = derive from listen_port + 2)
     dashboard_port: u16 = 0,
-    /// Localhost unless asked: the dashboard authenticates no one yet.
+    /// Localhost unless a test asks: the dashboard authenticates no one yet.
     dashboard_bind: []const u8 = "127.0.0.1",
     dashboard_cors_origins: ?[]const u8 = null,
     dashboard_hosts: ?[]const u8 = null,
@@ -118,14 +122,14 @@ pub const RuntimeConfig = struct {
     cluster_seeds: []const []const u8 = &.{},
     /// Proven by every peer before it is one; required with the listener.
     cluster_secret: ?[]const u8 = null,
+    /// `[cluster] client_keys = "not-checked"`. A cluster asks no client for
+    /// a key, and doesn't start until the operator says they know.
+    cluster_client_keys_unchecked: bool = false,
     /// The one timing knob: a leader unheard for this long is replaced.
     /// Election timeouts are [½, 1] × this, heartbeats a sixth of it.
     cluster_failover_timeout_ms: u32 = 1500,
     /// Where the admin socket listens; null for admin.sock in the data dir.
     admin_socket: ?[]const u8 = null,
-    /// `server start --dev`: a node for one person on one machine, which
-    /// needs no key and so no admin socket.
-    dev: bool = false,
     /// The key the operator set for the first admin. Not this node's to
     /// keep: wiped once the first admin exists, or can't be made here.
     admin_seed: ?*@import("../access/key_text.zig").Held = null,
@@ -208,6 +212,25 @@ pub const RuntimeConfig = struct {
         return self.cluster_enabled or self.cluster_seeds.len > 0;
     }
 
+    /// What the node does with clients' keys. Only `--dev` and a cluster ask
+    /// for none, whatever address the node listens on.
+    pub fn clientKeys(self: RuntimeConfig) access_hub.ClientKeys {
+        return if (self.dev or self.clusterListenerWanted()) .check else .require;
+    }
+
+    /// Refuses, before a start touches anything, to serve where no key is
+    /// asked for and nobody said so.
+    fn judgeKeys(self: RuntimeConfig) error{ DashboardWithoutDev, ClusterKeysNotChecked }!void {
+        if (self.dashboard_enabled and !self.dev) {
+            log.err("[dashboard] enabled = true without --dev: the dashboard authenticates no one yet", .{});
+            return error.DashboardWithoutDev;
+        }
+        if (self.clusterListenerWanted() and !self.cluster_client_keys_unchecked) {
+            log.err("cluster: no client is asked for a key, and [cluster] client_keys doesn't say \"not-checked\"", .{});
+            return error.ClusterKeysNotChecked;
+        }
+    }
+
     /// Judges the address of every listener that is on, before a start
     /// touches anything, and returns the client port's.
     fn judgeBinds(self: RuntimeConfig) error{ InvalidBindAddress, UntrustedBind }![4]u8 {
@@ -217,14 +240,14 @@ pub const RuntimeConfig = struct {
     }
 
     fn judgeBind(self: RuntimeConfig, section: []const u8, bind: []const u8) error{ InvalidBindAddress, UntrustedBind }![4]u8 {
-        switch (listen.bindRule(bind, self.trusted_network)) {
+        switch (listen.bindRule(bind, self.trusted_network and !self.dev)) {
             .ok => |ip| return ip,
             .invalid => {
                 log.err("{s} bind '{s}' isn't an IPv4 address or localhost", .{ section, bind });
                 return error.InvalidBindAddress;
             },
             .untrusted => {
-                log.err("{s} bind {s} is off loopback and [server] plaintext_clients isn't \"trusted-network\"", .{ section, bind });
+                if (self.dev) log.err("{s} bind {s} is off loopback, and --dev serves on loopback only", .{ section, bind }) else log.err("{s} bind {s} is off loopback and [server] plaintext_clients isn't \"trusted-network\"", .{ section, bind });
                 return error.UntrustedBind;
             },
         }
@@ -755,6 +778,7 @@ pub const Runtime = struct {
         // `[server] bind` names the interface this node serves on, clients
         // and peers alike.
         const bind_ip = try self.config.judgeBinds();
+        try self.config.judgeKeys();
         if (self.config.cluster_enabled and stdx.net.isLoopback(bind_ip)) log.warn("cluster: [server] bind is loopback, so only nodes on this host can join; bind an address the others can reach", .{});
 
         @import("reactor.zig").Reactor.warnIfOldKernel();
@@ -916,6 +940,7 @@ pub const Runtime = struct {
         };
         node_health.data_dir_tightened.store(self.data_dir_tightened.made, .monotonic);
         node_health.data_dir_left_open.store(self.data_dir_tightened.failed, .monotonic);
+        node_health.client_keys_required = self.config.clientKeys() == .require;
         node_health.dev = self.config.dev;
         self.health = node_health;
         try self.startHttp(bind_ip);
@@ -936,7 +961,7 @@ pub const Runtime = struct {
         self.namespaces = try ns_table.Table.create(self.allocator);
         if (self.access) |h| h.destroy();
         self.access = null;
-        self.access = try access_hub.Hub.createWith(self.allocator, self.shard_count, .count, self.metrics_server != null);
+        self.access = try access_hub.Hub.createWith(self.allocator, self.shard_count, self.config.clientKeys(), self.metrics_server != null);
         // Before the shards replay, which can take long.
         try self.access.?.denied.load(self.allocator, data_dir);
         var boot: ShardBoot = .{
@@ -1331,11 +1356,9 @@ pub const Runtime = struct {
         if (self.config.metrics_enabled) {
             const metrics = self.metrics_registry.?;
             const ms = try self.allocator.create(HttpMetricsServer);
-            ms.* = HttpMetricsServer.init(self.allocator, self.config.effectiveMetricsPort(), self.config.metrics_bind, metrics);
+            ms.* = HttpMetricsServer.init(self.allocator, self.config.effectiveMetricsPort(), self.config.metrics_bind, metrics, self.config.clientKeys() == .require);
             ms.trusted_network = self.config.trusted_network;
             ms.health = node_health;
-            // As the client port, which asks for no key yet.
-            ms.gate.asks_keys = false;
             // A node asked for metrics that cannot serve them does not
             // start without them: /metrics and /status would be missing
             // with nothing but a log line to say so.
@@ -1673,31 +1696,6 @@ fn seedUsability(bind: [4]u8, seed_ip: [4]u8, seed_port: u16, our_raft_port: u16
     return .usable;
 }
 
-test "Runtime: an acceptor stopped before its thread's first step doesn't run" {
-    const Late = struct {
-        acc: Acceptor,
-        returned: std.atomic.Value(bool) = .init(false),
-
-        fn run(self: *@This()) void {
-            acceptorThread(&self.acc);
-            self.returned.store(true, .release);
-        }
-    };
-    var pipes: [1]i32 = .{-1};
-    var late: Late = .{ .acc = Acceptor.init(&pipes, @import("layout.zig").Layout.forTest(1).router(0)) };
-    late.acc.running.store(true, .release);
-    late.acc.stop();
-    const t = try std.Thread.spawn(.{}, Late.run, .{&late});
-    const deadline = stdx.time.monotonicMs() + 5_000;
-    while (!late.returned.load(.acquire) and stdx.time.monotonicMs() < deadline) stdx.time.sleep(std.time.ns_per_ms);
-    const returned = late.returned.load(.acquire);
-    // One that runs all the same ends here, so that this fails and doesn't
-    // hang.
-    late.acc.stop();
-    t.join();
-    try std.testing.expect(returned);
-}
-
 test "runtime: every listener binds where the config file's default does, loopback" {
     const config = @import("../config/mod.zig");
     const c: RuntimeConfig = .{};
@@ -1741,6 +1739,91 @@ test "runtime: a listener's bind that is refused stops the start before the data
     off.metrics_bind = "0.0.0.0";
     off.dashboard_bind = "::";
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, try off.judgeBinds());
+}
+
+test "runtime: a dashboard without --dev, or a cluster nobody said checks no keys, stops the start before the data dir is made" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try stdx.fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(base);
+    const dir = try std.fmt.allocPrint(std.testing.allocator, "{s}/data", .{base});
+    defer std.testing.allocator.free(dir);
+
+    // A word on the network is none on keys.
+    const alone: RuntimeConfig = .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .trusted_network = true, .cluster_secret = "flo-secret-" ++ stdx.repeat("5e", 32) };
+    var dashboard = alone;
+    dashboard.dashboard_enabled = true;
+    var first = alone;
+    first.cluster_enabled = true;
+    var joining = alone;
+    joining.cluster_seeds = &.{"127.0.0.1:1"};
+    for ([_]RuntimeConfig{ dashboard, first, joining }, [_]anyerror{ error.DashboardWithoutDev, error.ClusterKeysNotChecked, error.ClusterKeysNotChecked }) |c, want| {
+        var runtime = try Runtime.init(std.testing.allocator, c);
+        defer runtime.deinit();
+        try std.testing.expectError(want, runtime.start());
+        try std.testing.expectError(error.FileNotFound, stdx.fs.access(dir, .{}));
+    }
+    dashboard.dev = true;
+    try dashboard.judgeKeys();
+    first.cluster_client_keys_unchecked = true;
+    try first.judgeKeys();
+    // The word for a cluster is none for a dashboard.
+    first.dashboard_enabled = true;
+    try std.testing.expectError(error.DashboardWithoutDev, first.judgeKeys());
+}
+
+test "runtime: a node asks clients for a key unless it runs with --dev or in a cluster, wherever it listens" {
+    const alone: RuntimeConfig = .{};
+    try std.testing.expectEqual(access_hub.ClientKeys.require, alone.clientKeys());
+    var c = alone;
+    c.trusted_network = true;
+    c.listen_addr = "0.0.0.0";
+    c.cluster_client_keys_unchecked = true;
+    try std.testing.expectEqual(access_hub.ClientKeys.require, c.clientKeys());
+    c = alone;
+    c.dev = true;
+    try std.testing.expectEqual(access_hub.ClientKeys.check, c.clientKeys());
+    c = alone;
+    c.cluster_enabled = true;
+    try std.testing.expectEqual(access_hub.ClientKeys.check, c.clientKeys());
+    c = alone;
+    c.cluster_seeds = &.{"10.0.0.1:9500"};
+    try std.testing.expectEqual(access_hub.ClientKeys.check, c.clientKeys());
+
+    // The file's settings reach it.
+    var file = server_config.ServerConfig.init(std.testing.allocator);
+    defer file.deinit();
+    try std.testing.expectEqual(access_hub.ClientKeys.require, file.toRuntimeConfig().clientKeys());
+    file.dev = true;
+    try std.testing.expect(file.toRuntimeConfig().dev);
+    file.dev = false;
+    file.cluster.client_keys_unchecked = true;
+    try std.testing.expect(file.toRuntimeConfig().cluster_client_keys_unchecked);
+}
+
+test "Runtime: an acceptor stopped before its thread's first step doesn't run" {
+    const Late = struct {
+        acc: Acceptor,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            acceptorThread(&self.acc);
+            self.returned.store(true, .release);
+        }
+    };
+    var pipes: [1]i32 = .{-1};
+    var late: Late = .{ .acc = Acceptor.init(&pipes, @import("layout.zig").Layout.forTest(1).router(0)) };
+    late.acc.running.store(true, .release);
+    late.acc.stop();
+    const t = try std.Thread.spawn(.{}, Late.run, .{&late});
+    const deadline = stdx.time.monotonicMs() + 5_000;
+    while (!late.returned.load(.acquire) and stdx.time.monotonicMs() < deadline) stdx.time.sleep(std.time.ns_per_ms);
+    const returned = late.returned.load(.acquire);
+    // One that runs all the same ends here, so that this fails and doesn't
+    // hang.
+    late.acc.stop();
+    t.join();
+    try std.testing.expect(returned);
 }
 
 test "seedUsability: our own listener and unreachable binds are caught" {
@@ -1853,7 +1936,8 @@ test "Runtime: a list of denied keys that can't be read stops the start, and one
     defer std.testing.allocator.free(data_dir);
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&pb, "{s}/" ++ @import("../access/denied.zig").FILENAME, .{data_dir});
-    const config: RuntimeConfig = .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .metrics_enabled = false, .dashboard_enabled = false };
+    var sb: [64]u8 = undefined;
+    const config: RuntimeConfig = .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .metrics_enabled = false, .dashboard_enabled = false, .admin_socket = try shortSocketPath(&sb, "denied") };
     try writeFormatFile(data_dir);
     try stdx.fs.createOwnerNoReplace(path, "7\n");
     {
@@ -1905,6 +1989,18 @@ test "Runtime: a first start leaves the first admin's key in the data directory,
     try std.testing.expect(key_text.parseOffServer(key_text.trimmed(text)) != null);
 }
 
+test "Runtime: /metrics can judge keys only once a start is through with the access hub" {
+    // Read from the source: the other way round, a key revoked in the part
+    // of the log not applied yet would pass for a moment, which no run shows
+    // reliably.
+    const source = @embedFile("runtime.zig");
+    const production = source[0..std.mem.indexOf(u8, source, "\ntest \"").?];
+    const installed = "shard_mod.installAccessAtBoot(shards);";
+    const opened = ".gate.open(";
+    for ([_][]const u8{ installed, opened }) |once| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, production, once));
+    try std.testing.expect(std.mem.indexOf(u8, production, installed).? < std.mem.indexOf(u8, production, opened).?);
+}
+
 test "Runtime: the first admin's key, sent to /metrics from the listener's first moment, is told to try again and then let in, at a first start and the next" {
     const key_text = @import("../access/key_text.zig");
     var tmp = std.testing.tmpDir(.{});
@@ -1918,7 +2014,6 @@ test "Runtime: the first admin's key, sent to /metrics from the listener's first
     try stdx.fs.createOwnerNoReplace(try std.fmt.bufPrint(&pb, "{s}/{s}", .{ data_dir, mint_mod.FILENAME }), &key);
 
     const Scraper = struct {
-        runtime: *Runtime,
         req: [256]u8 = undefined,
         len: usize = 0,
         thread: ?std.Thread = null,
@@ -1927,13 +2022,9 @@ test "Runtime: the first admin's key, sent to /metrics from the listener's first
         /// Answers that are neither 200 nor 503, and a 503 after a 200.
         other: std.atomic.Value(u32) = .init(0),
 
-        /// The listener is up, no shard is: as if bound off loopback on a
-        /// node that asks for keys, before any request comes.
+        /// The listener is up, no shard is.
         fn listening(ctx: *anyopaque, ports_: Runtime.Ports) void {
             const s: *@This() = @ptrCast(@alignCast(ctx));
-            const ms = s.runtime.metrics_server.?;
-            ms.gate.on_loopback = false;
-            ms.gate.asks_keys = true;
             s.thread = std.Thread.spawn(.{}, scrape, .{ s, ports_.metrics.? }) catch null;
         }
 
@@ -1955,10 +2046,11 @@ test "Runtime: the first admin's key, sent to /metrics from the listener's first
         }
     };
 
+    var sb: [64]u8 = undefined;
     for (0..2) |_| {
-        var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .dashboard_enabled = false });
+        var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 2, .listen_port = 0, .data_dir = data_dir, .dashboard_enabled = false, .trusted_network = true, .metrics_bind = "0.0.0.0", .admin_socket = try shortSocketPath(&sb, "scrape") });
         defer runtime.deinit();
-        var s: Scraper = .{ .runtime = &runtime };
+        var s: Scraper = .{};
         s.len = (try std.fmt.bufPrint(&s.req, "GET /metrics HTTP/1.1\r\nHost: flo.example\r\nAuthorization: Bearer {s}\r\n\r\n", .{&key})).len;
         runtime.on_listening = .{ .ctx = &s, .f = Scraper.listening };
         defer if (s.thread) |t| {
@@ -1976,6 +2068,12 @@ test "Runtime: the first admin's key, sent to /metrics from the listener's first
         s.thread = null;
         runtime.stop();
     }
+}
+
+/// A path for a test's admin socket: one in its data directory would be too
+/// long. A node that asks for keys doesn't start without that socket.
+fn shortSocketPath(buf: []u8, comptime name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "/tmp/flo-test-" ++ name ++ "-{d}.sock", .{std.c.getpid()});
 }
 
 /// A FORMAT in `data_dir`, as a server that ran there wrote it: what a
@@ -2258,7 +2356,7 @@ test "Runtime: a cluster start that fails after the bulk thread began stops it b
         stdx.fs.deleteFileAbsolute(path) catch {};
     }
 
-    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dev = true, .dashboard_enabled = false, .metrics_enabled = false, .cluster_enabled = true, .cluster_node_id = 1, .cluster_secret = "flo-secret-" ++ stdx.repeat("8", 64), .admin_socket = path });
+    var runtime = try Runtime.init(std.testing.allocator, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir, .dashboard_enabled = false, .metrics_enabled = false, .cluster_enabled = true, .cluster_node_id = 1, .cluster_client_keys_unchecked = true, .cluster_secret = "flo-secret-" ++ stdx.repeat("8", 64), .admin_socket = path });
     defer runtime.deinit();
     try std.testing.expectError(error.AdminSocketInUse, runtime.start());
     // The start's own cleanup took the bulk thread down, before the shards
@@ -2422,7 +2520,7 @@ test "Runtime: a cluster member's shutdown writes nothing to its metrics after f
     const dir_b = try stdx.fs.dirRealpathAlloc(tmp_b.dir, std.testing.allocator, ".");
     defer std.testing.allocator.free(dir_b);
 
-    var a = try Runtime.init(gpa, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir_a, .dev = true, .dashboard_enabled = false, .cluster_enabled = true, .cluster_node_id = 1, .cluster_secret = secret });
+    var a = try Runtime.init(gpa, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir_a, .dashboard_enabled = false, .cluster_enabled = true, .cluster_node_id = 1, .dev = true, .cluster_client_keys_unchecked = true, .cluster_secret = secret });
     var a_up = false;
     defer if (a_up) a.deinit();
     try a.start();
@@ -2431,7 +2529,7 @@ test "Runtime: a cluster member's shutdown writes nothing to its metrics after f
 
     var seed_buf: [32]u8 = undefined;
     const seed = try std.fmt.bufPrint(&seed_buf, "127.0.0.1:{d}", .{a.raft_network.?.listen_port});
-    var b = try Runtime.init(gpa, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir_b, .dev = true, .dashboard_enabled = false, .cluster_node_id = 2, .cluster_seeds = &.{seed}, .cluster_secret = secret });
+    var b = try Runtime.init(gpa, .{ .num_shards = 1, .listen_port = 0, .data_dir = dir_b, .dashboard_enabled = false, .cluster_node_id = 2, .cluster_seeds = &.{seed}, .dev = true, .cluster_client_keys_unchecked = true, .cluster_secret = secret });
     var b_up = false;
     defer if (b_up) b.deinit();
     try b.start();

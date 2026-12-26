@@ -47,6 +47,11 @@ pub const ClusterConfig = struct {
     /// A file holding the secret instead, readable by its owner alone.
     secret_file: ?[]const u8 = null,
 
+    /// `client_keys = "not-checked"`: the operator knows that a cluster asks
+    /// no client for a key. One doesn't start without it, and it goes once
+    /// clusters check keys.
+    client_keys_unchecked: bool = false,
+
     /// A leader unheard for this long is replaced; election timeouts are
     /// [½, 1] × this and heartbeats a sixth of it.
     failover_timeout_ms: u32 = 1500,
@@ -100,6 +105,9 @@ pub const ClusterConfig = struct {
 };
 
 pub const MIN_FAILOVER_TIMEOUT_MS: i64 = 100;
+
+/// The one value of `[cluster] client_keys` and of FLO_CLUSTER_CLIENT_KEYS.
+pub const KEYS_NOT_CHECKED = "not-checked";
 
 /// What `flo server secret` prints: this prefix, then 32 random bytes in
 /// lowercase hex.
@@ -187,6 +195,13 @@ pub fn parseClusterConfig(
         const owned = try allocator.dupe(u8, s);
         try owned_strings.append(allocator, owned);
         config.secret_file = owned;
+    }
+    if (table.getString("client_keys")) |v| {
+        if (!std.mem.eql(u8, v, KEYS_NOT_CHECKED)) {
+            log.err("[cluster] client_keys is \"{s}\"; the one value is \"" ++ KEYS_NOT_CHECKED ++ "\", saying you know that a cluster asks no client for a key", .{v});
+            return error.InvalidSetting;
+        }
+        config.client_keys_unchecked = true;
     }
     if (table.getInt("failover_timeout_ms")) |t| {
         if (t > std.math.maxInt(u32)) {

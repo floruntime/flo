@@ -31,6 +31,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const Allocator = std.mem.Allocator;
 
 // Import from testing module
@@ -3663,7 +3664,7 @@ fn rawCall(ctx: *stdx.testing.TestContext, op: @import("src").protocol.proto.OpC
     const header = proto.RequestHeader.init(op, 7);
     const req: proto.Request = .{ .header = header, .namespace = namespace, .key = key, .value = value, .options = "" };
     var buf: [1024]u8 = undefined;
-    const bytes = try req.serialize(&buf);
+    const bytes = try keyed.frame(req, &buf);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     if (std.c.write(fd, bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.ShortWrite;
@@ -4365,7 +4366,7 @@ fn sendCancel(port: u16, id: []const u8) !std.c.fd_t {
     errdefer _ = std.c.close(fd);
     const req: proto.Request = .{ .header = proto.RequestHeader.init(.workflow_cancel, 7), .namespace = "default", .key = id, .value = "", .options = "" };
     var buf: [256]u8 = undefined;
-    const bytes = try req.serialize(&buf);
+    const bytes = try keyed.frame(req, &buf);
     if (std.c.write(fd, bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.ShortWrite;
     return fd;
 }

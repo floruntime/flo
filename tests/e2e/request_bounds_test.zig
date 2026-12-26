@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const kv_ops = @import("src").protocol.kv_ops;
 const proto = @import("src").protocol.proto;
 
@@ -31,12 +32,11 @@ fn header(op: proto.OpCode) proto.RequestHeader {
     return h;
 }
 
-fn request(op: proto.OpCode, namespace: []const u8, key: []const u8, value: []const u8) ![]u8 {
+fn request(op: proto.OpCode, namespace: []const u8, key: []const u8, value: []const u8) ![]const u8 {
     const req: proto.Request = .{ .header = header(op), .namespace = namespace, .key = key, .value = value, .options = "" };
-    const buf = try testing.allocator.alloc(u8, req.wireSize());
-    errdefer testing.allocator.free(buf);
-    _ = try req.serialize(buf);
-    return buf;
+    const buf = try testing.allocator.alloc(u8, req.wireSize() + keyed.LEN);
+    defer testing.allocator.free(buf);
+    return testing.allocator.dupe(u8, try keyed.frame(req, buf));
 }
 
 fn kvAlive(ctx: *stdx.testing.TestContext) !bool {
@@ -103,8 +103,9 @@ test "e2e/bounds: a request without the options trailer is answered when it is f
         var frame: [@sizeOf(proto.RequestHeader) + payload.len]u8 = undefined;
         @memcpy(frame[0..@sizeOf(proto.RequestHeader)], std.mem.asBytes(&h));
         @memcpy(frame[@sizeOf(proto.RequestHeader)..], &payload);
+        var sent: [frame.len + keyed.LEN]u8 = undefined;
         var out: [4096]u8 = undefined;
-        try testing.expectEqual(@backingInt(proto.StatusCode.ok), (try send(ctx, &frame, &out)).status);
+        try testing.expectEqual(@backingInt(proto.StatusCode.ok), (try send(ctx, try keyed.frameOf(&frame, &sent), &out)).status);
     }
     try testing.expect(try kvAlive(ctx));
 }
@@ -165,7 +166,9 @@ fn roundTrip(fd: std.c.fd_t, op: u16, out: []u8) !proto.Response {
     var frame: [@sizeOf(proto.RequestHeader) + payload.len]u8 = undefined;
     @memcpy(frame[0..@sizeOf(proto.RequestHeader)], std.mem.asBytes(&h));
     @memcpy(frame[@sizeOf(proto.RequestHeader)..], &payload);
-    if (std.c.write(fd, &frame, frame.len) != @as(isize, @intCast(frame.len))) return error.ShortWrite;
+    var buf: [frame.len + keyed.LEN]u8 = undefined;
+    const sent = try keyed.frameOf(&frame, &buf);
+    if (std.c.write(fd, sent.ptr, sent.len) != @as(isize, @intCast(sent.len))) return error.ShortWrite;
 
     var got: usize = 0;
     const r = for (0..300) |_| {

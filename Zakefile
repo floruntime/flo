@@ -292,7 +292,9 @@ docker.run:
         echo "Ports:"
         echo "  Client API:  http://localhost:{{port}}"
         echo "  Metrics:     http://localhost:9001"
-        echo "  Dashboard:   on the container's loopback (it authenticates no one yet)"
+        echo ""
+        echo "Clients need a key. The first admin's:"
+        echo '  export FLO_API_KEY=$(docker exec flo-local cat /data/flo/admin.key)'
         echo ""
         echo "To stop: docker stop flo-local && docker rm flo-local"
 

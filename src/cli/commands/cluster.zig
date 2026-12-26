@@ -394,6 +394,7 @@ fn runRepairSkip(ctx: *commander.Context) commander.Error!void {
     if (inbound and would.halt_seq != 0 and seq == 0 and !whole) {
         return outcome.usage(ctx, "choose the repair: --seq {d} skips message {d} alone, and the others apply; --whole-entry skips every message, {d}..{d}. Each skipped message is answered as skipped by repair (a workflow's step fails saying so; a sink write is lost and counted)", .{ would.halt_seq, would.halt_seq, would.first_seq, would.last_seq });
     }
+    if (@import("../../node/offline.zig").mayTakeAccess(@fromBackingInt(would.entry_type))) ctx.print("access:      this entry changes who may use the cluster. Once it is skipped, a key it revokes or deletes, a principal it disables or deletes, or a grant it takes away or lowers goes on working, at once. Deny such a key first, on each node: `flo server deny-key <id>`. Then take it away again once the skip has applied\n", .{});
     if (!ctx.getBool("yes")) {
         if (inbound and seq != 0) {
             ctx.print("Would append a repair that skips message {d} alone: it never runs, on this build or a later one, and is answered as skipped by repair. Run again with --yes to do it.\n", .{seq});

@@ -5,8 +5,8 @@ Each test spawns real `zig-out/bin/flo` servers. The full suite takes about
 change touches locally, and leave the full suite to CI.
 
 The fault files (`apply_crash`, `halt`, `repair_skip`, `salvage`,
-`snapshot_window`, one `memory_budget` test, for a small bound share, and one
-`order` test, for a slow disk)
+`snapshot_window`, one `memory_budget` test, for a small bound share, one
+`order` test, for a slow disk, and one `client_keys` test, for damaged keys)
 instead spawn `zig-out/test/flo-faults` — a second `flo`
 compiled with the fault drive the shipped binary never carries. `test-e2e`
 builds it automatically, so any `test-e2e` run pays one extra full `flo`
@@ -43,14 +43,23 @@ The groups, by size: `stream` `kv` `ts` `workflow` `processing` `dashboard`
 
 ## With keys
 
-Every server started with `FLO_ADMIN_KEY` set makes that key its first
-admin's, and the CLI presents it. `FLO_E2E_WOULD_DENY` names a file to which
-each test adds the requests its server would refuse if it asked for keys:
+The runner makes one key for the run and sets it as `FLO_ADMIN_KEY`: every
+server makes it its first admin's, and the CLI shows it to them. A test that
+writes its own requests adds it with `helpers/keyed.zig`; one key on a
+connection's first request is enough. A start waits until the server accepts
+that key (`await_key` in `ServerConfig` turns that off).
 
-    FLO_ADMIN_KEY=$(zig-out/bin/flo auth key generate) \
-    FLO_E2E_WOULD_DENY=/tmp/would-deny.tsv zig build test-e2e -Dtest-filter=...
+A server about to stop is asked for `flo auth would-deny`, and the test fails
+if a client sent it a request without a key that would do. Two options of
+`ServerConfig` are for the tests about keys: `own_key` starts a server and its
+CLI without the run's key, and `would_refuse` names the reasons a test means
+its requests to be refused for. With `FLO_E2E_KEY_NOTES=<path>` set, what the
+check can't judge is added there, by test: a server the test killed or that
+didn't answer, and a request whose client was told to try again.
 
-Only tests that write their own requests should be in it.
+A server with the dashboard on, or with `dev`, runs with `--dev` and asks for no
+key, so it isn't checked. Nor does a cluster refuse a client without one, but
+its servers are checked all the same.
 
 ## Shards
 

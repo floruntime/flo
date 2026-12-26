@@ -23,6 +23,7 @@ const stdx = @import("../../mod.zig");
 const builtin = @import("builtin");
 const Watchdog = @import("watchdog.zig").Watchdog;
 const awaitExit = @import("watchdog.zig").awaitExit;
+const CliRunner = @import("client.zig").CliRunner;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -205,6 +206,10 @@ pub const ServerProcess = struct {
     /// Wait time after SIGKILL before proceeding (ms)
     /// Each server binds ports the OS picks, so a short wait suffices
     pub const POST_KILL_WAIT_MS: u64 = 100;
+    /// How long a server about to stop has to say who sent it no key.
+    const KEY_CHECK_TIMEOUT_MS: u64 = 5_000;
+    /// The first admin's key, set by the runner for every server and CLI.
+    const RUN_KEY = "FLO_ADMIN_KEY";
 
     /// Durability mode for persistence
     pub const Durability = enum {
@@ -236,6 +241,10 @@ pub const ServerProcess = struct {
         /// `[dashboard] enabled`; null leaves it out of flo.toml, which
         /// means off unless the server starts with `--dev`.
         dashboard_enabled: ?bool = false,
+        /// Start with `--dev`: on loopback, and asking no client for a key.
+        /// Null gives it to a server with the dashboard, which has none
+        /// without it.
+        dev: ?bool = null,
         /// `[dashboard] hosts` and `cors_origins`, written as given.
         dashboard_hosts: ?[]const u8 = null,
         dashboard_cors_origins: ?[]const u8 = null,
@@ -283,6 +292,9 @@ pub const ServerProcess = struct {
         /// Written to `[cluster] secret_file` when set, beside `secret` if
         /// that is set too.
         cluster_secret_file: ?[]const u8 = null,
+        /// Write `[cluster] client_keys = "not-checked"` whenever the peer
+        /// listener will start, which it doesn't without.
+        cluster_client_keys: bool = true,
         /// `[server] bind` for this node; null = the server default (127.0.0.1),
         /// reached at 127.0.0.1 by the harness.
         bind: ?[]const u8 = null,
@@ -295,6 +307,17 @@ pub const ServerProcess = struct {
         /// Put the admin socket here rather than at a path named after the
         /// test's dir, e.g. where a command that names no node looks for one.
         admin_socket_at: ?[]const u8 = null,
+        /// The run's key (`FLO_ADMIN_KEY`) isn't this server's nor its
+        /// CLI's: it makes its own admin's, and its clients show none but
+        /// what the test gives them. For the tests of just that.
+        own_key: bool = false,
+        /// Once ready, wait until the run's key is accepted: a request sent
+        /// before is told to try again, and one a test writes itself doesn't.
+        await_key: bool = true,
+        /// Why a server asking for keys would refuse requests the test sends
+        /// on purpose, as `flo auth would-deny` says it (`no_key`, `denied`,
+        /// ...). For any other reason they fail it.
+        would_refuse: []const []const u8 = &.{},
     };
 
     /// Initialize a new server process manager with default config
@@ -451,7 +474,8 @@ pub const ServerProcess = struct {
         // Same predicate as the raft port allocation below: the config is
         // written before the port is picked.
         if (self.config.raft_port > 0 or self.config.join_addresses != null or self.config.cluster_enabled) {
-            if (self.config.cluster_secret.len > 0 or self.config.cluster_secret_file != null) try config_writer.print("\n[cluster]\n", .{});
+            try config_writer.print("\n[cluster]\n", .{});
+            if (self.config.cluster_client_keys) try config_writer.print("client_keys = \"not-checked\"\n", .{});
             if (self.config.cluster_secret.len > 0) try config_writer.print("secret = \"{s}\"\n", .{self.config.cluster_secret});
             if (self.config.cluster_secret_file) |f| try config_writer.print("secret_file = \"{s}\"\n", .{f});
         }
@@ -551,13 +575,16 @@ pub const ServerProcess = struct {
             try argv_list.appendSlice(self.allocator, &.{ "--bind", bind });
         }
 
+        if (self.startsDev()) try argv_list.append(self.allocator, "--dev");
+
         try argv_list.appendSlice(self.allocator, self.config.extra_args);
 
         var child = stdx.process.Child.init(argv_list.items, self.allocator);
         var env: ?std.process.Environ.Map = null;
         defer if (env) |*m| m.deinit();
-        if (self.extra_env.len > 0) {
+        if (self.extra_env.len > 0 or self.config.own_key) {
             env = try stdx.process.currentEnv(self.allocator);
+            if (self.config.own_key) try env.?.put(RUN_KEY, "");
             for (self.extra_env) |kv| try env.?.put(kv[0], kv[1]);
             child.env_map = &env.?;
         }
@@ -653,6 +680,37 @@ pub const ServerProcess = struct {
         // It is up on this peer port now; pin it so a restart rebinds the same
         // address instead of picking a new one.
         if (self.raft_port > 0 and self.config.raft_port == 0) self.raft_port_pinned = true;
+        if (self.config.await_key) try self.awaitKey(timeout_ms);
+    }
+
+    /// Wait until every shard of this server, if it asks for keys, takes the
+    /// run's.
+    fn awaitKey(self: *Self, timeout_ms: u64) !void {
+        const clustered = self.config.raft_port > 0 or self.config.join_addresses != null or self.config.cluster_enabled;
+        if (clustered or !self.keyed() or self.asksNoKey()) return;
+        // The test gives it another key.
+        for (self.extra_env) |kv| if (std.mem.eql(u8, kv[0], RUN_KEY)) return;
+        // Clients get the run's key for loopback, not for 0.0.0.0.
+        const host = self.hostForClients();
+        const endpoint = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, self.port });
+        defer self.allocator.free(endpoint);
+        const cli = try CliRunner.init(self.allocator, self.flo_binary, endpoint);
+        defer cli.deinit();
+        const until = stdx.time.monotonicMs() + timeout_ms;
+        while (stdx.time.monotonicMs() < until) {
+            // It asks every shard, and each judges the key itself. On the
+            // client port: the admin socket asks for no key.
+            var r = try cli.run(&.{ "kv", "scan", "harness-awaits-key" });
+            defer r.deinit();
+            // Only for what passes by itself, not for a shard 0 that is
+            // offline: what else it says is the test's to find.
+            if (std.mem.indexOf(u8, r.stderr, "can't check keys just now") == null) {
+                // Its connection's slot is given back before a test counts them.
+                if (std.mem.indexOf(u8, self.config.extra_config orelse "", "max_connections") != null) stdx.time.sleep(100 * std.time.ns_per_ms);
+                return;
+            }
+            stdx.time.sleep(10 * std.time.ns_per_ms);
+        }
     }
 
     /// Stop the server gracefully, then fail the test (see `checkExit`) if
@@ -666,6 +724,7 @@ pub const ServerProcess = struct {
             var forced = false;
 
             if (!self.tryReap(pid)) {
+                if (self.started) self.checkKeys();
                 // Send SIGTERM for graceful shutdown
                 self.sent_term = true;
                 _ = std.c.kill(pid, .TERM);
@@ -703,9 +762,107 @@ pub const ServerProcess = struct {
         self.started = false;
     }
 
+    /// What this server would have refused, if it asked for keys: the rows of
+    /// `flo auth would-deny -o raw`. Those whose client it would have asked
+    /// to try again go to `noteKeys` instead: a key can come before the
+    /// server has made its first admin. The caller frees it.
+    pub fn wouldRefuse(self: *Self) ![]u8 {
+        const cli = try CliRunner.init(self.allocator, self.flo_binary, "");
+        defer cli.deinit();
+        try cli.setNodeConfig(self.adminConfig() orelse return error.NoAdminSocket);
+        const asked = try cli.runAsync(&.{ "auth", "would-deny", "-o", "raw" });
+        defer asked.deinit();
+        // Asked at every stop, so without that wait's 50 ms between looks.
+        const until = stdx.time.monotonicMs() + KEY_CHECK_TIMEOUT_MS;
+        while (!asked.completed.load(.acquire) and stdx.time.monotonicMs() < until) stdx.time.sleep(2 * std.time.ns_per_ms);
+        var r = try asked.waitWithTimeout(0);
+        defer r.deinit();
+        if (r.exit_code != 0) {
+            self.noteKeys(std.mem.trimEnd(u8, r.stderr, "\n"));
+            return error.NotAnswered;
+        }
+        var rows: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer rows.deinit(self.allocator);
+        var lines = std.mem.tokenizeScalar(u8, r.stdout, '\n');
+        next: while (lines.next()) |line| {
+            const why = reasonOf(line);
+            for ([_][]const u8{ "not_ready", "fenced" }) |again| if (std.mem.eql(u8, why, again)) {
+                self.noteKeys(line);
+                continue :next;
+            };
+            try rows.print(self.allocator, "{s}\n", .{line});
+        }
+        return rows.toOwnedSlice(self.allocator);
+    }
+
+    /// The second field of a `would-deny` row: why.
+    fn reasonOf(row: []const u8) []const u8 {
+        var fields = std.mem.splitScalar(u8, row, '\t');
+        _ = fields.next();
+        return fields.next() orelse "";
+    }
+
+    /// Whether this server's clients all have the run's key.
+    fn keyed(self: *const Self) bool {
+        const key = std.c.getenv(RUN_KEY) orelse return false;
+        return key[0] != 0 and !self.config.own_key;
+    }
+
+    /// Whether it runs with `--dev`.
+    fn asksNoKey(self: *const Self) bool {
+        for (self.config.extra_args) |a| if (std.mem.eql(u8, a, "--dev")) return true;
+        return self.startsDev();
+    }
+
+    fn startsDev(self: *const Self) bool {
+        return self.config.dev orelse (self.config.dashboard_enabled orelse false);
+    }
+
+    /// Fail the test if a client sent this server a request without the
+    /// run's key, unless it asks for none. By an error logged, which the runner fails a test for, so
+    /// what the test holds is still cleaned up. A server that was killed,
+    /// or can't say, isn't asked.
+    fn checkKeys(self: *Self) void {
+        if (!self.keyed() or self.asksNoKey() or self.adminConfig() == null) return;
+        const rows = self.wouldRefuse() catch |err| return self.noteKeys(@errorName(err));
+        defer self.allocator.free(rows);
+        var lines = std.mem.tokenizeScalar(u8, rows, '\n');
+        const unwanted = while (lines.next()) |line| {
+            for (self.config.would_refuse) |why| {
+                if (std.mem.eql(u8, why, reasonOf(line))) break;
+            } else break true;
+        } else false;
+        if (unwanted) std.log.err("the server on port {d} got requests without a key that would do (address, why, key, count, ...):\n{s}", .{ self.port, rows });
+    }
+
+    /// With `FLO_E2E_KEY_NOTES` set to a file, add `<test>\t<what>` to it:
+    /// what the check above lets pass, or a server it couldn't ask.
+    fn noteKeys(self: *const Self, what: []const u8) void {
+        if (!self.keyed()) return;
+        const path = std.c.getenv("FLO_E2E_KEY_NOTES") orelse return;
+        const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        var buf: [2048]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{s}\t{s}\n", .{ std.c.getenv("FLO_E2E_TEST") orelse "?", what }) catch return;
+        _ = std.c.write(fd, text.ptr, text.len);
+    }
+
+    /// Fail the test, as `checkKeys` does, if its log says that two shards
+    /// judged one request differently by the same keys, or that a client
+    /// used another's transaction.
+    fn checkKeyLog(self: *Self) void {
+        if (!self.keyed()) return;
+        for ([_][]const u8{ "by the same key table. This is a bug", "a transaction begun by another client" }) |said| {
+            const n = self.logsCount(said) catch return;
+            if (n > 0) std.log.err("the server on port {d} logged \"{s}\"", .{ self.port, said });
+        }
+    }
+
     /// Kill the server at once, as a crash would: no shutdown runs, and
     /// nothing it held in memory is written.
     pub fn kill(self: *Self) void {
+        self.noteKeys("killed");
         self.forceKill();
         self.checkExit();
     }
@@ -789,7 +946,7 @@ pub const ServerProcess = struct {
     /// so this panics, after the reason and the log tail, to fail loudly.
     fn checkExit(self: *Self) void {
         var buf: [160]u8 = undefined;
-        const why = self.abnormalExit(&buf) orelse if (self.panicked()) "panicked, by its log" else return;
+        const why = self.abnormalExit(&buf) orelse if (self.panicked()) "panicked, by its log" else return self.checkKeyLog();
         std.debug.print("[server] port {d}: {s}\n", .{ self.port, why });
         self.dumpLogTail();
         @panic("e2e server ended abnormally; its log is above");

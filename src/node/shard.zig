@@ -3503,8 +3503,11 @@ pub const Shard = struct {
 
     /// Whether `req` may wait for its namespace (`ensureThenRun`,
     /// `askShard0`, the edge's hold): this node's table doesn't have it.
-    /// More than wait in the end; never fewer.
+    /// More than wait in the end; never fewer. An op that runs in no namespace
+    /// waits for none: held for the one it names, its answer would come later
+    /// than for a name that exists, to a client that may not know which do.
     fn mayWaitForNamespace(self: *const Shard, req: proto.Request) bool {
+        if (!namespaced(req.header.op_code)) return false;
         return self.namespace_handler.table.lookup(if (req.namespace.len == 0) "default" else req.namespace) == null;
     }
 
@@ -8718,16 +8721,35 @@ pub const Shard = struct {
         if (self.access_builder.removalPending(hub)) self.buildAccess(hub);
     }
 
+    /// Why a start that didn't get through shard 0's log accepts no key. Its
+    /// own line, before this one, says what to do about the shard.
+    fn heldSince(d: *const silent_loss.Damage) []const u8 {
+        // It found no damage as far as it read, and another start may get through.
+        if (d.out_of_memory or d.at != 0) return "shard 0 couldn't apply all of its log at this start, for want of memory or a failed disk write, and not because of damage it found: this node accepts no key until it is started again and gets through";
+        return "shard 0 started on damaged data, and what can't be read of it may take a key or a grant away: this node accepts no key until it is repaired. If a repair loses that part, a revoked key works again: before it, deny such a key with `flo server deny-key`, which works meanwhile; a denial outlasts the repair";
+    }
+
+    /// Shard 0: whether no key is accepted until an operator helps, or its
+    /// log can be read again.
+    fn noteKeysHeld(self: *Shard) void {
+        if (self.node_health.len == 0) return;
+        self.node_health[0].keys_held.store(self.access_builder.tail != 0 and (self.applyStopped() or self.read_blocked), .monotonic);
+    }
+
     /// Builds and publishes a copy if one is due.
     fn buildAccess(self: *Shard, hub: *access_hub_mod.Hub) void {
         const b = &self.access_builder;
         const now: i64 = @intCast(nowMs());
         b.settleTail(hub, self.raft_node.last_applied, self.raft_node.log.lastIndex());
+        const stopped = self.applyStopped();
+        self.noteKeysHeld();
         if (b.tail != 0) {
-            const stopped = self.applyStopped();
             if (stopped and self.access_tail_said != .stopped) {
                 self.access_tail_said = .stopped;
-                log.err("shard 0 stopped before it applied every change to keys in its log, so this node accepts no key until it is repaired; commands on its admin socket still work", .{});
+                if (b.log_damaged)
+                    log.err("{s}", .{heldSince(&(self.offline orelse self.diverged_damage.?))})
+                else
+                    log.err("shard 0 stopped before it applied every change to keys in its log, so this node accepts no key until it is repaired; commands on its admin socket still work", .{});
             } else if (!stopped and self.read_blocked and self.access_tail_said == .none) {
                 self.access_tail_said = .unreadable;
                 log.warn("shard 0 can't read its log up to the last change to keys, so this node accepts no key until it can; commands on its admin socket still work", .{});
@@ -10668,7 +10690,7 @@ pub const Shard = struct {
         // A part that one shard asks of another may need less than the whole
         // request, so its own yes isn't enough. A create is judged in full
         // below, so one for a client of another node needs no earlier yes.
-        if (info.origin == .internal and by.home != .yes and req.header.op_code != @backingInt(proto.OpCode.namespace_ensure)) return .behind;
+        if (info.origin == .internal and by.home != .yes and req.header.op_code != @backingInt(proto.OpCode.namespace_ensure)) return self.keysBehind();
         return self.judgeCarried(hub, by, from, req);
     }
 
@@ -10678,17 +10700,17 @@ pub const Shard = struct {
     fn judgeCarried(self: *Shard, hub: *access_hub_mod.Hub, by: Asker, from: u16, req: proto.Request) run_mod.KeySays {
         const known = switch (by.is) {
             .known => |k| k,
-            .unsettled => return .behind,
+            .unsettled => return self.keysBehind(),
             .nobody, .admin, .system => return .yes,
         };
         // A namespace is for good, and the write it is made for may have waited
         // since its key was judged: again here, by the name it makes.
         if (req.header.op_code == @backingInt(proto.OpCode.namespace_ensure))
-            return carriedSays(self.carried(hub, by, known, req.key, .writer), known);
+            return self.carriedSays(self.carried(hub, by, known, req.key, .writer), known);
         const info = judgedOp(req.header.op_code) orelse return .yes;
         const got = self.carried(hub, by, known, req.namespace, roleFor(info));
         if (from != self.id and by.home != .unjudged) self.noteJudgedApart(hub, by, from, info, got, req);
-        return carriedSays(got, known);
+        return self.carriedSays(got, known);
     }
 
     fn carried(self: *Shard, hub: *access_hub_mod.Hub, by: Asker, known: Asker.Known, ns: []const u8, need: ?access_hub_mod.table.Role) access_hub_mod.Carried {
@@ -10704,10 +10726,23 @@ pub const Shard = struct {
         return got;
     }
 
-    fn carriedSays(got: access_hub_mod.Carried, known: Asker.Known) run_mod.KeySays {
+    /// A key can't be judged here now, and why.
+    fn keysBehind(self: *const Shard) run_mod.KeySays {
+        // A test's shard may have no node.
+        if (self.node_health.len == 0) return .{ .behind = .moment };
+        return .{ .behind = switch (self.node_health[0].get()) {
+            .catching_up => .catching_up,
+            .offline => .offline,
+            .halted => .halted,
+            .diverged => .diverged,
+            else => .moment,
+        } };
+    }
+
+    fn carriedSays(self: *const Shard, got: access_hub_mod.Carried, known: Asker.Known) run_mod.KeySays {
         return switch (got.says()) {
             .yes => .yes,
-            .ask_again => .behind,
+            .ask_again => self.keysBehind(),
             .no => switch (got.verdict) {
                 .no_namespace => .no_namespace,
                 .forbidden => .role_too_low,
@@ -10735,8 +10770,8 @@ pub const Shard = struct {
         return switch (by.is) {
             .admin, .system => .yes,
             .nobody => if (hub.client_keys == .require) .{ .no_key = .{} } else .yes,
-            .unsettled => .behind,
-            .known => |k| carriedSays(self.carried(hub, by, k, ns, .reader), k),
+            .unsettled => self.keysBehind(),
+            .known => |k| self.carriedSays(self.carried(hub, by, k, ns, .reader), k),
         };
     }
 
@@ -10748,7 +10783,7 @@ pub const Shard = struct {
         const known = switch (by.is) {
             .admin, .system => return .yes,
             .nobody => return if (hub.client_keys == .require) .{ .no_key = .{} } else .yes,
-            .unsettled => return .behind,
+            .unsettled => return self.keysBehind(),
             .known => |k| k,
         };
         // Another node's shard judged it, by a table that can't be compared
@@ -10757,10 +10792,10 @@ pub const Shard = struct {
         const apart = by.home == .unjudged;
         const verdict = self.access_local.checkHeld(hub, known, if (apart) 0 else by.seen, ns, roleFor(info));
         if (verdict == .ok) return .yes;
-        if (apart) return .behind;
+        if (apart) return self.keysBehind();
         return switch (verdict) {
             .ok => unreachable,
-            .not_ready, .fenced, .not_visible => .behind,
+            .not_ready, .fenced, .not_visible => self.keysBehind(),
             .no_namespace => .no_namespace,
             .forbidden => .role_too_low,
             .unknown_key, .revoked, .disabled, .denied => .{ .bad_key = known.key },
@@ -10833,6 +10868,11 @@ pub const Shard = struct {
         if (hub.client_keys == .count or conn.admin) return out;
         const sized = 1 + wireSize(req) / Connection.CHARGE_BYTES;
         if (run_mod.needsKey(req.header.op_code, .client)) out.refused = run_mod.keyRefusal(says);
+        // No grant can cover a name that is no namespace's, so the rule it
+        // breaks is what helps, and says nothing of what exists.
+        if (says == .no_namespace and out.refused != null and req.namespace.len > 0) if (handler_mod.nameRefusal(req.namespace)) |why| {
+            out.refused = .{ .status = .bad_request, .refusal = proto.notRun(why) };
+        };
         // Its key may be good, and it is told to try again: it has its time
         // anew.
         if (out.refused != null and says == .behind and conn.key_wait_since_ms != null) conn.key_wait_since_ms = nowMs();
@@ -10865,8 +10905,8 @@ pub const Shard = struct {
             .ok => .yes,
             .no_namespace => .no_namespace,
             .forbidden => .role_too_low,
-            .not_ready, .fenced => .behind,
-            .not_visible => if (self.maybeFirstAdmin(known.id)) .behind else if (self.raft_network != null) .not_visible else .{ .bad_key = known.id },
+            .not_ready, .fenced => self.keysBehind(),
+            .not_visible => if (self.maybeFirstAdmin(known.id)) self.keysBehind() else if (self.raft_network != null) .not_visible else .{ .bad_key = known.id },
             .unknown_key, .revoked, .disabled, .denied => .{ .bad_key = known.id },
         };
         switch (says) {
@@ -10881,7 +10921,8 @@ pub const Shard = struct {
             .ok => return .{ .{ .asker = self.askerOf(known, verdict, .yes) }, says },
             .not_ready => .not_ready,
             .fenced => .fenced,
-            .not_visible => .not_visible,
+            // The first admin's own key, before this shard has seen it made.
+            .not_visible => if (says == .behind) .not_ready else .not_visible,
             .unknown_key => .unknown_key,
             .revoked => .revoked,
             .disabled => .disabled,
@@ -10930,7 +10971,8 @@ pub const Shard = struct {
                 w.print("{s}{f}", .{ if (n == 1) ", most from " else ", ", would_deny.Address{ .address = r.address } }) catch break;
             }
         } else |_| {}
-        log.info("clients are sending requests without a key that would do, which a later version refuses{s}; `flo auth would-deny` on this node lists them", .{w.buffered()});
+        const refused = if (hub.client_keys == .require) ", and are refused" else "";
+        log.info("clients are sending requests without a key that would do{s}{s}; `flo auth would-deny` on this node lists them", .{ refused, w.buffered() });
     }
 
     /// Unsent answers above which a connection's requests stop being read:
@@ -13417,8 +13459,16 @@ pub fn installAccessAtBoot(shards: []Shard) error{ OutOfMemory, KeysDamaged }!vo
     // Clients are served while ticks apply the log's tail: a key revoked in
     // it would be accepted until then, or until a repair if shard 0 halts
     // before it.
-    const tail = accessTail(s0.raft_node);
-    if (tail != 0) s0.access_builder.holdForTail(hub, tail);
+    // Any damage a start found, whatever its kind. An end of the log that a
+    // crash cut short is none: that was cut off before, as never written.
+    if (s0.offline != null or s0.diverged_damage != null) {
+        s0.access_builder.holdForRepair(hub);
+    } else {
+        const tail = accessTail(s0.raft_node);
+        if (tail != 0) s0.access_builder.holdForTail(hub, tail);
+    }
+    // `/ready` may be asked before shard 0's first tick.
+    s0.noteKeysHeld();
 }
 
 /// The last entry on keys that a start hasn't applied, or 0. By the log's
@@ -13651,6 +13701,7 @@ fn applyEntryCoreWith(comptime machines: []const contract_machine.Machine, parti
         if (@import("test_faults.zig").of(entry)) |f| {
             if (f == .halt) return .{ .applier_failed = error.Halt };
             if (f == .no_memory) return .{ .applier_failed = error.OutOfMemory };
+            if (f == .damage_keys) access_machine.Fixture.damage(&partition.store, access_machine.GrantFam.ID) catch @panic("test fault: no memory to damage a grant with");
             @import("test_faults.zig").crash(f);
         }
     }
@@ -17575,6 +17626,9 @@ test "Shard: shards that judge one request differently by one copy count it, and
     const ro = try f.t.ok("auth.principal.create", "ro", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "*" }}) });
     var text: [key_text.LEN]u8 = undefined;
     const is: Asker.Is = .{ .known = .{ .principal = ro.id, .key = try f.newKey("ro", 0xef, &text) } };
+    // One with a role on a single namespace.
+    const one = try f.t.ok("auth.principal.create", "one", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .writer, .pattern = "orders" }}) });
+    const is_one: Asker.Is = .{ .known = .{ .principal = one.id, .key = try f.newKey("one", 0xee, &text) } };
     const seq = s1.access_local.copy.?.stamp.build_seq;
     const denied = KeyedTest.counted(&f.t, null);
     const may = testReq(.kv_get, 1, "orders", "k", "", "");
@@ -17598,9 +17652,10 @@ test "Shard: shards that judge one request differently by one copy count it, and
     for ([_]Asker.Is{ .nobody, .admin, .system, .{ .unsettled = f.key_id } }) |other| _ = s1.judgeCarried(s1.access_hub.?, .{ .is = other, .seen = seq, .home = .yes }, 0, may_not);
     // What a shard asks shard 0 for on a write's account isn't the client's,
     // whose own request was let in.
-    var ensure = may;
-    ensure.header.op_code = table_run.op("namespace.ensure").code;
-    _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq, .home = .yes }, 0, ensure);
+    for ([_]proto.OpCode{ .namespace_ensure, .namespace_published }) |op| {
+        const asks: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = "orders", .value = "" };
+        for ([_]Asker.Is{ is, is_one }) |who| _ = s1.judgeCarried(s1.access_hub.?, .{ .is = who, .seen = seq, .home = .yes }, 0, asks);
+    }
     _ = f.t.hub.removed_through.fetchAdd(1, .release);
     _ = s1.judgeCarried(s1.access_hub.?, .{ .is = is, .seen = seq, .home = .yes }, 0, may_not);
     _ = f.t.hub.removed_through.fetchSub(1, .release);
@@ -17753,6 +17808,50 @@ test "Shard: on a node that asks for keys, no op without one reaches a handler o
     try std.testing.expectEqual(ns_table.Id.invalid, f.t.two.shards[0].namespaceId("made-by-nobody"));
 }
 
+test "Shard: on a node that asks for keys, no op runs for a key with no role there, nor a write for a reader's, on the client's shard or on one it is sent on to" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    var n: usize = 0;
+    inline for (.{ .{ "none-here", "elsewhere", 0xa1 }, .{ "reader", "*", 0xa2 } }, 0..) |who, reader| {
+        var gb: [64]u8 = undefined;
+        const principal = (try f.t.ok("auth.principal.create", who[0], .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = who[1] }}) })).id;
+        var text: [key_text.LEN]u8 = undefined;
+        const key_id = try f.newKey(who[0], who[2], &text);
+        for (&f.t.two.shards) |*sh| for (0..proto.MAX_OPCODES) |c| {
+            const code: u16 = @intCast(c);
+            errdefer std.debug.print("{s}, shard {d}, op 0x{x}\n", .{ who[0], sh.id, code });
+            const info = op_class.of(code) orelse continue;
+            if (reader == 1 and info.class == .read) continue;
+            const want: proto.Reason = if (reader == 1) .role_too_low else .not_found;
+            const req: proto.Request = .{ .header = proto.RequestHeader.init(@fromBackingInt(code), 1), .namespace = "made-by-nobody", .key = "made-by-nobody", .value = "" };
+            const last = sh.raft_node.log.lastIndex();
+            var a: AskedOnce = .{};
+            const why = try a.ask(&f.t.two, sh.id, req, &text);
+            if (run_mod.needsKey(code, .client)) {
+                n += 1;
+                try std.testing.expectEqual(want, why.reason);
+            } else try std.testing.expect(info.capability == .open or why.reason == .admin_only or why.reason == .unknown_op);
+            try std.testing.expectEqual(last, sh.raft_node.log.lastIndex());
+
+            // Sent on by a shard that let it in.
+            const conn = try TestClient.open(sh);
+            defer _ = std.c.close(conn.pair[1]);
+            defer sh.closeConnection(conn.conn.fd);
+            conn.conn.asking = .{ .is = .{ .known = .{ .principal = principal, .key = key_id } }, .seen = sh.access_local.copy.?.stamp.build_seq, .home = .yes };
+            switch (run_mod.authorize(conn.conn.asking, .shard, sh.keySays(conn.conn, .shard, req), req)) {
+                .refused => |r| try std.testing.expectEqual(if (run_mod.needsKey(code, .shard)) want else .admin_only, r.refusal.reason),
+                // What any client may ask, and what a shard asks shard 0.
+                .ok => try std.testing.expect(info.capability == .open or code == @backingInt(proto.OpCode.namespace_published)),
+            }
+        };
+    }
+    try std.testing.expect(n > 200);
+    f.t.two.settle();
+    try std.testing.expectEqual(ns_table.Id.invalid, f.t.two.shards[0].namespaceId("made-by-nobody"));
+}
+
 /// Sends every op code, and some past the last, with each kind of body, wait
 /// and routing key: once naming a namespace that exists, once one that doesn't.
 /// The two answers, what they cost, and that no other shard is asked must be
@@ -17796,6 +17895,45 @@ test "Shard: a client without a key, or whose key has no role there, can't tell 
     var other: [key_text.LEN]u8 = undefined;
     _ = try f.newKey("elsewhere", 0xac, &other);
     for (&f.t.two.shards) |*sh| for ([_]?*const [key_text.LEN]u8{ null, &other }) |text| try expectNamespaceUntold(sh, &f.t.two, text);
+}
+
+test "Shard: a client whose requests wait for four namespaces isn't told by the order of its answers whether one its key has no role on exists" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    var gb: [64]u8 = undefined;
+    _ = try f.t.ok("auth.principal.create", "app", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "team-*" }}) });
+    var app: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("app", 0xac, &app);
+    const s1 = &f.t.two.shards[1];
+    const high = [_]u16{ proto.MAX_OPCODES, 0xffff };
+    for (0..proto.MAX_OPCODES + high.len) |i| for ([_][]const u8{ "default", "missing" }) |ns| {
+        const code: u16 = if (i < proto.MAX_OPCODES) @intCast(i) else high[i - proto.MAX_OPCODES];
+        errdefer std.debug.print("op 0x{x} in {s}\n", .{ code, ns });
+        const c = try TestClient.open(s1);
+        defer _ = std.c.close(c.pair[1]);
+        defer s1.closeConnection(c.conn.fd);
+        var buf: [1024]u8 = undefined;
+        var len: usize = 0;
+        for ([Connection.MAX_NS_NAMESPACES][]const u8{ "team-1", "team-2", "team-3", "team-4" }, 1..) |team, id| {
+            var body: [64]u8 = undefined;
+            const get = edgeGet(&body, id, team, "k");
+            len += (if (id == 1) try get.serializeWithKey(&app, buf[len..]) else try get.serialize(buf[len..])).len;
+        }
+        len += (try (proto.Request{ .header = proto.RequestHeader.init(@fromBackingInt(code), 5), .namespace = ns, .key = "k", .value = "" }).serialize(buf[len..])).len;
+        try KeyedTest.feed(s1, c, buf[0..len]);
+        try std.testing.expectEqual(@as(u8, Connection.MAX_NS_NAMESPACES), c.conn.ns_ask_count);
+        try std.testing.expect(c.conn.waiting == null);
+        for (0..8) |_| {
+            f.t.two.settle();
+            s1.settleConnections();
+        }
+        var out: [2048]u8 = undefined;
+        var answers: [5]proto.Response = undefined;
+        try ParkTest.responses(s1, c.conn, c.pair[1], &out, &answers);
+        for ([_]u64{ 5, 1, 2, 3, 4 }, answers) |id, a| try std.testing.expectEqual(id, a.header.request_id);
+    };
 }
 
 test "Shard: a lone shard doesn't tell a client without a key which namespaces exist either" {
@@ -17896,6 +18034,7 @@ test "Shard: a bad key is told as one, the same whatever is wrong with it, and n
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&mb, "key {d} isn't accepted by this server: ask an admin for a new key", .{key_text.parse(&text).?.id}), why.message);
         try std.testing.expect(c.conn.refused_at_ms != null and !c.conn.closing);
         try std.testing.expectEqual(last, s1.raft_node.log.lastIndex());
+        if (case == .denied) try std.testing.expectEqual(@as(u64, 1), KeyedTest.counted(&f.t, .denied));
         if (case == .never_made) continue;
         if (first_len == 0) {
             first_len = n;
@@ -17941,6 +18080,19 @@ test "Shard: a good key is refused where its grants don't reach: the same for a 
             try std.testing.expectEqual(proto.StatusCode.forbidden, low.answer.getStatus());
             try std.testing.expectEqual(proto.Reason.role_too_low, role.reason);
             try std.testing.expect(!low.closing);
+        }
+        // A name no grant can cover is refused for itself, once the key is good.
+        for ([_][]const u8{ "_flo", "Team" }) |name| {
+            const put = testReq(.kv_put, 1, name, "k", "v", "");
+            for ([_]*const [key_text.LEN]u8{ &app, &f.text }) |text| {
+                var a: AskedOnce = .{};
+                const why = try a.ask(&f.t.two, sh.id, put, text);
+                try std.testing.expectEqual(proto.StatusCode.bad_request, a.answer.getStatus());
+                try std.testing.expectEqualStrings(handler_mod.nameRefusal(name).?, why.message);
+                try std.testing.expectEqual(@as(i64, 1), a.charged);
+            }
+            var a: AskedOnce = .{};
+            try std.testing.expectEqual(proto.Reason.no_key, (try a.ask(&f.t.two, sh.id, put, null)).reason);
         }
         try std.testing.expectEqual(last, sh.raft_node.log.lastIndex());
     }
@@ -18541,6 +18693,9 @@ test "Shard: a refused client is answered what it is owed before the end, its bl
         try std.testing.expectEqual(@as(usize, 0), s1.reply_pool.taken());
         s1.settleConnections();
         try std.testing.expect(c.conn.half_closed_at_ms == null);
+        // What it sends meanwhile doesn't keep the shard awake.
+        try std.testing.expectEqual(@as(isize, 5), std.c.write(c.pair[1], "bytes", 5));
+        for (0..3) |_| for (try s1.reactor.poll(0)) |ev| try std.testing.expect(ev.fd != fd);
         const first = try RefusedTest.read(c.pair[1]);
         // The revoke has answered each wait, once. Else they end with the
         // connection, and its end is their answer.
@@ -18749,6 +18904,53 @@ test "Shard: a message another shard gave a client before it was refused still r
     try std.testing.expectEqual(@as(usize, 0), s1.reply_pool.taken());
     s1.settleConnections();
     try std.testing.expect((try RefusedTest.read(c.pair[1])).ended);
+}
+
+test "Shard: a client refused for another key gets each of its waits for a message answered empty, here and on another shard, and what comes later stays queued" {
+    var h: HeldTest = undefined;
+    try h.init();
+    defer h.d.deinit();
+    const t = &h.d.f.t;
+    const s1 = h.shard(1);
+    const c = try TestClient.open(s1);
+    defer _ = std.c.close(c.pair[1]);
+    var kb: [2][16]u8 = undefined;
+    var queues: [2][]const u8 = undefined;
+    for (&queues, &kb, 0..) |*q, *b, i| {
+        q.* = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), @intCast(i), b);
+        try CarriedTest.send(s1, c, testReq(.queue_dequeue, i + 1, "", q.*, try ClosedTakes.dequeueBody(60_000, true), ""), if (i == 0) &h.d.f.text else null);
+    }
+    t.two.settle();
+    try std.testing.expectEqual(@as(usize, 2), RefusedTest.waiting(&h.d.f));
+    // Its first key is still good, so no removal ends them.
+    const another = RefusedTest.bad(&h.d.f);
+    try CarriedTest.send(s1, c, testReq(.kv_put, 3, "", "k", "v", ""), &another);
+    try std.testing.expect(c.conn.refused_at_ms != null);
+    t.two.settle();
+    try std.testing.expectEqual(@as(usize, 0), RefusedTest.waiting(&h.d.f));
+    var out: [1024]u8 = undefined;
+    var got: [3]proto.Response = undefined;
+    try ParkTest.responses(s1, c.conn, c.pair[1], &out, &got);
+    var seen: u8 = 0;
+    for (got) |r| {
+        seen |= @as(u8, 1) << @intCast(r.header.request_id);
+        if (r.header.request_id == 3) {
+            try std.testing.expectEqual(proto.Reason.conflicting_fields, (try r.refused()).reason);
+        } else try std.testing.expectEqual(@as(u32, 0), (try QueuesTest.gotOf(r.data)).count);
+    }
+    try std.testing.expectEqual(@as(u8, 0b1110), seen);
+    try std.testing.expectEqual(@as(usize, 0), s1.reply_pool.taken());
+    s1.settleConnections();
+    try std.testing.expect((try RefusedTest.read(c.pair[1])).ended);
+    for (queues, 0..) |q, i| {
+        const other = try TestClient.open(h.shard(i));
+        defer _ = std.c.close(other.pair[1]);
+        h.shard(i).runRequest(other.conn, testReq(.queue_enqueue, 1, "", q, "message", ""), .admin);
+        h.shard(i).runRequest(other.conn, testReq(.queue_dequeue, 2, "", q, try ClosedTakes.dequeueBody(0, true), ""), .admin);
+        var two: [2]proto.Response = undefined;
+        try ParkTest.responses(h.shard(i), other.conn, other.pair[1], &out, &two);
+        try std.testing.expectEqual(@as(u32, 1), (try QueuesTest.gotOf(two[1].data)).count);
+    }
 }
 
 test "Shard: a client with 64 requests out when someone else's key is taken away is read again within a second" {
@@ -20189,6 +20391,105 @@ test "Shard: shard 0 halted before a change to keys its log holds accepts none, 
     try std.testing.expect(s0.loopTimeoutMs(false) > 0);
 }
 
+test "Shard: a start that finds shard 0's log damaged accepts no key on any shard, until another start reads it whole; one that goes offline later goes on with its table" {
+    const Case = enum { damaged, damaged_under_a_change, damaged_member, whole, later };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var f: CarriedTest = undefined;
+        try f.init();
+        defer f.deinit();
+        const s0 = &f.t.two.shards[0];
+        var health = try health_mod.NodeHealth.init(std.testing.allocator, 1, 2);
+        defer health.deinit(std.testing.allocator);
+        health.accepting.store(true, .release);
+        for (health.shards) |*s| s.publish(.ok, .leader, 1, 1);
+        s0.node_health = health.shards;
+        defer s0.node_health = &.{};
+        defer s0.offline = null;
+        defer s0.diverged_damage = null;
+        defer s0.replica.diverged = false;
+        const damage = silent_loss.Damage.init(.applier_failed, "test", .{});
+        const k = key_text.parse(&f.text).?;
+        // What the start did read may show a change to keys too.
+        if (case == .damaged_under_a_change) try StartTest.log(&f.t, StartTest.ae.KeyRevoke, .access_key_revoke, .{ .key_id = f.key_id, .principal_id = f.known().principal });
+        const damaged = case != .whole and case != .later;
+        if (case == .damaged_member) {
+            s0.diverged_damage = damage;
+            s0.replica.diverged = true;
+        } else if (damaged) s0.offline = damage;
+        try StartTest.again(&f.t);
+        // Before shard 0's first tick too.
+        try std.testing.expectEqualStrings(if (damaged) "keys_refused" else "ready", health.readiness().word);
+        if (case == .later) s0.offline = damage;
+        for (0..3) |_| try StartTest.settle(&f.t);
+        try StartTest.expect(&f.t, k, if (damaged) .unsettled else .ok);
+        try std.testing.expectEqualStrings(if (damaged) "keys_refused" else "ready", health.readiness().word);
+        if (!damaged) continue;
+        // Nor is shard 0 kept from sleeping, however long that takes.
+        try std.testing.expectEqual(@as(?u32, null), s0.access_builder.timeoutMs(f.t.hub, @intCast(Shard.nowMs())));
+        // The operator's own commands need no key.
+        try std.testing.expectEqual(access_hub_mod.Verdict.ok, s0.access_local.check(f.t.hub, true, k.id, &k.sha256, "orders", .writer));
+        s0.offline = null;
+        s0.diverged_damage = null;
+        s0.replica.diverged = false;
+        s0.access_builder.log_damaged = false;
+        try StartTest.again(&f.t);
+        try StartTest.settle(&f.t);
+        try StartTest.expect(&f.t, k, if (case == .damaged_under_a_change) .bad else .ok);
+        try std.testing.expectEqualStrings("ready", health.readiness().word);
+    }
+}
+
+test "Shard: a start that ran out of memory says so, not that its log is damaged" {
+    var d = silent_loss.Damage.init(.applier_failed, "test", .{});
+    try std.testing.expect(std.mem.indexOf(u8, Shard.heldSince(&d), "flo server deny-key") != null);
+    d.out_of_memory = true;
+    try std.testing.expect(std.mem.indexOf(u8, Shard.heldSince(&d), "not because of damage it found") != null);
+    // An entry whose write to disk failed.
+    d.out_of_memory = false;
+    d.at = 7;
+    try std.testing.expect(std.mem.indexOf(u8, Shard.heldSince(&d), "not because of damage it found") != null);
+}
+
+test "Shard: a node whose log's end holds keys back is ready while shard 0 applies it, and isn't while shard 0 is halted before it or can't read it" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s0 = &f.t.two.shards[0];
+    var health = try health_mod.NodeHealth.init(std.testing.allocator, 1, 2);
+    defer health.deinit(std.testing.allocator);
+    health.accepting.store(true, .release);
+    for (health.shards) |*s| s.publish(.ok, .leader, 1, 1);
+    s0.node_health = health.shards;
+    defer s0.node_health = &.{};
+    try StartTest.log(&f.t, StartTest.ae.KeyRevoke, .access_key_revoke, .{ .key_id = f.key_id, .principal_id = f.known().principal });
+    const at = s0.raft_node.log.lastIndex();
+    try StartTest.again(&f.t);
+    s0.settleAccess();
+    try std.testing.expect(health.readiness().ready);
+    s0.read_blocked = true;
+    s0.settleAccess();
+    try std.testing.expectEqualStrings("keys_refused", health.readiness().word);
+    s0.read_blocked = false;
+    s0.settleAccess();
+    try std.testing.expect(health.readiness().ready);
+    s0.halted = .{ .index = at, .term = s0.raft_node.current_term, .crc = 0 };
+    s0.settleAccess();
+    try std.testing.expectEqualStrings("keys_refused", health.readiness().word);
+    // Halted there again by the next start, before its first tick.
+    health.shards[0].keys_held.store(false, .monotonic);
+    try StartTest.again(&f.t);
+    try std.testing.expectEqualStrings("keys_refused", health.readiness().word);
+    s0.halted = null;
+    try StartTest.settle(&f.t);
+    try std.testing.expect(health.readiness().ready);
+    // Halted past it, the table goes on serving.
+    s0.halted = .{ .index = at + 1, .term = s0.raft_node.current_term, .crc = 0 };
+    defer s0.halted = null;
+    s0.settleAccess();
+    try std.testing.expect(health.readiness().ready);
+}
+
 test "Shard: a transaction used by another client than began it is counted and still found; another key of the same client's isn't, nor one that can't be judged" {
     var f: CarriedTest = undefined;
     try f.init();
@@ -20458,23 +20759,23 @@ test "Shard: a shard that takes a key table wakes shard 0 while an answer waits 
     try std.testing.expectEqual(proto.StatusCode.ok, (try t.answer()).?.getStatus());
 }
 
-test "Shard: a request that rests runs after the key table that arrived meanwhile is taken, with no socket ready" {
+test "Shard: a request that rests runs after the key table that arrived meanwhile is taken, with no socket ready: a role just given counts" {
     var t: AccessTest = undefined;
     try t.init();
     defer t.deinit();
     const s1 = &t.two.shards[1];
     var gb: [64]u8 = undefined;
-    _ = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "*" }}) });
+    _ = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "elsewhere" }}) });
     const secret: [32]u8 = @splat(0xab);
     var sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(&secret, &sha, .{});
-    const id = (try t.ok("auth.key.create", "ci", .{ .sha256 = &@as([32]u8, @splat(1)) })).id + 1;
+    const id = (try t.ok("auth.key.create", "ci", .{ .sha256 = &sha })).id;
     var text: [key_text.LEN]u8 = undefined;
     key_text.format(&text, id, &secret);
     var kb: [16]u8 = undefined;
     const key = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 1, &kb);
 
-    // It rests with a request by a key not made yet.
+    // It rests with a request its key has no role for yet.
     const c = try TestClient.open(s1);
     defer _ = std.c.close(c.pair[1]);
     c.conn.counts_refusals = true;
@@ -20487,9 +20788,9 @@ test "Shard: a request that rests runs after the key table that arrived meanwhil
     try std.testing.expectEqual(@as(usize, 1), try RefusalTest.taken(c.pair[1]));
 
     // Built by shard 0 and not taken by shard 1.
-    try t.ask("auth.key.create", "ci", .{ .sha256 = &sha });
+    try t.ask("auth.grant", "ci", .{ .role = .reader, .pattern = "*" });
     for (0..4) |_| try t.build();
-    try std.testing.expectEqual(access_hub_mod.Verdict.not_visible, t.check(1, id, &sha, "orders", .reader));
+    try std.testing.expectEqual(access_hub_mod.Verdict.no_namespace, t.check(1, id, &sha, "orders", .reader));
     const before = KeyedTest.counted(&t, null);
     RestTest.grant(s1);
     // No event: those take the table on their own.
@@ -20499,25 +20800,23 @@ test "Shard: a request that rests runs after the key table that arrived meanwhil
     try std.testing.expectEqual(before, KeyedTest.counted(&t, null));
     // Its answer waits for shard 1.
     _ = try t.two.shards[0].tick(0);
-    var diag: schema.Diagnostic = .{};
-    try std.testing.expectEqual(id, (try AccessTest.Created.decodeAll((try t.answer()).?.data, &diag)).id);
+    try std.testing.expectEqual(proto.StatusCode.ok, (try t.answer()).?.getStatus());
 }
 
-test "Shard: a shard woken with both a new key's table and a request with that key takes the table first" {
+test "Shard: a shard woken with both a table that gives a key a role and a request that needs it takes the table first" {
     var t: AccessTest = undefined;
     try t.init();
     defer t.deinit();
     const s1 = &t.two.shards[1];
     var gb: [64]u8 = undefined;
-    _ = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "*" }}) });
+    _ = try t.ok("auth.principal.create", "ci", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .reader, .pattern = "elsewhere" }}) });
     const secret: [32]u8 = @splat(0xab);
     var sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(&secret, &sha, .{});
-    const first = try t.ok("auth.key.create", "ci", .{ .sha256 = &@as([32]u8, @splat(1)) });
+    const id = (try t.ok("auth.key.create", "ci", .{ .sha256 = &sha })).id;
     // Built by shard 0 and not taken by shard 1.
-    try t.ask("auth.key.create", "ci", .{ .sha256 = &sha });
+    try t.ask("auth.grant", "ci", .{ .role = .reader, .pattern = "*" });
     for (0..4) |_| try t.build();
-    const id = first.id + 1;
 
     var text: [key_text.LEN]u8 = undefined;
     key_text.format(&text, id, &secret);
@@ -20529,7 +20828,7 @@ test "Shard: a shard woken with both a new key's table and a request with that k
     // would take the table.
     try s1.reactor.addSource(.{ .fd = c.conn.fd, .tag = .client_read, .interests = .{ .readable = true } });
     _ = try s1.reactor.poll(0);
-    try std.testing.expectEqual(access_hub_mod.Verdict.not_visible, t.check(1, id, &sha, "orders", .reader));
+    try std.testing.expectEqual(access_hub_mod.Verdict.no_namespace, t.check(1, id, &sha, "orders", .reader));
     var buf: [512]u8 = undefined;
     const bytes = try KeyedTest.frame(&buf, 1, "", key, &text);
     try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(c.pair[1], bytes.ptr, bytes.len));
@@ -20894,6 +21193,75 @@ test "Shard: a key is denied on every shard by its id alone, and that taken back
     }
 }
 
+test "Shard: while keys can't be judged every shard says what shard 0 waits for, the same to a good key and a bad one, and asks a client without one for a key" {
+    const Case = enum { moment, catching_up, offline, halted, diverged };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var f: CarriedTest = undefined;
+        try f.init();
+        defer f.deinit();
+        const s0 = &f.t.two.shards[0];
+        f.t.hub.client_keys = .require;
+        var health = try health_mod.NodeHealth.init(std.testing.allocator, 1, 2);
+        defer health.deinit(std.testing.allocator);
+        for (&f.t.two.shards) |*sh| sh.node_health = health.shards;
+        s0.health = &health.shards[0];
+        const applied = s0.raft_node.last_applied;
+        const fence = f.t.hub.fence();
+        defer {
+            s0.raft_node.last_applied = applied;
+            s0.access_builder.tail = 0;
+            f.t.hub.removed_through.store(fence, .release);
+            s0.cold_gate = false;
+            s0.offline = null;
+            s0.halted = null;
+            s0.replica.diverged = false;
+            s0.health = null;
+            for (&f.t.two.shards) |*sh| sh.node_health = &.{};
+        }
+        // A start whose log ends in changes to keys it hasn't applied.
+        s0.raft_node.last_applied = applied - 1;
+        s0.access_builder.holdForTail(f.t.hub, applied);
+        switch (case) {
+            .moment => {},
+            .catching_up => s0.cold_gate = true,
+            .offline => s0.offline = silent_loss.Damage.init(.applier_failed, "what broke", .{}),
+            .halted => s0.halted = .{ .index = applied, .term = 1, .crc = 0 },
+            .diverged => s0.replica.diverged = true,
+        }
+        s0.publishHealth();
+        const want = switch (case) {
+            .moment => "it just started or one was just taken away",
+            .catching_up => "restarted and is catching up with its group's leader, and can't check keys until then",
+            .offline => "shard 0 is offline on this node",
+            .halted => "shard 0 has halted on this node",
+            .diverged => "shard 0 has stopped taking part in its group on this node",
+        };
+        // One that passes is sent again by the client itself.
+        const reason: proto.Reason = if (case == .moment or case == .catching_up) .keys_behind else .shard_halted;
+        var bad: [key_text.LEN]u8 = undefined;
+        key_text.format(&bad, f.key_id, &@splat(1));
+        for (&f.t.two.shards) |*sh| for ([_]?*const [key_text.LEN]u8{ &f.text, &bad, null }) |text| {
+            const c = try TestClient.open(sh);
+            defer _ = std.c.close(c.pair[1]);
+            defer sh.closeConnection(c.conn.fd);
+            c.conn.claimed = if (text) |k| key_text.parse(k).? else null;
+            const no = sh.judgeKey(c.conn, testReq(.kv_get, 1, "", "k", "", "")).refused.?;
+            errdefer std.debug.print("shard {d}: {s}\n", .{ sh.id, no.refusal.message });
+            if (text == null) {
+                try std.testing.expectEqual(proto.Reason.no_key, no.refusal.reason);
+                continue;
+            }
+            try std.testing.expectEqual(proto.StatusCode.unavailable, no.status);
+            try std.testing.expectEqual(reason, no.refusal.reason);
+            try std.testing.expect(std.mem.indexOf(u8, no.refusal.message, want) != null);
+            // No command, and nothing of the damage.
+            try std.testing.expect(std.mem.indexOfScalar(u8, no.refusal.message, '`') == null);
+            try std.testing.expect(std.mem.indexOf(u8, no.refusal.message, "what broke") == null);
+        };
+    }
+}
+
 test "Shard: a denied key's client is told what a bad key's is, its principal named nowhere, and a request let in elsewhere before is refused from any copy, as no bug" {
     var d: DenyTest = undefined;
     try d.init();
@@ -20907,10 +21275,12 @@ test "Shard: a denied key's client is told what a bad key's is, its principal na
         defer sh.closeConnection(c.conn.fd);
         c.conn.claimed = key_text.parse(&d.f.text).?;
         try std.testing.expect(sh.keyState(c.conn) == .bad);
-        // Before the role: no grant covers this, and that isn't said either.
         const judged = sh.judgeKey(c.conn, testReq(.kv_get, 1, "", "k", "", ""));
         try std.testing.expect(judged.asker.is == .nobody);
         try std.testing.expectEqual(would_deny.Why.denied, judged.would_deny.?);
+        // Before the role: its grant is a writer's, and that isn't said.
+        try std.testing.expectEqual(access_hub_mod.Verdict.denied, sh.access_local.check(t.hub, false, d.f.key_id, &d.shaOf(), "orders", .admin));
+        try std.testing.expectEqual(access_hub_mod.Verdict.denied, sh.access_local.checkCarried(t.hub, d.f.known(), by.seen, "orders", .admin).verdict);
         for ([_]u64{ by.seen + 1, by.seen, by.seen - 1 }) |seen| {
             const got = sh.access_local.checkCarried(t.hub, d.f.known(), seen, "orders", .writer);
             try std.testing.expectEqual(access_hub_mod.Verdict.denied, got.verdict);
@@ -20973,7 +21343,10 @@ test "Shard: a denied key is called revoked or gone only once that is on disk, a
     const made = try d.f.t.ok("auth.key.create", "ci", .{ .sha256 = &@as([32]u8, @splat(3)) });
     try std.testing.expectEqual(next, made.id);
     try std.testing.expectEqual(access_hub_mod.Verdict.ok, d.f.t.check(1, next, &@splat(3), "orders", .writer));
-    try std.testing.expectEqual(.gone, try d.state());
+    const gone = try DenyTest.only(try d.ok(.{ .key_id = null, .sha256 = null, .denied = true }));
+    try std.testing.expectEqual(.gone, gone.state);
+    // Its holder isn't the one of the key denied.
+    try std.testing.expect(gone.principal == null);
 }
 
 test "Shard: a denial that can't be saved holds and says so, one that names no key this node knows is refused, and a revoke made just before is built first" {

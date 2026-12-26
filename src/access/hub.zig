@@ -375,6 +375,9 @@ pub const Builder = struct {
     /// it started, or 0. The fence stands there, and nothing is built until
     /// it applies: a build would lift the fence without that change.
     tail: u64 = 0,
+    /// The start couldn't read shard 0's log to its end, so `tail` stands for
+    /// what it can't know and never settles: another start has to read it.
+    log_damaged: bool = false,
     makes_admin: bool = false,
     /// The last change to keys that applied. A row that is gone says nothing
     /// of when it went, so this stands for each of them.
@@ -424,13 +427,21 @@ pub const Builder = struct {
         hub.removed_through.store(index, .release);
     }
 
+    /// At a start that found shard 0's log damaged: the part it couldn't read
+    /// may revoke a key that the copies still show, so none is accepted until
+    /// a repair and another start.
+    pub fn holdForRepair(b: *Builder, hub: *Hub) void {
+        b.holdForTail(hub, std.math.maxInt(u64));
+        b.log_damaged = true;
+    }
+
     /// Before each build. A new leader can cut the tail off a follower's
     /// log: the fence falls to the log's end then, or it would stand until
     /// the log grew that long again. While it holds, no applied removal has
     /// moved it, as each is below it; and nothing was built, so no copy is
     /// stamped with an index a later removal could take.
     pub fn settleTail(b: *Builder, hub: *Hub, applied_index: u64, log_end: u64) void {
-        if (b.tail == 0) return;
+        if (b.tail == 0 or b.log_damaged) return;
         if (log_end < b.tail) {
             b.tail = log_end;
             hub.removed_through.store(log_end, .release);

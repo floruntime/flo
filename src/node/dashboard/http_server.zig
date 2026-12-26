@@ -3,8 +3,8 @@
 //! Lightweight HTTP server for the Flo web dashboard.
 //! Serves the REST API and embedded static assets (React SPA).
 //!
-//! Security: no authentication yet. It binds to localhost by default; keep it
-//! on a private interface.
+//! Security: no authentication yet, so a server runs it only with `--dev`,
+//! on loopback.
 //!
 //! Endpoints:
 //! - GET /health         - Liveness: `ok` while the process answers (always public)

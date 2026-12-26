@@ -1,4 +1,4 @@
-//! Requests a node that asks for keys would refuse, counted by who sent
+//! Requests a node that asks for keys refuses, counted by who sent
 //! them, so an operator can find the clients still to be given one. One
 //! table a shard, whose lock only that shard takes but while the tables are
 //! merged for a list; it holds no secret, writes nothing to the log or the

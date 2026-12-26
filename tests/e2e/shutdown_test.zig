@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const proto = @import("src").protocol.proto;
 const kv_ops = @import("src").protocol.kv_ops;
 
@@ -28,7 +29,7 @@ fn putUntilClosed(port: u16, client: usize, acked: *std.ArrayList(u64)) void {
     };
     tr.connect_ms = @intCast(stdx.time.monotonicMs() - t0);
     defer _ = std.c.close(fd);
-    var out: [batch * 128]u8 = undefined;
+    var out: [batch * (128 + keyed.LEN)]u8 = undefined;
     var in: [batch * 64 + 4096]u8 = undefined;
     var body_buf: [16]u8 = undefined;
     const body = kv_ops.plainSetBody(&body_buf, "v") catch return;
@@ -39,7 +40,7 @@ fn putUntilClosed(port: u16, client: usize, acked: *std.ArrayList(u64)) void {
             var key_buf: [32]u8 = undefined;
             const key = std.fmt.bufPrint(&key_buf, "c{d}-{d}", .{ client, next + i }) catch return;
             const req: proto.Request = .{ .header = proto.RequestHeader.init(.kv_put, next + i + 1), .namespace = proto.DEFAULT_NAMESPACE, .key = key, .value = body, .options = "" };
-            used += (req.serialize(out[used..]) catch return).len;
+            used += (keyed.frame(req, out[used..]) catch return).len;
         }
         var sent: usize = 0;
         while (sent < used) {

@@ -35,7 +35,7 @@ fn neverCreated(ctx: *stdx.testing.TestContext) !void {
     var read = try ctx.cli.run(&.{ "stream", "group", "read", "events", "--group", "g", "--consumer", "c1", "-n", "never-made" });
     defer read.deinit();
     try testing.expectEqual(9, read.exit_code);
-    try testing.expectEqualStrings("Error: namespace not found [no_namespace/not_found]", std.mem.trim(u8, read.stderr, " \r\n"));
+    try testing.expectEqualStrings("Error: namespace not found [no_namespace/not_found] on namespace \"never-made\"", std.mem.trim(u8, read.stderr, " \r\n"));
     // Refusing the wait made nothing.
     var listed = try ctx.cli.run(&.{ "namespace", "list", "-o", "json" });
     defer listed.deinit();

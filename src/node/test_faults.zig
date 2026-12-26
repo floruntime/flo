@@ -34,6 +34,9 @@ pub const Fault = enum {
     seal_each_flush,
     /// Applies as if this node were out of memory: the shard goes offline.
     no_memory,
+    /// Makes a stored grant unreadable, as damage on disk would: seen at the
+    /// next build of the key table.
+    damage_keys,
 
     pub fn key(f: Fault) []const u8 {
         return switch (f) {
@@ -46,6 +49,7 @@ pub const Fault = enum {
             .snapshot_window => "flo-test-fault-snapshot-window",
             .seal_each_flush => "flo-test-fault-seal-each-flush",
             .no_memory => "flo-test-fault-no-memory",
+            .damage_keys => "flo-test-fault-damage-keys",
         };
     }
 };
@@ -113,6 +117,6 @@ pub fn crash(f: Fault) void {
             const p: *allowzero volatile u8 = @ptrFromInt(0);
             p.* = 1;
         },
-        .halt, .panic_after_apply, .panic_leader_step, .panic_answering_waiter, .snapshot_window, .seal_each_flush, .no_memory => {},
+        .halt, .panic_after_apply, .panic_leader_step, .panic_answering_waiter, .snapshot_window, .seal_each_flush, .no_memory, .damage_keys => {},
     }
 }

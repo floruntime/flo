@@ -5,21 +5,17 @@
 [server]
 data_dir = "/var/lib/flo"
 port = 9000
-# Clients aren't authenticated yet and nothing is encrypted, so the client port
-# listens on this host only. To serve other hosts, set the address of a private
-# interface (or "0.0.0.0"), and plaintext_clients below.
+# Clients need a key (`flo auth`); a first start leaves the first admin's in
+# admin.key under data_dir. Nothing is encrypted, keys included, so the client
+# port listens on this host only. To serve other hosts, set the address of a
+# private interface (or "0.0.0.0"), and plaintext_clients below.
 bind = "127.0.0.1"
 # "trusted-network" says only trusted hosts can reach this node. Without it no
-# listener (clients, metrics, dashboard) binds beyond this host.
+# listener (clients, metrics) binds beyond this host.
 # plaintext_clients = "trusted-network"
 
 [storage]
 durability = "async_flush"
-
-[dashboard]
-# The web console. It authenticates no one yet, so it is off unless set here:
-# enabled = true
-bind = "127.0.0.1"
 
 [metrics]
 # Prometheus /metrics.

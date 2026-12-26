@@ -24,7 +24,8 @@ const bad_names = [_]Bad{
 };
 
 test "e2e/namespace: a write naming a namespace outside the rule is refused, says why, and creates nothing" {
-    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    // No key's grant reaches a system name.
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .would_refuse = &.{"no_namespace"} } });
     defer ctx.deinit();
 
     for (bad_names) |b| {
@@ -102,13 +103,15 @@ test "e2e/namespace: the dashboard refuses an invalid namespace name, and the no
 }
 
 test "e2e/namespace: writes cannot create namespaces past the limit, and the refusal says so" {
-    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .dev = true } });
     defer ctx.deinit();
     // "default" is one of the 4096. The other 4095 go over one connection:
     // a CLI process per write was most of this test's 28 s.
     var ep: [32]u8 = undefined;
     var client = cli.Client.init(testing.allocator, try std.fmt.bufPrint(&ep, "127.0.0.1:{d}", .{ctx.getPort()}));
     defer client.deinit();
+    // Whoever shows a key may make 32 of them.
+    client.presents_key = false;
     try client.connect();
     var buf: [16]u8 = undefined;
     for (0..4096) |i| {

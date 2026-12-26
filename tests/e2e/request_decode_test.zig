@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const kv_ops = @import("src").protocol.kv_ops;
 const proto = @import("src").protocol.proto;
 
@@ -18,9 +19,10 @@ fn rawCall(ctx: *stdx.testing.TestContext, op: proto.OpCode, namespace: []const 
 fn rawCallOver(ctx: *stdx.testing.TestContext, admin: bool, op: proto.OpCode, namespace: []const u8, key: []const u8, value: []const u8, out: []u8) !Reply {
     const header = proto.RequestHeader.init(op, 7);
     const req: proto.Request = .{ .header = header, .namespace = namespace, .key = key, .value = value, .options = "" };
-    const buf = try testing.allocator.alloc(u8, @sizeOf(proto.RequestHeader) + 10 + namespace.len + key.len + value.len);
+    const buf = try testing.allocator.alloc(u8, @sizeOf(proto.RequestHeader) + 10 + namespace.len + key.len + value.len + keyed.LEN);
     defer testing.allocator.free(buf);
-    const bytes = try req.serialize(buf);
+    // A node takes no key on its admin socket.
+    const bytes = if (admin) try req.serialize(buf) else try keyed.frame(req, buf);
     const fd = if (admin)
         (try stdx.net.unixConnect(ctx.server.admin_socket)).handle
     else

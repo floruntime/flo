@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const src = @import("src");
 const c = std.c;
 const proto = src.protocol.proto;
@@ -26,7 +27,7 @@ fn connect(port: u16) !c.fd_t {
 fn send(fd: c.fd_t, op: proto.OpCode, key: []const u8, value: []const u8, options: []const u8) !void {
     const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 7), .namespace = "", .key = key, .value = value, .options = options };
     var frame_buf: [1024]u8 = undefined;
-    const frame = try req.serialize(&frame_buf);
+    const frame = try keyed.frame(req, &frame_buf);
     if (c.write(fd, frame.ptr, frame.len) != @as(isize, @intCast(frame.len))) return error.ShortWrite;
 }
 

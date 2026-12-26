@@ -34,7 +34,7 @@ if [[ "${KEEP:-0}" != "1" ]]; then
   "$FLO" server stop --data-dir "$DATA_DIR" >/dev/null 2>&1 || true
   rm -rf "$DATA_DIR"
   log "starting flo server on :$PORT (dashboard :$((PORT + 2)), no auth)…"
-  "$FLO" server start --port "$PORT" --data-dir "$DATA_DIR" --shards 1 \
+  "$FLO" server start --port "$PORT" --data-dir "$DATA_DIR" --shards 1 --dev \
     > /tmp/flo-server.log 2>&1 &
 fi
 

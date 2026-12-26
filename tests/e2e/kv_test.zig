@@ -11,6 +11,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const proto = @import("src").protocol.proto;
 const kv_ops = @import("src").protocol.kv_ops;
 const hard_state = @import("src").raft.hard_state;
@@ -1512,9 +1513,9 @@ fn setOverWire(ctx: *stdx.testing.TestContext, key: []const u8, value: []const u
     defer testing.allocator.free(body_buf);
     const body = try kv_ops.plainSetBody(body_buf, value);
     const req: proto.Request = .{ .header = proto.RequestHeader.init(.kv_put, 1), .namespace = "default", .key = key, .value = body, .options = "" };
-    const frame_buf = try testing.allocator.alloc(u8, @sizeOf(proto.RequestHeader) + 64 + key.len + body.len);
+    const frame_buf = try testing.allocator.alloc(u8, @sizeOf(proto.RequestHeader) + 64 + key.len + body.len + keyed.LEN);
     defer testing.allocator.free(frame_buf);
-    const frame = try req.serialize(frame_buf);
+    const frame = try keyed.frame(req, frame_buf);
 
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);

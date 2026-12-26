@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const proto = @import("src").protocol.proto;
 
 test "e2e/read: a request larger than the read buffer is answered" {
@@ -21,9 +22,9 @@ test "e2e/read: a request larger than the read buffer is answered" {
     std.mem.writeInt(u16, value[value.len - 2 ..][0..2], 0, .little);
     const header = proto.RequestHeader.init(.stream_append, 7);
     const req: proto.Request = .{ .header = header, .namespace = "", .key = "big", .value = value, .options = "" };
-    const buf = try testing.allocator.alloc(u8, @sizeOf(proto.RequestHeader) + 10 + 3 + value.len);
+    const buf = try testing.allocator.alloc(u8, @sizeOf(proto.RequestHeader) + 10 + 3 + value.len + keyed.LEN);
     defer testing.allocator.free(buf);
-    const frame = try req.serialize(buf);
+    const frame = try keyed.frame(req, buf);
 
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);

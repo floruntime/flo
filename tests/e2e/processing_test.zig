@@ -43,6 +43,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const src = @import("src");
 
 // =============================================================================
@@ -4194,7 +4195,7 @@ fn sendRawIn(ctx: *stdx.testing.TestContext, ns: []const u8, op: src.protocol.pr
     const proto = src.protocol.proto;
     const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 11), .namespace = ns, .key = "", .value = definition, .options = "" };
     var buf: [2048]u8 = undefined;
-    const bytes = try req.serialize(&buf);
+    const bytes = try keyed.frame(req, &buf);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     if (std.c.write(fd, bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.ShortWrite;

@@ -3,9 +3,9 @@
 
 [server]
 port = 9000
-# Published ports reach the server only on 0.0.0.0. Clients aren't authenticated
-# yet and nothing is encrypted, so it starts there only once you say that only
-# trusted hosts can reach those ports: FLO_PLAINTEXT_CLIENTS=trusted-network in
+# Published ports reach the server only on 0.0.0.0. Nothing is encrypted, clients'
+# keys included, so it starts there only once you say that only trusted hosts
+# can reach those ports: FLO_PLAINTEXT_CLIENTS=trusted-network in
 # the container's environment (docker-compose.yml sets it), or here:
 # plaintext_clients = "trusted-network"
 bind = "0.0.0.0"
@@ -21,16 +21,7 @@ level = "info"
 
 [metrics]
 enabled = true
-# Whoever reaches this port can read /metrics and /status.
+# /metrics and /status need a key that may read every namespace, sent as a
+# Bearer token; /health and /ready need none.
 bind = "0.0.0.0"
 # port = 9001 (auto: listen_port + 1)
-
-[dashboard]
-# The console and its REST API authenticate no one, so they stay on the
-# container's loopback. To browse the console, bind "0.0.0.0" in your own
-# config and publish the port to the host's loopback only
-# ("127.0.0.1:9002:9002"), or reach it through an SSH tunnel.
-enabled = true
-bind = "127.0.0.1"
-# port = 9002 (auto: listen_port + 2)
-# hosts = "flo.example.internal, 10.0.1.5"   # names/addresses you browse to it by (besides localhost)

@@ -9,6 +9,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const src = @import("src");
 const proto = src.protocol.proto;
 const kv_ops = src.protocol.kv_ops;
@@ -41,7 +42,7 @@ const Conn = struct {
         self.next_id += 1;
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, id), .namespace = "", .key = key, .value = value, .options = "" };
         var frame_buf: [512]u8 = undefined;
-        const frame = try req.serialize(&frame_buf);
+        const frame = try keyed.frame(req, &frame_buf);
         var off: usize = 0;
         while (off < frame.len) {
             const n = std.c.write(self.fd, frame.ptr + off, frame.len - off);

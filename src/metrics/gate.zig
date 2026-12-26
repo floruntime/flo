@@ -35,8 +35,9 @@ pub const Answer = enum {
 
 pub const Gate = struct {
     on_loopback: bool = true,
-    /// Whether the node asks its clients for keys.
-    asks_keys: bool = false,
+    /// Whether the node asks its clients for keys. No default: one left
+    /// unset would serve everyone.
+    asks_keys: bool,
     hub: std.atomic.Value(?*Hub) = .init(null),
     /// The listener thread's alone.
     local: hub_mod.Local = .{},
@@ -230,7 +231,7 @@ const Rig = struct {
 };
 
 test "gate: off loopback a key is asked for only where the node asks its clients for one, and then one that may read every namespace" {
-    var open: Gate = .{ .on_loopback = false };
+    var open: Gate = .{ .on_loopback = false, .asks_keys = false };
     try testing.expectEqual(Answer.ok, open.judge("Host: flo.example"));
 
     var r = try Rig.init();

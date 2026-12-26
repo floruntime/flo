@@ -8,12 +8,12 @@ Provisions a single Flo server on EC2 with a dedicated EBS data volume.
 - Separate gp3 EBS volume for data at `/var/lib/flo`
 - Flo installed via the official installer, running as a systemd service
 - Security group with ports 9000 (wire) and 9001 (metrics) open to `clients_cidr`,
-  and 22 (SSH) to `ssh_cidr`; the dashboard (9002) stays on the instance's
-  loopback, reached through an SSH tunnel
+  and 22 (SSH) to `ssh_cidr`
 
-Clients aren't authenticated yet and nothing is encrypted: whoever reaches port
-9000 can read and change everything. So `clients_cidr` has no default and
-should name a network you trust, such as your VPC's.
+Clients need a key. Nothing is encrypted, their keys included, so `clients_cidr`
+has no default and should name a network you trust, such as your VPC's. The web
+console has no login yet, so it isn't served here: it runs only with
+`flo server start --dev`, on your own machine.
 
 ## Quick Start
 
@@ -28,14 +28,33 @@ After apply, Terraform outputs the connection details:
 ```
 wire_endpoint = "172.31.xx.xx:9000"
 wire_ssh_tunnel = "ssh -i ~/.ssh/my-key.pem -N -L 9000:127.0.0.1:9000 ubuntu@54.xx.xx.xx"
-dashboard_url = "http://127.0.0.1:9002"
-dashboard_ssh_tunnel = "ssh -i ~/.ssh/my-key.pem -N -L 9002:127.0.0.1:9002 ubuntu@54.xx.xx.xx"
 ssh_command   = "ssh -i ~/.ssh/my-key.pem ubuntu@54.xx.xx.xx"
+```
+
+## The First Key
+
+The first start leaves the first admin's key on the instance. Take it, save it
+where you keep secrets, and delete the file:
+
+```bash
+ssh -i ~/.ssh/my-key.pem ubuntu@54.xx.xx.xx sudo cat /var/lib/flo/admin.key
+ssh -i ~/.ssh/my-key.pem ubuntu@54.xx.xx.xx sudo rm /var/lib/flo/admin.key
+```
+
+Give each program a key of its own, on the instance, with `flo auth`:
+
+```bash
+sudo -u flo flo auth principal create orders-app writer:orders -c /etc/flo/flo.toml
+sudo -u flo flo auth key create orders-app -c /etc/flo/flo.toml
 ```
 
 ## Connect
 
 ```bash
+export FLO_API_KEY=flo_key_...
+# The CLI sends a key beyond this machine only once you say who can read it
+export FLO_PLAINTEXT_CLIENTS=trusted-network
+
 # From a host in clients_cidr
 flo kv set hello world --endpoint 172.31.xx.xx
 flo kv get hello --endpoint 172.31.xx.xx

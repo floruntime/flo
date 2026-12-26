@@ -8,6 +8,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const kv_ops = @import("src").protocol.kv_ops;
 const proto = @import("src").protocol.proto;
 
@@ -130,7 +131,7 @@ test "e2e/health: a lone node with a damaged shard stays ready, and /status says
 fn putMany(port: u16, count: usize, batch: usize) !void {
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, port, 1000);
     defer _ = std.c.close(fd);
-    const out = try testing.allocator.alloc(u8, batch * 128);
+    const out = try testing.allocator.alloc(u8, batch * (128 + keyed.LEN));
     defer testing.allocator.free(out);
     const in = try testing.allocator.alloc(u8, batch * 64 + 4096);
     defer testing.allocator.free(in);
@@ -145,7 +146,7 @@ fn putMany(port: u16, count: usize, batch: usize) !void {
             var key_buf: [24]u8 = undefined;
             const key = try std.fmt.bufPrint(&key_buf, "replay-{d}", .{next + i});
             const req: proto.Request = .{ .header = proto.RequestHeader.init(.kv_put, next + i + 1), .namespace = "", .key = key, .value = body, .options = "" };
-            used += (try req.serialize(out[used..])).len;
+            used += (try keyed.frame(req, out[used..])).len;
         }
         var sent: usize = 0;
         while (sent < used) {

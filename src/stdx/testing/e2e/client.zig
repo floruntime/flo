@@ -24,6 +24,7 @@ const Mutex = @import("../../sync.zig").Mutex;
 const Watchdog = @import("watchdog.zig").Watchdog;
 const Process = @import("../../process.zig");
 const awaitExit = @import("watchdog.zig").awaitExit;
+const EnvMap = std.process.Environ.Map;
 
 /// Result of a CLI command execution
 pub const CommandResult = struct {
@@ -109,6 +110,7 @@ pub const AsyncCommand = struct {
     allocator: Allocator,
     argv: [][]const u8,
     owned_argv: [][]const u8, // Separately tracked for deallocation
+    env: ?EnvMap = null,
 
     /// Wait for command to complete and return result
     pub fn wait(self: *Self) !CommandResult {
@@ -149,6 +151,7 @@ pub const AsyncCommand = struct {
         }
         self.allocator.free(self.owned_argv);
         self.allocator.free(self.argv);
+        if (self.env) |*m| m.deinit();
         self.allocator.destroy(self);
     }
 
@@ -237,6 +240,10 @@ pub const CliRunner = struct {
     /// socket: the commands the socket serves go there with `--config`.
     /// Unset, they go to `endpoint` like any other.
     node_config: ?[]const u8 = null,
+    /// Its commands don't get the run's key: the server has one of its own,
+    /// or the test sends none.
+    keyless: bool = false,
+
     /// Initialize CLI runner
     pub fn init(allocator: Allocator, flo_binary: []const u8, endpoint: []const u8) !*Self {
         const self = try allocator.create(Self);
@@ -254,6 +261,15 @@ pub const CliRunner = struct {
         self.allocator.free(self.endpoint);
         if (self.node_config) |c| self.allocator.free(c);
         self.allocator.destroy(self);
+    }
+
+    /// The environment for a command, when it isn't this process's.
+    fn commandEnv(self: *const Self) !?EnvMap {
+        if (!self.keyless) return null;
+        var env = try Process.currentEnv(self.allocator);
+        errdefer env.deinit();
+        try env.put("FLO_ADMIN_KEY", "");
+        return env;
     }
 
     /// Name the config of the node this CLI drives, as its server wrote it.
@@ -329,6 +345,7 @@ pub const CliRunner = struct {
             .allocator = self.allocator,
             .argv = argv,
             .owned_argv = owned_argv,
+            .env = try self.commandEnv(),
         };
 
         // Spawn thread to run command
@@ -340,6 +357,7 @@ pub const CliRunner = struct {
     /// Thread function to execute command
     fn runCommandThread(async_cmd: *AsyncCommand, allocator: Allocator) void {
         var child = @import("../../process.zig").Child.init(async_cmd.argv, allocator);
+        if (async_cmd.env) |*m| child.env_map = m;
         defer async_cmd.completed.store(true, .release);
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Pipe;
@@ -454,7 +472,10 @@ pub const CliRunner = struct {
         }
 
         // Execute command
+        var env = try self.commandEnv();
+        defer if (env) |*m| m.deinit();
         var child = @import("../../process.zig").Child.init(argv, self.allocator);
+        if (env) |*m| child.env_map = m;
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Pipe;
@@ -504,7 +525,9 @@ pub const CliRunner = struct {
         }
 
         var child = @import("../../process.zig").Child.init(argv, self.allocator);
-        child.env_map = env;
+        var own = if (env == null) try self.commandEnv() else null;
+        defer if (own) |*m| m.deinit();
+        child.env_map = if (own) |*m| m else env;
         child.cwd = cwd;
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Pipe;

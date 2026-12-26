@@ -1,5 +1,5 @@
-//! Where a node listens. Clients, scrapers and browsers aren't
-//! authenticated, and nothing is encrypted, so every listener is on loopback
+//! Where a node listens. Nothing is encrypted, clients' keys included, so
+//! every listener is on loopback
 //! unless its bind says otherwise and the operator declares that only
 //! trusted hosts reach the node (`plaintext_clients = "trusted-network"`).
 
@@ -10,7 +10,8 @@ const ServerProcess = stdx.testing.ServerProcess;
 const CliRunner = stdx.testing.CliRunner;
 
 const ALLOW = ". If only trusted hosts can reach it, say so: plaintext_clients = \"trusted-network\" under [server], or FLO_PLAINTEXT_CLIENTS=trusted-network in the environment (docker run -e FLO_PLAINTEXT_CLIENTS=trusted-network ...). Otherwise bind 127.0.0.1\n";
-const CLIENT_OPEN = " can be reached from other hosts. Clients aren't authenticated yet and nothing is encrypted: whoever reaches it can read and change every namespace, and whoever is on the way can read what is sent";
+const CLIENT_OPEN = " can be reached from other hosts, and nothing on it is encrypted: whoever is on the way can read what is sent, clients' keys included";
+const CLUSTER_OPEN = " can be reached from other hosts. A cluster asks no client for a key and nothing is encrypted: whoever reaches it can read and change every namespace";
 
 test "e2e/listen: off loopback, or on an address it can't bind, a listener stops the start, which says how to allow it and leaves no data dir" {
     const allocator = testing.allocator;
@@ -26,7 +27,9 @@ test "e2e/listen: off loopback, or on an address it can't bind, a listener stops
         .{ .toml = "[server]\nbind = \"0.0.0.0\"\n", .want = "Error: the client port on 0.0.0.0" ++ CLIENT_OPEN ++ ALLOW },
         .{ .args = &.{ "--bind", "0.0.0.0" }, .want = "Error: the client port on 0.0.0.0" ++ CLIENT_OPEN ++ ALLOW },
         .{ .args = &.{ "--bind", "10.0.1.5" }, .want = "Error: the client port on 10.0.1.5" ++ CLIENT_OPEN ++ ALLOW },
-        .{ .toml = "[metrics]\nbind = \"0.0.0.0\"\n", .want = "Error: the metrics listener on 0.0.0.0 can be reached from other hosts, and whoever reaches it can read /metrics and /status" ++ ALLOW },
+        .{ .toml = "[metrics]\nbind = \"0.0.0.0\"\n", .want = "Error: the metrics listener on 0.0.0.0 can be reached from other hosts, and nothing on it is encrypted: whoever is on the way can read /metrics, /status and the keys sent for them" ++ ALLOW },
+        // Saying that a cluster checks no keys is no word on the network.
+        .{ .toml = "[cluster]\nclient_keys = \"not-checked\"\n", .args = &.{ "--cluster", "--bind", "0.0.0.0" }, .want = "Error: the client port on 0.0.0.0" ++ CLUSTER_OPEN ++ ALLOW },
         // The declaration allows an address, not one that can't be bound.
         .{ .toml = "[server]\nplaintext_clients = \"trusted-network\"\nbind = \"::1\"\n", .want = "Error: [server] bind '::1' isn't an IPv4 address or localhost\n" },
         .{ .toml = "[server]\nplaintext_clients = \"trusted-network\"\n\n[metrics]\nbind = \"::\"\n", .want = "Error: [metrics] bind '::' isn't an IPv4 address or localhost\n" },
@@ -53,7 +56,7 @@ test "e2e/listen: off loopback, or on an address it can't bind, a listener stops
 }
 
 test "e2e/listen: with the declaration, in the file or the environment, the client port listens off loopback and says so at every log level" {
-    const warning = "the client port on 0.0.0.0 authenticates no one yet and encrypts nothing: whoever reaches it can read and change every namespace (plaintext_clients = \"trusted-network\" declares only trusted hosts can)\n";
+    const warning = "the client port on 0.0.0.0 encrypts nothing: whoever is on the way can read what is sent, clients' keys included (plaintext_clients = \"trusted-network\" declares only trusted hosts can)\n";
     const cases = [_]struct { level: []const u8, prefix: []const u8, toml: ?[]const u8, env: []const [2][]const u8 }{
         .{ .level = "info", .prefix = "WRN ", .toml = "[server]\nplaintext_clients = \"trusted-network\"\n", .env = &.{} },
         .{ .level = "error", .prefix = "warning: ", .toml = null, .env = &.{.{ "FLO_PLAINTEXT_CLIENTS", "trusted-network" }} },
@@ -73,7 +76,7 @@ test "e2e/listen: metrics alone off loopback say so at the start" {
     const server = try ServerProcess.initWithConfig(testing.allocator, .{ .metrics_enabled = true, .extra_config = "[server]\nplaintext_clients = \"trusted-network\"\n\n[metrics]\nbind = \"0.0.0.0\"\n" });
     defer server.deinit();
     try server.start();
-    try testing.expect(try server.logsContain("WRN the metrics listener on 0.0.0.0 authenticates no one: whoever reaches it can read /metrics and /status (plaintext_clients = \"trusted-network\" declares only trusted hosts can)"));
+    try testing.expect(try server.logsContain("WRN the metrics listener on 0.0.0.0 encrypts nothing: whoever is on the way can read /metrics, /status and the keys sent for them (plaintext_clients = \"trusted-network\" declares only trusted hosts can)"));
     try testing.expect(!try server.logsContain("the client port on"));
 }
 

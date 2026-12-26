@@ -13,6 +13,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 
 // =============================================================================
 // Worker Registration
@@ -565,9 +566,9 @@ const proto = @import("src").protocol.proto;
 fn registerRefusal(ctx: *stdx.testing.TestContext, id: []const u8, value: []const u8, msg: []u8) !struct { status: u16, reason: proto.Reason, message: []const u8 } {
     const a = testing.allocator;
     const req: proto.Request = .{ .header = proto.RequestHeader.init(.worker_register, 9), .namespace = "default", .key = id, .value = value, .options = "" };
-    const buf = try a.alloc(u8, req.wireSize());
+    const buf = try a.alloc(u8, req.wireSize() + keyed.LEN);
     defer a.free(buf);
-    const bytes = try req.serialize(buf);
+    const bytes = try keyed.frame(req, buf);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     var sent: usize = 0;

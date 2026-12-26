@@ -8,7 +8,7 @@
 //!
 //! Usage:
 //! ```zig
-//! var server = HttpMetricsServer.init(allocator, 9001, "127.0.0.1", registry);
+//! var server = HttpMetricsServer.init(allocator, 9001, "127.0.0.1", registry, true);
 //! try server.start();
 //! // ... later ...
 //! server.stop();
@@ -36,17 +36,18 @@ pub const HttpMetricsServer = struct {
     trusted_network: bool = false,
     /// Each shard's published state; null in a test with no shards.
     health: ?*const NodeHealth = null,
-    gate: Gate = .{},
+    gate: Gate,
     listener: ?std.posix.socket_t = null,
     thread: ?std.Thread = null,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    pub fn init(allocator: Allocator, port: u16, bind: []const u8, registry: *MetricsRegistry) Self {
+    pub fn init(allocator: Allocator, port: u16, bind: []const u8, registry: *MetricsRegistry, asks_keys: bool) Self {
         return .{
             .allocator = allocator,
             .port = port,
             .bind = bind,
             .registry = registry,
+            .gate = .{ .asks_keys = asks_keys },
         };
     }
 
@@ -215,7 +216,7 @@ test "HttpMetricsServer: start refuses a bind off loopback without the declarati
         .{ .bind = "10.0.0.1", .trusted = false, .want = error.UntrustedBind },
         .{ .bind = "::1", .trusted = true, .want = error.InvalidBindAddress },
     }) |c| {
-        var srv = HttpMetricsServer.init(std.testing.allocator, 0, c.bind, &registry);
+        var srv = HttpMetricsServer.init(std.testing.allocator, 0, c.bind, &registry, false);
         defer srv.deinit();
         srv.trusted_network = c.trusted;
         try std.testing.expectError(c.want, srv.start());
@@ -228,7 +229,7 @@ test "HttpMetricsServer basic functionality" {
     var registry = @import("registry.zig").MetricsRegistry.init(allocator);
     defer registry.deinit();
 
-    var server = HttpMetricsServer.init(allocator, 0, "127.0.0.1", &registry); // Port 0 = auto-assign
+    var server = HttpMetricsServer.init(allocator, 0, "127.0.0.1", &registry, false); // Port 0 = auto-assign
     defer server.deinit();
 
     try server.start();
@@ -289,7 +290,7 @@ fn expectStatus(port: u16, req: []const u8, status: []const u8) !void {
 test "HttpMetricsServer: on loopback /metrics and /status are for requests that name this machine, and the probes for any" {
     var registry = MetricsRegistry.init(std.testing.allocator);
     defer registry.deinit();
-    var server = HttpMetricsServer.init(std.testing.allocator, 0, "127.0.0.1", &registry);
+    var server = HttpMetricsServer.init(std.testing.allocator, 0, "127.0.0.1", &registry, false);
     defer server.deinit();
     try server.start();
     const port = server.port;
@@ -325,13 +326,12 @@ test "HttpMetricsServer: every key that isn't accepted gets the same bytes, and 
 
     var registry = MetricsRegistry.init(std.testing.allocator);
     defer registry.deinit();
-    var server = HttpMetricsServer.init(std.testing.allocator, 0, "127.0.0.1", &registry);
+    var server = HttpMetricsServer.init(std.testing.allocator, 0, "127.0.0.1", &registry, true);
     defer server.deinit();
     try server.start();
     // As one bound off loopback, on a node that asks for keys. No request
     // has come yet.
     server.gate.on_loopback = false;
-    server.gate.asks_keys = true;
     server.gate.open(hub);
 
     const form = "GET /metrics HTTP/1.1\r\nHost: flo.example\r\nAuthorization: Bearer {s}\r\n\r\n";

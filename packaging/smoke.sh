@@ -22,9 +22,11 @@ start() {
     fi
     up
 }
-# Wait until the server answers.
+# Wait until the server answers. Its first start makes the first admin's key.
 up() {
     for _ in $(seq 1 50); do
+        FLO_API_KEY=$(cat /var/lib/flo/admin.key 2>/dev/null || true)
+        export FLO_API_KEY
         flo kv set __probe 1 -e 127.0.0.1:9000 >/dev/null 2>&1 && return 0
         sleep 0.2
     done
@@ -65,6 +67,10 @@ echo "== run"
 start
 flo kv set smoke kept -e 127.0.0.1:9000
 [ "$(flo kv get smoke -e 127.0.0.1:9000 -o raw)" = kept ] || fail "kv get"
+[ "$(stat -c %U:%G:%a /var/lib/flo/admin.key)" = flo:flo:600 ] || fail "admin.key is not flo:flo 0600"
+code=0
+said=$(FLO_API_KEY= flo kv get smoke -e 127.0.0.1:9000 2>&1) || code=$?
+[ "$code" = 7 ] || fail "a client without a key exited $code, not 7: $said"
 
 echo "== upgrade over itself"
 echo "# edited" >> /etc/flo/flo.toml

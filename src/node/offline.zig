@@ -220,6 +220,15 @@ pub fn skippable(dir: []const u8, shard: u16, e: *const Entry) SkipError!void {
     return error.NotHalted;
 }
 
+/// Whether an entry of type `t` may take away a key, a principal or a
+/// grant: skipped, that goes on working.
+pub fn mayTakeAccess(t: entry_mod.EntryType) bool {
+    return switch (t) {
+        .access_key_revoke, .access_key_delete, .access_grant, .access_ungrant, .access_principal_enable, .access_principal_delete => true,
+        else => false,
+    };
+}
+
 /// Append a repair skip of `halted` to the stopped shard `shard` in `dir`,
 /// sealed as committed: its next boot passes over the entry, and so does
 /// every boot after, if it is `skippable`. Returns the skip's index.
@@ -1381,6 +1390,14 @@ test "offline: a salvage names what took access away, a lowered grant with its o
     try testing.expectEqual(want.len, r.removals.items.len);
     var buf: [256]u8 = undefined;
     for (want, r.removals.items) |w, x| try testing.expectEqualStrings(w, try std.fmt.bufPrint(&buf, "{f}", .{x}));
+}
+
+test "offline: a skip of any entry on keys may leave access working, but one that only makes a key, a principal or the first admin" {
+    for (std.enums.values(entry_mod.EntryType)) |t| {
+        errdefer std.debug.print("{t}\n", .{t});
+        const adds = t == .access_principal_create or t == .access_key_create or t == .access_auth_init;
+        try testing.expectEqual(std.mem.startsWith(u8, @tagName(t), "access_") and !adds, mayTakeAccess(t));
+    }
 }
 
 test "offline: a pattern a principal is made with twice keeps its higher role, so a lower one later is named" {

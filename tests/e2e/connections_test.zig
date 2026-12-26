@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const c = std.c;
 const posix = std.posix;
 const ServerProcess = stdx.testing.ServerProcess;
@@ -69,7 +70,7 @@ test "e2e/connections: short-lived connections leave the client, metrics and das
     var builder = RequestBuilder.init(allocator);
     const request = builder.build(proto.OpCode.kv_get, "default", "a-key", "", "");
     var frame: [256]u8 = undefined;
-    const whole = try request.serialize(&frame);
+    const whole = try keyed.frame(request, &frame);
     try shortLivedConnections(server.getPort(), &.{ whole[0 .. whole.len / 2], whole });
     try expectKvServes(allocator, server);
 
@@ -190,7 +191,7 @@ test "e2e/connections: a client that sends part of a request and closes its side
     var builder = RequestBuilder.init(allocator);
     const request = builder.build(proto.OpCode.kv_get, "default", "a-key", "", "");
     var frame: [256]u8 = undefined;
-    const whole = try request.serialize(&frame);
+    const whole = try keyed.frame(request, &frame);
 
     // Rounds of four use every slot; each must be given back for the next.
     for (0..8) |_| {
@@ -224,7 +225,7 @@ fn halfClosedAnswered(allocator: std.mem.Allocator, port: u16, n: usize) !void {
         var key: [32]u8 = undefined;
         const request = builder.build(proto.OpCode.kv_get, "default", try std.fmt.bufPrint(&key, "half-closed-{d}", .{i}), get, "");
         var frame: [256]u8 = undefined;
-        try wire.appendSlice(allocator, try request.serialize(&frame));
+        try wire.appendSlice(allocator, try keyed.frame(request, &frame));
     }
     const fd = try connectKept(port);
     defer _ = c.close(fd);
@@ -321,7 +322,7 @@ fn frames(allocator: std.mem.Allocator, op: proto.OpCode, prefix: []const u8, n:
         var key: [48]u8 = undefined;
         const request = builder.build(op, "default", try std.fmt.bufPrint(&key, "{s}{d}", .{ prefix, i }), body, "");
         var frame: [512]u8 = undefined;
-        try wire.appendSlice(allocator, try request.serialize(&frame));
+        try wire.appendSlice(allocator, try keyed.frame(request, &frame));
     }
     return wire;
 }
@@ -422,7 +423,7 @@ test "e2e/connections: clients that are answered and close free their connection
     var builder = RequestBuilder.init(allocator);
     const request = builder.build(proto.OpCode.kv_get, "default", "a-key", try kv_ops.plainGetBody(&body), "");
     var frame: [256]u8 = undefined;
-    const whole = try request.serialize(&frame);
+    const whole = try keyed.frame(request, &frame);
     const N = 1000;
     var fds: [N]c_int = undefined;
     for (&fds) |*fd| {
@@ -450,10 +451,8 @@ test "e2e/connections: a request not sent in full in time is refused and closed;
     var body: [64]u8 = undefined;
     const request = builder.build(proto.OpCode.kv_get, "default", "a-key", try kv_ops.plainGetBody(&body), "");
     var frame: [256]u8 = undefined;
-    const whole = try request.serialize(&frame);
+    const whole = try keyed.frame(request, &frame);
 
-    const silent = try connectKept(port);
-    defer _ = c.close(silent);
     const cut = try connectKept(port);
     defer _ = c.close(cut);
     const header = @sizeOf(proto.RequestHeader);
@@ -478,8 +477,11 @@ test "e2e/connections: a request not sent in full in time is refused and closed;
     try testing.expectEqualStrings("bad request: request not received in full in time", (try resp.refused()).message);
     try testing.expectEqual(@as(u64, 1), try metricNow(server.getMetricsPort(), "flo_receive_timeouts_total"));
 
-    // Nothing sent: no deadline. Nor between requests: one answered, then
-    // quiet for several times the limit, is kept and serves again.
+    // Nothing sent: not this deadline. Nor between requests: one answered,
+    // then quiet for several times the limit, is kept and serves again.
+    // Opened only now: one that shows no key has 5 s in all.
+    const silent = try connectKept(port);
+    defer _ = c.close(silent);
     const between = try connectKept(port);
     defer _ = c.close(between);
     try testing.expectEqual(@as(isize, @intCast(whole.len)), c.write(between, whole.ptr, whole.len));
@@ -491,6 +493,45 @@ test "e2e/connections: a request not sent in full in time is refused and closed;
         try testing.expect(try readAnswers(fd, 1, 5_000) == 1);
     }
     try expectKvServes(allocator, server);
+}
+
+test "e2e/connections: a client that showed a good key is kept however long it is quiet; one that never showed one is told after 5 s, and closed" {
+    const admin_key: []const u8 = stdx.io.getenv("FLO_ADMIN_KEY") orelse "";
+    if (admin_key.len == 0) return error.SkipZigTest;
+    const server = try ServerProcess.initWithConfig(testing.allocator, .{ .shards = 2 });
+    defer server.deinit();
+    try server.start();
+    var builder = RequestBuilder.init(testing.allocator);
+    var body: [64]u8 = undefined;
+    const request = builder.build(proto.OpCode.kv_get, "default", "a-key", try kv_ops.plainGetBody(&body), "");
+    var frame: [256]u8 = undefined;
+    const whole = try keyed.frame(request, &frame);
+    var bare_buf: [256]u8 = undefined;
+    const bare = try request.serialize(&bare_buf);
+
+    // Several, so that each shard has some.
+    var good: [4]c_int = @splat(-1);
+    defer for (good) |fd| if (fd >= 0) {
+        _ = c.close(fd);
+    };
+    for (&good) |*fd| {
+        fd.* = try connectKept(server.getPort());
+        try testing.expectEqual(@as(isize, @intCast(whole.len)), c.write(fd.*, whole.ptr, whole.len));
+        try testing.expectEqual(@as(usize, 1), try readAnswers(fd.*, 1, 5_000));
+    }
+    const silent = try connectKept(server.getPort());
+    defer _ = c.close(silent);
+    stdx.time.sleep(7_500 * std.time.ns_per_ms);
+    var got: [512]u8 = undefined;
+    const n = c.read(silent, &got, got.len);
+    try testing.expect(n > 0);
+    try testing.expectEqual(proto.Reason.no_key, (try (try proto.Response.parse(got[0..@intCast(n)])).refused()).reason);
+    try testing.expect(waitClosedByServer(silent));
+    // A key is sent once: later requests carry none.
+    for (good) |fd| {
+        try testing.expectEqual(@as(isize, @intCast(bare.len)), c.write(fd, bare.ptr, bare.len));
+        try testing.expectEqual(@as(usize, 1), try readAnswers(fd, 1, 5_000));
+    }
 }
 
 /// Reads answers off `fd` until `want` have come whole or `timeout_ms`
@@ -540,7 +581,7 @@ fn askForBigAnswers(allocator: std.mem.Allocator, port: u16) !c_int {
     var key: [16]u8 = undefined;
     for (0..BIG_ANSWERS) |i| {
         const req = builder.build(proto.OpCode.kv_put, "default", try std.fmt.bufPrint(&key, "big-{d}", .{i}), try kv_ops.plainSetBody(body, value), "");
-        try writeAll(writer, try req.serialize(frame));
+        try writeAll(writer, try keyed.frame(req, frame));
         try testing.expect(try readAnswers(writer, 1, 10_000) == 1);
     }
     const reader = try connectSegmented(port);
@@ -549,7 +590,7 @@ fn askForBigAnswers(allocator: std.mem.Allocator, port: u16) !c_int {
     var get_frame: [256]u8 = undefined;
     for (0..BIG_ANSWERS) |i| {
         const req = builder.build(proto.OpCode.kv_get, "default", try std.fmt.bufPrint(&key, "big-{d}", .{i}), try kv_ops.plainGetBody(&get_body), "");
-        try writeAll(reader, try req.serialize(&get_frame));
+        try writeAll(reader, try keyed.frame(req, &get_frame));
     }
     return reader;
 }
@@ -707,7 +748,7 @@ test "e2e/connections: connections closed with requests in flight on another sha
     for (0..16) |k| {
         var key: [8]u8 = undefined;
         const request = builder.build(proto.OpCode.kv_get, "default", try std.fmt.bufPrint(&key, "k{d}", .{k}), "", "");
-        len += (try request.serialize(batch[len..])).len;
+        len += (try keyed.frame(request, batch[len..])).len;
     }
 
     // Many more than the cap, closed as soon as the requests are sent:
@@ -752,7 +793,7 @@ test "e2e/connections: clients that send part of a request and close or half-clo
     var builder = RequestBuilder.init(allocator);
     const request = builder.build(proto.OpCode.kv_get, "default", "a-key", "", "");
     var frame: [256]u8 = undefined;
-    const whole = try request.serialize(&frame);
+    const whole = try keyed.frame(request, &frame);
     const part = whole[0 .. whole.len / 2];
 
     // Rounds that use every one of the address's slots, each connection

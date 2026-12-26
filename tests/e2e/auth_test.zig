@@ -205,7 +205,7 @@ test "e2e/auth: a client port refuses every op on principals and keys, on every 
 }
 
 test "e2e/auth: a node with no admin makes one, its key in admin.key for its owner alone, once" {
-    var ctx = try TestContext.init(testing.allocator);
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .own_key = true } });
     defer ctx.deinit();
     const path = try std.fs.path.joinZ(testing.allocator, &.{ ctx.getDataDir(), "admin.key" });
     defer testing.allocator.free(path);
@@ -258,7 +258,7 @@ test "e2e/auth: a key the operator sets is the first admin's, and one that isn't
     const key = generated.stdoutTrimmed();
     try expectKey(key);
 
-    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .env = &.{.{ "FLO_ADMIN_KEY", key }} });
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .own_key = true }, .env = &.{.{ "FLO_ADMIN_KEY", key }} });
     defer ctx.deinit();
     const row = try std.fmt.allocPrint(testing.allocator, "key\t{d}\t", .{try std.fmt.parseInt(u64, key["flo_key_".len..][0..16], 16)});
     defer testing.allocator.free(row);
@@ -372,8 +372,8 @@ fn asUser(ctx: *TestContext, code: u8, home: []const u8, api_key: ?[]const u8, a
     return r;
 }
 
-test "e2e/auth: a client without a key is listed and still served; logged in, it is listed no more; a revoked key can't log in" {
-    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+test "e2e/auth: a client without a key is refused, told how to log in, and listed; logged in, it is served and listed no more; a revoked key is refused" {
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4, .own_key = true } });
     defer ctx.deinit();
     const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
     defer testing.allocator.free(home);
@@ -386,8 +386,11 @@ test "e2e/auth: a client without a key is listed and still served; logged in, it
     const id = try std.fmt.bufPrint(&idb, "{d}", .{try std.fmt.parseInt(u64, key["flo_key_".len..][0..16], 16)});
 
     for ([_][]const u8{ "a", "b", "c" }) |k| {
-        var r = try asUser(ctx, 0, home, null, &.{ "kv", "set", k, "v" });
-        r.deinit();
+        var r = try asUser(ctx, 7, home, null, &.{ "kv", "set", k, "v" });
+        defer r.deinit();
+        try testing.expect(r.stderrContains("this server needs an API key (CLI: flo auth login --key-file <file>"));
+        try testing.expect(r.stderrContains("flo server start --dev"));
+        try testing.expect(r.stderrContains("[unauthorized/no_key]"));
     }
     const Row = struct {
         /// The requests counted from this host for `why`.
@@ -420,7 +423,10 @@ test "e2e/auth: a client without a key is listed and still served; logged in, it
     try testing.expect(std.mem.indexOf(u8, login.stdout, " as ci with key ") != null);
     for ([_][]const u8{ login.stdout, login.stderr }) |said| try testing.expect(std.mem.indexOf(u8, said, "flo_key_") == null);
     for ([_][]const u8{ "a", "b", "c" }) |k| {
-        var r = try asUser(ctx, 0, home, null, &.{ "kv", "get", k });
+        // Nothing was written without a key.
+        var none = try asUser(ctx, 1, home, null, &.{ "kv", "get", k });
+        none.deinit();
+        var r = try asUser(ctx, 0, home, null, &.{ "kv", "set", k, "v" });
         r.deinit();
     }
     try testing.expectEqual(without, try Row.count(ctx, "no_key"));
@@ -431,8 +437,10 @@ test "e2e/auth: a client without a key is listed and still served; logged in, it
     try testing.expect(again.stderrContains("isn't accepted by this server"));
     // Trying to log in with it is a use of it too.
     try testing.expectEqual(@as(u64, 1), try Row.count(ctx, "revoked"));
-    var served = try asUser(ctx, 0, home, key, &.{ "kv", "get", "a" });
-    served.deinit();
+    var refused = try asUser(ctx, 7, home, key, &.{ "kv", "get", "a" });
+    defer refused.deinit();
+    try testing.expect(refused.stderrContains("isn't accepted by this server"));
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, "flo_key_") == null);
     try testing.expectEqual(@as(u64, 2), try Row.count(ctx, "revoked"));
     var typo = try asUser(ctx, 2, home, "flo_key_12", &.{ "kv", "get", "a" });
     defer typo.deinit();
@@ -441,7 +449,7 @@ test "e2e/auth: a client without a key is listed and still served; logged in, it
 }
 
 test "e2e/auth: a key denied on a node is refused on every shard at once and after the server is killed, until that is taken back" {
-    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4, .would_refuse = &.{"denied"} } });
     defer ctx.deinit();
     const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
     defer testing.allocator.free(home);
@@ -505,7 +513,7 @@ test "e2e/auth: the first admin's key, denied, stays refused after a restart tha
     };
     defer generated.deinit();
     const key = generated.stdoutTrimmed();
-    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 }, .env = &.{.{ "FLO_ADMIN_KEY", key }} });
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4, .own_key = true }, .env = &.{.{ "FLO_ADMIN_KEY", key }} });
     defer ctx.deinit();
     const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
     defer testing.allocator.free(home);
@@ -563,7 +571,8 @@ fn expectMadeBy(ctx: *TestContext, name: []const u8, line: ?[]const u8, json: []
 }
 
 test "e2e/auth: a namespace says who made it, over four shards and a restart: the admin socket, a client with a key, or one without; default was made by nobody" {
-    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
+    // With --dev, as a client without a key makes one only there.
+    var ctx = try TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4, .dev = true } });
     defer ctx.deinit();
     const home = try std.fs.path.join(testing.allocator, &.{ ctx.getDataDir(), "user" });
     defer testing.allocator.free(home);

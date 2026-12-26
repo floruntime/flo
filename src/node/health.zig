@@ -28,7 +28,8 @@ const Reclaim = @import("../metrics/registry.zig").Reclaim;
 pub const ShardState = enum(u8) {
     ok,
     /// On a lone node, its data is damaged: it refuses its own requests and
-    /// the other shards serve.
+    /// the other shards serve. But a start that finds shard 0 so accepts no
+    /// key on any shard, and isn't ready (`keys_held`).
     offline,
     /// It reached an entry every replica fails the same way and applies
     /// nothing past it: it serves reads, marked stale, and refuses writes
@@ -244,6 +245,11 @@ pub const ShardSlot = struct {
     /// every key is refused until one succeeds. Without one, the copy built
     /// before still serves the keys it holds. Written on shard 0's slot.
     keys_refused: Atomic(bool) = .init(false),
+    /// Whether every key is refused because the start couldn't apply what
+    /// the log says, or may say, of keys, and shard 0 has stopped or can't
+    /// read it. Not while an ordinary start applies it. Written on shard 0's
+    /// slot.
+    keys_held: Atomic(bool) = .init(false),
     state: Atomic(u8) = .init(@backingInt(ShardState.loading)),
     role: Atomic(u8) = .init(@backingInt(Role.follower)),
     last_applied: Atomic(u64) = .init(0),
@@ -401,6 +407,9 @@ pub const NodeHealth = struct {
     /// Directories this start found open to other users and could not make
     /// owner-only.
     data_dir_left_open: Atomic(u32) = .init(0),
+    /// Whether the node refuses a client without a good key. Set before
+    /// anything reads it.
+    client_keys_required: bool = true,
     /// `server start --dev`, whose clients need no key: damaged keys don't
     /// keep it from being ready.
     dev: bool = false,
@@ -431,6 +440,7 @@ pub const NodeHealth = struct {
         // key or grant waits on the damage, those from before still work. A
         // table of them that waits for memory isn't this.
         if (!self.dev and self.keysDamaged() and self.shards[0].keys_refused.load(.monotonic)) return .{ .ready = false, .word = "keys_damaged" };
+        if (self.client_keys_required and self.shards.len > 0 and self.shards[0].keys_held.load(.monotonic)) return .{ .ready = false, .word = "keys_refused" };
         return .{ .ready = true, .word = "ready" };
     }
 
@@ -460,7 +470,7 @@ pub const NodeHealth = struct {
         if (left_open > 0) try w.print(",\"data_dir_left_open\":{d}", .{left_open});
         if (self.keysDamaged()) try w.writeAll(",\"keys\":\"damaged\"");
         // The client port has no TLS, on any address.
-        try w.writeAll(",\"clients\":\"unencrypted\",\"shards\":[");
+        try w.print(",\"clients\":\"unencrypted\",\"client_keys\":\"{s}\",\"shards\":[", .{if (self.client_keys_required) "required" else "not_required"});
         for (self.shards, 0..) |*s, i| {
             if (i > 0) try w.writeByte(',');
             const state = s.get();
@@ -966,6 +976,21 @@ test "health: /status shows a shard's snapshots when it writes them, the last ba
     const again = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
     defer again.deinit();
     try testing.expect(again.value.object.get("shards").?.array.items[1].object.get("snapshots") == null);
+}
+
+test "health: a node that asks for keys isn't ready while its log's end holds every key back, whatever state shard 0 is in" {
+    var h = try NodeHealth.init(testing.allocator, 1, 2);
+    defer h.deinit(testing.allocator);
+    h.accepting.store(true, .release);
+    for ([_]ShardState{ .ok, .offline, .halted }) |state| for ([_]bool{ true, false }) |asks| for ([_]bool{ true, false }) |held| {
+        for (h.shards) |*s| s.publish(.ok, .leader, 1, 1);
+        h.shards[0].set(state);
+        h.client_keys_required = asks;
+        h.shards[0].keys_held.store(held, .monotonic);
+        const r = h.readiness();
+        try testing.expectEqual(!(asks and held), r.ready);
+        try testing.expectEqualStrings(if (r.ready) "ready" else "keys_refused", r.word);
+    };
 }
 
 test "health: damaged keys are named while they are, and stop a node being ready only if every key is refused and it isn't on --dev" {
