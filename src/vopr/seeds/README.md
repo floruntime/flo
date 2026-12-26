@@ -2,8 +2,8 @@
 
 Each file is a `Scenario` as written by `writeJson`, replayable exactly with
 `vopr --scenario-in=<file>`. Every seed here passes today, and reaches a bug
-whose fix landed: undo the fix and the seed fails. CI runs them all and
-expects them green; one failing is a regression. Known-failing scenarios live
+whose fix landed: undo the fix and the seed fails. CI runs them all
+(`scripts/vopr-seeds.sh`) and expects them green; one failing is a regression. Known-failing scenarios live
 in `../pins/`.
 
 Each seed was recorded by undoing its fix locally, swarming until a seed
