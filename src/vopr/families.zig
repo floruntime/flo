@@ -131,6 +131,10 @@ pub const Mutant = enum {
     /// A create leaves the live count where it was: the room is counted
     /// short, and the limit passed.
     ns_live_unraised,
+    /// A create isn't counted to the principal it was made for.
+    ns_made_uncounted,
+    /// A leader's limit leaves out the creates it has in flight.
+    ns_limit_skips_in_flight,
     /// A revoke leaves its key live, on every replica: only the rule and
     /// the copy check see it.
     access_revoke_kept,
@@ -220,7 +224,7 @@ pub const Mutant = enum {
     /// entries never reaches it.
     pub fn inActions(m: Mutant) bool {
         return switch (m) {
-            .none, .node_clock, .local_refusal, .map_order, .live_only_effect, .kv_replay_skips_batches, .kv_refused_commits, .kv_condition_local, .kv_if_absent_holds, .kv_batch_conditions_ignored, .kv_refuses_over_own_limit, .leader_ignores_limit, .kv_refuses_large, .kv_stops_batch_short, .ns_ungated, .ns_ready_on_commit, .ns_keeps_alloc, .ns_stale_accepted, .ns_live_unraised, .access_revoke_kept, .access_init_twice => false,
+            .none, .node_clock, .local_refusal, .map_order, .live_only_effect, .kv_replay_skips_batches, .kv_refused_commits, .kv_condition_local, .kv_if_absent_holds, .kv_batch_conditions_ignored, .kv_refuses_over_own_limit, .leader_ignores_limit, .kv_refuses_large, .kv_stops_batch_short, .ns_ungated, .ns_ready_on_commit, .ns_keeps_alloc, .ns_stale_accepted, .ns_live_unraised, .ns_made_uncounted, .ns_limit_skips_in_flight, .access_revoke_kept, .access_init_twice => false,
             .deliver_ignores_due, .expire_ignores_deadline, .expire_matches_delivery, .settle_ignores_token, .release_counts_nothing, .settle_keeps_request, .extend_ignores_held_since, .action_node_clock => true,
             .queue_settle_ignores_token, .queue_release_removes, .queue_expire_ignores_deadline, .queue_deliver_wrong_order, .queue_deliver_short, .queue_expire_first_only, .queue_report_changes_unnamed, .queue_node_clock, .queue_cap_unchecked, .queue_cap_tightened, .queue_settle_keeps_bytes, .queue_requeue_keeps_failures, .queue_drop_keeps_bytes => false,
             .group_deliver_cursor_first, .group_abandon_counts_failure, .group_expire_ignores_deadline, .group_settle_keeps_bytes, .stream_trim_leaves_floor, .group_delete_keeps_count, .group_extend_clock_ahead, .group_steal_ignores_idle, .group_requeue_keeps_failures, .group_drop_keeps_bytes, .stream_append_reuses_id, .stream_forget_ignores_groups, .stream_clean_crosses_floor, .stream_recreate_restarts_ids, .stream_alter_drops_retained => false,
@@ -1570,6 +1574,13 @@ pub const Namespaces = struct {
         const first = ns_table.FIRST_ALLOCATED.int();
         if (mutant == .ns_stale_accepted and c.id > first) try self.rewrite(c.name, first, null);
         if (mutant == .ns_live_unraised) try self.rewrite(null, 0, ns_machine.counts(self.read()).live - 1);
+        if (mutant == .ns_made_uncounted) if (c.principal_id) |id| {
+            const st = self.handler.store;
+            var kb: [ns_machine.MADE_KEY_LEN]u8 = undefined;
+            var bytes: [16]u8 = undefined;
+            const value = ns_machine.Made.encodeInto(&bytes, .{ .count = ns_machine.made(self.read(), id) - 1 }) catch return error.Halt;
+            st.replace(ns_machine.MadeFam.ID, st.find(ns_machine.MadeFam.ID, ns_machine.madeKey(&kb, id)).?, try st.allocator.dupe(u8, value));
+        };
         return if (c.id == next) .created else .past_next;
     }
 
@@ -1622,6 +1633,21 @@ pub const Namespaces = struct {
             names += 1;
         }
         if (c.live != names + 1) return "the live namespace count isn't the namespaces held, with default";
+        var counted: u32 = 0;
+        var mit = self.read().range(ns_machine.MadeFam, "\x00");
+        while (mit.next() catch return "a principal's namespace count doesn't decode") |rec| {
+            const who = std.mem.readInt(u64, rec.key[1..9], .big);
+            var held: u32 = 0;
+            var nit = self.read().range(ns_machine.NameFam, ns_machine.NAME_PREFIX);
+            while (nit.next() catch unreachable) |n| held += @intFromBool(n.value.v.principal_id == who);
+            if (held != rec.value.v.count) return "a principal's namespace count isn't the namespaces made for it";
+            if (held > @import("../namespace/handler.zig").NamespaceHandler.MAX_PER_PRINCIPAL) return "a principal made more namespaces than it may";
+            counted += held;
+        }
+        var owned: u32 = 0;
+        var oit = self.read().range(ns_machine.NameFam, ns_machine.NAME_PREFIX);
+        while (oit.next() catch unreachable) |n| owned += @intFromBool(n.value.v.principal_id != null);
+        if (counted != owned) return "a principal that made a namespace has no count";
         return null;
     }
 
@@ -1635,6 +1661,12 @@ pub const Namespaces = struct {
             hasher.update(rec.key);
             const m = rec.value.v;
             hasher.update(std.mem.asBytes(&[3]u64{ m.id, m.created_at_ns, m.created_index }));
+        }
+        // How many each principal's writes made.
+        var mit = self.read().range(ns_machine.MadeFam, "\x00");
+        while (mit.next() catch unreachable) |rec| {
+            hasher.update(rec.key);
+            hasher.update(std.mem.asBytes(&rec.value.v.count));
         }
         // Each namespace's quota setting, and the index that set it.
         var qit = self.read().range(ns_machine.SettingsFam, ns_machine.NAME_PREFIX);
@@ -2059,7 +2091,7 @@ test "families: each actions mutant breaks the rule it plants a bug against, and
 
 fn nsCreate(n: *Namespaces, index: u64, name: []const u8, id: u32) !Namespaces.Effect {
     var buf: [256]u8 = undefined;
-    const p = try namespace_entries.Create.encodeInto(&buf, .{ .name = name, .id = id });
+    const p = try namespace_entries.Create.encodeInto(&buf, .{ .name = name, .id = id, .creator = .unnamed, .principal_id = null });
     var e = entry_mod.buildEntry(.namespace_create, 0, 1, index, index, p);
     e.header.crc32c = e.computeCrc();
     return n.apply(&e, .none);

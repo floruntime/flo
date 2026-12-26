@@ -1,5 +1,6 @@
 //! The namespace family's log entry: a create, logged on shard 0, the
-//! namespaces' one owner, naming the id it gives the namespace. Other
+//! namespaces' one owner, naming the id it gives the namespace and who made
+//! it. Other
 //! shards' entries carry only the id; they read the name from the node's
 //! namespace table, which shard 0 publishes.
 
@@ -15,6 +16,9 @@ pub const Id = schema.Int(u32);
 pub const Create = Record(&.{
     .{ .name = "name", .T = namespace_ops.Name },
     .{ .name = "id", .T = Id },
+    .{ .name = "creator", .T = schema.Enum(namespace_ops.Creator) },
+    // With `principal` alone.
+    .{ .name = "principal_id", .T = schema.Optional(schema.Int(u64)) },
 });
 
 /// A namespace's run-history quota set: the default, none, or `bytes` over
@@ -30,7 +34,7 @@ pub const Alter = Record(&.{
 pub const NO_QUOTA: u64 = std.math.maxInt(u64);
 
 pub const table = [_]entries.Entry{
-    .{ .name = "namespace.create", .type_code = 0x60, .payload = Create, .max_payload = Create.max_size, .doc = "A namespace created, with its id." },
+    .{ .name = "namespace.create", .type_code = 0x60, .payload = Create, .max_payload = Create.max_size, .doc = "A namespace created, with its id and who made it." },
     .{ .name = "namespace.alter", .type_code = 0x64, .payload = Alter, .max_payload = Alter.max_size, .doc = "A namespace's run-history quota set." },
 };
 

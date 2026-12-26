@@ -25,6 +25,8 @@ const ns_table = @import("table.zig");
 const ReplyTo = @import("../node/reply_to.zig").ReplyTo;
 const RaftNode = @import("../raft/node.zig").RaftNode;
 const ns_machine = @import("machine.zig");
+const Creator = ns_machine.Creator;
+const Asker = @import("../access/asker.zig").Asker;
 const contract_machine = @import("../contract/machine.zig");
 const Store = @import("../contract/store.zig").Store;
 const ReadView = @import("../contract/view.zig").ReadView;
@@ -68,7 +70,7 @@ pub const NamespaceHandler = struct {
     /// Shard 0: names whose create this leader proposed and has not yet
     /// applied: a burst of first writes proposes one. Cleared when this
     /// node stops leading: a create the log then drops is proposed again.
-    pending_creates: std.StringHashMapUnmanaged(ns_table.Id) = .{},
+    pending_creates: std.StringHashMapUnmanaged(Pending) = .{},
     /// The shard's contract state, where shard 0's namespaces machine keeps
     /// every create (`namespace/machine.zig`); another shard's holds none.
     store: *Store,
@@ -113,8 +115,6 @@ pub const NamespaceHandler = struct {
     /// Shard 0: requests waiting for a name's create to be published.
     waiters: std.ArrayListUnmanaged(Waiter) = .empty,
     flush_warn_ms: i64 = 0,
-    implicit_failed: u64 = 0,
-    implicit_warn_ms: i64 = 0,
     /// A page of names, built for each namespace.list answer.
     list_buf: ?[]u8 = null,
 
@@ -124,6 +124,11 @@ pub const NamespaceHandler = struct {
     pub const CreateOutcome = enum { created, existed, invalid, full, stale_id, failed };
 
     pub const LIMIT_MESSAGE = std.fmt.comptimePrint("namespace limit reached ({d})", .{MAX_NAMESPACES});
+
+    /// The most namespaces one principal's writes may make. What the admin
+    /// socket makes, and a client without a valid key, is nobody's.
+    pub const MAX_PER_PRINCIPAL: u32 = 32;
+    pub const PRINCIPAL_LIMIT_MESSAGE = std.fmt.comptimePrint("namespace limit reached: this client may create {d}; write to one that exists, or have it created on the server's own machine (flo ns create <name>)", .{MAX_PER_PRINCIPAL});
     /// How long a request waits for its namespace's create to reach disk:
     /// a write held on another shard asks through a gather part, whose
     /// deadline this is, so a create and a held write are told at once,
@@ -143,6 +148,9 @@ pub const NamespaceHandler = struct {
     pub const CATCHING_UP_MESSAGE = "unavailable: a new leader is catching up; the namespace wasn't created — retry";
     pub const FLUSH_MESSAGE = "unavailable: the namespace isn't on disk yet; it may still be created — retry";
 
+    /// A create in flight: its id, and the principal it is counted to.
+    const Pending = struct { id: ns_table.Id, principal: ?u64 };
+
     /// `name` is owned.
     const Unpublished = struct { index: u64, id: ns_table.Id, name: []const u8 };
     /// How a waiter is answered once its name's create settles: `create`
@@ -160,7 +168,15 @@ pub const NamespaceHandler = struct {
     };
 
     /// Why a request may not create or write to a namespace.
-    pub const Refusal = struct { status: @import("../protocol/proto.zig").StatusCode, message: []const u8 };
+    pub const Refusal = struct {
+        status: proto.StatusCode,
+        reason: proto.Reason = .unclassified,
+        message: []const u8,
+
+        pub fn notRun(r: Refusal) proto.Refusal {
+            return .{ .reason = r.reason, .ran = .no, .message = r.message };
+        }
+    };
 
     pub const NamespaceMeta = struct {
         /// Its dense id, the same on every shard.
@@ -169,6 +185,8 @@ pub const NamespaceHandler = struct {
         /// The log index of the entry that made it known here; 0 for
         /// "default", which is known before any entry.
         created_index: u64 = 0,
+        /// Who made it; null for "default".
+        creator: ?Creator = null,
     };
 
     /// A handler that owns the namespaces and a table of its own: shard 0
@@ -222,58 +240,6 @@ pub const NamespaceHandler = struct {
         self.allocator.free(w.name);
     }
 
-    // ── Implicit creation ───────────────────────────────────────────────
-
-    /// A write named `name` (empty is "default"), from a handler: the edge
-    /// already made the namespace known here (`prepareWrite`), so this only
-    /// covers a path that skipped it. Without a shard (tests), it is
-    /// created directly.
-    pub fn markNamespaceHasData(self: *NamespaceHandler, name: []const u8, shard: ?*Shard) void {
-        if (shard) |s| return self.proposeImplicitCreate(name, s);
-        const effective = if (name.len == 0) "default" else name;
-        if (!self.known(effective)) _ = self.applyCreate(effective);
-    }
-
-    /// A namespace a handler is about to write to, created if this is shard
-    /// 0. Elsewhere a name the node's table lacks stays unknown, and the
-    /// caller's `admission` check refuses the write.
-    pub fn proposeImplicitCreate(self: *NamespaceHandler, name: []const u8, s: *Shard) void {
-        switch (self.prepareWrite(s, name)) {
-            .go, .ensure => {},
-            .refused => |r| {
-                // Every write to the namespace tries again, so said once per
-                // interval rather than per write.
-                self.implicit_failed += 1;
-                const now = @import("stdx").time.milliTimestamp();
-                if (now - self.implicit_warn_ms >= 30_000) {
-                    self.implicit_warn_ms = now;
-                    log.warn("namespace: '{s}' not made known on shard {d}: {s} ({d} failed so far); each write to it tries again", .{ name, s.id, r.message, self.implicit_failed });
-                }
-            },
-        }
-    }
-
-    /// Why a write may not name `name` (empty is "default"), or null: an
-    /// existing namespace, or a valid name with room left whose id no
-    /// other namespace holds. Implicit creates in flight count against the
-    /// room, so a burst cannot overshoot. "default" always has room, so
-    /// filling the registry cannot lock it out.
-    pub fn admission(self: *const NamespaceHandler, name: []const u8) ?Refusal {
-        const effective = if (name.len == 0) "default" else name;
-        if (self.known(effective) or self.pending_creates.contains(effective)) return null;
-        if (nameRefusal(effective)) |why| return .{ .status = .bad_request, .message = why };
-        // Only shard 0 knows every namespace, so only it decides the id and
-        // the room; another shard learns of a name it publishes.
-        if (!self.owner) return if (self.table.lookup(effective) != null) null else .{ .status = .unavailable, .message = UNKNOWN_HERE_MESSAGE };
-        if (self.live() + self.pending_creates.count() >= MAX_NAMESPACES)
-            return .{ .status = .bad_request, .message = LIMIT_MESSAGE };
-        return null;
-    }
-
-    pub fn admits(self: *const NamespaceHandler, name: []const u8) bool {
-        return self.admission(name) == null;
-    }
-
     const isDefault = ns_machine.isDefault;
 
     fn read(self: *const NamespaceHandler) ReadView {
@@ -290,7 +256,7 @@ pub const NamespaceHandler = struct {
     pub fn metaOf(self: *const NamespaceHandler, name: []const u8) ?NamespaceMeta {
         if (isDefault(name)) return .{ .id = ns_table.DEFAULT, .created_at_ns = 0 };
         const m = ns_machine.meta(self.read(), name) orelse return null;
-        return .{ .id = .of(m.id), .created_at_ns = m.created_at_ns, .created_index = m.created_index };
+        return .{ .id = .of(m.id), .created_at_ns = m.created_at_ns, .created_index = m.created_index, .creator = Creator.of(m.creator, m.principal_id) };
     }
 
     /// Live namespaces, "default" among them.
@@ -318,8 +284,8 @@ pub const NamespaceHandler = struct {
 
     /// Note a create this leader proposed, with its id, until it applies:
     /// the writes behind it carry that id. `owned` is from `reservePending`.
-    fn notePending(self: *NamespaceHandler, owned: ?[]const u8, id: ns_table.Id) void {
-        if (owned) |k| self.pending_creates.putAssumeCapacityNoClobber(k, id);
+    fn notePending(self: *NamespaceHandler, owned: ?[]const u8, pending: Pending) void {
+        if (owned) |k| self.pending_creates.putAssumeCapacityNoClobber(k, pending);
     }
 
     /// This node stopped leading: its implicit creates may have been
@@ -387,7 +353,7 @@ pub const NamespaceHandler = struct {
         std.debug.assert(self.owner);
         const effective = if (name.len == 0) "default" else name;
         if (self.metaOf(effective)) |meta| return meta.id;
-        return self.pending_creates.get(effective);
+        return if (self.pending_creates.get(effective)) |p| p.id else null;
     }
 
     /// For tests: create `name` with the next id, as a committed entry at
@@ -412,7 +378,7 @@ pub const NamespaceHandler = struct {
             .stale_id => return .stale_id,
         }
         var buf: [namespace_entries.Create.max_size]u8 = undefined;
-        const bytes = namespace_entries.Create.encodeInto(&buf, .{ .name = name, .id = id.int() }) catch return .invalid;
+        const bytes = namespace_entries.Create.encodeInto(&buf, .{ .name = name, .id = id.int(), .creator = .unnamed, .principal_id = null }) catch return .invalid;
         const e = entry_mod.buildEntry(.namespace_create, 0, 1, index, created_at_ns, bytes);
         var out = Result.start(&e);
         self.applyCommitted(&e, &out) catch return .failed;
@@ -566,16 +532,18 @@ pub const NamespaceHandler = struct {
         };
     }
 
-    /// Refuses `name` with its grammar's own reason, or with the room or
-    /// id it would need; null when it may be created.
-    fn createRefusal(self: *const NamespaceHandler, name: []const u8) ?Refusal {
-        if (nameRefusal(name)) |why| return .{ .status = .bad_request, .message = why };
-        if (self.known(name) or self.pending_creates.contains(name)) return null;
-        // Creates in flight count against the room, so a burst cannot
-        // overshoot.
-        if (self.live() + self.pending_creates.count() >= MAX_NAMESPACES)
-            return .{ .status = .bad_request, .message = LIMIT_MESSAGE };
-        return null;
+    /// Why a ready leader proposes no more creates for `creator`, or null:
+    /// the node's limit, or its principal's. Creates in flight count, so a
+    /// burst can't pass either.
+    fn limitRefusal(self: *const NamespaceHandler, creator: Creator) ?[]const u8 {
+        if (self.live() + self.pending_creates.count() >= MAX_NAMESPACES) return LIMIT_MESSAGE;
+        const principal = creator.principalId() orelse return null;
+        var n = ns_machine.made(self.read(), principal);
+        if (n < MAX_PER_PRINCIPAL) {
+            var it = self.pending_creates.valueIterator();
+            while (it.next()) |p| n += @intFromBool(p.principal == principal);
+        }
+        return if (n >= MAX_PER_PRINCIPAL) PRINCIPAL_LIMIT_MESSAGE else null;
     }
 
     /// namespace.create: answered once the create is on disk and
@@ -646,9 +614,13 @@ pub const NamespaceHandler = struct {
             // "exists" is never said of a create that then fails.
             if (kind == .create) as = .joined;
         } else {
-            switch (self.proposeCreateOn(shard.raft_node, name)) {
+            const creator = switch (creatorOf(conn.askedBy())) {
+                .creator => |c| c,
+                .refused => |r| return .{ .refused = .{ .status = r.status, .refusal = r.notRun() } },
+            };
+            switch (self.proposeCreateOn(shard.raft_node, name, creator)) {
                 .proposed => {},
-                .refused => |r| return .{ .refused = .{ .status = r.status, .refusal = proto.notRun(r.message) } },
+                .refused => |r| return .{ .refused = .{ .status = r.status, .refusal = r.notRun() } },
                 .failed => |err| return err,
             }
         }
@@ -682,8 +654,8 @@ pub const NamespaceHandler = struct {
     /// applies, and reaches disk, only after it. Another shard runs a write
     /// to a name the node's table has published, since the create is on
     /// shard 0's disk by then; a name the table lacks waits for shard 0 to
-    /// create and publish it.
-    pub fn prepareWrite(self: *NamespaceHandler, shard: *Shard, name_or_empty: []const u8) Prepared {
+    /// create and publish it. The create is made for `by`.
+    pub fn prepareWrite(self: *NamespaceHandler, shard: *Shard, name_or_empty: []const u8, by: Asker) Prepared {
         // The apply loop advances last_applied before it applies an entry:
         // from inside it, leaderReady would say ready mid-apply.
         std.debug.assert(!shard.applying);
@@ -694,7 +666,11 @@ pub const NamespaceHandler = struct {
         // the write carries the id the create proposed: every create a
         // ready leader proposes applies (`namespace/machine.zig`), or is dropped with
         // the log's tail, writes behind it included.
-        return switch (self.proposeCreateOn(shard.raft_node, name)) {
+        const creator = switch (creatorOf(by)) {
+            .creator => |c| c,
+            .refused => |r| return .{ .refused = r },
+        };
+        return switch (self.proposeCreateOn(shard.raft_node, name, creator)) {
             .proposed => .go,
             .refused => |r| .{ .refused = r },
             .failed => |err| .{ .refused = refusalOf(err) },
@@ -703,7 +679,23 @@ pub const NamespaceHandler = struct {
 
     fn refusalOf(err: Error) Refusal {
         const r = refusal(err);
-        return .{ .status = r.status, .message = r.refusal.message };
+        return .{ .status = r.status, .reason = r.refusal.reason, .message = r.refusal.message };
+    }
+
+    pub const KEYS_BEHIND_MESSAGE = "unavailable: this server can't check the client's key just now, so it can't create the namespace for it; the request was not run — send it again";
+
+    /// Who a create asked for by `by` is made for. The entry keeps it for
+    /// good, so a client whose key can't be judged just now is told to ask
+    /// again, not taken for one without a key.
+    fn creatorOf(by: Asker) union(enum) { creator: Creator, refused: Refusal } {
+        return switch (by.is) {
+            .admin => .{ .creator = .admin },
+            .known => |k| .{ .creator = .{ .principal = k.principal } },
+            .nobody => .{ .creator = .unnamed },
+            .unsettled => .{ .refused = .{ .status = .unavailable, .reason = .keys_behind, .message = KEYS_BEHIND_MESSAGE } },
+            // The node writes to no namespace a client hasn't made.
+            .system => .{ .refused = .{ .status = .internal_error, .reason = .internal, .message = "internal error: the server itself asked for a namespace" } },
+        };
     }
 
     /// Shard 0, once a tick: put applied creates on disk and publish them,
@@ -808,7 +800,7 @@ pub const NamespaceHandler = struct {
                 .refused => |r| if (w.kind == .published)
                     shard.deliverDeferredRefusal(w.reply_to, w.request_id, .no_namespace, .{ .reason = .not_found, .ran = .no, .message = "namespace not found" })
                 else
-                    shard.deliverDeferredRefusal(w.reply_to, w.request_id, r.status, proto.notRun(r.message)),
+                    shard.deliverDeferredRefusal(w.reply_to, w.request_id, r.status, r.notRun()),
                 .stopped_leading => if (w.kind == .published)
                     shard.deliverDeferredRefusal(w.reply_to, w.request_id, .unavailable, proto.notRun(READ_UNSETTLED))
                 else
@@ -904,7 +896,7 @@ pub const NamespaceHandler = struct {
         const own = ns_machine.settings(self.read(), name);
         const quota = ns_machine.quotaOf(own);
         const state = try shard.allocator.create(InfoGather);
-        state.* = .{ .created_at_ms = @intCast(meta.created_at_ns / std.time.ns_per_ms), .quota = if (quota == ns_machine.NO_QUOTA) null else quota, .own = ns_machine.quotaOwn(own) };
+        state.* = .{ .created_at_ms = @intCast(meta.created_at_ns / std.time.ns_per_ms), .quota = if (quota == ns_machine.NO_QUOTA) null else quota, .own = ns_machine.quotaOwn(own), .creator = meta.creator };
         var state_owned = true;
         defer if (state_owned) shard.allocator.destroy(state);
         const n = shard.shardCount();
@@ -930,6 +922,7 @@ pub const NamespaceHandler = struct {
     /// A namespace's info, held while every shard says its part.
     const InfoGather = struct {
         created_at_ms: i64,
+        creator: ?Creator,
         quota: ?u64,
         own: bool,
 
@@ -949,7 +942,7 @@ pub const NamespaceHandler = struct {
                 var diag: schema.Diagnostic = .{};
                 try ShardQuota.encode(&w, try ShardQuota.decodeAll(body, &diag));
             }
-            table_run.answer(InfoResponse, shard, conn, request_id, .{ .created_at_ms = self.created_at_ms, .history_quota = self.quota, .history_quota_own = self.own, .shards = .{ .bytes = w.written(), .count = @intCast(bodies.len) } });
+            table_run.answer(InfoResponse, shard, conn, request_id, .{ .created_at_ms = self.created_at_ms, .creator = if (self.creator) |c| c else null, .principal_id = if (self.creator) |c| c.principalId() else null, .history_quota = self.quota, .history_quota_own = self.own, .shards = .{ .bytes = w.written(), .count = @intCast(bodies.len) } });
         }
     };
 
@@ -1032,32 +1025,35 @@ pub const NamespaceHandler = struct {
     };
 
     /// Shard 0's leader proposes a create of `name`, which the caller has
-    /// checked this node doesn't know, unless the name, the room or its id
+    /// checked this node doesn't know, unless the name, a limit or its id
     /// refuses it, or the leader hasn't applied every earlier term's
     /// entry: the id comes from what it has applied, so until then it may
     /// be one an earlier leader's create already took.
-    pub fn proposeCreateOn(self: *NamespaceHandler, raft: *RaftNode, name: []const u8) CreateProposal {
-        if (self.createRefusal(name)) |r| return .{ .refused = r };
+    pub fn proposeCreateOn(self: *NamespaceHandler, raft: *RaftNode, name: []const u8, creator: Creator) CreateProposal {
+        if (nameRefusal(name)) |why| return .{ .refused = .{ .status = .bad_request, .message = why } };
+        // Before the limits: until it has applied every earlier create, a
+        // name it would refuse for want of room may be one that exists.
         if (!raft.leaderReady()) return .{ .refused = .{ .status = .unavailable, .message = CATCHING_UP_MESSAGE } };
-        const proposed = self.proposeCreate(raft, name) catch |err| return .{ .failed = proposeError(err) };
+        if (self.limitRefusal(creator)) |why| return .{ .refused = .{ .status = .bad_request, .message = why } };
+        const proposed = self.proposeCreate(raft, name, creator) catch |err| return .{ .failed = proposeError(err) };
         return .{ .proposed = proposed };
     }
 
     /// Shard 0's leader proposes `name`'s create with the next id: past
     /// every id applied and every create it has in flight. Replicas never
     /// choose an id; they check the one given (`namespace/machine.zig`).
-    fn proposeCreate(self: *NamespaceHandler, raft: *RaftNode, name: []const u8) !persistence_mod.ProposeResult {
+    fn proposeCreate(self: *NamespaceHandler, raft: *RaftNode, name: []const u8, creator: Creator) !persistence_mod.ProposeResult {
         std.debug.assert(self.owner);
         const id: u32 = @max(self.nextId(), self.next_alloc, self.id_floor);
         if (id >= ns_table.CAPACITY) return error.NamespacesFull;
         const P = namespace_entries.Create;
         var buf: [P.max_size]u8 = undefined;
-        const bytes = P.encodeInto(&buf, .{ .name = name, .id = id }) catch return error.PayloadTooLarge;
+        const bytes = P.encodeInto(&buf, .{ .name = name, .id = id, .creator = creator, .principal_id = creator.principalId() }) catch return error.PayloadTooLarge;
         const owned = try self.reservePending(name);
         errdefer if (owned) |k| self.allocator.free(k);
         const proposed = try raft.propose(.namespace_create, entry_mod.Flags.NONE, bytes);
         self.next_alloc = id + 1;
-        self.notePending(owned, .of(id));
+        self.notePending(owned, .{ .id = .of(id), .principal = creator.principalId() });
         return proposed;
     }
 };
@@ -1126,7 +1122,7 @@ test "namespace handler: a create takes the next dense id, and one its leader co
     defer handler.deinit();
     var buf: [namespace_entries.Create.max_size]u8 = undefined;
     const first = ns_table.FIRST_ALLOCATED.int();
-    const e = try testEntry(.namespace_create, 7, 1234 * std.time.ns_per_s, .{ .name = "stamped", .id = first }, &buf);
+    const e = try testEntry(.namespace_create, 7, 1234 * std.time.ns_per_s, .{ .name = "stamped", .id = first, .creator = .principal, .principal_id = 7 }, &buf);
     var out = Result.start(&e);
     try handler.applyCommitted(&e, &out);
     try testing.expect(out.refused() == null);
@@ -1143,29 +1139,20 @@ test "namespace handler: a create takes the next dense id, and one its leader co
     try testing.expectError(error.Halt, handler.applyCommitted(&e, &again));
     // An id another create took first: no ready leader proposes one, so
     // the log is broken, and every replica halts on it alike.
-    const stale = try testEntry(.namespace_create, 8, 0, .{ .name = "late", .id = first }, &buf);
+    const stale = try testEntry(.namespace_create, 8, 0, .{ .name = "late", .id = first, .creator = .unnamed, .principal_id = null }, &buf);
     var st = Result.start(&stale);
     try testing.expectError(error.Halt, handler.applyCommitted(&stale, &st));
     try testing.expect(!handler.known("late"));
     // A reserved id is never allocated.
-    const reserved = try testEntry(.namespace_create, 9, 0, .{ .name = "sneaky", .id = ns_table.SYSTEM.int() }, &buf);
+    const reserved = try testEntry(.namespace_create, 9, 0, .{ .name = "sneaky", .id = ns_table.SYSTEM.int(), .creator = .unnamed, .principal_id = null }, &buf);
     var rs = Result.start(&reserved);
     try testing.expectError(error.Halt, handler.applyCommitted(&reserved, &rs));
     // Only shard 0 logs creates.
     var other = try NamespaceHandler.initFor(testing.allocator, 1, null, null);
     defer other.deinit();
-    const elsewhere = try testEntry(.namespace_create, 10, 0, .{ .name = "x", .id = first }, &buf);
+    const elsewhere = try testEntry(.namespace_create, 10, 0, .{ .name = "x", .id = first, .creator = .unnamed, .principal_id = null }, &buf);
     var el = Result.start(&elsewhere);
     try testing.expectError(error.Halt, other.applyCommitted(&elsewhere, &el));
-}
-
-test "namespace handler: a write to an unknown namespace registers it" {
-    var handler = try NamespaceHandler.init(testing.allocator);
-    defer handler.deinit();
-    handler.markNamespaceHasData("ghost", null);
-    try testing.expect(handler.known("ghost"));
-    handler.markNamespaceHasData("", null);
-    try testing.expectEqual(@as(u32, 2), handler.live());
 }
 
 test "namespace handler: the name grammar, with a reason for each refusal" {
@@ -1213,14 +1200,11 @@ test "namespace handler: the applier refuses a bad name and a full registry, wha
     for (0..NamespaceHandler.MAX_NAMESPACES - 1) |i| {
         try testing.expectEqual(NamespaceHandler.CreateOutcome.created, handler.applyCreate(try std.fmt.bufPrint(&buf, "ns{d}", .{i})));
     }
-    try testing.expect(handler.admits("ns0"));
-    try testing.expect(!handler.admits("one-more"));
     try testing.expectEqual(NamespaceHandler.CreateOutcome.full, handler.applyCreate("one-more"));
     try testing.expectEqual(NamespaceHandler.CreateOutcome.existed, handler.applyCreate("ns0"));
     try testing.expectEqual(@as(u32, NamespaceHandler.MAX_NAMESPACES), handler.live());
     // "default" is never locked out.
-    try testing.expect(handler.admits(""));
-    try testing.expect(handler.admits("default"));
+    try testing.expect(handler.known("default"));
     try testing.expectEqual(NamespaceHandler.CreateOutcome.existed, handler.applyCreate("default"));
 }
 

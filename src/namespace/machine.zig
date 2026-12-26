@@ -19,6 +19,7 @@ const persistence = @import("../storage/persistence.zig");
 const entry_mod = @import("../storage/ual/entry.zig");
 const proto = @import("../protocol/proto.zig");
 const namespace_entries = @import("../protocol/namespace_entries.zig");
+const namespace_ops = @import("../protocol/namespace_ops.zig");
 const ns_table = @import("table.zig");
 
 const Entry = entry_mod.Entry;
@@ -70,7 +71,32 @@ pub const Meta = Record(&.{
     .{ .name = "id", .T = Int(u32) },
     .{ .name = "created_at_ns", .T = Int(u64) },
     .{ .name = "created_index", .T = Int(u64) },
+    .{ .name = "creator", .T = schema.Enum(namespace_ops.Creator) },
+    .{ .name = "principal_id", .T = schema.Optional(Int(u64)) },
 });
+
+/// Who a namespace is made for. A client whose key can't be judged just now
+/// has no value here: it makes none until it can be.
+pub const Creator = union(namespace_ops.Creator) {
+    admin,
+    /// Its id, which is never given to another.
+    principal: u64,
+    unnamed,
+
+    pub fn principalId(c: Creator) ?u64 {
+        return if (c == .principal) c.principal else null;
+    }
+
+    /// Null for two fields that disagree.
+    pub fn of(kind: namespace_ops.Creator, principal_id: ?u64) ?Creator {
+        if ((kind == .principal) != (principal_id != null)) return null;
+        return switch (kind) {
+            .admin => .admin,
+            .principal => .{ .principal = principal_id.? },
+            .unnamed => .unnamed,
+        };
+    }
+};
 
 pub const Counts = Record(&.{
     .{ .name = "next_id", .T = Int(u32) },
@@ -83,7 +109,7 @@ pub const Counts = Record(&.{
 /// default keeps a row, so the index a namespace's quota is published
 /// under only rises: a shard's stale-bind check holds across it, and across
 /// a restart.
-pub const QuotaMode = @import("../protocol/namespace_ops.zig").QuotaMode;
+pub const QuotaMode = namespace_ops.QuotaMode;
 pub const Settings = Record(&.{
     .{ .name = "mode", .T = schema.Enum(QuotaMode) },
     .{ .name = "bytes", .T = Int(u64) },
@@ -106,11 +132,20 @@ pub fn quotaOwn(s: ?Settings.Value) bool {
     return if (s) |set| set.mode != .default else false;
 }
 
+/// How many namespaces a principal's writes made. Nothing deletes one, so it
+/// only rises: a delete must lower it in the same commit, for the record's
+/// `principal_id`.
+pub const Made = Record(&.{
+    .{ .name = "count", .T = Int(u32) },
+});
+
 pub const NameFam = view_mod.Family(4, "namespace.name", .shard, Stored(Meta));
 pub const CountsFam = view_mod.Family(5, "namespace.meta", .shard, Stored(Counts));
 /// Keyed by name, as `namespace.name` is: one only for a namespace an alter
 /// named. One with none takes `DEFAULT_HISTORY_QUOTA`.
 pub const SettingsFam = view_mod.Family(77, "namespace.settings", .shard, Stored(Settings));
+/// Keyed by the principal's id (`madeKey`), once it made one.
+pub const MadeFam = view_mod.Family(92, "namespace.made", .shard, Stored(Made));
 
 /// A namespace's run-history quota until an alter sets its own, over every
 /// shard. An input where it binds, not a logged value: changing it rebinds
@@ -144,6 +179,15 @@ fn countsKey(buf: *[1 + COUNTS_KEY.len]u8) []const u8 {
     return view_mod.key(buf, "", COUNTS_KEY) catch unreachable;
 }
 
+/// A principal's key in `namespace.made`: no namespace, then its id.
+pub fn madeKey(buf: *[MADE_KEY_LEN]u8, principal_id: u64) []const u8 {
+    var id: [8]u8 = undefined;
+    std.mem.writeInt(u64, &id, principal_id, .big);
+    return view_mod.key(buf, "", &id) catch unreachable;
+}
+
+pub const MADE_KEY_LEN = 1 + 8;
+
 // ─── Reads ─────────────────────────────────────────────────────────────────
 
 pub fn counts(read: ReadView) Counts.Value {
@@ -152,7 +196,13 @@ pub fn counts(read: ReadView) Counts.Value {
     return if (got) |s| s.v else INITIAL;
 }
 
-/// `name`'s record, or null; "default", which has no record, is not here.
+/// How many namespaces principal `id`'s writes made, whatever came of them.
+pub fn made(read: ReadView, id: u64) u32 {
+    var kb: [MADE_KEY_LEN]u8 = undefined;
+    const got = read.get(MadeFam, madeKey(&kb, id)) catch unreachable; // written by this machine alone
+    return if (got) |s| s.v.count else 0;
+}
+
 /// `name`'s settings, or null for one no alter named.
 pub fn settings(read: ReadView, name: []const u8) ?Settings.Value {
     if (name.len == 0 or name.len > MAX_NAME_LEN) return null;
@@ -186,6 +236,7 @@ pub const QuotaRefusal = struct {
     }
 };
 
+/// `name`'s record, or null; "default", which has no record, is not here.
 pub fn meta(read: ReadView, name: []const u8) ?Meta.Value {
     if (name.len == 0 or name.len > MAX_NAME_LEN) return null;
     var kb: [1 + MAX_NAME_LEN]u8 = undefined;
@@ -227,6 +278,10 @@ fn keys(e: *const Entry, out: *KeySet) error{OutOfMemory}!void {
     const c = namespace_entries.Create.decodeAll(e.payload, &diag) catch return;
     try out.add(NameFam.ID, "", c.name);
     try out.add(CountsFam.ID, "", COUNTS_KEY);
+    if (c.principal_id) |id| {
+        var kb: [MADE_KEY_LEN]u8 = undefined;
+        try out.add(MadeFam.ID, "", madeKey(&kb, id)[1..]);
+    }
 }
 
 /// A create a ready leader proposed is never refused (`proposeCreate`
@@ -242,6 +297,7 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     if (view.place) |p| if (p.group != 0) return error.Halt;
     var diag: schema.Diagnostic = .{};
     const c = namespace_entries.Create.decodeAll(e.payload, &diag) catch return error.Halt;
+    if (Creator.of(c.creator, c.principal_id) == null) return error.Halt;
     var kb: [1 + MAX_NAME_LEN]u8 = undefined;
     // An invalid name may be longer than a key's buffer: refused unread.
     if (nameRefusal(c.name) != null) return error.Halt;
@@ -251,8 +307,16 @@ fn apply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     const now: Counts.Value = if (try view.get(CountsFam, counts_key)) |s| s.v else INITIAL;
     const exists = try view.get(NameFam, name_key) != null;
     if (verdict(now, exists, c.name, c.id) != .created) return error.Halt;
-    try view.put(NameFam, name_key, .{ .v = .{ .id = c.id, .created_at_ns = e.header.timestamp_ns, .created_index = e.header.index } });
+    try view.put(NameFam, name_key, .{ .v = .{ .id = c.id, .created_at_ns = e.header.timestamp_ns, .created_index = e.header.index, .creator = c.creator, .principal_id = c.principal_id } });
     try view.put(CountsFam, counts_key, .{ .v = .{ .next_id = c.id + 1, .live = now.live + 1 } });
+    // Counted, never refused: how many a principal may make is the leader's
+    // to hold it to before it proposes, and a refusal here would halt.
+    if (c.principal_id) |id| {
+        var mkb: [MADE_KEY_LEN]u8 = undefined;
+        const mk = madeKey(&mkb, id);
+        const had: u32 = if (try view.get(MadeFam, mk)) |s| s.v.count else 0;
+        try view.put(MadeFam, mk, .{ .v = .{ .count = had + 1 } });
+    }
 }
 
 /// An alter of a namespace's settings, on shard 0: a well-formed entry is
@@ -276,7 +340,7 @@ fn applyAlter(view: *View, e: *const Entry, out: *Result) ApplyError!void {
 pub const machine: machine_mod.Machine = .{
     .name = "namespaces",
     .entry_types = &.{ .namespace_create, .namespace_alter },
-    .families = &.{ machine_mod.info(NameFam), machine_mod.info(CountsFam), machine_mod.info(SettingsFam) },
+    .families = &.{ machine_mod.info(NameFam), machine_mod.info(CountsFam), machine_mod.info(SettingsFam), machine_mod.info(MadeFam) },
     .keys = keys,
     .apply = apply,
 };
@@ -303,7 +367,7 @@ const Fixture = struct {
 
     fn create(f: *Fixture, index: u64, name: []const u8, id: u32) !void {
         var buf: [namespace_entries.Create.max_size + 64]u8 = undefined;
-        const bytes = namespace_entries.Create.encodeInto(&buf, .{ .name = name, .id = id }) catch unreachable;
+        const bytes = namespace_entries.Create.encodeInto(&buf, .{ .name = name, .id = id, .creator = .unnamed, .principal_id = null }) catch unreachable;
         const e = entry_mod.buildEntry(.namespace_create, 0, 1, index, index * 1000, bytes);
         var out = Result.start(&e);
         try machine_mod.applyEntry(&machine, &f.store, &f.scratch, &e, &out);
@@ -314,6 +378,56 @@ const Fixture = struct {
         return .{ .store = &f.store };
     }
 };
+
+test "namespaces machine: a create is counted to its principal and applies whatever the count is; one made for nobody is counted to none" {
+    var f = Fixture.init(0);
+    defer f.deinit();
+    const N = @import("handler.zig").NamespaceHandler.MAX_PER_PRINCIPAL + 8;
+    var buf: [namespace_entries.Create.max_size]u8 = undefined;
+    var nb: [16]u8 = undefined;
+    for (0..N) |i| {
+        const bytes = try namespace_entries.Create.encodeInto(&buf, .{ .name = try std.fmt.bufPrint(&nb, "ns{d}", .{i}), .id = ns_table.FIRST_ALLOCATED.int() + @as(u32, @intCast(i)), .creator = .principal, .principal_id = 7 });
+        const e = entry_mod.buildEntry(.namespace_create, 0, 1, i + 1, 1000, bytes);
+        var out = Result.start(&e);
+        try machine_mod.applyEntry(&machine, &f.store, &f.scratch, &e, &out);
+        try testing.expect(out.refused() == null);
+    }
+    try testing.expectEqual(N, made(f.read(), 7));
+    try f.create(N + 1, "open", ns_table.FIRST_ALLOCATED.int() + N);
+    try testing.expectEqual(N, made(f.read(), 7));
+    try testing.expectEqual(@as(u64, 1), f.store.family(MadeFam.ID).count);
+}
+
+test "namespaces machine: a create keeps who made it, and one whose two fields disagree halts and stores nothing" {
+    const Kind = namespace_ops.Creator;
+    const cases = [_]struct { Kind, ?u64, bool }{
+        .{ .admin, null, true },
+        .{ .unnamed, null, true },
+        .{ .principal, 9, true },
+        .{ .principal, null, false },
+        .{ .admin, 9, false },
+        .{ .unnamed, 9, false },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{t} {?d}\n", .{ c[0], c[1] });
+        var f = Fixture.init(0);
+        defer f.deinit();
+        var buf: [namespace_entries.Create.max_size]u8 = undefined;
+        const bytes = try namespace_entries.Create.encodeInto(&buf, .{ .name = "orders", .id = ns_table.FIRST_ALLOCATED.int(), .creator = c[0], .principal_id = c[1] });
+        const e = entry_mod.buildEntry(.namespace_create, 0, 1, 7, 7000, bytes);
+        var out = Result.start(&e);
+        const applied = machine_mod.applyEntry(&machine, &f.store, &f.scratch, &e, &out);
+        if (!c[2]) {
+            try testing.expectError(error.Halt, applied);
+            try testing.expect(meta(f.read(), "orders") == null);
+            continue;
+        }
+        try applied;
+        const m = meta(f.read(), "orders").?;
+        try testing.expectEqual(c[0], m.creator);
+        try testing.expectEqual(c[1], m.principal_id);
+    }
+}
 
 test "namespaces machine: a create stores its name, id, stamp and index, and moves the next id past it" {
     var f = Fixture.init(0);

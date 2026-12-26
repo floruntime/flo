@@ -308,7 +308,7 @@ pub const QueueHandler = struct {
     }
 
     pub fn register(dispatcher: *Dispatcher) void {
-        dispatcher.registerWithRoute(.queue_enqueue, dispatchEnqueue, preRouteByQueue);
+        dispatcher.registerWithRoute(.queue_enqueue, dispatchQueue, preRouteByQueue);
         dispatcher.registerWithRoute(.queue_dequeue, table_run.handler("queue.dequeue", QueueHandler, runDequeue), preRouteByQueue);
         dispatcher.registerWithRoute(.queue_complete, table_run.handler("queue.complete", QueueHandler, runComplete), preRouteByQueue);
         dispatcher.registerWithRoute(.queue_fail, table_run.handler("queue.fail", QueueHandler, runFail), preRouteByQueue);
@@ -366,17 +366,6 @@ pub const QueueHandler = struct {
 
     // ── Enqueue, stats, purge, list (their wire as before) ─────────────
 
-    /// Enqueue on its queue's leader, notifying nothing until it applies.
-    fn dispatchEnqueue(shard_ptr: *anyopaque, conn_ptr: *anyopaque, req: Request) void {
-        const shard: *Shard = @ptrCast(@alignCast(shard_ptr));
-        const conn: *Connection = @ptrCast(@alignCast(conn_ptr));
-        shard.namespace_handler.proposeImplicitCreate(req.namespace, shard);
-        const result = shard.queue_handler.handleCommand(req);
-        defer shard.queue_handler.freeResult(result);
-        if (result == .parked) return parkQueue(shard, conn, req, result.parked);
-        sendQueueResponse(shard, conn, req.header.request_id, result);
-    }
-
     fn dispatchQueue(shard_ptr: *anyopaque, conn_ptr: *anyopaque, req: Request) void {
         const shard: *Shard = @ptrCast(@alignCast(shard_ptr));
         const conn: *Connection = @ptrCast(@alignCast(conn_ptr));
@@ -387,11 +376,9 @@ pub const QueueHandler = struct {
     }
 
     /// Park a queue write on its entry, answered from what its applier
-    /// recorded. An enqueue counts against its namespace here, where it is
-    /// accepted.
+    /// recorded.
     fn parkQueue(shard: *Shard, conn: *Connection, req: Request, proposed: persistence_mod.ProposeResult) void {
         const op: OpCode = @fromBackingInt(@intCast(req.header.op_code));
-        if (op == .queue_enqueue) shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
         shard.park(conn, req, proposed, switch (op) {
             .queue_enqueue => answerEnqueue,
             .queue_purge => answerPurge,

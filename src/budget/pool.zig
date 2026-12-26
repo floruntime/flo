@@ -105,6 +105,8 @@ pub const CHARGED = [_]u16{
     89,
     // runs.total: their sum, one row
     90,
+    // namespace.made: how many namespaces each principal's writes made, on shard 0
+    92,
 };
 
 /// The families the pool is not charged for: the node's own state, and a

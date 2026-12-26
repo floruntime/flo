@@ -287,13 +287,7 @@ pub const TSHandler = struct {
         defer shard.ts_handler.freeResult(result);
         if (result == .parked) {
             const op: OpCode = @fromBackingInt(@intCast(req.header.op_code));
-            // A write counts against its namespace here, where it is accepted.
-            if (op == .ts_write) shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
             return shard.park(conn, req, result.parked, if (op == .ts_write) answerWrite else answerOk);
-        }
-        switch (result) {
-            .ts_write_ok => shard.namespace_handler.markNamespaceHasData(req.namespace, shard),
-            else => {},
         }
         sendTSResponse(shard, conn, req.header.request_id, result);
     }

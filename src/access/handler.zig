@@ -672,7 +672,7 @@ pub const AccessHandler = struct {
             while (try git.next()) |g| {
                 if (!(grants.add(.{ .role = g.value.v.role, .pattern = g.key[9..] }) catch return error.Internal)) return error.Internal;
             }
-            if (principals.count == limit or !(principals.add(.{ .id = id, .name = p.name, .enabled = p.enabled, .grants = grants.value(), .live_keys = p.live_keys }) catch return error.Internal)) {
+            if (principals.count == limit or !(principals.add(.{ .id = id, .name = p.name, .enabled = p.enabled, .grants = grants.value(), .live_keys = p.live_keys, .namespaces = @import("../namespace/machine.zig").made(read, id) }) catch return error.Internal)) {
                 principals_next = last;
                 break;
             }

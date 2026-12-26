@@ -31,6 +31,10 @@ pub const Quota = schema.Range(u64, 1, std.math.maxInt(u64) - 1);
 /// follows it if it changes), none, or a number of bytes.
 pub const QuotaMode = enum(u8) { default = 0, none = 1, bytes = 2 };
 
+/// What a namespace's first write or create came from, as judged there.
+/// `unnamed`: a client without a key, or whose key isn't accepted.
+pub const Creator = enum(u8) { admin = 0, principal = 1, unnamed = 2 };
+
 /// The most shards a node has.
 pub const MAX_SHARDS: u32 = @import("../config/server.zig").MAX_SHARDS;
 
@@ -104,6 +108,8 @@ pub const table = [_]ops.Op{
         .request = Record(&.{}),
         .response = Record(&.{
             .{ .name = "created_at_ms", .T = Int(i64), .doc = "When it was created, in ms since the epoch; 0 for default" },
+            .{ .name = "creator", .T = Optional(schema.Enum(Creator)), .doc = "Who created it: admin (the admin socket), principal (a client with a key) or unnamed (a client without a valid key); none for default" },
+            .{ .name = "principal_id", .T = Optional(Int(u64)), .doc = "The principal that created it, when creator is principal" },
             .{ .name = "history_quota", .T = Optional(Int(u64)), .doc = "Its run-history quota over every shard, bytes; none when off" },
             .{ .name = "history_quota_own", .T = schema.Bool, .doc = "Whether it set its own quota, not the default" },
             .{ .name = "shards", .T = ShardQuotas, .doc = "Each shard's part and usage" },

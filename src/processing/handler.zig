@@ -905,7 +905,12 @@ pub const ProcessingHandler = struct {
         // the id it just proposed before its table does), so the submit has
         // its namespace's id. A node of several shards waited for it at the
         // edge.
-        shard.namespace_handler.proposeImplicitCreate(req.namespace, shard);
+        switch (shard.namespace_handler.prepareWrite(shard, req.namespace, conn.askedBy())) {
+            .go => {},
+            .refused => |r| return shard.sendRefusal(conn, req.header.request_id, r.status, r.notRun()),
+            // The shard asked shard 0 for it before it ran the submit.
+            .ensure => return shard.sendRefusal(conn, req.header.request_id, .unavailable, proto.notRun("job not submitted: this node doesn't show its namespace yet; try again")),
+        }
         const ns_for_home = if (req.ns_id != .invalid) req.ns_id else shard.namespaceId(req.namespace);
         // The job's id carries its home's slot, so every later op on it
         // routes there, and the term, so no leader repeats another's. The
@@ -938,7 +943,6 @@ pub const ProcessingHandler = struct {
             shard.sendRefusal(conn, req.header.request_id, persistence_mod.failureStatus(err), persistence_mod.failureRefusal(err, "job not persisted"));
             return;
         };
-        shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
         shard.park(conn, req, proposed, answerSubmit);
     }
 

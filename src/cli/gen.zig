@@ -145,21 +145,26 @@ fn Run(comptime op: ops.Op) type {
             const key = if (op.cli.key) |k| ctx.getPositional(k.name) orelse "" else "";
             var body: op.request.Value = undefined;
             inline for (op.request.field_list) |f| @field(body, f.name) = try read(ctx, arena, op, f);
-
-            const on_admin = comptime onAdminSocket(op);
-            var path_buf: [if (on_admin) std.fs.max_path_bytes else 0]u8 = undefined;
-            var client = if (on_admin) try admin.openSocket(ctx, &path_buf) else try connect(ctx);
-            defer client.deinit();
-
-            var resp = client.call(op, if (on_admin) "" else cli_config.getNamespace(ctx), key, body) catch |err| return outcome.requestFailed(ctx, err);
-            defer resp.deinit();
-            try outcome.check(ctx, resp);
-            var diag: schema.Diagnostic = .{};
-            const answer = op.response.decodeAll(resp.data, &diag) catch return outcome.malformed(ctx, op.name ++ " answer");
-            try print(ctx, op, answer);
-            if (op.cli.absent) |name| if (!@field(answer, name)) return error.NotFound;
+            return send(ctx, op, key, body);
         }
     };
+}
+
+/// Sends `op`'s request and prints the answer: what a generated command does
+/// once it has read its arguments.
+pub fn send(ctx: *Context, comptime op: ops.Op, key: []const u8, body: op.request.Value) Error!void {
+    const on_admin = comptime onAdminSocket(op);
+    var path_buf: [if (on_admin) std.fs.max_path_bytes else 0]u8 = undefined;
+    var client = if (on_admin) try admin.openSocket(ctx, &path_buf) else try connect(ctx);
+    defer client.deinit();
+
+    var resp = client.call(op, if (on_admin) "" else cli_config.getNamespace(ctx), key, body) catch |err| return outcome.requestFailed(ctx, err);
+    defer resp.deinit();
+    try outcome.check(ctx, resp);
+    var diag: schema.Diagnostic = .{};
+    const answer = op.response.decodeAll(resp.data, &diag) catch return outcome.malformed(ctx, op.name ++ " answer");
+    try print(ctx, op, answer);
+    if (op.cli.absent) |name| if (!@field(answer, name)) return error.NotFound;
 }
 
 fn connect(ctx: *Context) Error!client_mod.Client {

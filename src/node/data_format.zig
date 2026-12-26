@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 97;
+pub const CURRENT: u32 = 99;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -397,6 +397,11 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // The data directory may hold `denied_keys`, keys this node refuses: an
     // earlier build would ignore the file and accept them.
     .{ .format = 97, .segment_version = 52, .entries = 0xa6ce79292319b200 },
+    // A namespace's create, and its record, say who made it.
+    .{ .format = 98, .segment_version = 53, .entries = 0x2ca02cb4ccd37f3d },
+    // A create is counted to the principal it was made for: a snapshot from
+    // before holds no counts.
+    .{ .format = 99, .segment_version = 53, .entries = 0x2ca02cb4ccd37f3d },
 };
 
 comptime {

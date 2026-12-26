@@ -356,7 +356,6 @@ pub const ActionsHandler = struct {
             else => {},
         };
         if (result == .parked) {
-            if (op == .action_register or op == .action_invoke) shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
             return shard.park(conn, req, result.parked, switch (op) {
                 .action_register => answerRegister,
                 .action_invoke => answerInvoke,

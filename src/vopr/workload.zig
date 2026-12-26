@@ -499,7 +499,7 @@ pub const Workload = struct {
     /// create, so the payload's hash is recorded then (`recordPayload`).
     fn createOf(buf: []u8, op_id: u64) Synthesized {
         var name_buf: [17]u8 = undefined;
-        const out = namespace_entries.Create.encodeInto(buf, .{ .name = createName(&name_buf, op_id), .id = 0 }) catch unreachable;
+        const out = namespace_entries.Create.encodeInto(buf, .{ .name = createName(&name_buf, op_id), .id = 0, .creator = .unnamed, .principal_id = null }) catch unreachable;
         return .{ .entry_type = .namespace_create, .payload = buf[0..out.len], .hash = std.hash.Wyhash.hash(0x5EED, out) };
     }
 

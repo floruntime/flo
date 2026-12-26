@@ -1,5 +1,5 @@
 {
-  "seed": 12,
+  "seed": 10,
   "node_count": 5,
   "log_capacity": 262144,
   "small_ring": false,
@@ -33,7 +33,21 @@
   "halt_op": 0,
   "repair_halt": false,
   "action_percent": 0,
+  "queue_percent": 0,
+  "group_percent": 0,
+  "processing_percent": 0,
+  "workflow_percent": 0,
+  "kv_reap_percent": 0,
+  "bulk_delete_percent": 0,
+  "quota_percent": 0,
+  "access_percent": 0,
+  "memory_share": 0,
+  "stream_config_percent": 0,
   "namespace_creates": true,
   "apply_lag_permille": 2,
-  "apply_lag_max_ms": 1024
+  "apply_lag_max_ms": 1024,
+  "pending_read_permille": 0,
+  "pending_read_max_ticks": 0,
+  "snapshot_permille": 0,
+  "txn_limits": [0, 0, 0, 0, 0, 0, 0, 0]
 }

@@ -1390,7 +1390,6 @@ pub const WorkflowHandler = struct {
         const shard: *Shard = @ptrCast(@alignCast(shard_ptr));
         const conn: *Connection = @ptrCast(@alignCast(conn_ptr));
         const proposed = shard.workflow_handler.handleCommand(shard, conn, req) orelse return;
-        shard.namespace_handler.markNamespaceHasData(req.namespace, shard);
         const op: OpCode = @fromBackingInt(@intCast(req.header.op_code));
         shard.park(conn, req, proposed, switch (op) {
             .workflow_create => answerCreate,
