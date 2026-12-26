@@ -109,16 +109,31 @@ pub fn keyRefusal(says: KeySays) ?Refused {
     return .{ .status = status, .refusal = .{ .reason = reason, .ran = .no, .message = message } };
 }
 
+/// `keyRefusal` for namespace `ns`, which a definition reads and the request
+/// itself doesn't name: it says which one.
+pub fn readRefusal(says: KeySays, ns: []const u8) ?Refused {
+    const S = struct {
+        threadlocal var buf: [READS_NAMESPACE.len + @import("../protocol/limits.zig").MAX_NAMESPACE_NAME]u8 = undefined;
+    };
+    var r = keyRefusal(says) orelse return null;
+    if (says == .no_namespace) r.refusal.message = std.fmt.bufPrint(&S.buf, READS_NAMESPACE, .{ns}) catch r.refusal.message;
+    return r;
+}
+
+const READS_NAMESPACE = "the definition reads namespace '{s}': not found, or this key has no role on it";
+
 const NO_KEY_MESSAGE = "this server needs an API key (CLI: flo auth login --key-file <file>; programs: set FLO_API_KEY)";
 const NO_KEY_LOOPBACK = " (local development? restart with flo server start --dev)";
 
 /// Whether op `op` from `origin` runs only for a key that lets it in. Not
 /// one that any client may run, one served on the admin socket alone or
 /// between shards alone, nor one no handler serves: those are answered the
-/// same with a key or without.
+/// same with a key or without. But a create that one shard asks another for
+/// is for a client's write, and is for good.
 pub fn needsKey(op: u16, origin: Origin) bool {
     const info = op_class.of(op) orelse return false;
-    return info.capability == null and !internalFromClient(op, origin);
+    if (internalFromClient(op, origin)) return false;
+    return info.capability == null or op == @backingInt(proto.OpCode.namespace_ensure);
 }
 
 /// Whether `principal` may run `req`, by its op's capability and by what

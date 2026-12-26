@@ -367,19 +367,51 @@ pub const JobDefinition = struct {
     // Cleanup
     // =========================================================================
 
+    /// Every namespace the job reads or writes: its own first, then each
+    /// source's, sink's and lookup's, repeats and all.
+    pub fn namespaces(self: *const JobDefinition) Namespaces {
+        return .{ .def = self };
+    }
+
+    pub const Namespaces = struct {
+        def: *const JobDefinition,
+        at: usize = 0,
+
+        pub fn next(it: *Namespaces) ?[]const u8 {
+            const def = it.def;
+            while (true) {
+                var i = it.at;
+                it.at += 1;
+                if (i == 0) return orDefault(def.namespace);
+                i -= 1;
+                if (i < def.sources.items.len) return orDefault(def.sources.items[i].namespace);
+                i -= def.sources.items.len;
+                if (i < def.sinks.items.len) return orDefault(def.sinks.items[i].namespace);
+                i -= def.sinks.items.len;
+                if (i >= def.operators.items.len) return null;
+                // A lookup's alone: a map's `namespace` is a field it makes.
+                const op = &def.operators.items[i];
+                if (!std.mem.eql(u8, op.type_name, "kv_lookup")) continue;
+                return orDefault(op.getConfig("namespace") orelse "");
+            }
+        }
+
+        /// What an empty name reads, wherever one is left: the parser
+        /// leaves none.
+        fn orDefault(ns: []const u8) []const u8 {
+            return if (ns.len > 0) ns else "default";
+        }
+    };
+
     /// The reason the first invalid namespace this job names (at the top,
-    /// on a source or sink, or in an operator's `namespace` setting) is
+    /// on a source or sink, or in a lookup's `namespace` setting) is
     /// refused, or null if all are valid. A job reads and writes without
     /// passing a client's request check, so its definition is checked
     /// whole, at submit.
     pub fn namespaceRefusal(self: *const JobDefinition) ?[]const u8 {
         const nameRefusal = @import("../namespace/handler.zig").nameRefusal;
-        if (self.namespace.len > 0) if (nameRefusal(self.namespace)) |why| return why;
-        for (self.sources.items) |src| if (src.namespace.len > 0) if (nameRefusal(src.namespace)) |why| return why;
-        for (self.sinks.items) |snk| if (snk.namespace.len > 0) if (nameRefusal(snk.namespace)) |why| return why;
-        for (self.operators.items) |*op| {
-            if (op.getConfig("namespace")) |ns| if (ns.len > 0) if (nameRefusal(ns)) |why| return why;
-        }
+        var named = self.namespaces();
+        while (named.next()) |ns| if (nameRefusal(ns)) |why| return why;
         // Refused here as the stream and queue handlers would refuse them,
         // so a job never runs against a name its writes can't use. A group
         // key separates stream from group with a NUL.

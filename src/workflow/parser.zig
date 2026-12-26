@@ -1515,3 +1515,32 @@ test "parser: a signal type is at most 256 bytes, counted in bytes" {
         try std.testing.expect(std.mem.startsWith(u8, diag.message(), "a signal type is at most 256 bytes, not " ++ bad[1]));
     }
 }
+
+test "parseWorkflow: only a trigger names another namespace; a step, what it runs and a plan can't" {
+    const testing = std.testing;
+    const run = "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1\",";
+    const start = "\"start\":{\"run\":\"@workflow/kid\",\"transitions\":{\"success\":\"flo.Completed\"}}}";
+    inline for (.{ .{ "", null }, .{ "\"trigger\":{\"stream\":\"s\"},", null }, .{ "\"trigger\":{\"stream\":\"s\",\"namespace\":\"\"},", null }, .{ "\"trigger\":{\"stream\":\"s\",\"namespace\":\"team-b\"},", "team-b" } }) |c| {
+        var def = try parseWorkflow(testing.allocator, run ++ c[0] ++ start, null);
+        defer def.deinit(testing.allocator);
+        try testing.expectEqualDeep(@as(?[]const u8, c[1]), def.otherNamespace());
+    }
+    const ns = "\"namespace\":\"team-b\",";
+    inline for (.{
+        run ++ ns ++ start,
+        run ++ "\"start\":{" ++ ns ++ "\"run\":\"@workflow/kid\",\"transitions\":{\"success\":\"flo.Completed\"}}}",
+        run ++ "\"start\":{" ++ ns ++ "\"run\":\"@actions/a\",\"transitions\":{\"success\":\"flo.Completed\"}}}",
+        run ++ "\"start\":{" ++ ns ++ "\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"flo.Completed\"}}}",
+        run ++ "\"steps\":{\"next\":{" ++ ns ++ "\"run\":\"@workflow/kid\",\"transitions\":{\"success\":\"flo.Completed\"}}}," ++ start,
+        run ++ "\"plans\":{\"p\":{\"executors\":[{" ++ ns ++ "\"name\":\"e\",\"run\":\"@actions/e\"}]}}," ++ start,
+    }) |text| {
+        var diag: Diagnostic = .{};
+        try testing.expectError(ParseError.UnknownKey, parseWorkflow(testing.allocator, text, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.message(), "\"namespace\"") != null);
+    }
+    // A key this parser learns to read a namespace from belongs in
+    // `otherNamespace` and above: now one place allows it and one reads it.
+    const all = @embedFile("parser.zig");
+    const src = all[0..std.mem.indexOf(u8, all, "\ntest \"").?];
+    try testing.expectEqual(2, std.mem.count(u8, src, "\"namespace\""));
+}
