@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const ClusterContext = stdx.testing.ClusterContext;
 const kv_ops = @import("src").protocol.kv_ops;
 const proto = @import("src").protocol.proto;
@@ -59,7 +60,7 @@ test "e2e/async-boot: a lone survivor serves no reads until a quorum is back, th
     var refused = try cluster.clis[0].?.run(&.{ "kv", "get", "k" });
     defer refused.deinit();
     try stdx.testing.assertFailed(refused);
-    try testing.expect(refused.contains("restarted and is catching up with its group's leader"));
+    try testing.expect(refused.contains("restarted and is catching up with its group's leader, and can't check keys until then"));
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("503 catching_up", ready(&cluster, 0, &buf) orelse "no answer");
 
@@ -79,7 +80,7 @@ test "e2e/async-boot: a lone survivor serves no reads until a quorum is back, th
 fn putMany(port: u16, count: usize, batch: usize) !void {
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, port, 1000);
     defer _ = std.c.close(fd);
-    const out = try testing.allocator.alloc(u8, batch * 128);
+    const out = try testing.allocator.alloc(u8, batch * (128 + keyed.LEN));
     defer testing.allocator.free(out);
     const in = try testing.allocator.alloc(u8, batch * 64 + 4096);
     defer testing.allocator.free(in);
@@ -94,7 +95,7 @@ fn putMany(port: u16, count: usize, batch: usize) !void {
             var key_buf: [24]u8 = undefined;
             const key = try std.fmt.bufPrint(&key_buf, "bulk-{d}", .{next + i});
             const req: proto.Request = .{ .header = proto.RequestHeader.init(.kv_put, next + i + 1), .namespace = "", .key = key, .value = body, .options = "" };
-            used += (try req.serialize(out[used..])).len;
+            used += (try keyed.frame(req, out[used..])).len;
         }
         var sent: usize = 0;
         while (sent < used) {
@@ -152,6 +153,11 @@ test "e2e/async-boot: after a whole-cluster restart a member refuses reads until
         // pause, so the election and the new leader's first appends
         // (commit 0, then its noop) happen while node 2 is read.
         try cluster.restartNode(2);
+        // Without a key, which a cluster doesn't ask for: the CLI sends a
+        // read again by itself while the node can't check its key, so one
+        // could outlast the whole window and show no refusal.
+        cluster.clis[2].?.keyless = true;
+        cluster.getServer(2).?.config.would_refuse = &.{"no_key"};
         try cluster.getServer(0).?.startWithTimeout(60_000);
         var refusals: usize = 0;
         var tries: usize = 0;

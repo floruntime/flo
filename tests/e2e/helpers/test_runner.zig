@@ -2,13 +2,16 @@
 //! a plain loop when run by hand), minus fuzzing, plus one thing it lacks:
 //! with `FLO_TEST_TIMES` set to a path, each test appends
 //! `<milliseconds>\t<test name>\n` there, and each test's name is in
-//! `FLO_E2E_TEST` while it runs (for the servers' kept logs). Shards are balanced on those times;
+//! `FLO_E2E_TEST` while it runs (for the servers' kept logs). It also makes
+//! the key a run's servers and clients share. Shards are balanced on those times;
 //! the build server measures them too but shows them only in its web UI.
 //! Keep the protocol in step with lib/compiler/test_runner.zig on a Zig bump.
 const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const src = @import("src");
+const key_text = src.access.key_text;
 
 pub const std_options: std.Options = .{
     .logFn = log,
@@ -23,6 +26,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     // The servers and commands the tests start inherit it: one that names no
     // data dir must not run on the data of whoever runs the tests.
     _ = setenv("HOME", "/nonexistent", 1);
+    giveKey();
     var listen = false;
     var it = init.args.iterate();
     _ = it.skip();
@@ -46,17 +50,18 @@ pub fn main(init: std.process.Init.Minimal) void {
 const Status = std.zig.Server.Message.TestResults.Status;
 
 fn runTest(init: std.process.Init.Minimal, test_fn: std.builtin.TestFn) struct { status: Status, leaks: usize } {
-    testing.environ = init.environ;
+    nameTest(test_fn.name);
+    const environ = environNow();
+    testing.environ = environ;
     testing.allocator_instance = .init(std.heap.page_allocator, .{
         .canary = 0xc3a701ba,
         .check_write_after_free = true,
     });
     testing.io_instance = .init(testing.allocator, .{
         .argv0 = .init(init.args),
-        .environ = init.environ,
+        .environ = environ,
     });
     log_err_count = 0;
-    nameTest(test_fn.name);
     const started = Io.Clock.awake.now(runner_io);
     const status: Status = if (test_fn.func()) |_| .pass else |err| switch (err) {
         error.SkipZigTest => .skip,
@@ -71,6 +76,37 @@ fn runTest(init: std.process.Init.Minimal, test_fn: std.builtin.TestFn) struct {
     return .{ .status = status, .leaks = testing.allocator_instance.deinit() };
 }
 
+/// One key for the whole run: each server makes it its first admin's, and
+/// the CLI presents it to them. One set already is kept; one that is no key
+/// would leave the suite testing servers that refuse it, or none.
+fn giveKey() void {
+    // It would go before the admin's.
+    _ = unsetenv("FLO_API_KEY");
+    if (std.c.getenv("FLO_ADMIN_KEY") == null) {
+        var text: [key_text.LEN:0]u8 = @splat(0);
+        key_text.generate(&text) catch @panic("no randomness for the run's key");
+        _ = setenv("FLO_ADMIN_KEY", &text, 1);
+    }
+    if (key_text.parse(std.mem.span(std.c.getenv("FLO_ADMIN_KEY").?)) == null) {
+        std.debug.print("FLO_ADMIN_KEY is set and isn't a key: unset it, or set one that `flo auth key generate` prints\n", .{});
+        std.process.exit(1);
+    }
+    src.cli_client.base.key_source = runKey;
+}
+
+/// The key for the CLI's own client, run in the test's process.
+fn runKey(_: @import("stdx").net.Address, out: *key_text.Held) src.cli_client.base.KeyError!void {
+    const text = std.mem.span(std.c.getenv("FLO_ADMIN_KEY") orelse return);
+    if (text.len == key_text.LEN) out.* = .{ .text = text[0..key_text.LEN].*, .set = true };
+}
+
+/// What the tests' children inherit. Not `init.environ`: that one was taken
+/// before this runner set anything, so they wouldn't have the key.
+fn environNow() std.process.Environ {
+    return .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+}
+
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 /// The test running, for the servers it starts to head their kept logs

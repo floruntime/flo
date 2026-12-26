@@ -93,7 +93,7 @@ class Server:
     def __init__(self, data=DATA, config=CONFIG):
         self.at = os.path.getsize(LOG) if os.path.exists(LOG) else 0
         with open(LOG, "ab") as log:
-            self.p = sp.Popen([FLO, "server", "start", "--port", "0", "--data-dir", data, "--config", config, "--shards", "1"], stdout=log, stderr=log)
+            self.p = sp.Popen([FLO, "server", "start", "--port", "0", "--data-dir", data, "--config", config, "--shards", "1", "--dev", "--no-dashboard"], stdout=log, stderr=log)
         Server.running.append(self)
         self.began = time.time()
         self.port = None

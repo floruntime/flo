@@ -15,6 +15,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 
 // =============================================================================
 // Helper Functions
@@ -1794,7 +1795,7 @@ test "e2e/ts: retention takes only --raw-ttl, and the server refuses a downsampl
     try b.addString(.ts_downsample, "1m:avg:30d");
     const req: proto.Request = .{ .header = header, .namespace = "default", .key = "cpu", .value = "", .options = b.getOptions() };
     var buf: [256]u8 = undefined;
-    const bytes = try req.serialize(&buf);
+    const bytes = try keyed.frame(req, &buf);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     _ = std.c.write(fd, bytes.ptr, bytes.len);

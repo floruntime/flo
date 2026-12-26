@@ -8,9 +8,11 @@ services:
       - seccomp=unconfined
     environment:
       # Says that only trusted hosts can reach the ports below; without it the
-      # server doesn't start. Clients aren't authenticated yet and nothing is
-      # encrypted: whoever reaches port 9000 can read and change everything.
+      # server doesn't start. Nothing is encrypted: whoever is on the way to
+      # port 9000 can read what is sent, clients' keys included.
       FLO_PLAINTEXT_CLIENTS: trusted-network
+      # The first admin's key, from your environment or .env (see README.md).
+      FLO_ADMIN_KEY: ${FLO_ADMIN_KEY:?make one with "flo auth key generate"}
     ports:
       # On this host only. To serve others, publish on a private address
       # ("10.0.1.5:9000:9000") that only trusted hosts can reach. A bare
@@ -20,7 +22,7 @@ services:
       # - "9500:9500" # Raft RPC (listen_port + 500, only for clustering)
     volumes:
       - flo-data:/data/flo
-      # Mount our local config (the dashboard stays on the container's loopback)
+      # Mount our local config
       - ./flo.toml:/etc/flo/flo.toml
     # Healthy means ready: every shard has replayed and serves. Services that
     # `depends_on: flo: condition: service_healthy` start after that. The

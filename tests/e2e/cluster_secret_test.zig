@@ -15,7 +15,8 @@ test "e2e/cluster: a joiner with the wrong secret never links, and both sides lo
     const seed_raft = try seed.getRaftEndpoint(allocator);
     defer allocator.free(seed_raft);
 
-    const stranger = try ServerProcess.initWithConfig(allocator, .{ .join_addresses = seed_raft, .shards = 1, .cluster_secret = "flo-secret-" ++ stdx.repeat("2", 64) });
+    // Never in the cluster, it never hears of the key.
+    const stranger = try ServerProcess.initWithConfig(allocator, .{ .join_addresses = seed_raft, .shards = 1, .cluster_secret = "flo-secret-" ++ stdx.repeat("2", 64), .would_refuse = &.{"not_visible"} });
     defer stranger.deinit();
     try stranger.start();
     errdefer {

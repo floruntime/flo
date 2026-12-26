@@ -7,6 +7,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const kv_ops = @import("src").protocol.kv_ops;
 
 /// Send one request over the client protocol and return its status and
@@ -16,7 +17,7 @@ fn rawCall(ctx: *stdx.testing.TestContext, op: anytype, namespace: []const u8, k
     const header = proto.RequestHeader.init(op, 7);
     const req: proto.Request = .{ .header = header, .namespace = namespace, .key = key, .value = value, .options = "" };
     var buf: [1024]u8 = undefined;
-    const bytes = try req.serialize(&buf);
+    const bytes = try keyed.frame(req, &buf);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     _ = std.c.write(fd, bytes.ptr, bytes.len);

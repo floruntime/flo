@@ -3,16 +3,15 @@
 #
 # Runs a 3-node cluster and performs integration tests to verify:
 # - Cluster formation and health
-# - KV operations with replication
-# - Stream operations with ordering
-# - Leader failover
+# - KV writes and reads through every node
+# - Metrics on every node
 #
 # Usage: ./scripts/test-cluster-e2e.sh
 #
 # Port layout (10-port gap avoids collisions with derived ports):
-#   Node 1: listen=4441, metrics=4442, dashboard=4443, peer=4941
-#   Node 2: listen=4451, metrics=4452, dashboard=4453, peer=4951
-#   Node 3: listen=4461, metrics=4462, dashboard=4463, peer=4961
+#   Node 1: listen=4441, metrics=4442, peer=4941
+#   Node 2: listen=4451, metrics=4452, peer=4951
+#   Node 3: listen=4461, metrics=4462, peer=4961
 
 set -e
 
@@ -47,11 +46,6 @@ TESTS_FAILED=0
 NODE1_PORT=4441
 NODE2_PORT=4451
 NODE3_PORT=4461
-
-# Derived dashboard ports (listen + 2)
-NODE1_DASH=4443
-NODE2_DASH=4453
-NODE3_DASH=4463
 
 # Derived metrics ports (listen + 1)
 NODE1_METRICS=4442
@@ -143,58 +137,22 @@ test_cluster_health() {
 
     local passed=true
 
-    for port in $NODE1_DASH $NODE2_DASH $NODE3_DASH; do
+    for port in $NODE1_METRICS $NODE2_METRICS $NODE3_METRICS; do
         local response
-        response=$(curl -s "http://localhost:$port/health" 2>/dev/null || echo "ERROR")
+        response=$(curl -s "http://localhost:$port/ready" 2>/dev/null || echo "ERROR")
 
-        if [[ "$response" == *"healthy"* ]]; then
-            log_info "Node dashboard on port $port is healthy"
+        if [[ "$response" == "ready" ]]; then
+            log_info "Node with metrics on port $port is ready"
         else
-            log_error "Node dashboard on port $port unhealthy: $response"
+            log_error "Node with metrics on port $port isn't ready: $response"
             passed=false
         fi
     done
 
     if $passed; then
-        pass_test "All nodes healthy"
+        pass_test "All nodes ready"
     else
-        fail_test "Not all nodes healthy"
-    fi
-}
-
-test_kv_write_read() {
-    log_test "KV Write/Read Operations"
-
-    # Write to node 1 via dashboard API
-    local ns="default"
-    local key="test-key-$(date +%s)"
-    local value="test-value-$(date +%s)"
-
-    log_info "Writing $ns/$key=$value to Node 1"
-    local write_result
-    write_result=$(curl -s -X PUT "http://localhost:$NODE1_DASH/api/v1/kv/$ns/$key" \
-        -H "Content-Type: text/plain" \
-        -d "$value" 2>/dev/null || echo "ERROR")
-
-    if [[ "$write_result" == *"ERROR"* ]] || [[ "$write_result" == *"error"* ]]; then
-        fail_test "KV write failed: $write_result"
-        return
-    fi
-
-    log_info "Write result: $write_result"
-
-    # Give time for replication
-    sleep 1
-
-    # Read from node 2 (test replication)
-    log_info "Reading $ns/$key from Node 2"
-    local read_result
-    read_result=$(curl -s "http://localhost:$NODE2_DASH/api/v1/kv/$ns/$key" 2>/dev/null || echo "ERROR")
-
-    if [[ "$read_result" == "$value" ]] || [[ "$read_result" == *"$value"* ]]; then
-        pass_test "KV write to node 1, read from node 2"
-    else
-        fail_test "KV read mismatch: expected '$value', got '$read_result'"
+        fail_test "Not all nodes ready"
     fi
 }
 
@@ -202,26 +160,23 @@ test_kv_from_all_nodes() {
     log_test "KV Operations From All Nodes"
 
     local all_passed=true
-    local ns="default"
 
-    for port in $NODE1_DASH $NODE2_DASH $NODE3_DASH; do
-        local key="key-from-$port-$(date +%s)"
-        local value="value-from-$port"
+    for port in $NODE1_PORT $NODE2_PORT $NODE3_PORT; do
+        local key value result
+        key="key-from-$port-$(date +%s)"
+        value="value-from-$port"
 
-        # Write
-        log_info "Writing $ns/$key from dashboard port $port"
-        curl -s -X PUT "http://localhost:$port/api/v1/kv/$ns/$key" \
-            -H "Content-Type: text/plain" \
-            -d "$value" > /dev/null 2>&1
+        log_info "Writing $key through port $port"
+        if ! "$FLO_BIN" kv set "$key" "$value" --port "$port" > /dev/null; then
+            log_error "Writing $key through port $port failed"
+            all_passed=false
+            continue
+        fi
 
-        sleep 0.5
-
-        # Read from all nodes
-        for read_port in $NODE1_DASH $NODE2_DASH $NODE3_DASH; do
-            local result
-            result=$(curl -s "http://localhost:$read_port/api/v1/kv/$ns/$key" 2>/dev/null || echo "NOT_FOUND")
-            if [[ "$result" != *"$value"* ]] && [[ "$result" != "$value" ]]; then
-                log_error "Key $key not found on dashboard port $read_port (got: $result)"
+        for read_port in $NODE1_PORT $NODE2_PORT $NODE3_PORT; do
+            result=$("$FLO_BIN" kv get "$key" -o raw --port "$read_port" 2>&1 || true)
+            if [[ "$result" != "$value" ]]; then
+                log_error "Reading $key through port $read_port gave: $result"
                 all_passed=false
             fi
         done
@@ -231,28 +186,6 @@ test_kv_from_all_nodes() {
         pass_test "KV operations from all nodes"
     else
         fail_test "KV operations failed on some nodes"
-    fi
-}
-
-test_websocket_connection() {
-    log_test "WebSocket Connection"
-
-    # Check if websocat is available
-    if command -v websocat &> /dev/null; then
-        log_info "Testing WebSocket with websocat..."
-        local result
-        result=$(echo '{"op":"PING"}' | timeout 3 websocat -n1 "ws://localhost:$NODE1_PORT/ws" 2>&1 || echo "TIMEOUT")
-
-        if [[ "$result" == *"PONG"* ]] || [[ "$result" != *"error"* && "$result" != *"TIMEOUT"* ]]; then
-            pass_test "WebSocket connection works"
-        else
-            log_warn "WebSocket test inconclusive: $result"
-            pass_test "WebSocket connection (skipped - no response)"
-        fi
-    else
-        log_warn "websocat not installed, skipping WebSocket test"
-        log_info "  Install with: brew install websocat"
-        pass_test "WebSocket connection (skipped)"
     fi
 }
 
@@ -274,45 +207,6 @@ test_metrics_endpoints() {
     done
 
     pass_test "Metrics endpoints checked"
-}
-
-test_dashboard_endpoints() {
-    log_test "Dashboard Endpoints"
-
-    local found=false
-
-    for port in $NODE1_DASH $NODE2_DASH $NODE3_DASH; do
-        local response
-        response=$(curl -s "http://localhost:$port/" 2>/dev/null | head -1 || echo "ERROR")
-
-        if [[ "$response" == *"<!DOCTYPE"* ]] || [[ "$response" == *"html"* ]]; then
-            log_info "Dashboard available on port $port"
-            found=true
-        fi
-    done
-
-    if $found; then
-        pass_test "Dashboard endpoints available"
-    else
-        log_warn "Dashboard not found (may be disabled or no web assets built)"
-        pass_test "Dashboard endpoints (skipped)"
-    fi
-}
-
-test_cluster_status() {
-    log_test "Cluster Status API"
-
-    # Check cluster status endpoint if available
-    local response
-    response=$(curl -s "http://localhost:$NODE1_DASH/api/v1/cluster/status" 2>/dev/null || echo "NOT_IMPLEMENTED")
-
-    if [[ "$response" == *"NOT_IMPLEMENTED"* ]] || [[ "$response" == *"404"* ]]; then
-        log_warn "Cluster status API not implemented yet"
-        pass_test "Cluster status (skipped - not implemented)"
-    else
-        log_info "Cluster status: $response"
-        pass_test "Cluster status API"
-    fi
 }
 
 # ============================================================================
@@ -340,12 +234,8 @@ main() {
 
     # Run tests
     test_cluster_health
-    test_kv_write_read
     test_kv_from_all_nodes
-    test_websocket_connection
     test_metrics_endpoints
-    test_dashboard_endpoints
-    test_cluster_status
 
     # Stop cluster
     stop_cluster

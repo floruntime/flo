@@ -1,5 +1,5 @@
 # Flo Cluster Node 1 — local e2e testing
-# Listen: 4441, Metrics: 4442, Dashboard: 4443, Peer port: 4941
+# Listen: 4441, Metrics: 4442, Peer port: 4941
 
 [server]
 port = 4441
@@ -18,13 +18,11 @@ level = "info"
 enabled = true
 # port = 0 → auto: 4441 + 1 = 4442
 
-[dashboard]
-enabled = true
-bind = "127.0.0.1"
-# port = 0 → auto: 4441 + 2 = 4443
-
 [cluster]
 # The first member: leads alone until the others join it.
 enabled = true
 node_id = 1
-secret = "local-cluster-test-secret"
+# For these local nodes alone: a real cluster makes its own (`flo server secret`).
+secret = "flo-secret-10ca110ca110ca110ca110ca110ca110ca110ca110ca110ca110ca110ca17e57"
+# A cluster asks no client for a key yet; these listen on loopback only.
+client_keys = "not-checked"

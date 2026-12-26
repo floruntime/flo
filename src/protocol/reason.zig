@@ -77,7 +77,8 @@ pub const Reason = enum(u16) {
     /// The worker is draining and takes no new work.
     worker_draining = 28,
     /// The shard halted at an entry every replica fails the same way; it
-    /// takes no writes until the entry is repaired.
+    /// takes no writes until the entry is repaired. Or no key can be checked
+    /// until shard 0 is repaired.
     shard_halted = 29,
     /// The op is served only on the node's admin socket.
     admin_only = 30,

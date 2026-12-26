@@ -26,6 +26,9 @@ test_check
 .DS_Store
 Thumbs.db
 
+# Keys the examples keep beside their compose file
+.env
+
 # IDE
 .vscode/
 .idea/

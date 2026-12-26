@@ -8,6 +8,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const src = @import("src");
 const proto = src.protocol.proto;
 const action_ops = src.protocol.action_ops;
@@ -38,7 +39,7 @@ fn readFrame(fd: std.c.fd_t, buf: []u8, wait_ms: u32) !?proto.Response {
 fn call(fd: std.c.fd_t, op: proto.OpCode, key: []const u8, value: []const u8, buf: []u8, wait_ms: u32) !proto.Response {
     const req: proto.Request = .{ .header = proto.RequestHeader.init(op, 1), .namespace = "", .key = key, .value = value, .options = "" };
     var frame_buf: [1024]u8 = undefined;
-    const frame = try req.serialize(&frame_buf);
+    const frame = try keyed.frame(req, &frame_buf);
     if (std.c.write(fd, frame.ptr, frame.len) != @as(isize, @intCast(frame.len))) return error.ShortWrite;
     return (try readFrame(fd, buf, wait_ms)) orelse error.NoAnswer;
 }
@@ -318,7 +319,7 @@ test "e2e/action/claims: on 4 shards, a worker whose shard isn't its action's is
     const body = try action_ops.op("action.await").request.encodeInto(&body_buf, .{ .actions = try action_ops.actionNames(&names, &.{action}), .block_ms = 10_000, .request_key = null });
     const req: proto.Request = .{ .header = proto.RequestHeader.init(.action_await, 7), .namespace = "", .key = worker, .value = body, .options = "" };
     var frame_buf: [1024]u8 = undefined;
-    const frame = try req.serialize(&frame_buf);
+    const frame = try keyed.frame(req, &frame_buf);
     if (std.c.write(fd, frame.ptr, frame.len) != @as(isize, @intCast(frame.len))) return error.ShortWrite;
     try testing.expectEqual(@as(?proto.Response, null), try readFrame(fd, &buf, 300));
     const asked_at = stdx.time.milliTimestamp();

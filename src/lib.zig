@@ -62,6 +62,7 @@ pub const access = struct {
     pub const machine = @import("access/machine.zig");
     pub const table = @import("access/table.zig");
     pub const hub = @import("access/hub.zig");
+    pub const key_text = @import("access/key_text.zig");
 };
 
 pub const contract = struct {

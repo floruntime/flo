@@ -6,9 +6,9 @@
 # Config files: tests/cluster/e2e/configs/node{1,2,3}.toml
 #
 # Port layout (10-port gap avoids collisions with derived ports):
-#   Node 1: listen=4441, metrics=4442, dashboard=4443, peer=4941
-#   Node 2: listen=4451, metrics=4452, dashboard=4453, peer=4951
-#   Node 3: listen=4461, metrics=4462, dashboard=4463, peer=4961
+#   Node 1: listen=4441, metrics=4442, peer=4941
+#   Node 2: listen=4451, metrics=4452, peer=4951
+#   Node 3: listen=4461, metrics=4462, peer=4961
 
 set -e
 
@@ -45,7 +45,7 @@ sleep 1
 rm -rf "$DATA_DIR"/{node1,node2,node3}
 mkdir -p "$DATA_DIR"/{node1,node2,node3}
 
-# Start Node 1 (listen=4441, dashboard=4443)
+# Start Node 1 (listen=4441)
 echo "Starting Node 1..."
 "$FLO_BIN" server start \
   --config "$CONFIG_DIR/node1.toml" \
@@ -55,7 +55,7 @@ echo "Node 1 PID: $NODE1_PID"
 
 sleep 2
 
-# Start Node 2 (listen=4451, dashboard=4453)
+# Start Node 2 (listen=4451)
 echo "Starting Node 2..."
 "$FLO_BIN" server start \
   --config "$CONFIG_DIR/node2.toml" \
@@ -65,7 +65,7 @@ echo "Node 2 PID: $NODE2_PID"
 
 sleep 2
 
-# Start Node 3 (listen=4461, dashboard=4463)
+# Start Node 3 (listen=4461)
 echo "Starting Node 3..."
 "$FLO_BIN" server start \
   --config "$CONFIG_DIR/node3.toml" \
@@ -78,9 +78,9 @@ sleep 3
 echo ""
 echo "✅ Cluster started!"
 echo ""
-echo "Node 1: listen=4441  dashboard=http://localhost:4443  PID=$NODE1_PID"
-echo "Node 2: listen=4451  dashboard=http://localhost:4453  PID=$NODE2_PID"
-echo "Node 3: listen=4461  dashboard=http://localhost:4463  PID=$NODE3_PID"
+echo "Node 1: listen=4441  metrics=http://localhost:4442  PID=$NODE1_PID"
+echo "Node 2: listen=4451  metrics=http://localhost:4452  PID=$NODE2_PID"
+echo "Node 3: listen=4461  metrics=http://localhost:4462  PID=$NODE3_PID"
 echo ""
 echo "Logs:"
 echo "  tail -f $LOG_DIR/node1.log"
@@ -94,12 +94,12 @@ echo ""
 echo "Waiting for the joins (5s)..."
 sleep 5
 
-# Test basic connectivity (health endpoint is on dashboard port: listen + 2)
+# Test basic connectivity (health endpoint is on the metrics port: listen + 1)
 echo ""
 echo "🧪 Testing cluster connectivity..."
 echo ""
 
-for port in 4443 4453 4463; do
+for port in 4442 4452 4462; do
     echo -n "Health check on :$port... "
     curl -sf "http://localhost:$port/health" && echo "✓" || echo "❌ unreachable"
 done

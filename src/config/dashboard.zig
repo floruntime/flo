@@ -2,21 +2,20 @@
 //!
 //! Configuration types for the web dashboard.
 //!
-//! Security: the dashboard authenticates no one yet. It binds to localhost by
-//! default and checks Origin, Host and content type on what it accepts; keep
-//! it on a private interface.
+//! Security: the dashboard authenticates no one yet. It runs only with
+//! `--dev`, on loopback, and checks Origin, Host and content type on what it
+//! accepts.
 
 /// Dashboard configuration
 pub const DashboardConfig = struct {
     /// Whether the embedded web dashboard runs. It authenticates no one
-    /// yet, so unset means off unless the server starts with `--dev`; an
-    /// operator who sets `true` has chosen it.
+    /// yet, so only with `--dev`: unset means on there and off elsewhere, and
+    /// `true` without it stops the start.
     enabled: ?bool = null,
     /// Port for dashboard HTTP server (0 = derive from listen_port + 2)
     port: u16 = 0,
     /// Bind address: an IPv4 address or "localhost" (IPv6 isn't accepted).
-    /// Loopback by default; off loopback it needs `[server]
-    /// plaintext_clients = "trusted-network"`.
+    /// On loopback, as everything a `--dev` server listens on.
     bind: []const u8 = "127.0.0.1",
     /// Other origins whose pages may call the API, exactly as a browser
     /// names them (`https://ops.example.com:8443`), comma-separated. Empty:

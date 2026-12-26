@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const proto = @import("src").protocol.proto;
 const reason = proto;
 
@@ -25,7 +26,7 @@ const Conn = struct {
     fn send(self: *Conn, id: u64, op: proto.OpCode, key: []const u8, value: []const u8) !void {
         const req: proto.Request = .{ .header = proto.RequestHeader.init(op, id), .namespace = self.ns, .key = key, .value = value, .options = "" };
         var frame_buf: [2048]u8 = undefined;
-        const frame = try req.serialize(&frame_buf);
+        const frame = try keyed.frame(req, &frame_buf);
         var off: usize = 0;
         while (off < frame.len) {
             const n = std.c.write(self.fd, frame.ptr + off, frame.len - off);

@@ -20,6 +20,8 @@ const commander = @import("commander/mod.zig");
 const base = @import("client/base.zig");
 const proto = @import("../protocol/proto.zig");
 const client_key = @import("client_key.zig");
+const cli_config = @import("config.zig");
+const names = @import("../protocol/names.zig");
 
 const Context = commander.Context;
 const Error = commander.Error;
@@ -93,19 +95,30 @@ pub fn refused(ctx: *Context, resp: base.Response) Error {
 /// A refusal with `status`, its reason and the server's `message`, after a
 /// prefix saying what was refused (e.g. "line 4: "), and its outcome. The
 /// codes go last, as `[status/reason]`, or `[status]` when the server gave
-/// no reason.
+/// no reason; after them the namespace, when that is what was refused: a key
+/// may have a role on another than the one the command fell back to.
 pub fn refusal(ctx: *Context, status: proto.StatusCode, reason: proto.Reason, message: []const u8, comptime prefix: []const u8, args: anytype) Error {
     const bug = if (status == .internal_error and reason != .committed_not_applied and reason != .answer_lost) "server error (a bug): " else "";
     if (reason == .unclassified) {
-        ctx.printErr("Error: " ++ prefix ++ "{s}{s} [{s}]\n", args ++ .{ bug, message, statusName(status) });
+        ctx.printErr("Error: " ++ prefix ++ "{s}{s} [{s}]", args ++ .{ bug, message, statusName(status) });
     } else {
-        ctx.printErr("Error: " ++ prefix ++ "{s}{s} [{s}/{s}]\n", args ++ .{ bug, message, statusName(status), @tagName(reason) });
+        ctx.printErr("Error: " ++ prefix ++ "{s}{s} [{s}/{s}]", args ++ .{ bug, message, statusName(status), @tagName(reason) });
     }
+    if ((status == .no_namespace or reason == .role_too_low) and !namesItself(ctx.command) and !std.mem.startsWith(u8, message, names.DEFINITION_READS)) ctx.printErr(" on namespace \"{f}\"", .{names.escaped(cli_config.getNamespace(ctx))});
+    ctx.printErr("\n", .{});
     // A halted shard refuses every write until an operator repairs it:
     // retrying never helps.
     if (status == .unavailable and reason == .shard_halted) return error.Refused;
     if (reason == .no_key or reason == .bad_key) return error.KeyRefused;
     return ofStatus(status);
+}
+
+/// Whether `command` is about the namespace its argument names, not the one
+/// it would act in.
+fn namesItself(command: *const commander.Command) bool {
+    var c: ?*const commander.Command = command;
+    while (c) |at| : (c = at.parent) if (std.mem.eql(u8, at.name, "namespace")) return true;
+    return false;
 }
 
 /// Connecting to `endpoint` failed.
@@ -421,6 +434,46 @@ test "outcome: each status has its exit code" {
     try std.testing.expectEqual(@as(u8, 5), exitCode(error.Transport));
     try std.testing.expectEqual(@as(u8, 5), exitCode(error.OutOfMemory));
     try std.testing.expectEqual(@as(u8, 78), exitCode(unusable(&q.ctx, "wrong format", .{})));
+}
+
+test "outcome: a refusal for the namespace ends with its name, escaped, unless the command is about the one it names" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { family: []const u8, status: proto.StatusCode, reason: proto.Reason, message: []const u8 = "no", want: []const u8 }{
+        .{ .family = "kv", .status = .no_namespace, .reason = .not_found, .want = "Error: no [no_namespace/not_found] on namespace \"a\\x1bb\"\n" },
+        .{ .family = "kv", .status = .forbidden, .reason = .role_too_low, .want = "Error: no [forbidden/role_too_low] on namespace \"a\\x1bb\"\n" },
+        .{ .family = "kv", .status = .unauthorized, .reason = .no_key, .want = "Error: no [unauthorized/no_key]\n" },
+        .{ .family = "namespace", .status = .no_namespace, .reason = .not_found, .want = "Error: no [no_namespace/not_found]\n" },
+        // It names the one refused, which isn't the command's.
+        .{ .family = "workflow", .status = .no_namespace, .reason = .not_found, .message = names.DEFINITION_READS ++ "b'", .want = "Error: " ++ names.DEFINITION_READS ++ "b' [no_namespace/not_found]\n" },
+    };
+    for (cases) |c| {
+        var fds: [2]std.posix.fd_t = undefined;
+        if (std.c.pipe(&fds) != 0) return error.NoPipe;
+        defer _ = std.c.close(fds[0]);
+        const root = try commander.newBuilder(allocator).name("flo")
+            .stringFlag("namespace", 'n', "default", "")
+            .subcommand(commander.newBuilder(allocator).name(c.family).subcommand(commander.newBuilder(allocator).name("get")))
+            .build();
+        defer root.deinit();
+        const leaf = root.commands.items[0].commands.items[0];
+        var ctx: Context = .{ .command = leaf, .args = &.{}, .allocator = allocator, .stdout_file = fds[1], .stderr_file = fds[1] };
+        const libc = struct {
+            extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+            extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        };
+        if (libc.setenv("FLO_NAMESPACE", "a\x1bb", 1) != 0) return error.NoEnv;
+        defer _ = libc.unsetenv("FLO_NAMESPACE");
+        refusal(&ctx, c.status, c.reason, c.message, "", .{}) catch {};
+        _ = std.c.close(fds[1]);
+        var buf: [256]u8 = undefined;
+        var n: usize = 0;
+        while (true) {
+            const got = std.c.read(fds[0], buf[n..].ptr, buf.len - n);
+            if (got <= 0) break;
+            n += @intCast(got);
+        }
+        try std.testing.expectEqualStrings(c.want, buf[0..n]);
+    }
 }
 
 test "outcome: an answer from another op table is refused unread, exit 5" {

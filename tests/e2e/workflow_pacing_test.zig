@@ -8,6 +8,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const router = @import("src").node.router;
 
 const SHARDS = 12;
@@ -396,7 +397,7 @@ fn rawCreate(ctx: *stdx.testing.TestContext, name: []const u8, def: []const u8, 
     const header = proto.RequestHeader.init(proto.OpCode.workflow_create, 7);
     const req: proto.Request = .{ .header = header, .namespace = "", .key = name, .value = def, .options = "" };
     var buf: [4096]u8 = undefined;
-    const bytes = try req.serialize(&buf);
+    const bytes = try keyed.frame(req, &buf);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     _ = std.c.write(fd, bytes.ptr, bytes.len);

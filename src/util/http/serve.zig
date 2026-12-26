@@ -608,6 +608,19 @@ test "serve: a pass accepts no more than its share of those waiting" {
     }
 }
 
+test "serve: an accepted connection keeps its caller's address, which says who gives one up" {
+    const l = try listenLocal();
+    defer _ = std.c.close(l.fd);
+    try stdx.net.sysFcntlSetNonblocking(l.fd);
+    const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, l.port, 1000);
+    defer _ = std.c.close(fd);
+    var conns: [MAX_CONNECTIONS]Conn = @splat(.{});
+    defer for (&conns) |*c| if (c.fd >= 0) close(testing.allocator, c);
+    try testing.expect(acceptSome(testing.allocator, l.fd, &conns));
+    try testing.expect(conns[0].fd >= 0);
+    try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, std.mem.asBytes(&conns[0].addr));
+}
+
 test "serve: one address connecting without pause doesn't keep another from its answer" {
     // Only Linux takes 127.0.0.2 as a second address of this machine.
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;

@@ -10,8 +10,7 @@ pub const MetricsConfig = struct {
     port: u16 = 0,
     /// Bind address for the metrics server.
     ///
-    /// Defaults to loopback: /metrics and /status are unauthenticated, so
-    /// other hosts scrape them only where an operator binds another address
-    /// and sets `[server] plaintext_clients = "trusted-network"`.
+    /// Defaults to loopback: other hosts scrape them only where an operator
+    /// binds another address and sets `[server] plaintext_clients = "trusted-network"`.
     bind: []const u8 = "127.0.0.1",
 };

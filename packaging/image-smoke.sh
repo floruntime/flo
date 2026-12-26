@@ -22,9 +22,15 @@ docker rm -f -v "$name" >/dev/null
 
 echo "== the image doesn't declare it itself"
 docker image inspect -f '{{json .Config.Env}}' "$image" | grep -q FLO_PLAINTEXT_CLIENTS && fail "the image sets FLO_PLAINTEXT_CLIENTS"
+docker image inspect -f '{{json .Config.Env}}' "$image" | grep -q FLO_CLUSTER_CLIENT_KEYS && fail "the image sets FLO_CLUSTER_CLIENT_KEYS"
 
-echo "== with it, the image is healthy and serves its published ports"
+echo "== with it, the image is healthy, serves its published ports, and asks clients for a key"
+FLO_ADMIN_KEY=$(docker run --rm "$image" auth key generate)
+export FLO_ADMIN_KEY
+FLO_API_KEY=$FLO_ADMIN_KEY
+export FLO_API_KEY
 docker run -d --name "$name" --security-opt seccomp=unconfined -e FLO_PLAINTEXT_CLIENTS=trusted-network \
+    -e FLO_ADMIN_KEY \
     -p 127.0.0.1::9000 -p 127.0.0.1::9001 "$image" >/dev/null
 for _ in $(seq 1 60); do
     [ "$(docker inspect -f '{{.State.Health.Status}}' "$name")" = healthy ] && break
@@ -33,11 +39,14 @@ done
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$name")" = healthy ] || fail "it isn't healthy"
 metrics=$(docker port "$name" 9001/tcp | head -1)
 curl -sf "http://$metrics/ready" >/dev/null || fail "/ready doesn't answer on the published metrics port"
-curl -sf "http://$metrics/status" | grep -qF '"clients":"unencrypted"' || fail "/status doesn't say clients are unencrypted"
+curl -s "http://$metrics/status" | grep -q '"clients"' && fail "/status was served without a key"
+curl -sf -H "Authorization: Bearer $FLO_API_KEY" "http://$metrics/status" | grep -qF '"clients":"unencrypted"' || fail "/status doesn't say clients are unencrypted"
 # From a second container, through the published address's network path.
 ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name")
-docker run --rm "$image" kv set smoke works -e "$ip:9000" >/dev/null
-got=$(docker run --rm "$image" kv get smoke -e "$ip:9000" -o raw)
+if said=$(docker run --rm "$image" kv set smoke works -e "$ip:9000" 2>&1); then fail "it served a client without a key"; fi
+echo "$said" | grep -qF 'needs an API key' || fail "a client without a key was told: $said"
+docker run --rm -e FLO_API_KEY -e FLO_PLAINTEXT_CLIENTS=trusted-network "$image" kv set smoke works -e "$ip:9000" >/dev/null
+got=$(docker run --rm -e FLO_API_KEY -e FLO_PLAINTEXT_CLIENTS=trusted-network "$image" kv get smoke -e "$ip:9000" -o raw)
 [ "$got" = works ] || fail "read back '$got' from another container, not 'works'"
-docker logs "$name" 2>&1 | grep -qF 'the client port on 0.0.0.0 authenticates no one yet' || fail "the start didn't say what the port exposes"
+docker logs "$name" 2>&1 | grep -qF 'the client port on 0.0.0.0 encrypts nothing' || fail "the start didn't say what the port exposes"
 echo "OK"

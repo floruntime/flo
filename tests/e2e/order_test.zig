@@ -8,6 +8,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const proto = @import("src").protocol.proto;
 const kv_ops = @import("src").protocol.kv_ops;
 const node = @import("src").node;
@@ -88,7 +89,7 @@ fn add(out: []u8, op: proto.OpCode, id: u64, key: []const u8) !usize {
     var body: [96]u8 = undefined;
     const value = if (op == .kv_put) try kv_ops.plainSetBody(&body, key) else try kv_ops.plainGetBody(&body);
     const req: proto.Request = .{ .header = proto.RequestHeader.init(op, id), .namespace = proto.DEFAULT_NAMESPACE, .key = key, .value = value, .options = "" };
-    return (try req.serialize(out)).len;
+    return (try keyed.frame(req, out)).len;
 }
 
 const Client = struct {

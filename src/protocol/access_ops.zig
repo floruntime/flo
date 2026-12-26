@@ -46,7 +46,7 @@ pub const KeyInfo = Record(&.{
     .{ .name = "revoked", .T = schema.Bool, .doc = "Whether it is revoked" },
 });
 
-/// Why a node that asks for keys would refuse a request.
+/// Why a node that asks for keys refuses a request.
 pub const WouldDeny = enum(u8) {
     no_key = 1,
     unknown_key,
@@ -92,7 +92,7 @@ pub const MAX_WOULD_DENY: u32 = 1024;
 
 pub const WouldDenyInfo = Record(&.{
     .{ .name = "address", .T = Int(u32), .doc = "The client's IPv4 address, its first number the highest byte; 0 when it isn't known. Behind a proxy or NAT, that one's" },
-    .{ .name = "why", .T = schema.Enum(WouldDeny), .doc = "Why its requests would be refused" },
+    .{ .name = "why", .T = schema.Enum(WouldDeny), .doc = "Why its requests are refused, or would be" },
     .{ .name = "key_id", .T = Int(u64), .doc = "The id of the key it sent, which may be made up; 0 for none" },
     .{ .name = "count", .T = Int(u64), .doc = "Its requests so counted since the node started" },
     .{ .name = "ago_ms", .T = Int(u64), .doc = "How long ago the last was" },
@@ -261,7 +261,7 @@ pub const table = [_]ops.Op{
             .{ .name = "other", .T = Int(u64), .doc = "Requests counted with no row here: the node keeps the latest clients only" },
         }),
         .cli = .{ .expose = .hand, .key = null, .render = .table, .examples = &.{"flo auth would-deny"} },
-        .doc = "List the clients whose requests a node that asks for keys would refuse, and why. Nothing is refused for it yet. Counted since the node started. On the admin socket only.",
+        .doc = "List the clients whose requests a node that asks for keys refuses, and why. A node with --dev or in a cluster asks for none, and lists those it would refuse. Counted since the node started. On the admin socket only.",
     },
     .{
         .name = "auth.deny_key",

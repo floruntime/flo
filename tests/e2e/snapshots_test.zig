@@ -320,8 +320,20 @@ test "e2e/snapshots: killed and started again, a server comes up from its snapsh
     const command = blk: {
         const asking = try stdx.testing.CliRunner.init(testing.allocator, refusing.flo_binary, try std.fmt.bufPrint(&ep, "127.0.0.1:{d}", .{refusing.port}));
         defer asking.deinit();
-        var res = try asking.run(&.{ "kv", "get", "later" });
+        // A client is told where to look, and not the command: its key can't
+        // be checked. The admin socket gives it.
+        {
+            var told = try asking.run(&.{ "kv", "get", "later" });
+            defer told.deinit();
+            errdefer std.debug.print("{s}\n", .{told.stderr});
+            try stdx.testing.assertFailed(told);
+            try testing.expect(told.contains("shard 0 is offline on this node: the server's log says how to repair it"));
+            try testing.expect(std.mem.indexOfScalar(u8, told.stderr, '`') == null);
+        }
+        try asking.setNodeConfig(refusing.adminConfig().?);
+        var res = try asking.run(&.{ "namespace", "list" });
         defer res.deinit();
+        errdefer std.debug.print("{s}{s}\n", .{ res.stdout, res.stderr });
         // The path is the operator's: only the server's own log has it.
         try testing.expect(!res.contains(server.data_dir));
         const from_tick = std.mem.indexOfScalar(u8, res.stderr, '`') orelse return error.NoCommand;

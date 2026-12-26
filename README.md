@@ -72,18 +72,28 @@ CPU (any x86-64 since about 2009) or ARMv8 with the CRC extension.
 flo server start
 ```
 
-Flo starts on port `9000` (client API) and `9001` (metrics), for this host only:
-clients aren't authenticated yet and nothing is encrypted. To serve other hosts,
-see [Configuration](#configuration). The dashboard (`9002`) authenticates no one
-either, so it is off unless you ask for it: `flo server start --dev` runs one
-node on loopback with the dashboard on, or set `enabled = true` under
-`[dashboard]`.
+Flo starts on port `9000` (client API) and `9001` (metrics), for this host only.
+Clients need a key: the first start leaves the first admin's in `admin.key` in
+the data directory. Log the CLI in with it, then delete the file:
+
+```bash
+flo auth login --key-file ~/.flo/data/admin.key
+rm ~/.flo/data/admin.key
+```
+
+`flo auth` makes a key for each program, for the namespaces it needs. Programs
+take theirs from `FLO_API_KEY`.
+
+For development, `flo server start --dev` asks for no key and runs the web
+dashboard on port `9002`, on this host only. The dashboard has no login yet, so
+it runs only there.
 
 ### Docker
 
 ```bash
+export FLO_ADMIN_KEY=$(docker run --rm ghcr.io/floruntime/flo:latest auth key generate)
 docker run --security-opt seccomp=unconfined \
-  -e FLO_PLAINTEXT_CLIENTS=trusted-network \
+  -e FLO_ADMIN_KEY -e FLO_PLAINTEXT_CLIENTS=trusted-network \
   -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 ghcr.io/floruntime/flo:latest
 ```
 
@@ -96,8 +106,8 @@ and says so. To serve other hosts on purpose, publish on a private address that
 only trusted hosts can reach (`-p 10.0.1.5:9000:9000`); a bare `-p 9000:9000`
 opens every address of the host, often past its firewall.
 
-The image keeps the dashboard on the container's loopback: it authenticates
-no one yet.
+`FLO_ADMIN_KEY` is the first admin's key. Clients send it, or one made with
+`flo auth`, as `FLO_API_KEY`.
 
 Or with Docker Compose:
 
@@ -106,6 +116,7 @@ services:
   flo:
     image: ghcr.io/floruntime/flo:latest
     environment:
+      FLO_ADMIN_KEY: ${FLO_ADMIN_KEY:?}        # the first admin's key
       FLO_PLAINTEXT_CLIENTS: trusted-network   # only trusted hosts reach the ports
     security_opt:
       - seccomp=unconfined   # Docker's default profile blocks io_uring
@@ -132,6 +143,9 @@ docker compose up -d
 > running as root.
 
 ### Try It Out (CLI)
+
+With a server in Docker, give the CLI its key first:
+`export FLO_API_KEY=$FLO_ADMIN_KEY`.
 
 ```bash
 # Key-Value
@@ -448,18 +462,18 @@ level = "info"        # debug, info, warn, error
 
 [metrics]
 enabled = true
-
-[dashboard]
-enabled = true        # off unless set, or the server starts with --dev
-# bind = "127.0.0.1"   # loopback by default: the dashboard authenticates no one yet.
-                       # Off loopback it needs plaintext_clients too.
-# hosts = "flo.example.internal, 10.0.1.5"   # names/addresses you browse to it by (besides localhost)
 ```
 
-Clients aren't authenticated yet and nothing is encrypted: whoever reaches the
-client port can read and change every namespace. So the client port, metrics and
-the dashboard listen beyond this host only with `plaintext_clients =
-"trusted-network"`. Set it only on a network where you trust every host.
+Nothing is encrypted: whoever is on the way to the client port can read what is
+sent, clients' keys included. So the client port and metrics listen beyond this
+host only with `plaintext_clients = "trusted-network"`. Set it only on a network
+where you trust every host.
+
+A cluster doesn't ask clients for a key yet; one that is sent still has to be
+good. A member starts only when you say you know, with
+`client_keys = "not-checked"` under `[cluster]` or
+`FLO_CLUSTER_CLIENT_KEYS=not-checked`: whoever reaches its client port can read
+and change every namespace.
 
 The server takes its settings from `flo.toml` and its flags. A few can come
 from the environment instead, such as `FLO_CLUSTER_SECRET`, the cluster's shared

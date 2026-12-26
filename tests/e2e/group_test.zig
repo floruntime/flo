@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const ClusterContext = stdx.testing.ClusterContext;
 
 /// The deliveries a `-o json` group read printed, comma-joined, in order.
@@ -623,7 +624,7 @@ fn emptySteal(ctx: *stdx.testing.TestContext, group: []const u8) !struct { statu
     const body = try src.protocol.stream_ops.op("stream.group.steal").request.encodeInto(&body_buf, .{ .group = group, .consumer = "c", .min_idle_ms = 1, .lease_ms = null, .records = .{ .bytes = "", .count = 0 } });
     const req: proto.Request = .{ .header = proto.RequestHeader.init(.stream_group_steal, 7), .namespace = "", .key = "s", .value = body, .options = "" };
     var frame: [512]u8 = undefined;
-    const sent = try req.serialize(&frame);
+    const sent = try keyed.frame(req, &frame);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     if (std.c.write(fd, sent.ptr, sent.len) != @as(isize, @intCast(sent.len))) return error.ShortWrite;

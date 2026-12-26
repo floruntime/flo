@@ -173,6 +173,7 @@ pub const TestContext = struct {
         self.cli = try CliRunner.init(allocator, self.server.flo_binary, self.endpoint);
         self.cli.before_run_ctx = self.server;
         self.cli.before_run = serverAliveThunk;
+        self.cli.keyless = config.server.own_key;
         errdefer self.cli.deinit();
         if (self.server.adminConfig()) |c| try self.cli.setNodeConfig(c);
 
@@ -181,38 +182,8 @@ pub const TestContext = struct {
         return self;
     }
 
-    /// With `FLO_E2E_WOULD_DENY` set to a file, add to it what this server
-    /// would refuse if it asked for keys, one `<test>\t<row>` a line. A run
-    /// with `FLO_ADMIN_KEY` set, which each server makes its first admin's
-    /// and the CLI then presents, should leave only the rows of tests that
-    /// write their own requests. Shards that judged one request differently
-    /// and transactions used by another client are noted from its log.
-    fn noteWouldDeny(self: *Self) void {
-        const path = std.c.getenv("FLO_E2E_WOULD_DENY") orelse return;
-        const test_name = std.c.getenv("FLO_E2E_TEST") orelse "?";
-        const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
-        if (fd < 0) return;
-        defer _ = std.c.close(fd);
-        var buf: [2048]u8 = undefined;
-        for ([_][]const u8{ "by the same key table", "a transaction begun by another client" }) |said| {
-            const n = self.server.logsCount(said) catch return noteLine(fd, &buf, test_name, "its log can't be read");
-            if (n > 0) noteLine(fd, &buf, test_name, said);
-        }
-        var r = self.cli.run(&.{ "auth", "would-deny", "-o", "raw" }) catch return noteLine(fd, &buf, test_name, "not asked: the server is gone");
-        defer r.deinit();
-        if (r.exit_code != 0) return noteLine(fd, &buf, test_name, r.stderr);
-        var lines = std.mem.tokenizeScalar(u8, r.stdout, '\n');
-        while (lines.next()) |line| noteLine(fd, &buf, test_name, line);
-    }
-
-    fn noteLine(fd: std.c.fd_t, buf: []u8, test_name: [*:0]const u8, line: []const u8) void {
-        const text = std.fmt.bufPrint(buf, "{s}\t{s}\n", .{ test_name, std.mem.trimEnd(u8, line, "\n") }) catch return;
-        _ = std.c.write(fd, text.ptr, text.len);
-    }
-
     /// Clean up all resources
     pub fn deinit(self: *Self) void {
-        self.noteWouldDeny();
         self.arena.deinit();
         self.cli.deinit();
         self.allocator.free(self.endpoint);
@@ -353,7 +324,6 @@ pub const TestContext = struct {
 
     /// Restart the server (useful for crash recovery tests)
     pub fn restartServer(self: *Self) !void {
-        self.noteWouldDeny();
         self.server.stop();
         try self.server.start();
 
@@ -366,6 +336,7 @@ pub const TestContext = struct {
         self.cli = try CliRunner.init(self.allocator, self.server.flo_binary, self.endpoint);
         self.cli.before_run_ctx = self.server;
         self.cli.before_run = serverAliveThunk;
+        self.cli.keyless = self.server.config.own_key;
         if (self.server.adminConfig()) |c| try self.cli.setNodeConfig(c);
     }
 };

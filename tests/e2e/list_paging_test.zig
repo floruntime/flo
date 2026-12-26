@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const kv_ops = @import("src").protocol.kv_ops;
 const namespace_ops = @import("src").protocol.namespace_ops;
 const proto = @import("src").protocol.proto;
@@ -103,7 +104,7 @@ fn call(fd: std.c.fd_t, op: proto.OpCode, key: []const u8, value: []const u8, ou
     const h = proto.RequestHeader.init(op, 1);
     const req: proto.Request = .{ .header = h, .namespace = "default", .key = key, .value = value, .options = "" };
     var frame_buf: [1024]u8 = undefined;
-    const frame = try req.serialize(&frame_buf);
+    const frame = try keyed.frame(req, &frame_buf);
 
     if (std.c.write(fd, frame.ptr, frame.len) != @as(isize, @intCast(frame.len))) return error.ShortWrite;
     // Wait on the socket rather than a fixed sleep: the big-shard test makes

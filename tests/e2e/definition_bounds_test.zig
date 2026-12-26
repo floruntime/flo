@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const writeDottedToTempYaml = stdx.testing.writeDottedToTempYaml;
 const cleanupTempFile = stdx.testing.cleanupTempFile;
 
@@ -39,7 +40,7 @@ fn createRaw(ctx: *stdx.testing.TestContext, name: []const u8, json: []const u8)
     const req: proto.Request = .{ .header = header, .namespace = "default", .key = name, .value = json, .options = "" };
     const buf = try testing.allocator.alloc(u8, json.len + 1024);
     defer testing.allocator.free(buf);
-    const bytes = try req.serialize(buf);
+    const bytes = try keyed.frame(req, buf);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     if (std.c.write(fd, bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.ShortWrite;

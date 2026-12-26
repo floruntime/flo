@@ -10,6 +10,8 @@
 //!   var result = try client.kv.get(&c, "mykey");
 //!   var result = try client.queue.enqueue(&c, "myqueue", "payload");
 
+pub const base = @import("base.zig");
+
 // Re-export base types
 pub const Client = @import("base.zig").Client;
 pub const Response = @import("base.zig").Response;

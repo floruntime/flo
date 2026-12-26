@@ -34,11 +34,11 @@ variable "ssh_cidr" {
 
 variable "clients_cidr" {
   type        = string
-  description = "CIDR whose hosts may use Flo (ports 9000 and 9001), such as your VPC's. Clients aren't authenticated yet and nothing is encrypted, so name only a network you trust"
+  description = "CIDR whose hosts may use Flo (ports 9000 and 9001), such as your VPC's. Nothing is encrypted, clients' keys included, so name only a network you trust"
 
   validation {
     condition     = try(tonumber(split("/", var.clients_cidr)[1]) >= 8, false)
-    error_message = "Name the network your clients are in as an IPv4 CIDR, no wider than a /8. Clients aren't authenticated yet, so a wider one would open Flo to much of the internet."
+    error_message = "Name the network your clients are in as an IPv4 CIDR, no wider than a /8. Nothing is encrypted, so a wider one would send clients' keys across much of the internet."
   }
 }
 

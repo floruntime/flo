@@ -290,6 +290,67 @@ test "op class: the hand-coded ops' node, server and origin sets are exactly the
     }
 }
 
+test "op class: the ops a key that may only read runs are exactly these" {
+    // Classed as a read by mistake, an op would change data for a key that
+    // may only read: check that a new one changes nothing before it goes here.
+    const expect = [_][]const u8{
+        "action_history",
+        "action_info",
+        "action_list",
+        "action_list_runs",
+        "action_status",
+        "kv_exists",
+        "kv_get",
+        "kv_history",
+        "kv_json_get",
+        "kv_mget",
+        "kv_scan",
+        "processing_list",
+        "processing_status",
+        "queue_dlq_list",
+        "queue_list",
+        "queue_peek",
+        "queue_stats",
+        "stream_group_dlq_list",
+        "stream_group_info",
+        "stream_group_list",
+        "stream_group_members",
+        "stream_group_pending",
+        "stream_info",
+        "stream_list",
+        "stream_read",
+        "system_history_quota",
+        "system_holds_run",
+        "system_runs_page",
+        "system_walk_page",
+        "ts_floql",
+        "ts_info",
+        "ts_list",
+        "ts_query",
+        "ts_read",
+        "worker_info",
+        "worker_list",
+        "workflow_get_definition",
+        "workflow_history",
+        "workflow_list_definitions",
+        "workflow_list_runs",
+        "workflow_status",
+    };
+    var n: usize = 0;
+    for (0..proto.MAX_OPCODES) |c| {
+        const info = of(@intCast(c)) orelse continue;
+        if (info.capability != null) continue;
+        const name = std.enums.tagName(proto.OpCode, @fromBackingInt(@as(u16, @intCast(c)))).?;
+        const listed = for (expect) |e| {
+            if (std.mem.eql(u8, e, name)) break true;
+        } else false;
+        errdefer std.debug.print("op {s}: {t}\n", .{ name, info.class });
+        try std.testing.expectEqual(listed, info.class == .read);
+        n += @intFromBool(listed);
+    }
+    try std.testing.expectEqual(expect.len, n);
+}
+
 test "op class: the ops with no capability, open to a namespace's tenant, are exactly these" {
     const expect = [_][]const u8{
         "system_walk_page",

@@ -20,6 +20,11 @@ pub fn controlRefusal(comptime what: []const u8) []const u8 {
     return "bad request: " ++ what ++ " must not contain control characters (bytes 0x00-0x1f or 0x7f)";
 }
 
+/// How the server begins its refusal of a namespace that a definition reads
+/// and its request doesn't name; the name follows, then a quote. The CLI adds
+/// the command's own namespace to others for one, and not to this.
+pub const DEFINITION_READS = "the definition reads namespace '";
+
 /// `bytes` as a log line shows a client's bytes: control characters, a
 /// backslash and bytes that aren't UTF-8 as `\xNN` (a backslash `\\`),
 /// valid UTF-8 as itself. So a line can't be broken or forged by what a

@@ -67,6 +67,40 @@ pub const Refused = struct {
     refusal: proto.Refusal,
 };
 
+/// What keeps a node from judging keys: every shard goes by shard 0's table.
+pub const KeysWait = enum {
+    /// It just started, or a key was just taken away.
+    moment,
+    /// Shard 0 waits for its group's leader.
+    catching_up,
+    /// Shard 0 is offline, halted, or out of its group: until an operator
+    /// repairs or restarts it.
+    offline,
+    halted,
+    diverged,
+
+    /// Told to a client whose key is not judged, so never what is wrong with
+    /// the data, nor the command that repairs it: those are in the log.
+    fn message(w: KeysWait) []const u8 {
+        return switch (w) {
+            .moment => "unavailable: the server can't check keys just now, as it just started or one was just taken away; this request was not run — retry",
+            .catching_up => "unavailable: this node restarted and is catching up with its group's leader, and can't check keys until then; this request was not run — retry",
+            .offline => "unavailable: the server can't check keys, as shard 0 is offline on this node: the server's log says how to repair it; this request was not run",
+            .halted => "unavailable: the server can't check keys, as shard 0 has halted on this node: the server's log says why; this request was not run",
+            .diverged => "unavailable: the server can't check keys, as shard 0 has stopped taking part in its group on this node: the server's log says why; use another node; this request was not run",
+        };
+    }
+
+    /// Clients send a request again by themselves for `keys_behind`, and not
+    /// for a shard that waits for its operator.
+    fn reason(w: KeysWait) proto.Reason {
+        return switch (w) {
+            .moment, .catching_up => .keys_behind,
+            .offline, .halted, .diverged => .shard_halted,
+        };
+    }
+};
+
 /// What a shard makes of a request's key, for that request.
 pub const KeySays = union(enum) {
     /// Its key lets it in, or it needs none.
@@ -84,7 +118,7 @@ pub const KeySays = union(enum) {
     /// One does, at too low a role.
     role_too_low,
     /// This shard can't judge keys just now. The key may be good.
-    behind,
+    behind: KeysWait,
     /// This node doesn't know the key, but another of its cluster may have
     /// just made it.
     not_visible,
@@ -103,7 +137,7 @@ pub fn keyRefusal(says: KeySays) ?Refused {
         // Never whether the namespace exists: the key may not know that.
         .no_namespace => .{ .no_namespace, .not_found, "namespace not found, or this key has no role on it" },
         .role_too_low => .{ .forbidden, .role_too_low, "this key's role on the namespace is too low for this op: ask an admin for a higher one" },
-        .behind => .{ .unavailable, .keys_behind, "unavailable: the server can't check keys just now, as it just started or one was just taken away; this request was not run — retry" },
+        .behind => |why| .{ .unavailable, why.reason(), why.message() },
         .not_visible => .{ .unavailable, .key_not_visible, "unavailable: this node doesn't know the key; one made a moment ago through another node can take a moment to be seen here — retry, and check the key if that goes on" },
     };
     return .{ .status = status, .refusal = .{ .reason = reason, .ran = .no, .message = message } };
@@ -120,7 +154,7 @@ pub fn readRefusal(says: KeySays, ns: []const u8) ?Refused {
     return r;
 }
 
-const READS_NAMESPACE = "the definition reads namespace '{s}': not found, or this key has no role on it";
+const READS_NAMESPACE = @import("../protocol/names.zig").DEFINITION_READS ++ "{s}': not found, or this key has no role on it";
 
 const NO_KEY_MESSAGE = "this server needs an API key (CLI: flo auth login --key-file <file>; programs: set FLO_API_KEY)";
 const NO_KEY_LOOPBACK = " (local development? restart with flo server start --dev)";
@@ -425,7 +459,8 @@ test "run: a namespace's op runs only for a key that lets it in; any other op is
         .{ .{ .bad_key = std.math.maxInt(u64) }, .unauthorized, .bad_key },
         .{ .no_namespace, .no_namespace, .not_found },
         .{ .role_too_low, .forbidden, .role_too_low },
-        .{ .behind, .unavailable, .keys_behind },
+        .{ .{ .behind = .moment }, .unavailable, .keys_behind },
+        .{ .{ .behind = .offline }, .unavailable, .shard_halted },
         .{ .not_visible, .unavailable, .key_not_visible },
     };
     for (0..proto.MAX_OPCODES) |c| inline for (.{ Origin.client, Origin.shard, Origin.held, Origin.peer }) |o| {

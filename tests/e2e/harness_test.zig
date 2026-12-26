@@ -6,6 +6,8 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
+const proto = @import("src").protocol.proto;
 
 test "harness: a new server process is stopped and has a data dir" {
     var server = try stdx.testing.ServerProcess.init(testing.allocator);
@@ -110,6 +112,14 @@ test "harness: only an exit the harness caused is normal" {
 
 test "harness: what a test starts has no home directory" {
     var child = stdx.process.Child.init(&.{ "/bin/sh", "-c", "test \"$HOME\" = /nonexistent" }, testing.allocator);
+    try child.spawn();
+    try testing.expectEqual(@as(u8, 0), (try child.wait()).Exited);
+}
+
+test "harness: what a test starts has the run's key" {
+    const key = stdx.io.getenv("FLO_ADMIN_KEY").?;
+    var len_buf: [8]u8 = undefined;
+    var child = stdx.process.Child.init(&.{ "/bin/sh", "-c", "test ${#FLO_ADMIN_KEY} = $0", try std.fmt.bufPrint(&len_buf, "{d}", .{key.len}) }, testing.allocator);
     try child.spawn();
     try testing.expectEqual(@as(u8, 0), (try child.wait()).Exited);
 }
@@ -225,4 +235,27 @@ test "harness: a test process that dies without cleanup takes its servers with i
     if (fields.next()) |data_dir| try stdx.fs.deleteTree(data_dir);
     try testing.expectEqual(@as(usize, 2), n);
     try testing.expectEqual(@as(usize, 0), left);
+}
+
+test "harness: a request without the run's key is found when its server is asked, and one with it isn't" {
+    const ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .would_refuse = &.{"no_key"} } });
+    defer ctx.deinit();
+    try ctx.exec(&.{ "kv", "set", "k", "v" });
+    for ([_]bool{ true, false }) |with_key| {
+        const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
+        defer _ = std.c.close(fd);
+        const req: proto.Request = .{ .header = proto.RequestHeader.init(.queue_list, 7), .namespace = "", .key = "", .value = "", .options = "" };
+        var buf: [256]u8 = undefined;
+        const sent = if (with_key) try keyed.frame(req, &buf) else try req.serialize(&buf);
+        try testing.expectEqual(@as(isize, @intCast(sent.len)), std.c.write(fd, sent.ptr, sent.len));
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        try testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 10_000));
+        var answer: [1]u8 = undefined;
+        try testing.expectEqual(@as(isize, 1), std.c.read(fd, &answer, 1));
+        const rows = try ctx.server.wouldRefuse();
+        defer testing.allocator.free(rows);
+        errdefer std.debug.print("{s}\n", .{rows});
+        try testing.expectEqual(@as(usize, if (with_key) 0 else 1), std.mem.count(u8, rows, "\n"));
+        if (!with_key) try testing.expect(std.mem.startsWith(u8, rows, "127.0.0.1\tno_key\t0\t1\t"));
+    }
 }

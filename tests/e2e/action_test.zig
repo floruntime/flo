@@ -34,6 +34,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 
 // =============================================================================
 // Action Registration
@@ -1314,7 +1315,7 @@ test "e2e/action: each await on one connection gets its own task and nothing els
         const h = proto.RequestHeader.init(.action_await, 100 + i);
         const req: proto.Request = .{ .header = h, .namespace = "", .key = "worker-1", .value = await_value, .options = "" };
         var frame_buf: [256]u8 = undefined;
-        const frame = try req.serialize(&frame_buf);
+        const frame = try keyed.frame(req, &frame_buf);
         if (std.c.write(fd, frame.ptr, frame.len) != @as(isize, @intCast(frame.len))) return error.ShortWrite;
 
         const r = (try readFrame(fd, &buf, 3000)) orelse return error.NoAnswer;
@@ -1339,7 +1340,7 @@ fn rawCall(fd: std.c.fd_t, op: proto.OpCode, key: []const u8, value: []const u8,
     const h = proto.RequestHeader.init(op, 1);
     const req: proto.Request = .{ .header = h, .namespace = "", .key = key, .value = value, .options = "" };
     var frame_buf: [512]u8 = undefined;
-    const frame = try req.serialize(&frame_buf);
+    const frame = try keyed.frame(req, &frame_buf);
     if (std.c.write(fd, frame.ptr, frame.len) != @as(isize, @intCast(frame.len))) return error.ShortWrite;
     return (try readFrame(fd, buf, 5000)) orelse error.NoAnswer;
 }

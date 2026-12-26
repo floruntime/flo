@@ -82,11 +82,15 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\  make one with `flo server secret`, then set it in [cluster] secret,
                     \\  [cluster] secret_file (mode 600) or FLO_CLUSTER_SECRET.
                     \\  A cluster replicates one shard: leave --shards at its default, or set 1.
+                    \\  A cluster asks no client for a key yet. A member starts only when you say
+                    \\  you know: client_keys = "not-checked" under [cluster], or
+                    \\  FLO_CLUSTER_CLIENT_KEYS=not-checked.
                     \\
                     \\Development:
                     \\  --dev runs one node with every listener on 127.0.0.1 and the web
-                    \\  dashboard on. The dashboard authenticates no one yet, so it is off
-                    \\  otherwise unless [dashboard] enabled = true.
+                    \\  dashboard on, and asks no client for a key. The dashboard has no login
+                    \\  yet, so it runs only here. Other hosts can't reach it; anyone who uses
+                    \\  this machine can.
                     \\
                     \\Note: Shard count defines data topology and cannot be changed after
                     \\      initial data is written without running a rebalance operation.
@@ -117,7 +121,7 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                 .uintFlag("node-id", 0, 0, "Node ID (0=auto-generate from hostname:port)")
                 .uintFlag("raft-port", 0, 0, "Peer port, with --cluster or --join (default: listen_port + 500)")
                 .uintFlag("metrics-port", 0, 0, "Metrics HTTP port (default: listen_port + 1)")
-                .uintFlag("dashboard-port", 0, 0, "Dashboard HTTP port (default: listen_port + 2)")
+                .uintFlag("dashboard-port", 0, 0, "Dashboard HTTP port, with --dev (default: listen_port + 2)")
                 .boolFlag("no-metrics", 0, "Disable metrics server")
                 .boolFlag("no-dashboard", 0, "Disable web dashboard")
                 .boolFlag("dev", 0, "Development: one node on loopback, with the web dashboard on")
@@ -257,6 +261,13 @@ pub fn createServerCommand(allocator: Allocator) !*commander.Command {
                     \\`flo auth list` before clients can reach the node, and take them away
                     \\again. Do it before making a key or principal: a new one may get the
                     \\id of one that was dropped.
+                    \\
+                    \\A key can be kept out through the cut: a node whose shard 0 started
+                    \\damaged accepts no key, and `flo server deny-key` works on it. Deny
+                    \\the key there, stop the node, then cut: the denial has a file of its
+                    \\own. For a disabled principal, deny each of its keys. A withdrawn or
+                    \\lowered grant can't be denied: deny the key, or take the grant away
+                    \\again before clients can reach the node.
                     \\
                     \\Without --truncate-after it names the highest entry it can keep, or
                     \\says what to do about the entry the shard went offline applying.
@@ -511,9 +522,10 @@ fn resolveSecret(ctx: *commander.Context, config: *server_config.ServerConfig) c
     if (env_secret) |s| config.cluster.secret = try config.dupeString(s);
 }
 
-const CLIENT_PORT_OPEN = "the client port on {s} can be reached from other hosts. Clients aren't authenticated yet and nothing is encrypted: whoever reaches it can read and change every namespace, and whoever is on the way can read what is sent";
-const METRICS_OPEN = "the metrics listener on {s} can be reached from other hosts, and whoever reaches it can read /metrics and /status";
-const DASHBOARD_OPEN = "the dashboard on {s} can be reached from other hosts and authenticates no one: whoever reaches it can read and change every namespace";
+const CLIENT_PORT_OPEN = "the client port on {s} can be reached from other hosts, and nothing on it is encrypted: whoever is on the way can read what is sent, clients' keys included";
+const CLUSTER_PORT_OPEN = "the client port on {s} can be reached from other hosts. A cluster asks no client for a key and nothing is encrypted: whoever reaches it can read and change every namespace";
+const METRICS_OPEN = "the metrics listener on {s} can be reached from other hosts, and nothing on it is encrypted: whoever is on the way can read /metrics, /status and the keys sent for them";
+const CLUSTER_METRICS_OPEN = "the metrics listener on {s} can be reached from other hosts. A cluster asks no one for a key: whoever reaches it can read /metrics and /status";
 const DECLARED = " (plaintext_clients = \"trusted-network\" declares only trusted hosts can)";
 
 /// Refuses a bind the listener would refuse, before anything starts, and
@@ -650,8 +662,8 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
         }
     }
 
-    // The dashboard authenticates no one yet: off unless asked for, by
-    // [dashboard] enabled or by --dev, which keeps the node to itself.
+    // With --dev clients are asked for no key and the dashboard is on, so it
+    // keeps the node to itself.
     if (ctx.getBool("dev")) {
         if (config.cluster.enabled or config.cluster.seeds.len > 0) return outcome.usage(ctx, "--dev runs one node on loopback, not a cluster member; drop --dev, or drop --cluster, --join and [cluster]", .{});
         if (!listen.isLoopback(config.bind)) {
@@ -662,7 +674,7 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
         config.dev = true;
     }
     if (dashboard_port_override != null and !(config.dashboard.enabled orelse config.dev)) {
-        if (config.dashboard.enabled == null) return outcome.usage(ctx, "--dashboard-port names a port for the dashboard, which is off: turn it on with [dashboard] enabled = true, or start with --dev", .{});
+        if (config.dashboard.enabled == null) return outcome.usage(ctx, "--dashboard-port names a port for the dashboard, which runs only with --dev", .{});
         return outcome.usage(ctx, "--dashboard-port names a port for the dashboard that [dashboard] enabled = false turns off; give one or the other", .{});
     }
 
@@ -670,12 +682,21 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
         if (!server_config.isTrustedNetwork(v)) return outcome.usage(ctx, "FLO_PLAINTEXT_CLIENTS is \"{s}\"; the one value is \"trusted-network\", saying only trusted hosts can reach this node", .{v});
         config.trusted_network = true;
     };
+    const dashboard_on = config.dashboard.enabled orelse config.dev;
+    if (dashboard_on and !config.dev) return outcome.usage(ctx, "[dashboard] enabled = true: the dashboard has no login yet, so it runs only with --dev, on loopback. Remove the setting, or start with --dev", .{});
+    const clustered = config.cluster.enabled or config.cluster.seeds.len > 0;
+    if (@import("stdx").io.getenv("FLO_CLUSTER_CLIENT_KEYS")) |v| if (v.len > 0) {
+        if (!std.mem.eql(u8, v, cluster_config.KEYS_NOT_CHECKED)) return outcome.usage(ctx, "FLO_CLUSTER_CLIENT_KEYS is \"{s}\"; the one value is \"" ++ cluster_config.KEYS_NOT_CHECKED ++ "\", saying you know that a cluster asks no client for a key", .{v});
+        config.cluster.client_keys_unchecked = true;
+    };
+    if (config.cluster.client_keys_unchecked and !clustered) return outcome.usage(ctx, "[cluster] client_keys (or FLO_CLUSTER_CLIENT_KEYS) is set, but this node isn't in a cluster: alone it asks every client for a key. Remove the setting, or add --cluster or --join", .{});
+    if (clustered and !config.cluster.client_keys_unchecked) return outcome.usage(ctx, "a cluster asks no client for a key yet: whoever reaches the client port can read and change every namespace. If that is all right, say so: client_keys = \"" ++ cluster_config.KEYS_NOT_CHECKED ++ "\" under [cluster], or FLO_CLUSTER_CLIENT_KEYS=" ++ cluster_config.KEYS_NOT_CHECKED ++ " in the environment", .{});
     // Nothing off loopback without the operator's word that only trusted
     // hosts are there: each listener serves whoever reaches it.
-    const dashboard_on = config.dashboard.enabled orelse config.dev;
-    try checkBind(ctx, &config, "[server]", config.bind, CLIENT_PORT_OPEN);
-    if (config.metrics.enabled) try checkBind(ctx, &config, "[metrics]", config.metrics.bind, METRICS_OPEN);
-    if (dashboard_on) try checkBind(ctx, &config, "[dashboard]", config.dashboard.bind, DASHBOARD_OPEN);
+    if (clustered) try checkBind(ctx, &config, "[server]", config.bind, CLUSTER_PORT_OPEN) else try checkBind(ctx, &config, "[server]", config.bind, CLIENT_PORT_OPEN);
+    if (config.metrics.enabled) {
+        if (clustered) try checkBind(ctx, &config, "[metrics]", config.metrics.bind, CLUSTER_METRICS_OPEN) else try checkBind(ctx, &config, "[metrics]", config.metrics.bind, METRICS_OPEN);
+    }
 
     // Apply log configuration
     stdx.log.configure(.{
@@ -691,14 +712,18 @@ fn runStart(ctx: *commander.Context) commander.Error!void {
         },
     });
 
-    if (config.dashboard.enabled == null and !config.dev) {
-        std.log.info("dashboard off: it authenticates no one yet; [dashboard] enabled = true or --dev turns it on", .{});
-    } else if (dashboard_on) {
-        const declared: []const u8 = if (listen.isLoopback(config.dashboard.bind)) "" else DECLARED;
-        warnOpen(&config, "the dashboard on {s} authenticates no one: whoever reaches it can read and change every namespace{s}", .{ config.dashboard.bind, declared });
+    if (clustered) {
+        warnOpen(&config, "clients aren't asked for a key: a cluster can't do that yet ([cluster] client_keys = \"" ++ cluster_config.KEYS_NOT_CHECKED ++ "\"), so whoever reaches the client port can read and change every namespace", .{});
+    } else if (config.dev) {
+        std.log.info("--dev: clients aren't asked for a key", .{});
+    } else {
+        std.log.info("clients are asked for a key: one without a good key is refused", .{});
     }
-    if (!listen.isLoopback(config.bind)) warnOpen(&config, "the client port on {s} authenticates no one yet and encrypts nothing: whoever reaches it can read and change every namespace{s}", .{ config.bind, DECLARED });
-    if (config.metrics.enabled and !listen.isLoopback(config.metrics.bind)) warnOpen(&config, "the metrics listener on {s} authenticates no one: whoever reaches it can read /metrics and /status{s}", .{ config.metrics.bind, DECLARED });
+    if (dashboard_on) warnOpen(&config, "the dashboard on {s} authenticates no one: whoever reaches it can read and change every namespace", .{config.dashboard.bind});
+    if (!listen.isLoopback(config.bind)) warnOpen(&config, "the client port on {s} encrypts nothing: whoever is on the way can read what is sent, clients' keys included{s}", .{ config.bind, DECLARED });
+    if (config.metrics.enabled and !listen.isLoopback(config.metrics.bind)) {
+        if (clustered) warnOpen(&config, "the metrics listener on {s} asks no one for a key: whoever reaches it can read /metrics and /status{s}", .{ config.metrics.bind, DECLARED }) else warnOpen(&config, "the metrics listener on {s} encrypts nothing: whoever is on the way can read /metrics, /status and the keys sent for them{s}", .{ config.metrics.bind, DECLARED });
+    }
 
     // Expand ~ in data_dir path
     const expanded_data_dir = expandTilde(allocator, config.data_dir) catch |err| {
@@ -1055,6 +1080,7 @@ fn runRepairSkip(ctx: *commander.Context) commander.Error!void {
         if (seq == 0 and !whole) return outcome.usage(ctx, "choose the repair: --seq <n> skips the message the shard halted at (its /status says, as halt_message) and the others apply; --whole-entry skips every message, {d}..{d}", .{ first, last });
         if (seq != 0 and (seq < first or seq > last)) return outcome.usage(ctx, "entry {d} carries messages {d}..{d}; it has no message {d}", .{ index, first, last, seq });
     } else if (seq != 0) return outcome.usage(ctx, "--seq names a message of a channel inbound; entry {d} isn't one, and is skipped whole", .{index});
+    if (offline.mayTakeAccess(@fromBackingInt(halted.header.entry_type))) ctx.print("access:      this entry changes who may use the node. Once it is skipped, a key it revokes or deletes, a principal it disables or deletes, or a grant it takes away or lowers goes on working. Take it away again once the shard is up, before clients can reach the node. A key can be kept out from before the skip: with the node running, `flo server deny-key <id>`\n", .{});
     if (!ctx.getBool("yes")) {
         ctx.print("Would append a repair at index {d} that skips it: the write never runs, on this build or a later one. Run again with --yes to do it.\n", .{sum.last_index + 1});
         return;
@@ -1107,6 +1133,7 @@ fn adviseStopped(ctx: *commander.Context, data_dir: []const u8, shard: u16, r: *
 fn warnAccess(ctx: *commander.Context, r: *const offline.Readable, after: u64, asides: []const offline.Aside) void {
     ctx.print("access:      shard 0 holds the keys and grants. A key revoked, a principal disabled, or a grant withdrawn or lowered after entry {d} may work again from the moment the shard starts. Before clients can reach the node, look at `flo auth list` and take away again what shouldn't be there. Do it before making a key or principal: a new one may get an id named here\n", .{after});
     for (r.removals.items) |x| if (x.at > after) ctx.print("access:      {f}\n", .{x});
+    if (!ctx.getBool("yes")) ctx.print("access:      to keep a key out through the cut, deny it before: with the node running, `flo server deny-key <id>`; then stop it and cut. A denial outlasts the cut. For a disabled principal deny each of its keys; a grant can't be denied\n", .{});
     if (r.removalsUnread(asides)) ctx.print("access:      entries the log no longer holds, or that won't read, can't be named\n", .{});
 }
 
@@ -1850,11 +1877,10 @@ test "server metrics: a key goes only to a server that asks for one, a saved one
     try b.buildAll(hub, &l0, f.read(), 4, 4, 0);
     var registry = @import("../../metrics/registry.zig").MetricsRegistry.init(gpa);
     defer registry.deinit();
-    var server = HttpMetricsServer.init(gpa, 0, "127.0.0.1", &registry);
+    var server = HttpMetricsServer.init(gpa, 0, "127.0.0.1", &registry, true);
     defer server.deinit();
     try server.start();
     server.gate.on_loopback = false;
-    server.gate.asks_keys = true;
     server.gate.open(hub);
 
     const old = admin_seed.held;

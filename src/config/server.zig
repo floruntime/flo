@@ -128,7 +128,7 @@ pub const ServerConfig = struct {
     // [server] section
     port: u16 = 9000,
     /// The client port's address, an IPv4 literal or "localhost". Clients
-    /// aren't authenticated yet, so off loopback it needs `trusted_network`.
+    /// send their keys unencrypted, so off loopback it needs `trusted_network`.
     bind: []const u8 = "127.0.0.1",
     data_dir: []const u8 = "~/.flo/data",
     /// Whether the config file set `data_dir`, rather than leaving the
@@ -139,7 +139,7 @@ pub const ServerConfig = struct {
     dev: bool = false,
     /// `[server] plaintext_clients = "trusted-network"` (or
     /// FLO_PLAINTEXT_CLIENTS): the operator says only trusted hosts can
-    /// reach this node's listeners, which neither encrypt nor authenticate.
+    /// reach this node's listeners, which encrypt nothing.
     /// Without it none of them binds off loopback.
     trusted_network: bool = false,
     shards: u16 = 0, // 0 = auto-detect CPU count; defines data topology (permanent!)
@@ -257,6 +257,7 @@ pub const ServerConfig = struct {
             .metrics_enabled = self.metrics.enabled,
             .metrics_port = self.metrics.port,
             .metrics_bind = self.metrics.bind,
+            .dev = self.dev,
             .dashboard_enabled = self.dashboard.enabled orelse self.dev,
             .dashboard_port = self.dashboard.port,
             .dashboard_bind = self.dashboard.bind,
@@ -268,9 +269,9 @@ pub const ServerConfig = struct {
             .cluster_raft_port = self.cluster.raft_port,
             .cluster_seeds = self.cluster.seeds,
             .cluster_secret = self.cluster.secret,
+            .cluster_client_keys_unchecked = self.cluster.client_keys_unchecked,
             .cluster_failover_timeout_ms = self.cluster.failover_timeout_ms,
             .admin_socket = self.admin_socket,
-            .dev = self.dev,
             .worker_heartbeat_timeout_ms = self.workers.heartbeat_timeout_ms,
             .worker_remove_after_ms = self.workers.remove_after_ms,
             .missing_action_wait_ms = self.workflows.missing_action_wait_ms,
@@ -354,6 +355,7 @@ const sections = [_]Section{
         .{ .name = "enabled", .kind = .boolean },
         .{ .name = "secret", .kind = .string },
         .{ .name = "secret_file", .kind = .string },
+        .{ .name = "client_keys", .kind = .string },
         .{ .name = "node_id", .kind = .integer, .max = std.math.maxInt(u32) },
         .{ .name = "raft_port", .kind = .integer, .max = PORT_MAX },
         .{ .name = "seeds", .kind = .string_or_array },
@@ -813,8 +815,8 @@ pub fn generateDefaultConfig() []const u8 {
     \\port = 9000
     \\
     \\# Bind address, an IPv4 address or "localhost". Loopback by default:
-    \\# clients aren't authenticated yet. Any other address also needs
-    \\# plaintext_clients below.
+    \\# nothing is encrypted, a client's key included. Any other address also
+    \\# needs plaintext_clients below.
     \\bind = "127.0.0.1"
     \\
     \\# "trusted-network" says only trusted hosts can reach this node. Without
@@ -898,21 +900,19 @@ pub fn generateDefaultConfig() []const u8 {
     \\enabled = true
     \\# Port for metrics HTTP server (0 = auto: listen_port + 1)
     \\# port = 9001
-    \\# Bind address for metrics server. Loopback by default: /metrics and
-    \\# /status are unauthenticated. To let other hosts scrape them, bind another
-    \\# address and set [server] plaintext_clients = "trusted-network".
+    \\# Bind address for metrics server. Loopback by default. To let other hosts
+    \\# scrape /metrics and /status, bind another address and set [server]
+    \\# plaintext_clients = "trusted-network"; they then send, as a Bearer
+    \\# token, a key that may read every namespace (a cluster asks for none).
     \\# bind = "127.0.0.1"
     \\
     \\[dashboard]
     \\# The web console and its REST API. They authenticate no one yet, so
-    \\# they are off unless set here or the server starts with --dev.
-    \\# enabled = true
+    \\# they run only with --dev, on loopback; false turns them off there too.
+    \\# enabled = false
     \\# Port for dashboard HTTP server (0 = auto: listen_port + 2)
     \\# port = 9002
-    \\# Bind address for the dashboard. Loopback by default: it authenticates
-    \\# no one yet. Off loopback it starts only with [server] plaintext_clients
-    \\# = "trusted-network", on a network only trusted hosts can reach.
-    \\# An IPv4 address or "localhost"; IPv6 (such as "::1") isn't accepted.
+    \\# Bind address for the dashboard: an IPv4 loopback address or "localhost".
     \\# bind = "127.0.0.1"
     \\# Other origins whose pages may call the API, exact, comma-separated
     \\# cors_origins = "http://localhost:5173"
@@ -942,6 +942,11 @@ pub fn generateDefaultConfig() []const u8 {
     \\# can read (chmod 600) and name the file instead.
     \\# secret = "flo-secret-..."
     \\# secret_file = "/etc/flo/cluster.secret"
+    \\
+    \\# A cluster asks no client for a key yet: whoever reaches the client port
+    \\# can read and change every namespace. A member starts only when this says
+    \\# you know (or FLO_CLUSTER_CLIENT_KEYS=not-checked).
+    \\# client_keys = "not-checked"
     \\
     \\# Replacing a leader that has gone quiet begins after half of this and
     \\# is certain by all of it; heartbeats are a sixth of it. Minimum 100.
@@ -1190,6 +1195,9 @@ test "config: what flo.toml can't hold is refused, not ignored" {
         .{ .body = "[logging]\nformat = \"xml\"\n", .err = error.InvalidSetting },
         .{ .body = "[dashboard]\nenabled = \"yes\"\n", .err = error.InvalidSetting },
         .{ .body = "[cluster]\nseeds = [9500]\n", .err = error.InvalidSetting },
+        .{ .body = "[cluster]\nclient_keys = \"checked\"\n", .err = error.InvalidSetting },
+        .{ .body = "[cluster]\nclient_keys = \"\"\n", .err = error.InvalidSetting },
+        .{ .body = "[cluster]\nclient_keys = false\n", .err = error.InvalidSetting },
         .{ .body = "[kv]\nmax_txn_ops = 0\n", .err = error.InvalidSetting },
         .{ .body = "[kv]\nmax_txn_ops = 257\n", .err = error.InvalidSetting },
         .{ .body = "[kv]\nmax_txn_bytes = 0\n", .err = error.InvalidSetting },

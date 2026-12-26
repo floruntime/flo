@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const stdx = @import("stdx");
+const keyed = @import("helpers/keyed.zig");
 const proto = @import("src").protocol.proto;
 
 const Answer = struct {
@@ -22,7 +23,7 @@ fn sendRaw(ctx: *stdx.testing.TestContext, op: proto.OpCode, key: []const u8, de
     const header = proto.RequestHeader.init(op, 11);
     const req: proto.Request = .{ .header = header, .namespace = "default", .key = key, .value = definition, .options = "" };
     var buf: [2048]u8 = undefined;
-    const bytes = try req.serialize(&buf);
+    const bytes = try keyed.frame(req, &buf);
     const fd = try stdx.net.tcpConnectIp4Timeout(.{ 127, 0, 0, 1 }, ctx.getPort(), 1000);
     defer _ = std.c.close(fd);
     if (std.c.write(fd, bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.ShortWrite;
