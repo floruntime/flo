@@ -5,10 +5,15 @@
 //! every run on each tick shows here as read latency that grows with the
 //! count.
 //!
-//! It starts runs faster than the default start rate allows, so give its
-//! server a higher one, or starts past the burst are refused and it stops:
-//! `[workflows]` start_rate, start_burst, shard_start_rate and
-//! shard_start_burst at 1000000.
+//! It starts runs faster, and keeps more of them live, than a default
+//! server allows, and stops with the server's words at a refusal. So give
+//! its server:
+//! - `[workflows]` start_rate, start_burst, shard_start_rate and
+//!   shard_start_burst at 1000000.
+//! - no run-history quota, as each live run reserves about 150 KB of it:
+//!   `flo namespace alter default --history-quota none`.
+//! - 8 GiB of memory or more: each run takes about 1.6 KB of its
+//!   namespace's room for runs, some 2% of the memory with one shard.
 
 const std = @import("std");
 const src = @import("src");
@@ -35,6 +40,13 @@ fn percentile(sorted: []const u64, p: u64) u64 {
     return sorted[@min(sorted.len - 1, sorted.len * p / 100)];
 }
 
+/// `r`, or an error once the server's reason for refusing `what` is printed.
+fn okOr(what: []const u8, r: client.Response) !client.Response {
+    if (r.status == .ok) return r;
+    std.debug.print("{s} refused, {t}: {s}\n", .{ what, r.reason(), r.errorMessage() });
+    return error.NotOk;
+}
+
 pub fn main() !void {
     mode.printForClient();
     const allocator = std.heap.c_allocator;
@@ -42,8 +54,7 @@ pub fn main() !void {
     var conn = client.Client.init(allocator, endpoint);
     defer conn.deinit();
     try conn.connect();
-    var created = try client.workflow.create(&conn, "", "bench-idle", DEFINITION);
-    if (created.status != .ok) return error.NotOk;
+    var created = try okOr("create", try client.workflow.create(&conn, "", "bench-idle", DEFINITION));
     created.deinit();
 
     std.debug.print("\n=== A read with runs parked on signals ({d} reads each) ===\n\n", .{READS});
@@ -52,15 +63,13 @@ pub fn main() !void {
     for (COUNTS) |count| {
         while (started < count) : (started += 1) {
             const id = try std.fmt.bufPrint(&id_buf, "idle-{d}", .{started});
-            var run = try client.workflow.start(&conn, "", "bench-idle", "", "{}", null, id);
-            if (run.status != .ok) return error.NotOk;
+            var run = try okOr(id, try client.workflow.start(&conn, "", "bench-idle", "", "{}", null, id));
             run.deinit();
         }
         var times: [READS]u64 = undefined;
         for (&times) |*t| {
             const at = stdx.time.nanoTimestamp();
-            var read = try client.workflow.status(&conn, "", "idle-0");
-            if (read.status != .ok) return error.NotOk;
+            var read = try okOr("read", try client.workflow.status(&conn, "", "idle-0"));
             read.deinit();
             t.* = @intCast(stdx.time.nanoTimestamp() - at);
         }
