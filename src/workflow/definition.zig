@@ -721,6 +721,14 @@ pub const WorkflowDefinition = struct {
 
     const WIRE_VERSION: u8 = 1;
 
+    /// The namespace its trigger names for its stream, the one place a
+    /// workflow names any. Null when it names none, or an empty one, which
+    /// is the one it is created in; that one may also be spelled out here.
+    pub fn otherNamespace(self: *const WorkflowDefinition) ?[]const u8 {
+        const ns = (self.trigger orelse return null).namespace orelse return null;
+        return if (ns.len > 0) ns else null;
+    }
+
     pub fn deinit(self: *WorkflowDefinition, allocator: Allocator) void {
         allocator.free(self.name);
         allocator.free(self.description);

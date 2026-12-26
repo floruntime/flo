@@ -3092,7 +3092,7 @@ pub const Shard = struct {
         // goes there, routed by that source's hash as a stream or TS op on
         // it routes, found from the definition by the namespace's id, so
         // only past the wait above.
-        if (op == @backingInt(proto.OpCode.processing_submit) and self.shardCount() > 1) if (self.processing_handler.submitHash(req)) |hash| {
+        if (op == @backingInt(proto.OpCode.processing_submit) and self.shardCount() > 1) if (self.processing_handler.submitHash(self, conn, req)) |hash| {
             const home = self.router.hashToShard(hash);
             if (home != self.id) return self.forwardToShard(home, conn, req, auth);
         };
@@ -10666,8 +10666,9 @@ pub const Shard = struct {
             return if (hub.client_keys == .require) .{ .no_key = .{} } else .yes;
         }
         // A part that one shard asks of another may need less than the whole
-        // request, so its own yes isn't enough.
-        if (info.origin == .internal and by.home != .yes) return .behind;
+        // request, so its own yes isn't enough. A create is judged in full
+        // below, so one for a client of another node needs no earlier yes.
+        if (info.origin == .internal and by.home != .yes and req.header.op_code != @backingInt(proto.OpCode.namespace_ensure)) return .behind;
         return self.judgeCarried(hub, by, from, req);
     }
 
@@ -10680,17 +10681,30 @@ pub const Shard = struct {
             .unsettled => return .behind,
             .nobody, .admin, .system => return .yes,
         };
+        // A namespace is for good, and the write it is made for may have waited
+        // since its key was judged: again here, by the name it makes.
+        if (req.header.op_code == @backingInt(proto.OpCode.namespace_ensure))
+            return carriedSays(self.carried(hub, by, known, req.key, .writer), known);
         const info = judgedOp(req.header.op_code) orelse return .yes;
-        var got = self.access_local.checkCarried(hub, known, by.seen, req.namespace, roleFor(info));
+        const got = self.carried(hub, by, known, req.namespace, roleFor(info));
+        if (from != self.id and by.home != .unjudged) self.noteJudgedApart(hub, by, from, info, got, req);
+        return carriedSays(got, known);
+    }
+
+    fn carried(self: *Shard, hub: *access_hub_mod.Hub, by: Asker, known: Asker.Known, ns: []const u8, need: ?access_hub_mod.table.Role) access_hub_mod.Carried {
+        var got = self.access_local.checkCarried(hub, known, by.seen, ns, need);
         // The newest copy may still be in this shard's slot.
         if (got.verdict == .fenced or got.copy == .older) {
             self.takeAccessCopy();
-            got = self.access_local.checkCarried(hub, known, by.seen, req.namespace, roleFor(info));
+            got = self.access_local.checkCarried(hub, known, by.seen, ns, need);
         }
         // Another node's judged it: the two copies can't be compared, so this
         // one's no may be of a grant or key it hasn't come to.
         if (by.home == .unjudged) got.copy = .older;
-        if (from != self.id and by.home != .unjudged) self.noteJudgedApart(hub, by, from, info, got, req);
+        return got;
+    }
+
+    fn carriedSays(got: access_hub_mod.Carried, known: Asker.Known) run_mod.KeySays {
         return switch (got.says()) {
             .yes => .yes,
             .ask_again => .behind,
@@ -10700,6 +10714,29 @@ pub const Shard = struct {
                 .unknown_key, .revoked, .disabled, .denied => .{ .bad_key = known.key },
                 .ok, .not_ready, .fenced, .not_visible => unreachable, // never a no
             },
+        };
+    }
+
+    /// Whether the request `conn` is running is refused because its key may
+    /// not read `ns`, a namespace its definition names; then it is answered.
+    /// `authorize` judged only the namespace the request itself is in. What
+    /// is submitted goes on reading after its key is taken away.
+    pub fn refusedReading(self: *Shard, conn: *Connection, request_id: u64, ns: []const u8) bool {
+        self.refuseLate(conn, request_id, run_mod.readRefusal(self.readSays(conn, ns), ns) orelse return false);
+        return true;
+    }
+
+    /// What this shard says of reading `ns` by who asked for the request that
+    /// `conn` is running.
+    pub fn readSays(self: *Shard, conn: *const Connection, ns: []const u8) run_mod.KeySays {
+        const hub = self.access_hub orelse return .yes;
+        if (hub.client_keys == .count) return .yes;
+        const by = conn.askedBy();
+        return switch (by.is) {
+            .admin, .system => .yes,
+            .nobody => if (hub.client_keys == .require) .{ .no_key = .{} } else .yes,
+            .unsettled => .behind,
+            .known => |k| carriedSays(self.carried(hub, by, k, ns, .reader), k),
         };
     }
 
@@ -10758,11 +10795,22 @@ pub const Shard = struct {
             log.warn("shard {d}: op 0x{x} of client {d} would be {s} here ({t}) and {s} on shard {d}, by the same key table. This is a bug", .{ self.id, req.header.op_code, by.is.known.principal, if (yes) "let in" else "refused", got.verdict, if (yes) "refused" else "let in", from });
     }
 
-    /// A request named a KV transaction begun by another client, or by the
-    /// same connection before it sent the key it has now.
-    pub fn noteTxnOtherClient(self: *Shard) void {
-        if (self.shard_metrics) |sm| sm.recordKvTxnOtherClient();
-        const hub = self.access_hub orelse return;
+    /// Whether `conn`'s client may use a KV transaction `by` began. One that
+    /// another client began, or the same connection before it sent the key it
+    /// has now, is counted; where keys are judged it is no transaction of
+    /// this client's.
+    pub fn mayUseTxn(self: *Shard, by: Asker, conn: *const Connection) bool {
+        const same = by.sameClient(conn.askedBy());
+        if (same == true) return true;
+        const hub = self.access_hub;
+        if (same == false) if (self.shard_metrics) |sm| sm.recordKvTxnOtherClient();
+        if (hub == null) return true;
+        if (hub.?.client_keys != .count) return false;
+        if (same == false) self.noteTxnOtherClient(hub.?);
+        return true;
+    }
+
+    fn noteTxnOtherClient(self: *Shard, hub: *access_hub_mod.Hub) void {
         if (hub.txn_line.due(nowMs())) log.info("shard {d}: a request named a transaction begun by another client or without its key, which a later version refuses", .{self.id});
     }
 
@@ -17898,6 +17946,400 @@ test "Shard: a good key is refused where its grants don't reach: the same for a 
     }
     try f.run();
     try std.testing.expectEqual(ns_table.Id.invalid, f.t.two.shards[0].namespaceId("team-a-new"));
+}
+
+test "Shard: a job or a workflow that reads a namespace its client's key has no role on is refused, the same whether it exists or not; with one it is taken" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    var gb: [128]u8 = undefined;
+    _ = try f.t.ok("auth.principal.create", "app", .{ .grants = AccessTest.grants(&gb, &.{ .{ .role = .writer, .pattern = "home" }, .{ .role = .reader, .pattern = "team-r-*" } }) });
+    var app: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("app", 0x5e, &app);
+    for ([_][]const u8{ "home", "team-r-x", "team-b-x" }) |ns| {
+        var made: AskedOnce = .{};
+        _ = try made.ask(&f.t.two, 1, testReq(.kv_put, 1, ns, "k", "v", ""), &f.text);
+        try f.run();
+        try std.testing.expect(f.t.two.shards[1].namespaceId(ns) != .invalid);
+    }
+    // A lookup reads one shard's KV, so only a server of one takes it.
+    for (&f.t.two.shards) |*sh| sh.processing_handler.peer_shard_count = 1;
+
+    const Case = struct { op: proto.OpCode, key: []const u8, before: []const u8, after: []const u8 };
+    const job = "{\"kind\":\"Processing\",\"name\":\"j\",\"sinks\":[{\"stream\":{\"name\":\"out\"}}],\"sources\":[";
+    const cases = [_]Case{
+        .{ .op = .processing_submit, .key = "", .before = job ++ "{\"stream\":{\"name\":\"in\",\"namespace\":\"", .after = "\"}}]}" },
+        .{ .op = .processing_submit, .key = "", .before = job ++ "{\"ts\":{\"measurement\":\"m\",\"field\":\"f\",\"namespace\":\"", .after = "\"}}]}" },
+        .{ .op = .processing_submit, .key = "", .before = job ++ "{\"name\":\"a\",\"stream\":{\"name\":\"in-a\"}},{\"name\":\"b\",\"stream\":{\"name\":\"in\",\"namespace\":\"", .after = "\"}}]}" },
+        .{ .op = .processing_submit, .key = "", .before = job ++ "{\"stream\":{\"name\":\"in\"}}],\"operators\":[{\"type\":\"kv_lookup\",\"name\":\"l\",\"lookup_key\":\"k\",\"namespace\":\"", .after = "\"}]}" },
+        .{ .op = .workflow_create, .key = "w", .before = "{\"kind\":\"Workflow\",\"name\":\"w\",\"version\":\"1\",\"trigger\":{\"stream\":\"in\",\"namespace\":\"", .after = "\"},\"start\":{\"run\":\"@actions/a\",\"transitions\":{\"success\":\"flo.Completed\",\"failure\":\"flo.Failed\"}}}" },
+    };
+    const last = struct {
+        fn of(t: *CarriedTest) u64 {
+            return t.t.two.shards[0].raft_node.log.lastIndex() + t.t.two.shards[1].raft_node.log.lastIndex();
+        }
+    }.of;
+    for (cases, 0..) |case, n| for (0..2) |i| {
+        errdefer std.debug.print("case {d}, shard {d}\n", .{ n, i });
+        var body: [512]u8 = undefined;
+        const ask = struct {
+            fn with(t: *CarriedTest, a: *AskedOnce, buf: []u8, cs: Case, shard: usize, ns: []const u8, text: *const [key_text.LEN]u8) !proto.Refusal {
+                return a.ask(&t.t.two, shard, testReq(cs.op, 1, "home", cs.key, try std.fmt.bufPrint(buf, "{s}{s}{s}", .{ cs.before, ns, cs.after }), ""), text);
+            }
+        }.with;
+        f.t.hub.client_keys = .require;
+        const before = last(&f);
+        var there: AskedOnce = .{};
+        var not: AskedOnce = .{};
+        const why = try ask(&f, &there, &body, case, i, "team-b-x", &app);
+        try std.testing.expectEqual(proto.StatusCode.no_namespace, there.answer.getStatus());
+        try std.testing.expectEqual(proto.Reason.not_found, why.reason);
+        try std.testing.expectEqual(proto.Ran.no, why.ran);
+        try std.testing.expectEqualStrings("the definition reads namespace 'team-b-x': not found, or this key has no role on it", why.message);
+        try std.testing.expectEqual(@as(i64, 1), there.charged);
+        try std.testing.expect(!there.closing);
+        // One that doesn't exist, its name as long: only the name differs.
+        _ = try ask(&f, &not, &body, case, i, "team-b-y", &app);
+        try std.testing.expectEqual(there.answer.getStatus(), not.answer.getStatus());
+        var renamed: [512]u8 = undefined;
+        const m = std.mem.replace(u8, not.answer.data, "team-b-y", "team-b-x", &renamed);
+        try std.testing.expectEqual(@as(usize, 1), m);
+        try std.testing.expectEqualSlices(u8, there.answer.data, renamed[0..not.answer.data.len]);
+        try std.testing.expectEqual(before, last(&f));
+
+        // Its own spelled out, one it may read, and one that no key is asked for.
+        for ([_]struct { []const u8, access_hub_mod.ClientKeys }{ .{ "home", .require }, .{ "team-r-x", .require }, .{ "team-b-x", .count } }) |c| {
+            errdefer std.debug.print("namespace {s}, {t}\n", .{ c[0], c[1] });
+            f.t.hub.client_keys = c[1];
+            const at = last(&f);
+            var taken: AskedOnce = .{};
+            _ = try ask(&f, &taken, &body, case, i, c[0], &app);
+            errdefer std.debug.print("answered: {s}\n", .{taken.answer.data});
+            try std.testing.expectEqual(proto.StatusCode.ok, taken.answer.getStatus());
+            try std.testing.expect(last(&f) > at);
+        }
+    };
+    // Judging what a definition reads isn't judging its request apart.
+    try f.expectApart(0, 0, 0);
+}
+
+test "Shard: a job whose client's key may not read its source is refused on the client's shard, whichever shard the source is on and whether its namespace exists or not" {
+    const sinks_machine = @import("../processing/sinks_machine.zig");
+    const was = sinks_machine.max_jobs;
+    defer sinks_machine.max_jobs = was;
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    var gb: [128]u8 = undefined;
+    _ = try f.t.ok("auth.principal.create", "app", .{ .grants = AccessTest.grants(&gb, &.{ .{ .role = .writer, .pattern = "home" }, .{ .role = .writer, .pattern = "home-*" }, .{ .role = .reader, .pattern = "team-r" } }) });
+    var app: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("app", 0x5e, &app);
+    for ([_][]const u8{ "home", "team-b", "team-r" }) |ns| {
+        var made: AskedOnce = .{};
+        _ = try made.ask(&f.t.two, 1, testReq(.kv_put, 1, ns, "k", "v", ""), &f.text);
+        try f.run();
+    }
+    const Submit = struct {
+        body: [512]u8 = undefined,
+
+        fn req(b: *@This(), home: []const u8, ns: []const u8, stream: []const u8) !proto.Request {
+            return testReq(.processing_submit, 1, home, "", try std.fmt.bufPrint(&b.body, "{{\"kind\":\"Processing\",\"name\":\"j\",\"sinks\":[{{\"stream\":{{\"name\":\"out\"}}}}],\"sources\":[{{\"stream\":{{\"name\":\"{s}\",\"namespace\":\"{s}\"}}}}]}}", .{ stream, ns }), "");
+        }
+    };
+    var b: Submit = .{};
+    var kb: [2][16]u8 = undefined;
+    for (0..2) |i| {
+        errdefer std.debug.print("asked on shard {d}\n", .{i});
+        const sh = &f.t.two.shards[i];
+        const far: u16 = @intCast(1 - i);
+        const b_stream = try keyOn(sh, sh.namespaceId("team-b"), far, &kb[0]);
+        const r_stream = try keyOn(sh, sh.namespaceId("team-r"), far, &kb[1]);
+        sinks_machine.max_jobs = was;
+        var held: AskedOnce = .{};
+        _ = try held.ask(&f.t.two, i, try b.req("home", "team-r", r_stream), &app);
+        try std.testing.expectEqual(proto.StatusCode.ok, held.answer.getStatus());
+        try f.run();
+        // Then shard 1 holds as many jobs as it may, and shard 0 none.
+        const job_limits = [_]usize{ was, f.t.two.shards[far].processing_handler.jobCount() + 1 };
+        for (job_limits[0..if (i == 0) 2 else 1]) |max| {
+            errdefer std.debug.print("at most {d} jobs\n", .{max});
+            sinks_machine.max_jobs = max;
+            const c = try TestClient.open(sh);
+            defer _ = std.c.close(c.pair[1]);
+            defer sh.closeConnection(c.conn.fd);
+            // With a role on the namespace it goes to the source's shard:
+            // there is no answer before that one runs.
+            try CarriedTest.send(sh, c, try b.req("home", "team-r", r_stream), &app);
+            var out: [1024]u8 = undefined;
+            var one: [1]proto.Response = undefined;
+            try ParkTest.responses(sh, c.conn, c.pair[1], &out, &.{});
+            f.t.two.settle();
+            try ParkTest.responses(sh, c.conn, c.pair[1], &out, &one);
+            try std.testing.expectEqual(max == was, one[0].getStatus() == .ok);
+            // Without one, the answer is there at once, the same for a
+            // namespace that doesn't exist.
+            for ([_][]const u8{ "team-b", "team-c" }) |ns| {
+                errdefer std.debug.print("a source in {s}\n", .{ns});
+                try CarriedTest.send(sh, c, try b.req("home", ns, b_stream), &app);
+                try ParkTest.responses(sh, c.conn, c.pair[1], &out, &one);
+                try std.testing.expectEqual(proto.StatusCode.no_namespace, one[0].getStatus());
+                var mb: [128]u8 = undefined;
+                try std.testing.expectEqualStrings(try std.fmt.bufPrint(&mb, "the definition reads namespace '{s}': not found, or this key has no role on it", .{ns}), (try one[0].refused()).message);
+            }
+            try f.run();
+        }
+    }
+    sinks_machine.max_jobs = was;
+
+    // A submit that waits for its own namespace is judged once it goes on.
+    const s1 = &f.t.two.shards[1];
+    const c = try TestClient.open(s1);
+    defer _ = std.c.close(c.pair[1]);
+    defer s1.closeConnection(c.conn.fd);
+    const jobs = [2]usize{ f.t.two.shards[0].processing_handler.jobCount(), s1.processing_handler.jobCount() };
+    try CarriedTest.send(s1, c, try b.req("home-new", "team-r", "in"), &app);
+    var out: [1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(s1, c.conn, c.pair[1], &out, &.{});
+    // Shard 0 makes the namespace, then takes the role away, before this
+    // shard hears of either.
+    for (0..2) |_| _ = try f.t.two.shards[0].tick(0);
+    try std.testing.expect(f.t.two.shards[0].namespaceId("home-new") != .invalid);
+    try f.t.ask("auth.ungrant", "app", .{ .pattern = "team-r" });
+    for (0..2) |_| try f.t.build();
+    try ParkTest.responses(s1, c.conn, c.pair[1], &out, &.{});
+    try f.run();
+    try ParkTest.responses(s1, c.conn, c.pair[1], &out, &one);
+    errdefer std.debug.print("answered: {s}\n", .{one[0].data});
+    try std.testing.expect(s1.namespaceId("home-new") != .invalid);
+    try std.testing.expectEqualStrings("the definition reads namespace 'team-r': not found, or this key has no role on it", (try one[0].refused()).message);
+    try std.testing.expectEqual(jobs, [2]usize{ f.t.two.shards[0].processing_handler.jobCount(), s1.processing_handler.jobCount() });
+}
+
+test "Shard: a run, a task, a job and a transaction are none from another namespace, as an id never given out is, and are left as they were" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    f.t.hub.client_keys = .require;
+    var gb: [64]u8 = undefined;
+    _ = try f.t.ok("auth.principal.create", "app", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .writer, .pattern = "home" }}) });
+    var app: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("app", 0x5e, &app);
+    const Ask = struct {
+        /// The answer to a client that may use both namespaces.
+        fn ok(t: *CarriedTest, a: *AskedOnce, req: proto.Request) ![]const u8 {
+            _ = try a.ask(&t.t.two, 1, req, &t.text);
+            errdefer std.debug.print("op 0x{x}: {s}\n", .{ req.header.op_code, a.answer.data });
+            try std.testing.expectEqual(proto.StatusCode.ok, a.answer.getStatus());
+            try t.run();
+            return a.answer.data;
+        }
+
+        fn last(t: *CarriedTest) u64 {
+            return t.t.two.shards[0].raft_node.log.lastIndex() + t.t.two.shards[1].raft_node.log.lastIndex();
+        }
+
+        /// `req` from "home" is refused as the same one naming `absent` is.
+        fn none(t: *CarriedTest, i: usize, text: *const [key_text.LEN]u8, there: *AskedOnce, req: proto.Request, not: proto.Request) !void {
+            const before = last(t);
+            var absent: AskedOnce = .{};
+            _ = try there.ask(&t.t.two, i, req, text);
+            _ = try absent.ask(&t.t.two, i, not, text);
+            try std.testing.expect(there.answer.getStatus() != .ok);
+            try std.testing.expectEqual(absent.answer.getStatus(), there.answer.getStatus());
+            var renamed: [2048]u8 = undefined;
+            // The two ids are as long.
+            const n = absent.answer.data.len;
+            @memcpy(renamed[0..n], absent.answer.data);
+            if (not.key.len > 0) _ = std.mem.replace(u8, absent.answer.data, not.key, req.key, &renamed);
+            try std.testing.expectEqualStrings(renamed[0..n], there.answer.data);
+            try t.run();
+            try std.testing.expectEqual(before, last(t));
+        }
+    };
+
+    var made: [9]AskedOnce = undefined;
+    _ = try Ask.ok(&f, &made[0], testReq(.kv_put, 1, "home", "k", "v", ""));
+    _ = try Ask.ok(&f, &made[1], testReq(.action_register, 1, "team-b", "act", "", ""));
+    _ = try Ask.ok(&f, &made[2], testReq(.action_invoke, 1, "team-b", "act", "\x00", ""));
+    var body: [512]u8 = undefined;
+    const task = (try ActionsHandler.for_tests.task(try Ask.ok(&f, &made[3], testReq(.action_await, 1, "team-b", "w", try ActionsHandler.for_tests.awaitBody(&body, &.{"act"}, 0, null), "")))).?;
+    _ = try Ask.ok(&f, &made[4], testReq(.workflow_create, 1, "team-b", "wf", "{\"kind\":\"Workflow\",\"name\":\"wf\",\"version\":\"1\",\"start\":{\"wait_for_signal\":{\"type\":\"go\"},\"transitions\":{\"success\":\"flo.Completed\"}}}", ""));
+    const run = try Ask.ok(&f, &made[5], testReq(.workflow_start, 1, "team-b", "wf", "", ""));
+    const chosen = [_]u8{ 0, 0, 1, 1, 0, 'z', 1, 2, 0, 'r', '1' };
+    _ = try Ask.ok(&f, &made[6], testReq(.workflow_start, 2, "team-b", "wf", &chosen, ""));
+    const job = try Ask.ok(&f, &made[7], testReq(.processing_submit, 1, "team-b", "", "{\"kind\":\"Processing\",\"name\":\"j\",\"sources\":[{\"stream\":{\"name\":\"in\"}}],\"sinks\":[{\"stream\":{\"name\":\"out\"}}]}", ""));
+
+    const raw = struct {
+        fn of(code: u16, ns: []const u8, key: []const u8, value: []const u8) proto.Request {
+            return .{ .header = proto.RequestHeader.init(@fromBackingInt(code), 1), .namespace = ns, .key = key, .value = value };
+        }
+    }.of;
+    // All from "home" first: a job told to stop writes on its own for a while.
+    var refused: [2 * Shard.WORKFLOW_RUN_OPS.len + Shard.GENERATED_ID_OPS.len]AskedOnce = undefined;
+    for (0..2) |pass| {
+        var n: usize = 0;
+        for (Shard.WORKFLOW_RUN_OPS ++ Shard.GENERATED_ID_OPS) |op| {
+            const name = @tagName(op);
+            const ids: []const []const u8 = if (std.mem.startsWith(u8, name, "workflow_")) &.{ run, "r1" } else if (std.mem.startsWith(u8, name, "processing_")) &.{job} else &.{task.run};
+            const value: []const u8 = switch (op) {
+                .workflow_signal => &([_]u8{ 2, 0 } ++ "go".*),
+                .workflow_history => try table_run.op("workflow.history").request.encodeInto(&body, .{ .limit = 100, .cursor = null, .newest_first = false }),
+                .action_history => try table_run.op("action.history").request.encodeInto(&body, .{ .limit = 100, .cursor = null, .newest_first = false }),
+                .action_complete => try ActionsHandler.for_tests.completeBody(&body, task, "w", "", ""),
+                .action_fail => try table_run.op("action.fail").request.encodeInto(&body, .{ .action = "act", .worker = "w", .deliveries = task.deliveries, .term = task.term, .index = task.index, .retry = true, .abandoned = false, .delay_ms = 0, .@"error" = "" }),
+                .action_touch => try table_run.op("action.touch").request.encodeInto(&body, .{ .action = "act", .worker = "w", .deliveries = task.deliveries, .term = task.term, .index = task.index }),
+                else => "",
+            };
+            for (ids) |id| {
+                errdefer std.debug.print("{s} of {s}\n", .{ name, id });
+                const there = &refused[n];
+                if (pass == 0) {
+                    var absent: [64]u8 = undefined;
+                    @memcpy(absent[0..id.len], id);
+                    absent[id.len - 1] = if (id[id.len - 1] == '7') '8' else '7';
+                    for (0..2) |i| try Ask.none(&f, i, &app, there, raw(@backingInt(op), "home", id, value), raw(@backingInt(op), "home", absent[0..id.len], value));
+                } else {
+                    // The same request in its own namespace finds it.
+                    var own: AskedOnce = .{};
+                    _ = try own.ask(&f.t.two, 1, raw(@backingInt(op), "team-b", id, value), &f.text);
+                    try f.run();
+                    try std.testing.expect(own.answer.getStatus() == .ok or !std.mem.eql(u8, own.answer.data, there.answer.data));
+                }
+                n += 1;
+            }
+        }
+        try std.testing.expectEqual(refused.len, n);
+    }
+
+    // The client that began it, by the same key.
+    const begin = table_run.op("kv.txn.begin");
+    var kb: [16]u8 = undefined;
+    const key = try keyOn(&f.t.two.shards[1], f.t.two.shards[1].namespaceId("team-b"), 1, &kb);
+    var diag: schema.Diagnostic = .{};
+    const txn = (try begin.response.decodeAll(try Ask.ok(&f, &made[8], raw(begin.code, "team-b", key, try begin.request.encodeInto(&body, .{}))), &diag)).txn;
+    var other: [512]u8 = undefined;
+    inline for (.{ "kv.set", "kv.get", "kv.txn.rollback", "kv.txn.commit" }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const op = table_run.op(name);
+        const of = struct {
+            fn txnBody(buf: []u8, id: u64) ![]const u8 {
+                return op.request.encodeInto(buf, if (comptime std.mem.eql(u8, name, "kv.set")) .{ .value = "v", .ttl_ms = null, .condition = .always, .cas_version = null, .txn = id } else if (comptime std.mem.eql(u8, name, "kv.get")) .{ .wait_ms = 0, .wait_for = .exists, .txn = id } else .{ .txn = id });
+            }
+        }.txnBody;
+        const k = if (comptime std.mem.startsWith(u8, name, "kv.txn")) "" else key;
+        var there: AskedOnce = .{};
+        // On the shard that has it: from another one the request goes by its key.
+        try Ask.none(&f, 1, &f.text, &there, raw(op.code, "home", k, try of(&body, txn)), raw(op.code, "home", k, try of(&other, txn + (1 << 32))));
+        try std.testing.expectEqual(proto.Reason.no_such_transaction, (try there.answer.refused()).reason);
+    }
+    const commit = table_run.op("kv.txn.commit");
+    var own: AskedOnce = .{};
+    _ = try Ask.ok(&f, &own, raw(commit.code, "team-b", "", try commit.request.encodeInto(&body, .{ .txn = txn })));
+}
+
+test "Shard: a create asked of shard 0 is judged there again, by the namespace it makes: a key taken away since makes none" {
+    var d: DenyTest = undefined;
+    try d.init();
+    defer d.deinit();
+    const f = &d.f;
+    const s0 = &f.t.two.shards[0];
+    const s1 = &f.t.two.shards[1];
+    const known = f.known();
+    const Says = std.meta.Tag(run_mod.KeySays);
+    const says = struct {
+        fn of(sh: *Shard, k: Asker.Known, home: Asker.Home) Says {
+            const by: Asker = .{ .is = .{ .known = k }, .seen = sh.access_local.copy.?.stamp.build_seq, .home = home };
+            const was = Shard.loadProxy(sh.forward_proxy, ReplyTo.socketOf(1, 5, 1, by));
+            defer Shard.unloadProxy(sh.forward_proxy, was);
+            return sh.keySays(sh.forward_proxy, .shard, testReq(.namespace_ensure, 1, "", "team-a-new", "", ""));
+        }
+    }.of;
+    f.t.hub.client_keys = .require;
+    try std.testing.expectEqual(Says.yes, says(s0, known, .yes));
+
+    // Let in on its own shard, then denied before shard 0 is asked.
+    const c = try TestClient.open(s1);
+    defer _ = std.c.close(c.pair[1]);
+    defer s1.closeConnection(c.conn.fd);
+    const last = s0.raft_node.log.lastIndex();
+    try CarriedTest.send(s1, c, testReq(.kv_put, 1, "team-a-new", "k", "v", ""), &f.text);
+    _ = try d.deny();
+    f.t.two.settle();
+    var out: [1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    try ParkTest.responses(s1, c.conn, c.pair[1], &out, &one);
+    try std.testing.expectEqual(proto.Reason.bad_key, (try one[0].refused()).reason);
+    try std.testing.expect(!s0.namespace_handler.creating("team-a-new"));
+    try std.testing.expectEqual(last, s0.raft_node.log.lastIndex());
+
+    // Its principal's other key, as its grants change: a role on the
+    // namespace the request came in doesn't count.
+    _ = try f.t.ok("auth.grant", "ci", .{ .role = .writer, .pattern = "default" });
+    _ = try f.t.ok("auth.grant", "ci", .{ .role = .reader, .pattern = "*" });
+    try std.testing.expectEqual(Says.role_too_low, says(s0, d.other, .yes));
+    _ = try f.t.ok("auth.ungrant", "ci", .{ .pattern = "*" });
+    try std.testing.expectEqual(Says.no_namespace, says(s0, d.other, .yes));
+    _ = try f.t.ok("auth.grant", "ci", .{ .role = .writer, .pattern = "team-a-*" });
+    try std.testing.expectEqual(Says.yes, says(s0, d.other, .yes));
+
+    // Let in on another node, whose yes isn't taken: a role still makes it,
+    // and a no may be this node being behind.
+    try std.testing.expectEqual(Says.yes, says(s0, d.other, .unjudged));
+    _ = try f.t.ok("auth.ungrant", "ci", .{ .pattern = "team-a-*" });
+    try std.testing.expectEqual(Says.behind, says(s0, d.other, .unjudged));
+
+    // One place asks for a create, for a write let in there: another one
+    // needs a check of its own. The other two are the judging above.
+    const source = @embedFile("shard.zig");
+    const production = source[0 .. std.mem.indexOf(u8, source, "\ntest \"") orelse source.len];
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, production, ".namespace_ensure"));
+}
+
+test "Shard: where keys are judged, another client's transaction is none, as an id never given out is, and is left as it was" {
+    var f: CarriedTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const s1 = &f.t.two.shards[1];
+    var gb: [64]u8 = undefined;
+    _ = try f.t.ok("auth.principal.create", "app", .{ .grants = AccessTest.grants(&gb, &.{.{ .role = .writer, .pattern = "*" }}) });
+    var app: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("app", 0x5e, &app);
+    var second: [key_text.LEN]u8 = undefined;
+    _ = try f.newKey("ci", 0xcd, &second);
+    var kb: [16]u8 = undefined;
+    const key = try keyOn(s1, s1.namespaceId(proto.DEFAULT_NAMESPACE), 1, &kb);
+    const begin = table_run.op("kv.txn.begin");
+    var body: [64]u8 = undefined;
+    for ([_]access_hub_mod.ClientKeys{ .check, .require }) |keys| {
+        f.t.hub.client_keys = keys;
+        var a: AskedOnce = .{};
+        _ = try a.ask(&f.t.two, 1, .{ .header = proto.RequestHeader.init(@fromBackingInt(begin.code), 1), .namespace = "", .key = key, .value = try begin.request.encodeInto(&body, .{}) }, &f.text);
+        try std.testing.expectEqual(proto.StatusCode.ok, a.answer.getStatus());
+        var diag: schema.Diagnostic = .{};
+        const txn = (try begin.response.decodeAll(a.answer.data, &diag)).txn;
+        const t = s1.kv_handler.txn_table.get(txn).?;
+        t.last_active_ms = 7;
+        inline for ([_][]const u8{ "kv.txn.commit", "kv.txn.rollback" }) |name| {
+            errdefer std.debug.print("{s}, {t}\n", .{ name, keys });
+            const op = table_run.op(name);
+            var there: AskedOnce = .{};
+            var not: AskedOnce = .{};
+            const why = try there.ask(&f.t.two, 1, .{ .header = proto.RequestHeader.init(@fromBackingInt(op.code), 2), .namespace = "", .key = "", .value = try op.request.encodeInto(&body, .{ .txn = txn }) }, &app);
+            try std.testing.expectEqual(proto.Reason.no_such_transaction, why.reason);
+            _ = try not.ask(&f.t.two, 1, .{ .header = proto.RequestHeader.init(@fromBackingInt(op.code), 2), .namespace = "", .key = "", .value = try op.request.encodeInto(&body, .{ .txn = txn + (1 << 32) }) }, &app);
+            try std.testing.expectEqual(not.answer.header, there.answer.header);
+            try std.testing.expectEqualSlices(u8, not.answer.data, there.answer.data);
+        }
+        try std.testing.expectEqual(t, s1.kv_handler.txn_table.get(txn).?);
+        try std.testing.expectEqual(@as(@TypeOf(t.last_active_ms), 7), t.last_active_ms);
+        // Another key of the client that began it.
+        const commit = table_run.op("kv.txn.commit");
+        var own: AskedOnce = .{};
+        _ = try own.ask(&f.t.two, 1, .{ .header = proto.RequestHeader.init(@fromBackingInt(commit.code), 3), .namespace = "", .key = "", .value = try commit.request.encodeInto(&body, .{ .txn = txn }) }, &second);
+        try std.testing.expectEqual(proto.StatusCode.ok, own.answer.getStatus());
+    }
 }
 
 test "Shard: a key just made works on a shard that hasn't taken the table with it, and one that can't be judged just now is told so, never run as nobody's" {
@@ -57293,6 +57735,151 @@ test "actions: an orphan that can be taken, behind more than 4096 rows that can'
         if (!r.more) break;
         cursor = try a.dupe(u8, r.orphans_cursor);
     }
+}
+
+test "actions: a bulk delete's cursor from one namespace, sent in another, shows and takes nothing of the first" {
+    var w: BulkWalkTest = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    // More than a call visits, then one that the next call would take: the
+    // cursor names a run of "default" and when it was created.
+    try plantOrphans(&w.t.shard, a, "act", "l", 5000, 200);
+    try BulkHoldTest.plant(&w.t.shard, a, "act", "zzzzzzzz", 50);
+    const theirs = try a.dupe(u8, (try w.ask("act", 100, "")).orphans_cursor);
+    try std.testing.expect((try bulk_mod.Cursor.decode(theirs)) != null);
+    const put = try pipeline(&.{try ParkTest.request(.kv_put, 1, "home", "k", "v", "")});
+    defer std.testing.allocator.free(put);
+    _ = feedClient(w.t.c.pair[1], &w.t.shard, w.t.c.conn.fd, put);
+    for (0..4) |_| _ = w.t.shard.applyCommitted();
+    _ = try nextAnswer(w.t.c, &w.t.shard, &w.t.out);
+    try std.testing.expect(w.t.shard.namespaceId("home") != .invalid);
+
+    var got: [2]proto.Response = undefined;
+    var out: [2][1024]u8 = undefined;
+    var body: [2][256]u8 = undefined;
+    const last = w.t.shard.raft_node.log.lastIndex();
+    for ([_][]const u8{ theirs, "" }, 0..) |cursor, i| {
+        var req = testReq(.action_history, 2, "home", "act", "", "");
+        req.header = proto.RequestHeader.init(.action_runs_delete, 2);
+        req.value = try BulkHoldTest.Op.request.encodeInto(&body[i], .{ .ended_before_ms = 100, .limit = 63, .orphans_cursor = cursor });
+        var frame: [1024]u8 = undefined;
+        _ = feedClient(w.t.c.pair[1], &w.t.shard, w.t.c.conn.fd, try req.serialize(&frame));
+        got[i] = try nextAnswer(w.t.c, &w.t.shard, &out[i]);
+        try std.testing.expectEqual(proto.StatusCode.ok, got[i].getStatus());
+    }
+    // The same answer as with no cursor, and nothing written.
+    try std.testing.expectEqualSlices(u8, got[1].data, got[0].data);
+    var diag: schema.Diagnostic = .{};
+    const r = try BulkHoldTest.Op.response.decodeAll(got[0].data, &diag);
+    try std.testing.expect(!r.more and r.orphans_left == 0 and r.orphans_taken == 0 and r.orphans_cursor.len == 0);
+    try std.testing.expectEqual(last, w.t.shard.raft_node.log.lastIndex());
+    try std.testing.expect(try w.marked("act", "zzzzzzzz"));
+}
+
+test "Shard: a queue list of a namespace with no id, or sent behind the write that makes it, shows no queue of another" {
+    var t: AccessTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const two = &t.two;
+    // As the runtime does.
+    for (&two.shards) |*sh| sh.dispatcher.setWalkContext(.queue_list, @ptrCast(sh.queue_handler));
+    const s0 = &two.shards[0];
+    // One of the default namespace's on each shard.
+    var kb: [2][16]u8 = undefined;
+    var qs: [2][]const u8 = undefined;
+    for (0..2) |i| {
+        const q = try keyOn(s0, .default, @intCast(i), &kb[i]);
+        qs[i] = q;
+        var made: AskedOnce = .{};
+        _ = try made.ask(two, i, testReq(.queue_enqueue, 1, "", q, "m", ""), null);
+        try std.testing.expectEqual(proto.StatusCode.ok, made.answer.getStatus());
+    }
+    for (0..2) |i| {
+        errdefer std.debug.print("asked on shard {d}\n", .{i});
+        const sh = &two.shards[i];
+        const c = try TestClient.open(sh);
+        defer _ = std.c.close(c.pair[1]);
+        defer sh.closeConnection(c.conn.fd);
+        const ns = ([_][]const u8{ "fresh-0", "fresh-1" })[i];
+        const frames = try pipeline(&.{
+            try ParkTest.request(.kv_put, 1, ns, "k", "v", ""),
+            try ParkTest.request(.queue_list, 2, ns, "", "", ""),
+            try ParkTest.request(.queue_list, 3, "default", "", "", ""),
+        });
+        defer std.testing.allocator.free(frames);
+        _ = feedClient(c.pair[1], sh, c.conn.fd, frames);
+        for (0..8) |_| {
+            for (&two.shards) |*each| _ = try each.tick(0);
+            two.settle();
+        }
+        var out: [2048]u8 = undefined;
+        var answers: [3]proto.Response = undefined;
+        try ParkTest.responses(sh, c.conn, c.pair[1], &out, &answers);
+        for (answers) |r| if (r.header.request_id > 1) for (qs) |q| {
+            errdefer std.debug.print("list {d}, queue {s}: {t} {any}\n", .{ r.header.request_id, q, r.getStatus(), r.data });
+            try std.testing.expectEqual(r.header.request_id == 3, std.mem.indexOf(u8, r.data, q) != null);
+        };
+    }
+    // With no id there is nothing to show.
+    for (&two.shards) |*sh| {
+        var buf: [4096]u8 = undefined;
+        for ([_]ns_table.Id{ .invalid, .default }) |id| {
+            const page = try @import("walk.zig").ownPage(sh, @backingInt(proto.OpCode.queue_list), .{ .name = "gone", .id = id }, "", null, 0, 10, 1024, &buf);
+            try std.testing.expectEqual(@as(u32, if (id == .default) 1 else 0), page.entries.count);
+        }
+    }
+}
+
+test "Shard: a queue list from another client while its namespace's create isn't applied yet shows no queue of another" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("stdx").fs.dirRealpathAlloc(tmp.dir, std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+    var two: TwoShards = undefined;
+    // An entry applies once it is on disk, at the tick's end.
+    try two.initDurable(dir, null, .sync);
+    defer two.deinit();
+    for (&two.shards) |*sh| {
+        sh.wireHandlerShardPtrs();
+        // As the runtime does.
+        sh.dispatcher.setWalkContext(.queue_list, @ptrCast(sh.queue_handler));
+    }
+    const s0 = &two.shards[0];
+    const s1 = &two.shards[1];
+    const run = struct {
+        fn run(t: *TwoShards) !void {
+            for (0..8) |_| {
+                for (&t.shards) |*sh| _ = try sh.tick(0);
+                t.settle();
+            }
+        }
+    }.run;
+    try run(&two);
+    var out: [1024]u8 = undefined;
+    var one: [1]proto.Response = undefined;
+    var c: [3]TestClient = undefined;
+    for (&c, [_]*Shard{ s1, s0, s0 }) |*x, sh| x.* = try TestClient.open(sh);
+    defer for (&c) |*x| {
+        _ = std.c.close(x.pair[1]);
+    };
+    var kb: [16]u8 = undefined;
+    try CarriedTest.send(s1, c[0], testReq(.queue_enqueue, 1, "", try keyOn(s1, .default, 1, &kb), "m", ""), null);
+    try run(&two);
+    try ParkTest.responses(s1, c[0].conn, c[0].pair[1], &out, &one);
+    try std.testing.expectEqual(proto.StatusCode.ok, one[0].getStatus());
+
+    try CarriedTest.send(s0, c[1], testReq(.kv_put, 1, "pending", "k", "v", ""), null);
+    const nh = s0.namespace_handler;
+    try std.testing.expect(nh.pending_creates.contains("pending"));
+    try CarriedTest.send(s0, c[2], testReq(.queue_list, 2, "pending", "", "", ""), null);
+    // Shard 1 is asked by the name, whose id only shard 0 knows.
+    try std.testing.expect(s1.drainInbox() > 0);
+    try std.testing.expect(nh.pending_creates.contains("pending"));
+    try run(&two);
+    try ParkTest.responses(s0, c[2].conn, c[2].pair[1], &out, &one);
+    try std.testing.expectEqual(proto.StatusCode.ok, one[0].getStatus());
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, one[0].data[0..4], .little));
 }
 
 test "actions: a bulk delete's cursor at a row deleted since goes on from the next" {

@@ -720,13 +720,20 @@ pub const ProcessingHandler = struct {
     }
 
     /// A submit's home hash, from its definition: null if it doesn't parse
-    /// (it is refused where it lands) or names no home yet.
-    pub fn submitHash(self: *const ProcessingHandler, req: Request) ?u64 {
+    /// (it is refused where it lands) or names no home yet. A first source in
+    /// a namespace that the client's key may not read counts as none, asked
+    /// before the name is looked up: a submit sent on would tell that the
+    /// namespace exists. The submit is then refused where it is.
+    pub fn submitHash(self: *const ProcessingHandler, shard: *Shard, conn: *const Connection, req: Request) ?u64 {
         if (req.ns_id == .invalid or req.value.len == 0) return null;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const req_ns: ?[]const u8 = if (req.namespace.len > 0) req.namespace else null;
         const def = parser.parseJobDefinitionWithNamespace(arena.allocator(), req.value, req_ns, null) catch return null;
+        if (def.sources.items.len > 0) {
+            const ns = def.sources.items[0].namespace;
+            if (ns.len > 0 and !std.mem.eql(u8, ns, def.namespace) and shard.readSays(conn, ns) != .yes) return null;
+        }
         return self.homeHash(&def, req.ns_id);
     }
 
@@ -899,6 +906,10 @@ pub const ProcessingHandler = struct {
                 return;
             },
         };
+
+        // Before anything that depends on whether a namespace exists.
+        var reads = def.namespaces();
+        while (reads.next()) |ns| if (shard.refusedReading(conn, req.header.request_id, ns)) return;
 
         // The definition has passed: propose the create of the job's own
         // namespace where this shard makes it (a lone shard's; shard 0 knows
@@ -5202,6 +5213,42 @@ test "ProcessingHandler: a job reading two streams frees its tag registry once" 
 
     _ = handler.startPipelines("job-two", &def, &test_why_buf);
     try std.testing.expectEqual(@as(u32, 2), handler.pipelines.count());
+}
+
+test "ProcessingHandler: every namespace a running job reads or writes is on its definition's list" {
+    const allocator = std.testing.allocator;
+    var lookups: usize = 0;
+    for (parser.NAMING_JOBS) |j| {
+        var handler = ProcessingHandler.init(allocator);
+        defer handler.deinit();
+        var def = try parser.parseJobDefinitionWithNamespace(allocator, j[1], "acme", null);
+        defer def.deinit(allocator);
+        try std.testing.expect(handler.startPipelines("job", &def, &test_why_buf) == null);
+        try std.testing.expectEqual(def.sources.items.len, handler.pipelines.count());
+        const expectListed = struct {
+            fn f(d: *const definition.JobDefinition, ns: []const u8) !void {
+                var it = d.namespaces();
+                while (it.next()) |n| if (std.mem.eql(u8, n, ns)) return;
+                std.debug.print("{s} isn't on the list\n", .{ns});
+                return error.TestUnexpectedResult;
+            }
+        }.f;
+        var it = handler.pipelines.valueIterator();
+        while (it.next()) |pipe| {
+            try expectListed(&def, pipe.src_namespace);
+            for (pipe.sinks) |snk| try expectListed(&def, snk.namespace);
+            for (pipe.operator_backings) |b| switch (b.backing) {
+                .kv_lookup => |op| {
+                    lookups += 1;
+                    try expectListed(&def, op.namespace);
+                },
+                // An operator that comes to read or write a namespace goes
+                // above, and in `JobDefinition.namespaces`.
+                .expr_filter, .passthrough, .json_keyby, .json_aggregate, .json_map, .json_flatmap, .classify => {},
+            };
+        }
+    }
+    try std.testing.expect(lookups > 0);
 }
 
 test "ProcessingHandler: a two-source job short of memory at any point leaves nothing behind" {

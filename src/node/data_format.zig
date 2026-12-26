@@ -11,7 +11,7 @@ const log = stdx.log;
 const Allocator = std.mem.Allocator;
 
 /// The format this binary reads and writes.
-pub const CURRENT: u32 = 99;
+pub const CURRENT: u32 = 100;
 
 /// What each format stores: the log's segment version and a hash of the
 /// entry layouts in it. A new segment version or layout is a new format, so
@@ -402,6 +402,10 @@ const formats = [_]struct { format: u32, segment_version: u16, entries: u64 }{
     // A create is counted to the principal it was made for: a snapshot from
     // before holds no counts.
     .{ .format = 99, .segment_version = 53, .entries = 0x2ca02cb4ccd37f3d },
+    // A kv_lookup's `namespace` is a string, and an empty namespace on a
+    // job's source or lookup is the job's own: a submit logged before may
+    // apply as failed, or read another namespace.
+    .{ .format = 100, .segment_version = 53, .entries = 0x2ca02cb4ccd37f3d },
 };
 
 comptime {

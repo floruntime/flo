@@ -333,11 +333,10 @@ pub const QueueHandler = struct {
     ) dispatcher_mod.NameWalker.ScanResult {
         const handler: *QueueHandler = @ptrCast(@alignCast(ctx));
         const shard: *Shard = @ptrCast(@alignCast(handler.shard_ptr orelse return .{ .items = &.{}, .next_cursor = null }));
-        const id = if (ns.id == .invalid) NamespaceId.default else ns.id;
         const store = storeOf(shard);
         const name_buf = dispatcher_mod.scanScratch(@intCast(store.family(machine.Metas.ID).count));
         var count: usize = 0;
-        const prefix = id.bytes();
+        const prefix = ns.id.bytes();
         var it = readOf(shard).range(machine.Metas, &prefix);
         while (it.next() catch null) |item| {
             if (count >= name_buf.len) break;

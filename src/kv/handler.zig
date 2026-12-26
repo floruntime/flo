@@ -939,12 +939,12 @@ pub const KVHandler = struct {
     /// Ids are small per-shard counters, so one begun in another namespace
     /// is not found from this one. One whose commit is in the log is closed.
     /// Marks it used, so the idle reaper leaves it. One another client began
-    /// is counted, and still found.
+    /// is not found either, where keys are judged, nor marked.
     fn txnIn(shard: *Shard, conn: *const Connection, txn_id: u64, ns_id: router.NamespaceId) ?*txn_mod.TxnState {
         const t = shard.kv_handler.*.txn_table.get(txn_id) orelse return null;
         if (t.committing) return null;
         if (t.ns_id != ns_id) return null;
-        if (t.by.sameClient(conn.askedBy()) == false) shard.noteTxnOtherClient();
+        if (!shard.mayUseTxn(t.by, conn)) return null;
         t.last_active_ms = @import("stdx").time.monotonicMs();
         return t;
     }

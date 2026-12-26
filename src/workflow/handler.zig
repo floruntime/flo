@@ -1881,7 +1881,7 @@ pub const WorkflowHandler = struct {
 
         // A trigger reads from its stream without passing a client's
         // request check, so the namespace it names is checked here.
-        if (def.trigger) |t| if (t.namespace) |ns| if (ns.len > 0) if (@import("../namespace/handler.zig").nameRefusal(ns)) |why| {
+        if (def.otherNamespace()) |ns| if (@import("../namespace/handler.zig").nameRefusal(ns)) |why| {
             shard.sendErrorResponse(conn, req.header.request_id, .bad_request, why);
             return null;
         };
@@ -1922,6 +1922,7 @@ pub const WorkflowHandler = struct {
             return null;
         }
         const name = req.key;
+        if (def.otherNamespace()) |ns| if (shard.refusedReading(conn, req.header.request_id, ns)) return null;
 
         // The applier stores the definition and (re)registers its trigger
         // and schedule from the entry; the same applier runs at boot, so a

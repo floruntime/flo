@@ -115,9 +115,8 @@ fn writeEntryTo(op: OpCode, ctx: *anyopaque, ns: dispatcher_mod.WalkNamespace, n
         .queue_list => {
             const handler: *QueueHandler = @ptrCast(@alignCast(ctx));
             const shard: *Shard = @ptrCast(@alignCast(handler.shard_ptr orelse return));
-            const id = if (ns.id == .invalid) @import("../namespace/table.zig").Id.default else ns.id;
             const queue_handler_mod = @import("../queue/handler.zig");
-            const m = queue_handler_mod.metaOf(shard, id, name) orelse @import("../queue/machine.zig").emptyMeta(name);
+            const m = queue_handler_mod.metaOf(shard, ns.id, name) orelse @import("../queue/machine.zig").emptyMeta(name);
             try QueueHandler.writeListEntry(m, if (namespace.len > 0) namespace else "default", w);
         },
         .processing_list => {

@@ -102,6 +102,13 @@ fn optString(d: D, obj: JsonValue, key: []const u8) ParseError!?[]const u8 {
     return if (v == .string) v.string else wrongKind(d, key, "a string", v);
 }
 
+/// The namespace `obj` names. Empty is as left out: read later, an empty
+/// name would mean "default", not the job's own.
+fn namespaceOr(d: D, obj: JsonValue, own: []const u8) ParseError![]const u8 {
+    const ns = try optString(d, obj, "namespace") orelse return own;
+    return if (ns.len > 0) ns else own;
+}
+
 fn reqString(d: D, obj: JsonValue, key: []const u8, err: ParseError) ParseError![]const u8 {
     return try optString(d, obj, key) orelse d.fail(err, "missing required key \"{s}\"", .{key});
 }
@@ -228,7 +235,7 @@ fn parseJobDefinitionFromJson(allocator: Allocator, root: JsonValue, fallback_na
     // every page that reaches it.
     if (name.len > MAX_JOB_NAME) return d.fail(ParseError.InvalidFieldType, "a job name is at most {d} bytes, not {d}", .{ MAX_JOB_NAME, name.len });
     const description = try optString(d, root, "description") orelse "";
-    const effective_namespace: []const u8 = try optString(d, root, "namespace") orelse (fallback_namespace orelse "default");
+    const effective_namespace = try namespaceOr(d, root, fallback_namespace orelse "default");
     const batch_size = try optBatchSize(d, root) orelse 100;
 
     // Owns everything from here; "" frees as nothing.
@@ -425,6 +432,7 @@ fn parseOperator(allocator: Allocator, d: D, item: JsonValue, default_namespace:
             } else return d.fail(ParseError.UnknownKey, "unknown key \"{s}\" for a {s} operator", .{ key, op_type });
         }
         if (mem.eql(u8, op_type, "classify") and mem.eql(u8, key, "rules")) continue :next;
+        if (mem.eql(u8, op_type, "kv_lookup") and mem.eql(u8, key, "namespace")) continue :next;
 
         var num_buf: [64]u8 = undefined;
         const value: []const u8 = switch (entry.value_ptr.*) {
@@ -462,8 +470,8 @@ fn parseOperator(allocator: Allocator, d: D, item: JsonValue, default_namespace:
     // A lookup that names no namespace reads the job's own, as an endpoint
     // does; resolved here so the running job and every replay of it read the
     // same one.
-    if (mem.eql(u8, op_type, "kv_lookup") and !item.object.contains("namespace")) {
-        try appendConfig(allocator, &config, "namespace", default_namespace);
+    if (mem.eql(u8, op_type, "kv_lookup")) {
+        try appendConfig(allocator, &config, "namespace", try namespaceOr(d, item, default_namespace));
     }
 
     const type_d = try dupe(allocator, op_type);
@@ -655,7 +663,7 @@ fn appendTsSource(
     try refuseNotYet(d, ts_obj, &not_yet_source_keys);
     try checkKeys(d, ts_obj, &.{ "measurement", "namespace", "field", "tags", "batch_size", "poll_interval_ms", "lateness_ms" });
     const measurement = try reqString(d, ts_obj, "measurement", ParseError.MissingSourceStream);
-    const ns = try optString(d, ts_obj, "namespace") orelse default_namespace;
+    const ns = try namespaceOr(d, ts_obj, default_namespace);
     const field = try optString(d, ts_obj, "field") orelse "";
     const bs = try optBatchSize(d, ts_obj) orelse default_batch_size;
     const poll_ms = try optPollInterval(d, ts_obj) orelse 1000;
@@ -701,7 +709,7 @@ fn appendStreamSource(
     try refuseNotYet(d, stream_obj, &not_yet_source_keys);
     try checkKeys(d, stream_obj, &.{ "name", "namespace", "partitions", "batch_size", "poll_interval_ms" });
     const stream_name = try reqString(d, stream_obj, "name", ParseError.MissingSourceStream);
-    const ns = try optString(d, stream_obj, "namespace") orelse default_namespace;
+    const ns = try namespaceOr(d, stream_obj, default_namespace);
     const bs = try optBatchSize(d, stream_obj) orelse default_batch_size;
     const poll_ms = try optPollInterval(d, stream_obj) orelse 1000;
 
@@ -783,7 +791,7 @@ fn parseOneSink(allocator: Allocator, d: D, item: JsonValue, index: usize, defau
     if (mem.eql(u8, kk, "kv")) {
         try checkKeys(d, obj, &.{ "namespace", "key_prefix", "separator", "ttl_ms" });
         snk.kind = .kv;
-        snk.namespace = try dupe(allocator, try optString(d, obj, "namespace") orelse default_namespace);
+        snk.namespace = try dupe(allocator, try namespaceOr(d, obj, default_namespace));
         snk.key_prefix = try dupe(allocator, try optString(d, obj, "key_prefix") orelse "");
         if (try optString(d, obj, "separator")) |sep| {
             allocator.free(snk.separator);
@@ -802,7 +810,7 @@ fn parseOneSink(allocator: Allocator, d: D, item: JsonValue, index: usize, defau
         try checkKeys(d, obj, &.{ "name", "namespace", "priority" });
         snk.kind = .queue;
         snk.target = try dupe(allocator, try optString(d, obj, "name") orelse sink_name);
-        snk.namespace = try dupe(allocator, try optString(d, obj, "namespace") orelse default_namespace);
+        snk.namespace = try dupe(allocator, try namespaceOr(d, obj, default_namespace));
         if (try optInt(d, obj, "priority")) |p| {
             snk.priority = std.math.cast(u8, p) orelse return d.fail(ParseError.InvalidFormat, "\"priority\" must be from 0 to 255, not {d}", .{p});
         }
@@ -812,7 +820,7 @@ fn parseOneSink(allocator: Allocator, d: D, item: JsonValue, index: usize, defau
         const measurement = try optString(d, obj, "measurement") orelse sink_name;
         snk.target = try dupe(allocator, measurement);
         snk.ts_measurement = try dupe(allocator, measurement);
-        snk.namespace = try dupe(allocator, try optString(d, obj, "namespace") orelse default_namespace);
+        snk.namespace = try dupe(allocator, try namespaceOr(d, obj, default_namespace));
         const value_field = try optString(d, obj, "value_field");
         // No record field is named "", and no point is written under it.
         if (value_field) |v| if (v.len == 0) return d.fail(ParseError.InvalidFormat, "\"value_field\" can't be empty", .{});
@@ -854,7 +862,7 @@ fn parseOneSink(allocator: Allocator, d: D, item: JsonValue, index: usize, defau
         try checkKeys(d, obj, &.{ "name", "namespace" });
         snk.kind = .stream;
         snk.target = try dupe(allocator, try reqString(d, obj, "name", ParseError.MissingSinkTarget));
-        snk.namespace = try dupe(allocator, try optString(d, obj, "namespace") orelse default_namespace);
+        snk.namespace = try dupe(allocator, try namespaceOr(d, obj, default_namespace));
     }
 
     sinks.append(allocator, snk) catch return ParseError.OutOfMemory;
@@ -2112,6 +2120,62 @@ test "parser: classify operator with default tag" {
     try std.testing.expect(has_default);
 }
 
+/// Jobs that name a namespace everywhere one can, for tests: how many each
+/// names, ns0 on, in the list's order. A map's `namespace` is a field it
+/// makes: not on the list, nor held to a name's grammar.
+pub const NAMING_JOBS = [_]struct { usize, []const u8 }{
+    .{
+        7,
+        \\{"kind":"Processing","name":"j","namespace":"ns0","sources":[
+        \\ {"name":"a","stream":{"name":"in","namespace":"ns1"}},{"name":"b","ts":{"measurement":"m","field":"f","namespace":"ns2"}}],
+        \\ "sinks":[{"name":"c","queue":{"name":"q","namespace":"ns3"}},{"name":"d","ts":{"measurement":"m","namespace":"ns4"}},{"name":"e","stream":{"name":"out","namespace":"ns5"}}],
+        \\ "operators":[{"type":"map","name":"f","namespace":"$.tenant"},{"type":"kv_lookup","name":"g","lookup_key":"k","namespace":"ns6"}]}
+    },
+    // A KV sink takes no time-series source.
+    .{
+        3,
+        \\{"kind":"Processing","name":"j","namespace":"ns0","sources":[{"name":"a","stream":{"name":"in","namespace":"ns1"}}],"sinks":[{"name":"b","kv":{"namespace":"ns2"}}]}
+    },
+};
+
+test "parser: every place a job names a namespace is on its list, and an empty one is the job's own" {
+    const allocator = std.testing.allocator;
+    const PLACES = 8;
+    for (NAMING_JOBS) |j| {
+        const n, const text = j;
+        // As written, then with each empty in turn, the job's own first.
+        for (0..n + 1) |e| {
+            const empty: ?usize = if (e == 0) null else e - 1;
+            var nb: [8]u8 = undefined;
+            const given = if (empty) |i| try mem.replaceOwned(u8, allocator, text, try std.fmt.bufPrint(&nb, "ns{d}", .{i}), "") else try allocator.dupe(u8, text);
+            defer allocator.free(given);
+            var def = try parseJobDefinitionWithNamespace(allocator, given, "acme", null);
+            defer def.deinit(allocator);
+            var it = def.namespaces();
+            for (0..n) |i| {
+                const own = if (empty == 0) "acme" else "ns0";
+                const want = if (i == 0 or i == empty) own else try std.fmt.bufPrint(&nb, "ns{d}", .{i});
+                try std.testing.expectEqualStrings(want, it.next().?);
+            }
+            try std.testing.expect(it.next() == null);
+            try std.testing.expect(def.namespaceRefusal() == null);
+        }
+    }
+    // A key this parser learns to read a namespace from belongs in
+    // `NAMING_JOBS` and on the list. Counted: allowed keys and reads, by `optString`
+    // in `namespaceOr` alone.
+    const all = @embedFile("parser.zig");
+    const src = all[0..mem.indexOf(u8, all, "\ntest \"").?];
+    try std.testing.expectEqual(1, mem.count(u8, src, "optString(d, obj, \"namespace\")"));
+    try std.testing.expectEqual(PLACES, mem.count(u8, src, "try namespaceOr(d, "));
+    try std.testing.expectEqual(NAMESPACE_LITERALS, mem.count(u8, src, "\"namespace\""));
+}
+
+/// `"namespace"` in the parser: allowed once in each of the eight places,
+/// read in `namespaceOr`, and a lookup's kept out of its other settings and
+/// put back.
+const NAMESPACE_LITERALS = 8 + 1 + 2;
+
 test "parser: a TS name holding a control character is refused at submit, each name on its own" {
     const allocator = std.testing.allocator;
     for ([_][]const u8{
@@ -2240,6 +2304,8 @@ test "parser: an unknown operator type is refused at parse" {
 test "parser: a value of the wrong kind or out of range is refused, not ignored" {
     try expectRefused(job("", ", \"batch_size\": 0", ""), ParseError.InvalidFormat, "\"batch_size\" must be 1 to 8192, not 0 at sources[0].stream");
     try expectRefused(job("", ", \"poll_interval_ms\": \"fast\"", ""), ParseError.InvalidFieldType, "\"poll_interval_ms\" must be an integer, not a string at sources[0].stream");
+    inline for (.{ .{ "5", "an integer" }, .{ "true", "a boolean" }, .{ "null", "null" } }) |c|
+        try expectRefused(job("\"operators\": [ { \"type\": \"kv_lookup\", \"lookup_key\": \"k\", \"namespace\": " ++ c[0] ++ " } ],", "", ""), ParseError.InvalidFieldType, "\"namespace\" must be a string, not " ++ c[1] ++ " at operators[0]");
     try expectRefused(job("\"operators\": [ \"filter\" ],", "", ""), ParseError.InvalidFieldType, "an operator must be a map, not a string at operators[0]");
     try expectRefused(job("\"operators\": [ { \"type\": \"map\", \"out\": { \"nested\": 1 } } ],", "", ""), ParseError.InvalidFieldType, "\"out\" must be a string, number or boolean, not a map at operators[0]");
     try expectRefused(job("\"operators\": [ { \"type\": \"classify\", \"rules\": [ { \"condition\": \"key_not_empty\" } ] } ],", "", ""), ParseError.MissingRequiredField, "missing required key \"tag\" at operators[0].rules[0]");
