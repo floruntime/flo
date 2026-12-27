@@ -88,6 +88,46 @@ test "e2e/bounds: a stream, series or group name over 4096 bytes is refused, and
     try testing.expect(try kvAlive(ctx));
 }
 
+test "e2e/bounds: a write whose options don't end where it does is refused, not run without them" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    var out: [4096]u8 = undefined;
+    // [tag:u8][len:u8][data]
+    const tags = "host=a";
+    const options = [_]u8{ @backingInt(proto.OptionTag.ts_tags), tags.len } ++ tags.*;
+    const value: [8]u8 = @bitCast(@as(f64, 1));
+    for ([_]struct { name: []const u8, tags_len: u8 = tags.len, options_len: u16 = options.len }{
+        .{ .name = "whole" },
+        .{ .name = "cut", .tags_len = tags.len + 1 },
+        .{ .name = "after", .options_len = 0 },
+    }) |c| {
+        const req: proto.Request = .{ .header = header(.ts_write), .namespace = "", .key = c.name, .value = &value, .options = &options };
+        const buf = try testing.allocator.alloc(u8, req.wireSize());
+        defer testing.allocator.free(buf);
+        const size = (try req.serialize(buf)).len;
+        // The trailer: [options_len:u16][options].
+        const at = size - options.len - 2;
+        std.mem.writeInt(u16, buf[at..][0..2], c.options_len, .little);
+        buf[at + 3] = c.tags_len;
+        const h: *align(1) proto.RequestHeader = std.mem.bytesAsValue(proto.RequestHeader, buf[0..@sizeOf(proto.RequestHeader)]);
+        h.crc32 = h.computeCRC32(buf[@sizeOf(proto.RequestHeader)..size]);
+        const sent = try testing.allocator.alloc(u8, size + keyed.LEN);
+        defer testing.allocator.free(sent);
+        const r = try send(ctx, try keyed.frameOf(buf[0..size], sent), &out);
+        if (std.mem.eql(u8, c.name, "whole")) {
+            try testing.expectEqual(@backingInt(proto.StatusCode.ok), r.status);
+        } else {
+            try testing.expectEqual(@backingInt(proto.StatusCode.bad_request), r.status);
+            try testing.expectEqualStrings("bad request: a field runs past the request's end", r.data);
+        }
+    }
+    const listed = try ctx.execCapture(&.{ "ts", "list" });
+    try testing.expect(std.mem.indexOf(u8, listed, "whole") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "cut") == null);
+    try testing.expect(std.mem.indexOf(u8, listed, "after") == null);
+    try testing.expect(try kvAlive(ctx));
+}
+
 test "e2e/bounds: a workflow start whose lengths run past its value is refused, and the node keeps serving" {
     // Several shards: which one a start goes to is read from its value.
     var ctx = try stdx.testing.TestContext.initWithConfig(testing.allocator, .{ .server = .{ .shards = 4 } });
