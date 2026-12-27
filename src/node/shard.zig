@@ -50261,6 +50261,16 @@ test "Shard: a start's chosen run id is read from its value, and a start with no
     try std.testing.expect(WorkflowHandler.startChosenRunId("\x00\x00") == null);
     // Cut short inside the id: none, and the start refuses it whole.
     try std.testing.expect(WorkflowHandler.startChosenRunId("\x00\x00\x00\x01\x09\x00order") == null);
+    // Lengths at the top of their range, with nothing behind them: the
+    // version's, the idempotency key's and the id's.
+    for ([_]u16{ 65_533, 65_534, 65_535 }) |n| for ([_][]const u8{ "", "\x00\x00\x01", "\x00\x00\x00\x01" }) |before| {
+        var buf: [16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll(before);
+        try w.writeInt(u16, n, .little);
+        try w.writeAll("\x00\x00{}");
+        try std.testing.expect(WorkflowHandler.startChosenRunId(w.buffered()) == null);
+    };
 }
 
 /// A run of "wf" started at `key`, applied on `wh`'s store as its shard applies one.

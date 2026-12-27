@@ -194,7 +194,7 @@ fn submitApply(view: *View, e: *const Entry, out: *Result) ApplyError!void {
     if (value.len < 7) return error.Halt;
     const status = std.enums.fromInt(JobStatus, value[0]) orelse return error.Halt;
     const batch_size = std.mem.readInt(u32, value[1..5], .little);
-    const home_len = std.mem.readInt(u16, value[5..7], .little);
+    const home_len: usize = std.mem.readInt(u16, value[5..7], .little);
     if (7 + home_len > value.len) return error.Halt;
     const home = value[7 .. 7 + home_len];
     const yaml = value[7 + home_len ..];

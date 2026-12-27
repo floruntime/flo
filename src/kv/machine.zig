@@ -734,7 +734,7 @@ test "kv machine: every record's slot follows from its stored key" {
         // `[ns][len:u16 BE][raw][version]`.
         fn history(_: void, _: *Store, key: []const u8, _: []const u8) ?u32 {
             if (key.len < 6) return null;
-            const len = std.mem.readInt(u16, key[4..6], .big);
+            const len: usize = std.mem.readInt(u16, key[4..6], .big);
             if (key.len < 6 + len) return null;
             return r.nsKeySlot(sc.nsOf(key), key[6..][0..len]);
         }
