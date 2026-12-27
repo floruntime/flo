@@ -34,12 +34,7 @@ pub fn applyWindow(input: SeriesSet, interval_ns: i64, allocator: Allocator) Sta
     var output_series = allocator.alloc(Series, input.series.len) catch return error.OutOfMemory;
 
     for (input.series, 0..) |s, i| {
-        output_series[i] = .{
-            .key = s.key,
-            .field = s.field,
-            .points = (allocator.dupe(DataPoint, s.points) catch return error.OutOfMemory),
-            .tags = s.tags,
-        };
+        output_series[i] = try s.with(allocator, try allocator.dupe(DataPoint, s.points));
     }
 
     return SeriesSet.fromOwned(allocator, output_series);
@@ -59,8 +54,8 @@ const BucketAcc = struct {
 
 /// Apply aggregation to a windowed (or raw) SeriesSet.
 /// Recomputes bucket values using the specified function.
-/// Most buckets one stage builds per series: a long span over a short
-/// interval would otherwise allocate without bound.
+/// Most buckets one stage builds, over all its series: a long span over a
+/// short interval would otherwise allocate without bound.
 pub const MAX_BUCKETS: usize = 1_000_000;
 
 const BucketSpan = struct { min_ts: i64, count: usize };
@@ -80,19 +75,24 @@ fn bucketSpan(points: []const DataPoint, interval_ns: i64) StageError!BucketSpan
     return .{ .min_ts = min_ts, .count = @intCast(count) };
 }
 
+fn checkBuckets(input: SeriesSet, interval_ns: i64) StageError!void {
+    var left = MAX_BUCKETS;
+    for (input.series) |s| if (s.points.len > 0) {
+        left = std.math.sub(usize, left, (try bucketSpan(s.points, interval_ns)).count) catch return error.InvalidInput;
+    };
+}
+
 pub fn applyAggregate(input: SeriesSet, func: ast.AggFunction, interval_ns: i64, allocator: Allocator) StageError!SeriesSet {
     if (interval_ns <= 0) return error.InvalidInput;
 
     // Checked before anything is allocated, so a refusal leaves nothing behind.
-    for (input.series) |s| if (s.points.len > 0) {
-        _ = try bucketSpan(s.points, interval_ns);
-    };
+    try checkBuckets(input, interval_ns);
 
     var output_series = allocator.alloc(Series, input.series.len) catch return error.OutOfMemory;
 
     for (input.series, 0..) |s, i| {
         if (s.points.len == 0) {
-            output_series[i] = .{ .key = s.key, .field = s.field, .points = &.{}, .tags = s.tags };
+            output_series[i] = try s.with(allocator, &.{});
             continue;
         }
 
@@ -132,12 +132,7 @@ pub fn applyAggregate(input: SeriesSet, func: ast.AggFunction, interval_ns: i64,
             }
         }
 
-        output_series[i] = .{
-            .key = s.key,
-            .field = s.field,
-            .points = (allocator.dupe(DataPoint, points.items) catch return error.OutOfMemory),
-            .tags = s.tags,
-        };
+        output_series[i] = try s.with(allocator, try allocator.dupe(DataPoint, points.items));
         points.deinit(allocator);
     }
 
@@ -156,7 +151,7 @@ pub fn applyRate(input: SeriesSet, interval_ns: i64, allocator: Allocator) Stage
 
     for (input.series, 0..) |s, i| {
         if (s.points.len < 2) {
-            output_series[i] = .{ .key = s.key, .field = s.field, .points = &.{}, .tags = s.tags };
+            output_series[i] = try s.with(allocator, &.{});
             continue;
         }
 
@@ -178,12 +173,7 @@ pub fn applyRate(input: SeriesSet, interval_ns: i64, allocator: Allocator) Stage
             }) catch return error.OutOfMemory;
         }
 
-        output_series[i] = .{
-            .key = s.key,
-            .field = s.field,
-            .points = (allocator.dupe(DataPoint, points.items) catch return error.OutOfMemory),
-            .tags = s.tags,
-        };
+        output_series[i] = try s.with(allocator, try allocator.dupe(DataPoint, points.items));
         points.deinit(allocator);
     }
 
@@ -199,7 +189,7 @@ pub fn applyDelta(input: SeriesSet, allocator: Allocator) StageError!SeriesSet {
 
     for (input.series, 0..) |s, i| {
         if (s.points.len < 2) {
-            output_series[i] = .{ .key = s.key, .field = s.field, .points = &.{}, .tags = s.tags };
+            output_series[i] = try s.with(allocator, &.{});
             continue;
         }
 
@@ -212,12 +202,7 @@ pub fn applyDelta(input: SeriesSet, allocator: Allocator) StageError!SeriesSet {
             }) catch return error.OutOfMemory;
         }
 
-        output_series[i] = .{
-            .key = s.key,
-            .field = s.field,
-            .points = (allocator.dupe(DataPoint, points.items) catch return error.OutOfMemory),
-            .tags = s.tags,
-        };
+        output_series[i] = try s.with(allocator, try allocator.dupe(DataPoint, points.items));
         points.deinit(allocator);
     }
 
@@ -248,12 +233,7 @@ pub fn applyWhere(input: SeriesSet, predicate: ast.Predicate, allocator: Allocat
             }
         }
 
-        output_series[i] = .{
-            .key = s.key,
-            .field = s.field,
-            .points = (allocator.dupe(DataPoint, points.items) catch return error.OutOfMemory),
-            .tags = s.tags,
-        };
+        output_series[i] = try s.with(allocator, try allocator.dupe(DataPoint, points.items));
         points.deinit(allocator);
     }
 
@@ -272,7 +252,8 @@ pub fn applyWhere(input: SeriesSet, predicate: ast.Predicate, allocator: Allocat
 /// points sorted by timestamp.
 ///
 /// Series whose tags do not contain the specified tag are collected into an
-/// unnamed group keyed `{measurement},{tag}=_untagged_`.
+/// unnamed group keyed `{measurement},{tag}=_untagged_`. With no tag, every
+/// series goes into one, keyed by the bare measurement.
 pub fn applyGroupBy(input: SeriesSet, tag: []const u8, allocator: Allocator) StageError!SeriesSet {
     if (input.series.len == 0) {
         return SeriesSet.fromOwned(allocator, allocator.alloc(Series, 0) catch return error.OutOfMemory);
@@ -320,9 +301,7 @@ pub fn applyGroupBy(input: SeriesSet, tag: []const u8, allocator: Allocator) Sta
         const measurement = extractMeasurement(first.key);
 
         // Build grouped key: "{measurement},{tag}={value}"
-        const grouped_key = std.fmt.allocPrint(allocator, "{s},{s}={s}", .{
-            measurement, tag, tag_value,
-        }) catch return error.OutOfMemory;
+        const grouped_key = if (tag.len == 0) try allocator.dupe(u8, measurement) else try std.fmt.allocPrint(allocator, "{s},{s}={s}", .{ measurement, tag, tag_value });
 
         // Merge points from all group members
         var merged_points: std.ArrayListUnmanaged(DataPoint) = .empty;
@@ -340,8 +319,8 @@ pub fn applyGroupBy(input: SeriesSet, tag: []const u8, allocator: Allocator) Sta
         }.lessThan);
 
         // Build a single-element tags array with just the grouped tag
-        const out_tags = allocator.alloc(Series.Tag, 1) catch return error.OutOfMemory;
-        out_tags[0] = .{ .key = tag, .value = tag_value };
+        const out_tags = try allocator.alloc(Series.Tag, @intFromBool(tag.len > 0));
+        if (tag.len > 0) out_tags[0] = .{ .key = tag, .value = tag_value };
 
         output_series[gi] = .{
             .key = grouped_key,
@@ -382,10 +361,8 @@ pub fn applyBottomK(input: SeriesSet, k: u32, allocator: Allocator) StageError!S
 fn applyRanking(input: SeriesSet, k: u32, descending: bool, allocator: Allocator) StageError!SeriesSet {
     if (input.series.len <= k) {
         // Return all series (copy)
-        const output_series = allocator.dupe(Series, input.series) catch return error.OutOfMemory;
-        for (output_series, 0..) |*s, i| {
-            s.points = allocator.dupe(DataPoint, input.series[i].points) catch return error.OutOfMemory;
-        }
+        const output_series = try allocator.alloc(Series, input.series.len);
+        for (output_series, input.series) |*out, s| out.* = try s.with(allocator, try allocator.dupe(DataPoint, s.points));
         return SeriesSet.fromOwned(allocator, output_series);
     }
 
@@ -426,12 +403,7 @@ fn applyRanking(input: SeriesSet, k: u32, descending: bool, allocator: Allocator
     var output_series = allocator.alloc(Series, take) catch return error.OutOfMemory;
     for (scores[0..take], 0..) |sc, i| {
         const src = input.series[sc.index];
-        output_series[i] = .{
-            .key = src.key,
-            .field = src.field,
-            .points = (allocator.dupe(DataPoint, src.points) catch return error.OutOfMemory),
-            .tags = src.tags,
-        };
+        output_series[i] = try src.with(allocator, try allocator.dupe(DataPoint, src.points));
     }
 
     return SeriesSet.fromOwned(allocator, output_series);
@@ -487,7 +459,7 @@ pub fn applyRound(input: SeriesSet, decimals: u32, allocator: Allocator) StageEr
                 .value = @round(p.value * factor) / factor,
             };
         }
-        output_series[i] = .{ .key = s.key, .field = s.field, .points = points, .tags = s.tags };
+        output_series[i] = try s.with(allocator, points);
     }
 
     return SeriesSet.fromOwned(allocator, output_series);
@@ -501,7 +473,7 @@ fn applyPointwiseTransform(input: SeriesSet, allocator: Allocator, comptime tran
         for (s.points, 0..) |p, pi| {
             points[pi] = .{ .timestamp_ns = p.timestamp_ns, .value = transform(p.value) };
         }
-        output_series[i] = .{ .key = s.key, .field = s.field, .points = points, .tags = s.tags };
+        output_series[i] = try s.with(allocator, points);
     }
 
     return SeriesSet.fromOwned(allocator, output_series);
@@ -530,7 +502,7 @@ pub fn applyMath(input: SeriesSet, op: ast.MathOp, operand: f64, allocator: Allo
             };
             points[pi] = .{ .timestamp_ns = p.timestamp_ns, .value = v };
         }
-        output_series[i] = .{ .key = s.key, .field = s.field, .points = points, .tags = s.tags };
+        output_series[i] = try s.with(allocator, points);
     }
 
     return SeriesSet.fromOwned(allocator, output_series);
@@ -548,15 +520,13 @@ pub fn applyPercentile(input: SeriesSet, p: f64, interval_ns: i64, allocator: Al
     if (!(p >= 0 and p <= 100)) return error.InvalidInput;
 
     // Checked before anything is allocated, so a refusal leaves nothing behind.
-    for (input.series) |s| if (s.points.len > 0) {
-        _ = try bucketSpan(s.points, interval_ns);
-    };
+    try checkBuckets(input, interval_ns);
 
     var output_series = allocator.alloc(Series, input.series.len) catch return error.OutOfMemory;
 
     for (input.series, 0..) |s, i| {
         if (s.points.len == 0) {
-            output_series[i] = .{ .key = s.key, .field = s.field, .points = &.{}, .tags = s.tags };
+            output_series[i] = try s.with(allocator, &.{});
             continue;
         }
 
@@ -565,17 +535,12 @@ pub fn applyPercentile(input: SeriesSet, p: f64, interval_ns: i64, allocator: Al
         const bucket_count = span.count;
 
         // Collect values per bucket
-        var bucket_values: std.ArrayList(std.ArrayList(f64)) = .empty;
+        var bucket_values: std.ArrayList(std.ArrayList(f64)) = try .initCapacity(allocator, bucket_count);
         defer {
             for (bucket_values.items) |*bv| bv.deinit(allocator);
             bucket_values.deinit(allocator);
         }
-        var bi: usize = 0;
-        while (bi < bucket_count) : (bi += 1) {
-            var list: std.ArrayList(f64) = .empty;
-            _ = &list;
-            bucket_values.append(allocator, list) catch return error.OutOfMemory;
-        }
+        bucket_values.appendNTimesAssumeCapacity(.empty, bucket_count);
 
         for (s.points) |pt| {
             const idx: usize = @intCast(@divTrunc(pt.timestamp_ns - min_ts, interval_ns));
@@ -615,12 +580,7 @@ pub fn applyPercentile(input: SeriesSet, p: f64, interval_ns: i64, allocator: Al
             }) catch return error.OutOfMemory;
         }
 
-        output_series[i] = .{
-            .key = s.key,
-            .field = s.field,
-            .points = (allocator.dupe(DataPoint, points.items) catch return error.OutOfMemory),
-            .tags = s.tags,
-        };
+        output_series[i] = try s.with(allocator, try allocator.dupe(DataPoint, points.items));
         points.deinit(allocator);
     }
 
@@ -636,12 +596,12 @@ pub fn applyFirst(input: SeriesSet, allocator: Allocator) StageError!SeriesSet {
 
     for (input.series, 0..) |s, i| {
         if (s.points.len == 0) {
-            output_series[i] = .{ .key = s.key, .field = s.field, .points = &.{}, .tags = s.tags };
+            output_series[i] = try s.with(allocator, &.{});
             continue;
         }
         var points = allocator.alloc(DataPoint, 1) catch return error.OutOfMemory;
         points[0] = s.points[0];
-        output_series[i] = .{ .key = s.key, .field = s.field, .points = points, .tags = s.tags };
+        output_series[i] = try s.with(allocator, points);
     }
 
     return SeriesSet.fromOwned(allocator, output_series);
@@ -652,12 +612,12 @@ pub fn applyLast(input: SeriesSet, allocator: Allocator) StageError!SeriesSet {
 
     for (input.series, 0..) |s, i| {
         if (s.points.len == 0) {
-            output_series[i] = .{ .key = s.key, .field = s.field, .points = &.{}, .tags = s.tags };
+            output_series[i] = try s.with(allocator, &.{});
             continue;
         }
         var points = allocator.alloc(DataPoint, 1) catch return error.OutOfMemory;
         points[0] = s.points[s.points.len - 1];
-        output_series[i] = .{ .key = s.key, .field = s.field, .points = points, .tags = s.tags };
+        output_series[i] = try s.with(allocator, points);
     }
 
     return SeriesSet.fromOwned(allocator, output_series);

@@ -240,8 +240,10 @@ pub fn executeFloql(allocator: Allocator, method: Method, query_string: ?[]const
 
     // Parsed here only for its measurement: the request is routed by it, as
     // a write to the measurement was.
-    var query = floql_parser.Parser.parse(query_text, allocator) catch
-        return try h.jsonError(allocator, "FloQL parse error");
+    var stopped: usize = 0;
+    var why: [256]u8 = undefined;
+    var query = floql_parser.Parser.parseTo(query_text, allocator, &stopped) catch |err|
+        return try h.jsonError(allocator, floql_parser.refusal(err, stopped, &why));
     defer query.deinit(allocator);
     const measurement = query.source.measurement;
     if (measurement.len == 0) return try h.jsonError(allocator, "FloQL: measurement name is required");
@@ -369,7 +371,7 @@ test "executeFloql parses the query before it asks the node" {
 
     const bad = try executeFloql(allocator, .POST, null, "|||not a query|||", &ctx);
     defer allocator.free(bad);
-    try std.testing.expectEqualStrings("{\"error\":\"FloQL parse error\"}", bad);
+    try std.testing.expectEqualStrings("{\"error\":\"floql parse error\"}", bad);
 }
 
 test "wholeSeriesSet refuses a cut answer" {
