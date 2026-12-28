@@ -1188,14 +1188,13 @@ pub const DurableLog = struct {
     /// whole, carry its own CRC or follow the one before it ends the
     /// segment, and the rest is cut as a flush a crash interrupted (or a
     /// seal's index and footer, written before the mark that seals it).
-    /// Entries past a stale mark are kept: they were synced before their
-    /// mark was written. One failing within what the mark records was
-    /// written whole, so it is damage, not a torn tail: nothing is cut, and
-    /// replay stops there. A segment left with
-    /// no entry is deleted; an unsealed one that isn't the newest, which a
-    /// run never leaves (a seal is synced before the next segment starts),
-    /// is sealed. A header that won't read is left for the listing to
-    /// report.
+    /// Entries past a stale mark are kept, and written again before a new
+    /// mark counts them: their own sync may have failed. One failing within
+    /// what the mark records was written whole, so it is damage, not a torn
+    /// tail: nothing is cut, and replay stops there. A segment left with no
+    /// entry is deleted; an unsealed one that isn't the newest, which a run
+    /// never leaves (a seal is synced before the next segment starts), is
+    /// sealed. A header that won't read is left for the listing to report.
     pub fn recoverActive(self: *DurableLog) !Recovered {
         self.closeActive();
         self.invalidate();
@@ -1272,6 +1271,15 @@ pub const DurableLog = struct {
             out.cut_bytes += data.len - off;
         }
         if (!in_step) {
+            // The entries past the mark on disk before a mark counts them.
+            // Written again, not only synced: after a failed sync the kernel
+            // may hold them as clean, read them back whole and never write
+            // them. In that order a repair cut short here is done over at
+            // the next start, whose mark is still the old one.
+            if (off > marked) {
+                try stdx.fs.writeAt(file, data[@intCast(marked)..off], segment.HEADER_SIZE + marked);
+                try stdx.fs.sync(file);
+            }
             const slot: u1 = if (hdr.slot) |sl| sl ^ 1 else 0;
             const m = (segment.Mark{
                 .seq = hdr.seq + 1,
@@ -2747,6 +2755,75 @@ test "durable log: recovery keeps entries past a mark a crash lost, and cuts a t
     const again = try dl.recoverActive();
     try testing.expectEqual(@as(usize, 0), again.marked);
     try testing.expectEqual(@as(u64, 0), again.cut_bytes);
+}
+
+/// A flush of entries 1 to 3 on disk, then one of 4 to 6 whose sync failed,
+/// and the process killed. Returns the segment's path.
+fn killedAfterFailedSync(td: *const TestDir, disk: *stdx.fs.TestDisk) ![]u8 {
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+    try flushRun(&dl, &writer, 1, 3, "first");
+    disk.fail_sync_in = 0;
+    try testing.expectError(error.InputOutput, flushRun(&dl, &writer, 4, 6, "second"));
+    return testing.allocator.dupe(u8, (try dl.segments())[0].path);
+}
+
+fn expectWholeThrough(td: *const TestDir, last: u64) !void {
+    var writer = SegmentWriter.init(testing.allocator, 0);
+    defer writer.deinit();
+    var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+    defer dl.deinit();
+    _ = try dl.recoverActive();
+    const files = try dl.listSegments(true);
+    defer dl.freeSegments(files);
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqual(last, files[0].last_index);
+    var buf: [16]Entry = undefined;
+    var arena: [1024]u8 = undefined;
+    try testing.expectEqual(@as(usize, @intCast(last)), dl.readRange(1, &buf, &arena).count);
+    for (buf[0..@intCast(last)]) |*e| try e.validate();
+}
+
+test "durable log: entries whose sync failed before a kill are on disk once recovery counts them" {
+    var td = try TestDir.init();
+    defer td.deinit();
+    var disk: stdx.fs.TestDisk = .{ .allocator = testing.allocator };
+    defer disk.deinit();
+    stdx.fs.test_disk = &disk;
+    defer stdx.fs.test_disk = null;
+    const path = try killedAfterFailedSync(&td, &disk);
+    defer testing.allocator.free(path);
+    try expectWholeThrough(&td, 6);
+    try disk.powerCut(path);
+    try expectWholeThrough(&td, 6);
+}
+
+test "durable log: a recovery whose own sync fails is done over at the next start" {
+    // The entries' sync, then the new mark's.
+    for (0..2) |failing| {
+        var td = try TestDir.init();
+        defer td.deinit();
+        var disk: stdx.fs.TestDisk = .{ .allocator = testing.allocator };
+        defer disk.deinit();
+        stdx.fs.test_disk = &disk;
+        defer stdx.fs.test_disk = null;
+        const path = try killedAfterFailedSync(&td, &disk);
+        defer testing.allocator.free(path);
+        {
+            var writer = SegmentWriter.init(testing.allocator, 0);
+            defer writer.deinit();
+            var dl = try DurableLog.init(testing.allocator, &writer, td.path);
+            defer dl.deinit();
+            disk.fail_sync_in = failing;
+            try testing.expectError(error.InputOutput, dl.recoverActive());
+            try testing.expectEqual(@as(?usize, null), disk.fail_sync_in);
+        }
+        try expectWholeThrough(&td, 6);
+        try disk.powerCut(path);
+        try expectWholeThrough(&td, 6);
+    }
 }
 
 test "durable log: an entry failing its check within what the mark records is left for replay, not cut" {
