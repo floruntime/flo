@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const io_mod = @import("io.zig");
+const is_test = @import("builtin").is_test;
 const log = @import("log.zig");
 
 pub const Dir = std.Io.Dir;
@@ -15,6 +16,10 @@ pub const File = std.Io.File;
 pub const path = std.fs.path;
 pub const max_path_bytes = std.fs.max_path_bytes;
 pub const max_name_bytes = std.fs.max_name_bytes;
+
+/// Tests only: a disk that knows which bytes were synced (`testing/disk.zig`).
+pub const TestDisk = @import("testing/disk.zig").Disk;
+pub var test_disk: ?*TestDisk = null;
 
 /// Get the process-wide `Io` used by all shim helpers.
 fn io() std.Io {
@@ -54,7 +59,9 @@ fn ownerOnly(flags: Dir.CreateFileOptions) Dir.CreateFileOptions {
 /// Create (or truncate) a file relative to cwd, owner-only unless `flags`
 /// names other permissions.
 pub fn createFile(sub_path: []const u8, flags: Dir.CreateFileOptions) File.OpenError!File {
-    return cwd().createFile(io(), sub_path, ownerOnly(flags));
+    const file = try cwd().createFile(io(), sub_path, ownerOnly(flags));
+    if (is_test) if (test_disk) |d| if (flags.truncate) d.created(file) catch @panic("test disk");
+    return file;
 }
 
 /// Make a directory tree relative to cwd (succeeds if it already exists),
@@ -392,16 +399,19 @@ pub fn readAll(file: File, buffer: []u8) !usize {
 
 /// Write all of `bytes` at `offset`, leaving the file position alone.
 pub fn writeAt(file: File, bytes: []const u8, offset: u64) !void {
+    if (is_test) if (test_disk) |d| d.writing(file, offset, bytes.len) catch @panic("test disk");
     return file.writePositionalAll(io(), bytes, offset);
 }
 
 /// Cut or extend a file to `len` bytes.
 pub fn setLength(file: File, len: u64) !void {
+    if (is_test) if (test_disk) |d| d.resizing(file) catch @panic("test disk");
     return file.setLength(io(), len);
 }
 
 /// Write all bytes to an opened file.
 pub fn writeAll(file: File, bytes: []const u8) !void {
+    if (is_test) if (test_disk) |d| d.writing(file, 0, null) catch @panic("test disk");
     return file.writeStreamingAll(io(), bytes);
 }
 
@@ -412,7 +422,9 @@ pub fn fileLength(file: File) !u64 {
 
 /// Sync file contents to disk.
 pub fn sync(file: File) !void {
+    if (is_test) if (test_disk) |d| try d.syncing(file);
     try file.sync(@import("io.zig").instance());
+    if (is_test) if (test_disk) |d| d.synced(file) catch @panic("test disk");
     _ = file_syncs.fetchAdd(1, .monotonic);
 }
 
