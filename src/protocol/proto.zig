@@ -571,6 +571,13 @@ pub const OptionsIterator = struct {
         return option;
     }
 
+    /// Whether the last option ends where `data` does.
+    fn whole(data: []const u8) bool {
+        var iter: OptionsIterator = .init(data);
+        while (iter.next()) |_| {}
+        return iter.offset == data.len;
+    }
+
     /// Find a specific option by tag
     pub fn find(self: *OptionsIterator, tag: OptionTag) ?Option {
         self.offset = 0; // Reset to start
@@ -875,15 +882,18 @@ pub const Request = struct {
         const value = payload[offset..][0..value_len];
         offset += value_len;
 
-        // Options (optional - if there's more data)
+        // Options, which may be left out. When they are here they end the
+        // payload: one that is cut short, or left past their length, is never
+        // dropped, or the request would run without its condition or expiry.
         var options: []const u8 = "";
-        if (offset + 2 <= payload.len) {
+        if (offset < payload.len) {
+            if (payload.len < offset + 2) return error.TruncatedField;
             const options_len = std.mem.readInt(u16, payload[offset..][0..2], .little);
             offset += 2;
 
-            if (payload.len >= offset + options_len) {
-                options = payload[offset..][0..options_len];
-            }
+            if (payload.len != offset + options_len) return error.TruncatedField;
+            options = payload[offset..][0..options_len];
+            if (!OptionsIterator.whole(options)) return error.TruncatedField;
         }
 
         return Request{
@@ -1535,6 +1545,50 @@ test "Request.parse: a request with every byte its header promises is parsed or 
             try std.testing.expectEqual(@as(u64, frame.len), h.frameSize());
             if (Request.parse(frame)) |_| {} else |err| try std.testing.expect(err != error.IncompleteRequest);
         }
+    }
+}
+
+test "Request.parse: options that don't end where the request does are refused, wherever they are cut" {
+    var obuf: [64]u8 = undefined;
+    var builder: OptionsBuilder = .init(&obuf);
+    try builder.addU64(.ttl_ms, 3600);
+    try builder.addFlag(.if_not_exists);
+    try builder.addString(.partition_key, "abc");
+    const options = builder.getOptions();
+    const req: Request = .{ .header = RequestHeader.init(.stream_append, 7), .namespace = "ns", .key = "s", .value = "body", .options = options };
+    var buf: [256]u8 = undefined;
+    const whole = (try req.serialize(&buf)).len;
+    const at = whole - options.len - 2;
+    const header: *align(1) RequestHeader = std.mem.bytesAsValue(RequestHeader, buf[0..@sizeOf(RequestHeader)]);
+
+    const got = try Request.parse(buf[0..whole]);
+    try std.testing.expectEqualSlices(u8, options, got.options);
+    try std.testing.expectEqual(3600, (try got.getTtlMs()).?);
+
+    // The request ends early, and the options' length still names them all:
+    // only one with no trailer at all has no options.
+    for (at..whole) |end| {
+        header.payload_length = @intCast(end - @sizeOf(RequestHeader));
+        header.crc32 = header.computeCRC32(buf[@sizeOf(RequestHeader)..end]);
+        const cut = Request.parse(buf[0..end]);
+        if (end == at) try std.testing.expectEqualStrings("", (try cut).options) else try std.testing.expectError(error.TruncatedField, cut);
+    }
+    // The length fits, and an option in them doesn't.
+    for (0..options.len + 1) |n| {
+        const between = n == 0 or n == 10 or n == 12 or n == options.len;
+        std.mem.writeInt(u16, buf[at..][0..2], @intCast(n), .little);
+        const end = at + 2 + n;
+        header.payload_length = @intCast(end - @sizeOf(RequestHeader));
+        header.crc32 = header.computeCRC32(buf[@sizeOf(RequestHeader)..end]);
+        const cut = Request.parse(buf[0..end]);
+        if (between) try std.testing.expectEqualSlices(u8, options[0..n], (try cut).options) else try std.testing.expectError(error.TruncatedField, cut);
+    }
+    // Every option is there, and the length stops before the last of them.
+    header.payload_length = @intCast(whole - @sizeOf(RequestHeader));
+    for (0..options.len) |n| {
+        std.mem.writeInt(u16, buf[at..][0..2], @intCast(n), .little);
+        header.crc32 = header.computeCRC32(buf[@sizeOf(RequestHeader)..whole]);
+        try std.testing.expectError(error.TruncatedField, Request.parse(buf[0..whole]));
     }
 }
 
