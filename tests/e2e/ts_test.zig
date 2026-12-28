@@ -306,6 +306,53 @@ test "e2e/ts: write batch keeps each precision's timestamp to the nanosecond" {
     try testing.expect(late.stderrContains("line 1: timestamp '9300000000000' is past 2262-04-11T23:47:16Z, the latest time a point can have"));
 }
 
+test "e2e/ts: floql as JSON gives each host's series its tags, also under an alias" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    for ([_]struct { []const u8, []const u8 }{ .{ "host=a,dc=x", "1" }, .{ "host=b,dc=x", "2" }, .{ "host=b,dc=y", "4" } }) |p| {
+        var w = try ctx.cli.run(&.{ "ts", "write", "load", "--value", p[1], "--tags", p[0], "--timestamp", "1708700400000" });
+        defer w.deinit();
+        try testing.expectEqual(@as(u8, 0), w.exit_code);
+    }
+    const Tags = struct { host: ?[]const u8 = null, dc: ?[]const u8 = null };
+    const Series = struct {
+        series: []const u8,
+        field: []const u8,
+        tags: Tags,
+        points: []const struct { timestamp_ms: i64, time_ns: i64, value: ?f64 },
+    };
+    const Want = struct { []const u8, ?[]const u8, ?[]const u8, f64 };
+    for ([_]struct { []const u8, []const Want }{
+        .{ "", &.{ .{ "load,dc=x,host=a", "a", "x", 1 }, .{ "load,dc=x,host=b", "b", "x", 2 }, .{ "load,dc=y,host=b", "b", "y", 4 } } },
+        .{ " | group_by(host) | sum()", &.{ .{ "load,host=a", "a", null, 1 }, .{ "load,host=b", "b", null, 6 } } },
+        .{ " | group_by(host) | sum() | alias(total)", &.{ .{ "total,host=a", "a", null, 1 }, .{ "total,host=b", "b", null, 6 } } },
+        .{ " | group_by() | sum() | alias(total)", &.{.{ "total", null, null, 7 }} },
+    }) |case| {
+        var buf: [128]u8 = undefined;
+        var got = try ctx.cli.run(&.{ "ts", "floql", try std.fmt.bufPrint(&buf, "load[1708700400000..1708700401000]{s}", .{case[0]}), "-o", "json" });
+        defer got.deinit();
+        try testing.expectEqual(@as(u8, 0), got.exit_code);
+        const answer = try std.json.parseFromSlice(struct { series: []const Series }, testing.allocator, got.stdout, .{});
+        defer answer.deinit();
+        try testing.expectEqual(case[1].len, answer.value.series.len);
+        for (case[1], answer.value.series) |want, s| {
+            try testing.expectEqualStrings(want[0], s.series);
+            try testing.expectEqualDeep(Tags{ .host = want[1], .dc = want[2] }, s.tags);
+            try testing.expectEqual(@as(usize, 1), s.points.len);
+            try testing.expectEqual(@as(?f64, want[3]), s.points[0].value);
+        }
+    }
+}
+
+test "e2e/ts: floql refuses an alias that would read as a tag" {
+    var ctx = try stdx.testing.TestContext.init(testing.allocator);
+    defer ctx.deinit();
+    var got = try ctx.cli.run(&.{ "ts", "floql", "load[1h] | alias(\"a,host=b\")", "-o", "json" });
+    defer got.deinit();
+    try testing.expectEqual(@as(u8, 3), got.exit_code);
+    try testing.expect(got.stderrContains("can't hold a comma"));
+}
+
 test "e2e/ts: info, query and floql answer times in ns, to the nanosecond" {
     var ctx = try stdx.testing.TestContext.init(testing.allocator);
     defer ctx.deinit();
@@ -352,6 +399,36 @@ test "e2e/ts: info, query and floql answer times in ns, to the nanosecond" {
     defer floql.deinit();
     try testing.expectEqual(@as(u8, 0), floql.exit_code);
     try testing.expect(floql.stdoutContains("1708700400123: 1.0000"));
+    // As JSON it parses, in full nanoseconds, and an empty answer does too.
+    const Answer = struct { series: []const struct {
+        series: []const u8,
+        field: []const u8,
+        tags: std.json.Value,
+        points: []const struct { timestamp_ms: i64, time_ns: i64, value: ?f64 },
+    } };
+    var floql_json = try ctx.cli.run(&.{ "ts", "floql", "wire[1708700400000..1708700401000] | field(v)", "-o", "json" });
+    defer floql_json.deinit();
+    try testing.expectEqual(@as(u8, 0), floql_json.exit_code);
+    const answer = try std.json.parseFromSlice(Answer, testing.allocator, floql_json.stdout, .{});
+    defer answer.deinit();
+    try testing.expectEqual(@as(usize, 1), answer.value.series.len);
+    const wire = answer.value.series[0];
+    try testing.expectEqualStrings("wire", wire.series);
+    try testing.expectEqualStrings("v", wire.field);
+    try testing.expectEqual(@as(usize, 0), wire.tags.object.count());
+    try testing.expectEqual(@as(usize, 2), wire.points.len);
+    try testing.expectEqual(@as(i64, 1708700400123456789), wire.points[0].time_ns);
+    try testing.expectEqual(@as(i64, 1708700400987), wire.points[1].timestamp_ms);
+    try testing.expectEqual(@as(?f64, 2), wire.points[1].value);
+    var floql_none = try ctx.cli.run(&.{ "ts", "floql", "wire[1708700400000..1708700401000] | field(v) | topk(0)", "-o", "json" });
+    defer floql_none.deinit();
+    try testing.expectEqual(@as(u8, 0), floql_none.exit_code);
+    const none = try std.json.parseFromSlice(Answer, testing.allocator, floql_none.stdout, .{});
+    defer none.deinit();
+    try testing.expectEqual(@as(usize, 0), none.value.series.len);
+    var floql_raw = try ctx.cli.run(&.{ "ts", "floql", "wire[1708700400000..1708700401000] | field(v)", "-o", "raw" });
+    defer floql_raw.deinit();
+    try testing.expectEqualStrings("1708700400123 1.000000\n1708700400987 2.000000\n", floql_raw.stdout);
     var pasted = try ctx.cli.run(&.{ "ts", "floql", "wire[1708700400123456789] | field(v)" });
     defer pasted.deinit();
     // Refused by the server: exit 3.
