@@ -806,6 +806,7 @@ fn runRetention(ctx: *commander.Context) commander.Error!void {
 fn runFloql(ctx: *commander.Context) commander.Error!void {
     const namespace = cli_config.getNamespace(ctx);
     const endpoint = cli_config.getEndpoint(ctx);
+    const format = output.getFormat(ctx);
 
     const query_str = ctx.getPositional("query") orelse {
         return outcome.usage(ctx, "query argument is required", .{});
@@ -829,19 +830,71 @@ fn runFloql(ctx: *commander.Context) commander.Error!void {
     };
     defer ctx.allocator.free(series);
 
-    if (series.len == 0) {
-        ctx.print("(no series)\n", .{});
-        return;
-    }
-
-    for (series) |sr| {
-        ctx.print("--- {s} ({s}) [{d} points] ---\n", .{ sr.key, sr.field, sr.points.len() });
-        for (0..sr.points.len()) |i| {
-            const p = sr.points.at(i);
-            ctx.print("  {d}: {d:.4}\n", .{ p.ms(), p.value });
-        }
+    switch (format) {
+        .table => {
+            if (series.len == 0) return ctx.print("(no series)\n", .{});
+            for (series) |sr| {
+                ctx.print("--- {s} ({s}) [{d} points] ---\n", .{ sr.key, sr.field, sr.points.len() });
+                for (0..sr.points.len()) |i| {
+                    const p = sr.points.at(i);
+                    ctx.print("  {d}: {d:.4}\n", .{ p.ms(), p.value });
+                }
+            }
+        },
+        .json => {
+            ctx.print("{{\n  \"series\": [", .{});
+            for (series, 0..) |sr, s| {
+                ctx.print("{s}\n    {{\"series\": {f}, \"field\": {f}, \"tags\": {{", .{ if (s > 0) "," else "", output.jsonString(sr.key), output.jsonString(sr.field) });
+                var tags = KeyTags.of(sr.key);
+                var first = true;
+                while (tags.next()) |t| : (first = false)
+                    ctx.print("{s}{f}: {f}", .{ if (first) "" else ", ", output.jsonString(t.key), output.jsonString(t.value) });
+                ctx.print("}}, \"points\": [", .{});
+                for (0..sr.points.len()) |i| {
+                    const p = sr.points.at(i);
+                    ctx.print("{s}\n      {{\"timestamp_ms\": {d}, \"time_ns\": {d}, \"value\": ", .{ if (i > 0) "," else "", p.ms(), p.ns });
+                    // JSON has no word for a value that isn't finite.
+                    if (std.math.isFinite(p.value)) ctx.print("{d}}}", .{p.value}) else ctx.print("null}}", .{});
+                }
+                ctx.print("\n    ]}}", .{});
+            }
+            ctx.print("\n  ]\n}}\n", .{});
+        },
+        .raw => for (series) |sr| {
+            for (0..sr.points.len()) |i| {
+                const p = sr.points.at(i);
+                ctx.print("{d} {d:.6}\n", .{ p.ms(), p.value });
+            }
+        },
     }
 }
+
+/// The tags in a series' key, `measurement,key=value,...`: a stored tag set
+/// has no comma within a pair, and its first `=` ends the key. A key that
+/// isn't of that form has none.
+const KeyTags = struct {
+    rest: []const u8,
+
+    const Tag = struct { key: []const u8, value: []const u8 };
+
+    fn of(key: []const u8) KeyTags {
+        const tags = key[(std.mem.indexOfScalar(u8, key, ',') orelse return .{ .rest = "" }) + 1 ..];
+        var it = std.mem.splitScalar(u8, tags, ',');
+        while (it.next()) |pair| {
+            if ((std.mem.indexOfScalar(u8, pair, '=') orelse 0) == 0) return .{ .rest = "" };
+        }
+        return .{ .rest = tags };
+    }
+
+    fn next(self: *KeyTags) ?Tag {
+        if (self.rest.len == 0) return null;
+        const end = std.mem.indexOfScalar(u8, self.rest, ',') orelse self.rest.len;
+        const pair = self.rest[0..end];
+        self.rest = self.rest[@min(end + 1, self.rest.len)..];
+        const eq = std.mem.indexOfScalar(u8, pair, '=').?;
+        return .{ .key = pair[0..eq], .value = pair[eq + 1 ..] };
+    }
+};
 
 // ========================================================================
 // Response parsing
@@ -936,6 +989,21 @@ test "create ts command" {
 
     try std.testing.expectEqualStrings("ts", cmd.name);
     try std.testing.expect(cmd.commands.items.len >= 7);
+}
+
+test "a series' key gives its tags, or none if it isn't a measurement with tags" {
+    var tags = KeyTags.of("cpu,host=web-01,q=a=b");
+    const host = tags.next().?;
+    try std.testing.expectEqualStrings("host", host.key);
+    try std.testing.expectEqualStrings("web-01", host.value);
+    const q = tags.next().?;
+    try std.testing.expectEqualStrings("q", q.key);
+    try std.testing.expectEqualStrings("a=b", q.value);
+    try std.testing.expect(tags.next() == null);
+    for ([_][]const u8{ "", "cpu", "cpu,", "used, free", "a,=b" }) |key| {
+        var none = KeyTags.of(key);
+        try std.testing.expect(none.next() == null);
+    }
 }
 
 test "parseTimeArg relative" {

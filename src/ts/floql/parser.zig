@@ -39,6 +39,7 @@ pub const ParseError = error{
     TooManySteps,
     LeftOver,
     LongAlias,
+    CommaInAlias,
     OutOfMemory,
 };
 
@@ -53,6 +54,7 @@ pub fn refusal(err: ParseError, pos: usize, buf: []u8) []const u8 {
     return switch (err) {
         error.TooManySteps => std.fmt.comptimePrint("floql: a query takes at most {d} steps", .{MAX_STEPS}),
         error.LongAlias => std.fmt.comptimePrint("floql: a name given to alias is at most {d} bytes", .{MAX_ALIAS}),
+        error.CommaInAlias => "floql: a name given to alias can't hold a comma, which separates a series' tags",
         error.LeftOver => std.fmt.bufPrint(buf, "floql: the query is whole before character {d}, and what follows would be ignored; steps are joined with '|'", .{pos + 1}) catch "floql: text left over after the query; steps are joined with '|'",
         else => "floql parse error",
     };
@@ -312,6 +314,8 @@ pub const Parser = struct {
             self.skipWhitespace();
             const alias_name = try self.parseArgString();
             if (alias_name.len > MAX_ALIAS) return error.LongAlias;
+            // A key reads `name,tag=value`: past a comma, a name would pass for a tag.
+            if (std.mem.indexOfScalar(u8, alias_name, ',') != null) return error.CommaInAlias;
             return Stage{ .alias_stage = .{ .name = alias_name } };
         }
 
@@ -702,6 +706,18 @@ test "parser: an alias of 255 bytes is taken, and a longer one refused by name" 
         try std.testing.expectError(error.LongAlias, Parser.parse(try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ open, &name, close }), allocator));
     }
     try std.testing.expectEqualStrings("floql: a name given to alias is at most 255 bytes", refusal(error.LongAlias, 0, &.{}));
+}
+
+test "parser: an alias with a comma is refused by name, and one with an equals sign taken" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "a,host=b", ",", "a," }) |name| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expectError(error.CommaInAlias, Parser.parse(try std.fmt.bufPrint(&buf, "cpu[1h] | alias(\"{s}\")", .{name}), allocator));
+    }
+    var q = try Parser.parse("cpu[1h] | alias(\"a=b\")", allocator);
+    defer q.deinit(allocator);
+    try std.testing.expectEqualStrings("a=b", q.stages[0].alias_stage.name);
+    try std.testing.expectEqualStrings("floql: a name given to alias can't hold a comma, which separates a series' tags", refusal(error.CommaInAlias, 0, &.{}));
 }
 
 test "floql_parse_alias" {
